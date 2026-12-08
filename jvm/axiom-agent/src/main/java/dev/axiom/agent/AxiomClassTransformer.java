@@ -59,10 +59,15 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             if ("org/junit/runner/notification/RunNotifier".equals(className)) {
                 return instrumentJUnit4RunNotifier(classfileBuffer);
             }
+            if ("org/robolectric/internal/bytecode/InstrumentationConfiguration$Builder".equals(className)) {
+                return instrumentRobolectricConfigBuilder(classfileBuffer);
+            }
             if (!shouldInstrument(className)) {
                 return null;
             }
-            return instrumentAppClass(className, classfileBuffer);
+            boolean inRobolectricSandbox = loader != null
+                    && loader.getClass().getName().contains("SandboxClassLoader");
+            return instrumentAppClass(className, classfileBuffer, inRobolectricSandbox);
         } catch (Throwable t) {
             if (debug) {
                 System.err.println("[axiom] Skipping transform of " + className + ": " + t);
@@ -91,13 +96,14 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         return true;
     }
 
-    private byte[] instrumentAppClass(String className, byte[] bytecode) {
+    private byte[] instrumentAppClass(String className, byte[] bytecode, boolean inRobolectricSandbox) {
         ClassReader cr = new ClassReader(bytecode);
         if ((cr.getAccess() & Opcodes.ACC_INTERFACE) != 0 && (cr.getAccess() & Opcodes.ACC_ABSTRACT) != 0) {
             // Still instrument default methods / companion static methods on interfaces below.
         }
         ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
         int hierarchyAtomId = AxiomProbes.registerAtom("H:" + className);
+        int roboSandboxAtomId = inRobolectricSandbox ? AxiomProbes.registerAtom("ENV:robolectric") : -1;
         boolean isComposeResClass = isComposeResourceAccessorClass(className);
 
         ClassVisitor cv = new ClassVisitor(Opcodes.ASM9, cw) {
@@ -112,9 +118,14 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 if ((access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
                     return mv;
                 }
+                // Robolectric renames instrumented bodies to `$$robo$$*` / `__robo_*` and keeps the
+                // original canonical method name as an invokedynamic trampoline. Skip M: entry probe on
+                // synthetic trampolines (so atoms match un-instrumented .class files) while STILL scanning
+                // their body instructions for R$* resource reads, PUTSTATIC writes, and reflection taints!
+                boolean isRoboBody = name.startsWith("$$robo$$") || name.startsWith("__robo_");
 
                 // Compose Multiplatform generated resource accessor (e.g. String0Kt.getUptime_load_failed)
-                if (isComposeResClass && name.startsWith("get") && descriptor.endsWith("Resource;")) {
+                if (!isRoboBody && isComposeResClass && name.startsWith("get") && descriptor.endsWith("Resource;")) {
                     String resKey = toSnakeResourceKey(name.substring(3));
                     String resAtom = "R:compose:" + resKey;
                     return new MethodVisitor(Opcodes.ASM9, mv) {
@@ -132,19 +143,25 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     };
                 }
 
-                int methodAtomId = AxiomProbes.registerAtom("M:" + className + "#" + name + descriptor);
-                boolean recordHierarchy = "<init>".equals(name) || "<clinit>".equals(name);
+                int methodAtomId = isRoboBody ? -1 : AxiomProbes.registerAtom("M:" + className + "#" + name + descriptor);
+                boolean recordHierarchy = !isRoboBody && ("<init>".equals(name) || "<clinit>".equals(name));
                 boolean isClinit = "<clinit>".equals(name);
 
                 return new MethodVisitor(Opcodes.ASM9, mv) {
                     @Override
                     public void visitCode() {
                         super.visitCode();
-                        mv.visitLdcInsn(methodAtomId);
-                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "hit", "(I)V", false);
+                        if (methodAtomId >= 0) {
+                            mv.visitLdcInsn(methodAtomId);
+                            mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "hit", "(I)V", false);
+                        }
                         if (recordHierarchy) {
                             mv.visitLdcInsn(hierarchyAtomId);
                             mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "hitHierarchy", "(I)V", false);
+                            if (roboSandboxAtomId >= 0) {
+                                mv.visitLdcInsn(roboSandboxAtomId);
+                                mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "hit", "(I)V", false);
+                            }
                         }
                     }
 
@@ -274,6 +291,49 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                     "onTestFinished",
                                     "(Ljava/lang/Object;)V",
                                     false);
+                        }
+                    };
+                }
+                return mv;
+            }
+        };
+        cr.accept(cv, 0);
+        return cw.toByteArray();
+    }
+
+    /**
+     * Hooks Robolectric's {@code InstrumentationConfiguration$Builder.build()} so Robolectric's
+     * {@code SandboxClassLoader} NEVER acquires or instruments {@code dev.axiom.*} classes.
+     * Works across Robolectric 4.x with zero compile-time dependency or user configuration.
+     */
+    private byte[] instrumentRobolectricConfigBuilder(byte[] bytecode) {
+        ClassReader cr = new ClassReader(bytecode);
+        ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
+        ClassVisitor cv = new ClassVisitor(Opcodes.ASM9, cw) {
+            @Override
+            public MethodVisitor visitMethod(
+                    int access,
+                    String name,
+                    String descriptor,
+                    String signature,
+                    String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if ("build".equals(name)
+                        && "()Lorg/robolectric/internal/bytecode/InstrumentationConfiguration;".equals(descriptor)) {
+                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                        @Override
+                        public void visitCode() {
+                            super.visitCode();
+                            // this.doNotAcquirePackage("dev.axiom.");
+                            mv.visitVarInsn(Opcodes.ALOAD, 0);
+                            mv.visitLdcInsn("dev.axiom.");
+                            mv.visitMethodInsn(
+                                    Opcodes.INVOKEVIRTUAL,
+                                    "org/robolectric/internal/bytecode/InstrumentationConfiguration$Builder",
+                                    "doNotAcquirePackage",
+                                    "(Ljava/lang/String;)Lorg/robolectric/internal/bytecode/InstrumentationConfiguration$Builder;",
+                                    false);
+                            mv.visitInsn(Opcodes.POP);
                         }
                     };
                 }

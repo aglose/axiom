@@ -6,19 +6,25 @@
 //     -Paxiom.packages=com.meticulouscreations.homesafe:homesafe \
 //     :shared:testAndroidHostTest
 
-val axiomHomeProp = gradle.startParameter.projectProperties["axiom.home"]
+val axiomHomeProp = System.getProperty("axiom.home")
+    ?: gradle.startParameter.projectProperties["axiom.home"]
     ?: System.getenv("AXIOM_HOME")
-    ?: error("Pass -Paxiom.home=/path/to/axiom or set AXIOM_HOME")
+    ?: error("Pass -Paxiom.home=/path/to/axiom, -Daxiom.home=..., or set AXIOM_HOME")
 
-val axiomOutProp = gradle.startParameter.projectProperties["axiom.out"]
+val axiomOutProp = System.getProperty("axiom.out")
+    ?: gradle.startParameter.projectProperties["axiom.out"]
     ?: System.getenv("AXIOM_OUT")
     ?: "${System.getProperty("java.io.tmpdir")}/axiom-witnesses"
 
-val axiomPackagesProp = gradle.startParameter.projectProperties["axiom.packages"]
+val axiomPackagesProp = System.getProperty("axiom.packages")
+    ?: gradle.startParameter.projectProperties["axiom.packages"]
     ?: System.getenv("AXIOM_PACKAGES")
     ?: ""
 
-val axiomDebugProp = gradle.startParameter.projectProperties["axiom.debug"] ?: "false"
+val axiomDebugProp = System.getProperty("axiom.debug")
+    ?: gradle.startParameter.projectProperties["axiom.debug"]
+    ?: System.getenv("AXIOM_DEBUG")
+    ?: "false"
 
 val bootJarPath = java.io.File("$axiomHomeProp/jvm/axiom-boot/build/libs/axiom-boot.jar").absolutePath
 val agentJarPath = java.io.File("$axiomHomeProp/jvm/axiom-agent/build/libs/axiom-agent-all.jar").absolutePath

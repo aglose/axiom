@@ -1,5 +1,6 @@
 plugins {
     `java-library`
+    id("com.gradleup.shadow") version "8.3.6"
 }
 
 java {
@@ -24,17 +25,12 @@ tasks.test {
     useJUnitPlatform()
 }
 
-// Self-contained agent + CLI jar (bundles ASM + axiom-boot, zero Kotlin stdlib conflicts).
-val agentJar by tasks.registering(Jar::class) {
+// Self-contained agent + CLI jar with relocated ASM (`dev.axiom.shadow.asm.*`) so it NEVER
+// clashes with Robolectric's SandboxClassLoader ASM or AGP's ASM on target test JVMs.
+tasks.shadowJar {
     archiveFileName.set("axiom-agent-all.jar")
-    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    dependsOn(configurations.runtimeClasspath)
-    from(sourceSets.main.get().output)
-    from({
-        configurations.runtimeClasspath.get()
-            .filter { it.name.endsWith(".jar") }
-            .map { zipTree(it) }
-    })
+    archiveClassifier.set("")
+    relocate("org.objectweb.asm", "dev.axiom.shadow.asm")
     manifest {
         attributes(
             "Premain-Class" to "dev.axiom.agent.AxiomAgent",
@@ -46,6 +42,10 @@ val agentJar by tasks.registering(Jar::class) {
     }
 }
 
+val agentJar by tasks.registering {
+    dependsOn(tasks.shadowJar)
+}
+
 tasks.named("assemble") {
-    dependsOn(agentJar)
+    dependsOn(tasks.shadowJar)
 }

@@ -69,6 +69,7 @@ public final class AxiomCanonicalHasher {
     public static Map<String, String> hashRepository(Path repoRoot, String targetFilter) throws IOException {
         List<Path> classFiles = new ArrayList<>();
         List<Path> xmlResourceFiles = new ArrayList<>();
+        List<Path> manifestFiles = new ArrayList<>();
 
         Files.walkFileTree(repoRoot, new SimpleFileVisitor<>() {
             @Override
@@ -96,6 +97,8 @@ public final class AxiomCanonicalHasher {
                         && (pathStr.contains("/composeResources/values") || pathStr.contains("/res/values"))
                         && !pathStr.contains("/build/")) {
                     xmlResourceFiles.add(file);
+                } else if (pathStr.endsWith("/AndroidManifest.xml") && !pathStr.contains("/build/")) {
+                    manifestFiles.add(file);
                 }
                 return FileVisitResult.CONTINUE;
             }
@@ -143,6 +146,20 @@ public final class AxiomCanonicalHasher {
         }
         for (Map.Entry<String, StringBuilder> e : resourceValues.entrySet()) {
             atoms.put(e.getKey(), sha256Hex16(e.getValue().toString().getBytes(StandardCharsets.UTF_8)));
+        }
+
+        // Hash AndroidManifest.xml files into ENV:robolectric so manifest edits always invalidate Robolectric tests
+        Collections.sort(manifestFiles);
+        if (!manifestFiles.isEmpty()) {
+            StringBuilder manifestDigest = new StringBuilder();
+            for (Path mf : manifestFiles) {
+                try {
+                    manifestDigest.append(repoRoot.relativize(mf)).append('\n')
+                            .append(Files.readString(mf, StandardCharsets.UTF_8)).append('\n');
+                } catch (IOException ignored) {
+                }
+            }
+            atoms.put("ENV:robolectric", sha256Hex16(manifestDigest.toString().getBytes(StandardCharsets.UTF_8)));
         }
 
         return atoms;

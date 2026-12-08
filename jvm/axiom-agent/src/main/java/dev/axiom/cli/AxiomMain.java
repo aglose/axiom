@@ -287,7 +287,16 @@ public final class AxiomMain {
                 if (line.isBlank()) continue;
                 WitnessRecord rec = parseJsonLine(line);
                 if (rec != null) {
-                    records.put(rec.testId, rec);
+                    records.merge(rec.testId, rec, (a, b) -> {
+                        TreeSet<String> union = new TreeSet<>(a.atoms);
+                        union.addAll(b.atoms);
+                        return new WitnessRecord(
+                                a.testId,
+                                a.passed && b.passed,
+                                a.sealed && b.sealed,
+                                Math.max(a.durationUs, b.durationUs),
+                                new ArrayList<>(union));
+                    });
                 }
             }
         }

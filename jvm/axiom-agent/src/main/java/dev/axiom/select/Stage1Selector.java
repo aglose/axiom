@@ -29,12 +29,14 @@ import java.util.regex.Pattern;
  */
 public final class Stage1Selector {
 
-    private static final Pattern INCLUDE_BUILD = Pattern.compile("includeBuild\\s*\\(\\s*\"([^\"]+)\"");
-    private static final Pattern INCLUDE_MOD = Pattern.compile("include\\s*\\(\\s*\"([^\"]+)\"");
-    private static final Pattern CUSTOM_INCLUDE_CALL = Pattern.compile("\\b[a-zA-Z0-9_]*Include\\s*\\(\\s*\"([^\"]+)\"\\s*\\)");
+    private static final Pattern INCLUDE_BUILD = Pattern.compile("includeBuild\\s*\\(?\\s*[\"']([^\"']+)[\"']");
+    private static final Pattern INCLUDE_MOD = Pattern.compile("include\\s*\\(?\\s*[\"']([^\"']+)[\"']");
+    private static final Pattern CUSTOM_INCLUDE_CALL = Pattern.compile("\\b[a-zA-Z0-9_]*Include\\s*\\(\\s*[\"']([^\"']+)[\"']\\s*\\)");
     private static final Pattern PROJECT_DIR_TEMPLATE = Pattern.compile("File\\s*\\(\\s*\"([^\"]*)\\$\\w+([^\"]*)\"\\s*\\)");
     private static final Pattern LIST_OF_FEATURES = Pattern.compile("listOf\\(([^)]+)\\)\\.forEach");
-    private static final Pattern PROJECT_DEP = Pattern.compile("project\\s*\\(\\s*\"(:[^\"]+)\"\\s*\\)");
+    private static final Pattern PROJECT_DEP = Pattern.compile("project\\s*\\(\\s*[\"'](:[^\"']+)[\"']\\s*\\)");
+    private static final Set<String> IGNORED_SCAN_DIRS = Set.of(
+            "buildSrc", "fastlane", "submodules", "node_modules", "gradle", "build", "build-cache", ".git", ".gradle", ".idea");
     private static final Pattern PACKAGE_DECL = Pattern.compile("^\\s*package\\s+([\\w.]+)", Pattern.MULTILINE);
     private static final Pattern TYPE_DECL = Pattern.compile("\\b(?:class|object|interface|enum\\s+class)\\s+([A-Za-z_][A-Za-z0-9_]*)");
 
@@ -198,7 +200,37 @@ public final class Stage1Selector {
             }
         }
 
-        // 5. Standalone single-project included build (has build.gradle(.kts) but no include() calls)
+        // 5. Dynamic settings.gradle module discovery (e.g. duckduckgo/Android's `rootDir.eachFile` scan)
+        int modulesBeforeDynamic = modules.size();
+        boolean usesDynamicDiscovery = content.contains("eachFile") || content.contains("listFiles") || modulesBeforeDynamic == 0;
+        if (usesDynamicDiscovery) {
+            try (var level1 = Files.list(rootDir)) {
+                List<Path> dirs1 = level1.filter(Files::isDirectory).sorted().toList();
+                for (Path parent : dirs1) {
+                    String pName = parent.getFileName().toString();
+                    if (pName.startsWith(".") || IGNORED_SCAN_DIRS.contains(pName)) continue;
+                    if (findSettingsFile(parent) != null) continue; // Separate composite root
+                    if (findBuildFile(parent) != null) {
+                        String qid = qualifyModule(compositeLabel, ":" + pName);
+                        modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, parent.normalize(), new TreeSet<>(), new TreeSet<>()));
+                    } else {
+                        try (var level2 = Files.list(parent)) {
+                            for (Path child : level2.filter(Files::isDirectory).sorted().toList()) {
+                                String cName = child.getFileName().toString();
+                                if (cName.startsWith(".") || IGNORED_SCAN_DIRS.contains(cName)) continue;
+                                if (findSettingsFile(child) != null) continue;
+                                if (findBuildFile(child) != null) {
+                                    String qid = qualifyModule(compositeLabel, ":" + cName);
+                                    modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, child.normalize(), new TreeSet<>(), new TreeSet<>()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Standalone single-project included build (has build.gradle(.kts) but no include() calls)
         if (findBuildFile(rootDir) != null && !compositeLabel.equals(".")) {
             String qid = qualifyModule(compositeLabel, ":root");
             modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, rootDir.normalize(), new TreeSet<>(), new TreeSet<>()));
