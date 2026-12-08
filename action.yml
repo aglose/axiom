@@ -1,0 +1,150 @@
+name: 'Axiom Sound Test Selection'
+description: 'Install Axiom and run deterministic Shadow Mode verification, PR selection, Golden Witness Store updates, or Merge-Queue proof checks.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  version:
+    description: 'Axiom release tag (e.g. v0.2.0 or v0.1.1)'
+    required: false
+    default: 'v0.2.0'
+  mode:
+    description: 'Execution mode: install | shadow | select | update-golden | merge-check'
+    required: false
+    default: 'install'
+  repo:
+    description: 'Path to Gradle repository root'
+    required: false
+    default: '.'
+  golden:
+    description: 'Path to Golden Witness Store (.axb or .axg)'
+    required: false
+    default: '.axiom/golden.axb'
+  witness-dir:
+    description: 'Directory containing recorded .jsonl test witnesses (for shadow / update-golden)'
+    required: false
+    default: '.axiom/witness'
+  target:
+    description: 'Optional KMP/Android target filter (android | desktop)'
+    required: false
+    default: ''
+  out:
+    description: 'Output file for selected tests or attestation (.txt / .axp)'
+    required: false
+    default: '.axiom/selected.txt'
+  attestations:
+    description: 'Comma-separated .axp attestation files (for merge-check mode)'
+    required: false
+    default: ''
+  main-drift:
+    description: 'Optional comma-separated main-branch drifted atoms (for merge-check mode)'
+    required: false
+    default: ''
+
+outputs:
+  axiom-bin:
+    description: 'Path to installed axiom CLI binary'
+    value: ${{ steps.install.outputs.axiom-bin }}
+  shadow-init:
+    description: 'Path to axiom-shadow.init.gradle.kts'
+    value: ${{ steps.install.outputs.shadow-init }}
+  export-init:
+    description: 'Path to axiom-export.init.gradle.kts'
+    value: ${{ steps.install.outputs.export-init }}
+  graph-init:
+    description: 'Path to axiom-graph.init.gradle.kts'
+    value: ${{ steps.install.outputs.graph-init }}
+  selected-count:
+    description: 'Number of tests selected to run (in select mode)'
+    value: ${{ steps.run.outputs.selected-count }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Axiom CLI bundle
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        VER="${{ inputs.version }}"
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        if [ "$OS" = "Darwin" ]; then
+          TRIPLE="aarch64-apple-darwin"
+        else
+          TRIPLE="x86_64-unknown-linux-gnu"
+        fi
+        INSTALL_DIR="$HOME/.local/axiom-$VER"
+        if [ ! -x "$INSTALL_DIR/bin/axiom" ]; then
+          mkdir -p "$INSTALL_DIR"
+          URL="https://github.com/aglose/axiom/releases/download/${VER}/axiom-${VER}-${TRIPLE}.tar.gz"
+          curl -fsSL "$URL" | tar -xz -C "$INSTALL_DIR"
+        fi
+        echo "$INSTALL_DIR/bin" >> "$GITHUB_PATH"
+        echo "AXIOM_HOME=$INSTALL_DIR" >> "$GITHUB_ENV"
+        echo "axiom-bin=$INSTALL_DIR/bin/axiom" >> "$GITHUB_OUTPUT"
+        echo "shadow-init=$($INSTALL_DIR/bin/axiom path shadow-init)" >> "$GITHUB_OUTPUT"
+        echo "export-init=$($INSTALL_DIR/bin/axiom path export-init)" >> "$GITHUB_OUTPUT"
+        echo "graph-init=$($INSTALL_DIR/bin/axiom path graph-init)" >> "$GITHUB_OUTPUT"
+
+    - name: Execute Axiom mode
+      id: run
+      shell: bash
+      run: |
+        set -euo pipefail
+        MODE="${{ inputs.mode }}"
+        TARGET_ARGS=()
+        if [ -n "${{ inputs.target }}" ]; then
+          TARGET_ARGS+=(--target "${{ inputs.target }}")
+        fi
+
+        case "$MODE" in
+          install)
+            axiom --version
+            ;;
+          shadow)
+            if [ ! -f "${{ inputs.golden }}" ]; then
+              echo "[axiom-action] No baseline golden store at ${{ inputs.golden }}; skipping shadow verify."
+              exit 0
+            fi
+            axiom verify \
+              --repo "${{ inputs.repo }}" \
+              --golden "${{ inputs.golden }}" \
+              --actual-witness-dir "${{ inputs.witness-dir }}" \
+              "${TARGET_ARGS[@]}"
+            ;;
+          select)
+            axiom select \
+              --repo "${{ inputs.repo }}" \
+              --golden "${{ inputs.golden }}" \
+              --out "${{ inputs.out }}" \
+              "${TARGET_ARGS[@]}"
+            CNT=$(wc -l < "${{ inputs.out }}" | tr -d ' ')
+            echo "selected-count=$CNT" >> "$GITHUB_OUTPUT"
+            ;;
+          update-golden)
+            TMP_AXG="$(mktemp -t axiom-golden.XXXXXX.axg)"
+            axiom snapshot \
+              --repo "${{ inputs.repo }}" \
+              --witness-dir "${{ inputs.witness-dir }}" \
+              --out "$TMP_AXG" \
+              "${TARGET_ARGS[@]}"
+            axiom pack --golden "$TMP_AXG" --out "${{ inputs.golden }}"
+            rm -f "$TMP_AXG"
+            ;;
+          merge-check)
+            DRIFT_ARGS=()
+            if [ -n "${{ inputs.main-drift }}" ]; then
+              DRIFT_ARGS+=(--main-drift "${{ inputs.main-drift }}")
+            fi
+            axiom merge-check \
+              --golden "${{ inputs.golden }}" \
+              --attestations "${{ inputs.attestations }}" \
+              "${DRIFT_ARGS[@]}"
+            ;;
+          *)
+            echo "Unknown axiom action mode: $MODE" >&2
+            exit 1
+            ;;
+        esac

@@ -42,7 +42,7 @@ fn main() {
                 run_select(&golden, &current);
             }
         }
-        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" => {
+        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "delta" | "apply-delta" | "attest" | "apksim-select" => {
             delegate_to_jvm(&args[1..]);
         }
         other => {
@@ -105,8 +105,12 @@ fn print_installed_path(what: &str) {
             let pkg = home.join("share/axiom/axiom-export.init.gradle.kts");
             if pkg.is_file() { pkg } else { home.join("gradle/axiom-export.init.gradle.kts") }
         }
+        "graph-init" => {
+            let pkg = home.join("share/axiom/axiom-graph.init.gradle.kts");
+            if pkg.is_file() { pkg } else { home.join("gradle/axiom-graph.init.gradle.kts") }
+        }
         other => {
-            eprintln!("Unknown path target '{other}'. Expected: home | shadow-init | export-init | agent-jar");
+            eprintln!("Unknown path target '{other}'. Expected: home | shadow-init | export-init | graph-init | agent-jar");
             process::exit(1);
         }
     };

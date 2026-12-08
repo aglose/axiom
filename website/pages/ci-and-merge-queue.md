@@ -6,6 +6,36 @@ title: CI & Merge Queue
 
 Adopt Axiom safely in three progressive phases: **Shadow Mode** (zero risk), **PR Enforcement**, and **Merge-Queue Proof Reuse**.
 
+## Turnkey GitHub Action (`aglose/axiom`)
+
+Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](https://github.com/aglose/axiom/blob/main/action.yml)):
+
+```yaml
+- name: Install Axiom
+  id: axiom
+  uses: aglose/axiom@main
+  with:
+    version: v@VERSION@
+    mode: install
+
+- name: Run unit tests in Shadow Mode
+  run: |
+    ./gradlew -I "${{ steps.axiom.outputs.shadow-init }}" \
+      -Daxiom.witness.dir=.axiom/witness \
+      :shared:testAndroidHostTest --rerun-tasks
+
+- name: Verify 0 Soundness Violations
+  uses: aglose/axiom@main
+  with:
+    version: v@VERSION@
+    mode: shadow
+    golden: .axiom/golden.axb
+    witness-dir: .axiom/witness
+    target: android
+```
+
+Supported modes: `install`, `shadow`, `select`, `update-golden`, and `merge-check`.
+
 ## Phase 1: Zero-Risk CI Shadow Mode (`axiom verify`)
 
 Keep running your existing full CI test suite on every PR while Axiom validates its predictions in the background. `axiom verify` exits with code **2** if any test Axiom marked `SKIP` actually failed during the real CI run:

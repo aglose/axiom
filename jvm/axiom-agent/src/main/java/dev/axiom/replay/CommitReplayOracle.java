@@ -44,8 +44,16 @@ public final class CommitReplayOracle {
             Path repoRoot,
             AxiomMain.GoldenStore golden,
             int commitCount) throws Exception {
+        return replayStage1History(repoRoot, golden, commitCount, null);
+    }
+
+    public static ReplayReport replayStage1History(
+            Path repoRoot,
+            AxiomMain.GoldenStore golden,
+            int commitCount,
+            Path exportedGraphFile) throws Exception {
         long t0 = System.nanoTime();
-        Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repoRoot);
+        Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repoRoot, exportedGraphFile);
         int totalModules = Math.max(1, graph.modules().size());
 
         String logOut = execGit(repoRoot, "log", "--first-parent", "-n", String.valueOf(commitCount), "--format=%H\t%s");

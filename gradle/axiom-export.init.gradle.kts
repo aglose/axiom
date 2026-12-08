@@ -16,7 +16,14 @@ gradle.lifecycle.beforeProject {
                 .matching { it is org.gradle.api.tasks.testing.Test && it.name in targetTasks }
                 .map { t ->
                     val testTask = t as org.gradle.api.tasks.testing.Test
-                    testTask.name to testTask.classpath.files.map { it.absolutePath }
+                    val propsEncoded = java.util.Base64.getEncoder().encodeToString(
+                        testTask.systemProperties.entries
+                            .filter { (k, v) -> v != null && !k.startsWith("axiom.") }
+                            .sortedBy { it.key }
+                            .joinToString("\n") { (k, v) -> "$k=$v" }
+                            .toByteArray(Charsets.UTF_8)
+                    )
+                    Triple(testTask.name, testTask.classpath.files.map { it.absolutePath }, propsEncoded)
                 }
         }
         doLast {
@@ -24,8 +31,8 @@ gradle.lifecycle.beforeProject {
             if (rows.isNotEmpty()) {
                 val outFile = java.io.File(outPath)
                 outFile.parentFile?.mkdirs()
-                val text = rows.joinToString("\n") { (tName, files) ->
-                    "$modPath\t$tName\t$modDir\t${files.joinToString(java.io.File.pathSeparator)}"
+                val text = rows.joinToString("\n") { (tName, files, propsB64) ->
+                    "$modPath\t$tName\t$modDir\t${files.joinToString(java.io.File.pathSeparator)}\t$propsB64"
                 } + "\n"
                 synchronized(System.out) {
                     outFile.appendText(text)

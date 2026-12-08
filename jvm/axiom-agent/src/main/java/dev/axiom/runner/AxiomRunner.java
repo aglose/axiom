@@ -37,6 +37,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class AxiomRunner {
 
+    private static final Object SYSPROP_LOCK = new Object();
+
     private AxiomRunner() {}
 
     public record ModuleClasspath(
@@ -44,7 +46,12 @@ public final class AxiomRunner {
             String taskName,
             Path moduleDir,
             List<URL> urls,
-            List<String> rawEntries) {}
+            List<String> rawEntries,
+            Map<String, String> systemProperties) {
+        public ModuleClasspath(String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries) {
+            this(moduleId, taskName, moduleDir, urls, rawEntries, Map.of());
+        }
+    }
 
     public record TestSpec(String className, String methodName, long estimatedUs) {
         public String id() {
@@ -65,12 +72,15 @@ public final class AxiomRunner {
         Map<String, ModuleClasspath> map = new LinkedHashMap<>();
         for (String line : Files.readAllLines(manifestFile, StandardCharsets.UTF_8)) {
             if (line.isBlank() || line.startsWith("#")) continue;
-            String[] parts = line.split("\t", 4);
+            String[] parts = line.split("\t", 5);
             if (parts.length < 3) continue;
             String mod = parts[0];
             String task = parts[1];
-            Path modDir = parts.length == 4 ? Path.of(parts[2]) : null;
-            String cpRaw = parts.length == 4 ? parts[3] : parts[2];
+            Path modDir = parts.length >= 4 ? Path.of(parts[2]) : null;
+            String cpRaw = parts.length >= 4 ? parts[3] : parts[2];
+            Map<String, String> sysProps = parts.length >= 5 && !parts[4].isBlank()
+                    ? decodeSystemProperties(parts[4].trim())
+                    : Map.of();
 
             String[] entries = cpRaw.split(java.util.regex.Pattern.quote(File.pathSeparator));
             List<URL> urls = new ArrayList<>(entries.length);
@@ -83,9 +93,23 @@ public final class AxiomRunner {
                     raw.add(e);
                 }
             }
-            map.put(mod, new ModuleClasspath(mod, task, modDir, urls, raw));
+            map.put(mod, new ModuleClasspath(mod, task, modDir, urls, raw, sysProps));
         }
         return map;
+    }
+
+    public static Map<String, String> decodeSystemProperties(String base64) {
+        Map<String, String> props = new LinkedHashMap<>();
+        if (base64 == null || base64.isBlank()) return props;
+        byte[] decoded = java.util.Base64.getDecoder().decode(base64);
+        String text = new String(decoded, StandardCharsets.UTF_8);
+        for (String line : text.split("\n")) {
+            int eq = line.indexOf('=');
+            if (eq > 0) {
+                props.put(line.substring(0, eq), line.substring(eq + 1));
+            }
+        }
+        return props;
     }
 
     public static WarmPool createWarmPool(Path manifestFile, Path goldenFile, int threads) throws IOException {
@@ -240,41 +264,18 @@ public final class AxiomRunner {
         Thread.currentThread().setContextClassLoader(cl);
         try {
             Class<?> testClass = cl.loadClass(className);
-            boolean hasJunit4 = hasClass(cl, "org.junit.runner.JUnitCore") && hasJunit4Tests(testClass);
-
-            if (hasJunit4) {
-                Class<?> junitCoreCls = cl.loadClass("org.junit.runner.JUnitCore");
-                Class<?> requestCls = cl.loadClass("org.junit.runner.Request");
-                Object core = junitCoreCls.getDeclaredConstructor().newInstance();
-                Method methodReq = requestCls.getMethod("method", Class.class, String.class);
-                Method runReq = junitCoreCls.getMethod("run", requestCls);
-
-                for (TestSpec spec : specs) {
+            boolean needsSysPropLock = !mcp.systemProperties().isEmpty() || isRobolectricClass(testClass);
+            if (needsSysPropLock) {
+                synchronized (SYSPROP_LOCK) {
+                    Map<String, String> previous = applySystemProperties(mcp.systemProperties());
                     try {
-                        Object req = methodReq.invoke(null, testClass, spec.methodName());
-                        Object result = runReq.invoke(core, req);
-                        boolean ok = (boolean) result.getClass().getMethod("wasSuccessful").invoke(result);
-                        if (ok) {
-                            passedCount.incrementAndGet();
-                        } else {
-                            List<?> failList = (List<?>) result.getClass().getMethod("getFailures").invoke(result);
-                            String msg = failList.isEmpty() ? "failed" : String.valueOf(failList.get(0));
-                            // Auto-retry relative-CWD filesystem tests in their module directory (hermeticity compat)
-                            if (shouldRetryWithModuleCwd(mcp, msg) && retrySingleTestInModuleCwd(mcp, manifestFile, spec)) {
-                                passedCount.incrementAndGet();
-                            } else {
-                                failedCount.incrementAndGet();
-                                failures.add(spec.id() + " -> " + msg);
-                            }
-                        }
-                    } catch (Throwable t) {
-                        failedCount.incrementAndGet();
-                        Throwable cause = t.getCause() != null ? t.getCause() : t;
-                        failures.add(spec.id() + " -> " + cause);
+                        runLoadedClassBatch(cl, mcp, manifestFile, testClass, specs, passedCount, failedCount, failures);
+                    } finally {
+                        restoreSystemProperties(previous);
                     }
                 }
             } else {
-                executeJUnit5Direct(testClass, specs, passedCount, failedCount, failures);
+                runLoadedClassBatch(cl, mcp, manifestFile, testClass, specs, passedCount, failedCount, failures);
             }
         } catch (Throwable t) {
             failedCount.addAndGet(specs.size());
@@ -282,6 +283,91 @@ public final class AxiomRunner {
         } finally {
             Thread.currentThread().setContextClassLoader(prevTccl);
         }
+    }
+
+    private static void runLoadedClassBatch(
+            URLClassLoader cl,
+            ModuleClasspath mcp,
+            Path manifestFile,
+            Class<?> testClass,
+            List<TestSpec> specs,
+            AtomicInteger passedCount,
+            AtomicInteger failedCount,
+            List<String> failures) throws Exception {
+        boolean hasJunit4 = hasClass(cl, "org.junit.runner.JUnitCore")
+                && (hasJunit4Tests(testClass) || isRobolectricClass(testClass));
+
+        if (hasJunit4) {
+            Class<?> junitCoreCls = cl.loadClass("org.junit.runner.JUnitCore");
+            Class<?> requestCls = cl.loadClass("org.junit.runner.Request");
+            Object core = junitCoreCls.getDeclaredConstructor().newInstance();
+            Method methodReq = requestCls.getMethod("method", Class.class, String.class);
+            Method runReq = junitCoreCls.getMethod("run", requestCls);
+
+            for (TestSpec spec : specs) {
+                try {
+                    Object req = methodReq.invoke(null, testClass, spec.methodName());
+                    Object result = runReq.invoke(core, req);
+                    boolean ok = (boolean) result.getClass().getMethod("wasSuccessful").invoke(result);
+                    if (ok) {
+                        passedCount.incrementAndGet();
+                    } else {
+                        List<?> failList = (List<?>) result.getClass().getMethod("getFailures").invoke(result);
+                        String msg = failList.isEmpty() ? "failed" : String.valueOf(failList.get(0));
+                        // Auto-retry relative-CWD filesystem tests in their module directory (hermeticity compat)
+                        if (shouldRetryWithModuleCwd(mcp, msg) && retrySingleTestInModuleCwd(mcp, manifestFile, spec)) {
+                            passedCount.incrementAndGet();
+                        } else {
+                            failedCount.incrementAndGet();
+                            failures.add(spec.id() + " -> " + msg);
+                        }
+                    }
+                } catch (Throwable t) {
+                    failedCount.incrementAndGet();
+                    Throwable cause = t.getCause() != null ? t.getCause() : t;
+                    failures.add(spec.id() + " -> " + cause);
+                }
+            }
+        } else {
+            executeJUnit5Direct(testClass, specs, passedCount, failedCount, failures);
+        }
+    }
+
+    private static Map<String, String> applySystemProperties(Map<String, String> props) {
+        Map<String, String> prev = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : props.entrySet()) {
+            prev.put(e.getKey(), System.getProperty(e.getKey()));
+            System.setProperty(e.getKey(), e.getValue());
+        }
+        return prev;
+    }
+
+    private static void restoreSystemProperties(Map<String, String> prev) {
+        for (Map.Entry<String, String> e : prev.entrySet()) {
+            if (e.getValue() == null) {
+                System.clearProperty(e.getKey());
+            } else {
+                System.setProperty(e.getKey(), e.getValue());
+            }
+        }
+    }
+
+    static boolean isRobolectricClass(Class<?> testClass) {
+        for (var ann : testClass.getAnnotations()) {
+            if ("org.junit.runner.RunWith".equals(ann.annotationType().getName())) {
+                try {
+                    Object runnerCls = ann.annotationType().getMethod("value").invoke(ann);
+                    if (runnerCls instanceof Class<?> rc) {
+                        String n = rc.getName();
+                        if (n.contains("Robolectric") || n.contains("AndroidJUnit4")) {
+                            return true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean shouldRetryWithModuleCwd(ModuleClasspath mcp, String failureMsg) {

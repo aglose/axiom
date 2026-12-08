@@ -1,5 +1,6 @@
 package dev.axiom.cli;
 
+import dev.axiom.apksim.ApksimBridge;
 import dev.axiom.hash.AxiomCanonicalHasher;
 import dev.axiom.hash.BytecodeSymbolGraph;
 import dev.axiom.merge.MergeQueueVerifier;
@@ -64,7 +65,8 @@ public final class AxiomMain {
                     Path.of(require(flags, "repo")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
                     flags.getOrDefault("changed", ""),
-                    flags.getOrDefault("diff-file", ""));
+                    flags.getOrDefault("diff-file", ""),
+                    flags.containsKey("graph") ? Path.of(flags.get("graph")) : null);
             case "graph" -> runGraph(
                     Path.of(require(flags, "repo")),
                     target);
@@ -96,7 +98,32 @@ public final class AxiomMain {
             case "replay" -> runReplay(
                     Path.of(require(flags, "repo")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
-                    Integer.parseInt(flags.getOrDefault("commits", "50")));
+                    Integer.parseInt(flags.getOrDefault("commits", "50")),
+                    flags.containsKey("graph") ? Path.of(flags.get("graph")) : null);
+            case "delta" -> runDelta(
+                    Path.of(require(flags, "base")),
+                    Path.of(require(flags, "head")),
+                    flags.getOrDefault("base-sha", "base"),
+                    flags.getOrDefault("head-sha", "head"),
+                    Path.of(require(flags, "out")));
+            case "apply-delta" -> runApplyDelta(
+                    Path.of(require(flags, "base")),
+                    require(flags, "deltas"),
+                    Path.of(require(flags, "out")));
+            case "attest" -> runAttest(
+                    Path.of(require(flags, "repo")),
+                    Path.of(require(flags, "golden")),
+                    Path.of(require(flags, "witness-dir")),
+                    require(flags, "pr"),
+                    flags.getOrDefault("base-commit", "main"),
+                    target,
+                    Path.of(require(flags, "out")));
+            case "apksim-select" -> runApksimSelect(
+                    Path.of(require(flags, "repo")),
+                    Path.of(require(flags, "golden")),
+                    Path.of(require(flags, "deps")),
+                    target,
+                    flags.containsKey("out") ? Path.of(flags.get("out")) : null);
             case "merge-check" -> runMergeCheck(
                     Path.of(require(flags, "golden")),
                     require(flags, "attestations"),
@@ -246,9 +273,10 @@ public final class AxiomMain {
         }
     }
 
-    private static void runStage1(Path repo, Path goldenFile, String changedCsv, String diffFile) throws IOException {
+    private static void runStage1(
+            Path repo, Path goldenFile, String changedCsv, String diffFile, Path graphFile) throws IOException {
         long t0 = System.nanoTime();
-        Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repo);
+        Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repo, graphFile);
         GoldenStore golden = goldenFile != null && Files.isRegularFile(goldenFile) ? readGolden(goldenFile) : null;
 
         Map<String, String> diffs = new LinkedHashMap<>();
@@ -344,14 +372,14 @@ public final class AxiomMain {
                 ratio, writeMs, loadMs, queryUs, loaded.atomKeys.length, loaded.testIds.length, sampleHit.size());
     }
 
-    private static void runReplay(Path repo, Path goldenFile, int commits) throws Exception {
+    private static void runReplay(Path repo, Path goldenFile, int commits, Path graphFile) throws Exception {
         GoldenStore golden = null;
         if (goldenFile != null && Files.isRegularFile(goldenFile)) {
             golden = goldenFile.toString().endsWith(".axb")
                     ? AxiomBinaryStore.readBinary(goldenFile).toGoldenStore()
                     : readGolden(goldenFile);
         }
-        CommitReplayOracle.ReplayReport rep = CommitReplayOracle.replayStage1History(repo, golden, commits);
+        CommitReplayOracle.ReplayReport rep = CommitReplayOracle.replayStage1History(repo, golden, commits, graphFile);
         System.out.printf("[axiom-replay] Replayed %d real commits in %d ms | zero-compile=%d (%.1f%%) | <=1 module=%d (%.1f%%) | avg module skip=%.1f%% | avg test skip on %d code commits=%.1f%%%n",
                 rep.commitsReplayed(),
                 rep.elapsedMs(),
@@ -396,6 +424,86 @@ public final class AxiomMain {
         for (String t : res.testsToRunInMergeGroup()) {
             System.out.println("  -> MERGE_RUN " + t + " " + res.conflictReasons().getOrDefault(t, List.of()));
         }
+    }
+
+    public static void runDelta(Path baseFile, Path headFile, String baseSha, String headSha, Path outAxd)
+            throws IOException {
+        long t0 = System.nanoTime();
+        GoldenStore base = readGolden(baseFile);
+        GoldenStore head = readGolden(headFile);
+        AxiomBinaryStore.CommitDelta delta = AxiomBinaryStore.computeDelta(baseSha, headSha, base, head);
+        AxiomBinaryStore.writeDelta(outAxd, delta);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf(
+                "[axiom-delta] Wrote %s (%d bytes) in %d ms | upsertedAtoms=%d | removedAtoms=%d | updatedTests=%d%n",
+                outAxd, Files.size(outAxd), ms,
+                delta.upsertedAtoms().size(), delta.removedAtoms().size(), delta.updatedTests().size());
+    }
+
+    public static void runApplyDelta(Path baseFile, String deltasCsv, Path outAxb) throws IOException {
+        long t0 = System.nanoTime();
+        GoldenStore current = readGolden(baseFile);
+        int applied = 0;
+        for (String p : deltasCsv.split(",")) {
+            String trimmed = p.trim();
+            if (trimmed.isEmpty()) continue;
+            AxiomBinaryStore.CommitDelta delta = AxiomBinaryStore.readDelta(Path.of(trimmed));
+            current = AxiomBinaryStore.applyDelta(current, delta);
+            applied++;
+        }
+        AxiomBinaryStore.writeBinary(outAxb, current);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom-delta] Applied %d delta(s) in %d ms -> %s (%d atoms, %d tests)%n",
+                applied, ms, outAxb, current.atoms().size(), current.tests().size());
+    }
+
+    public static MergeQueueVerifier.PrAttestation runAttest(
+            Path repo,
+            Path goldenFile,
+            Path witnessDir,
+            String prId,
+            String baseCommit,
+            String target,
+            Path outAxp) throws IOException {
+        long t0 = System.nanoTime();
+        SelectionResult sel = computeSelection(repo, goldenFile, target);
+        Map<String, WitnessRecord> actual = readWitnessDir(witnessDir);
+        Set<String> passed = new TreeSet<>();
+        for (WitnessRecord rec : actual.values()) {
+            if (rec.passed()) passed.add(rec.testId());
+        }
+        Set<String> newTests = new TreeSet<>();
+        for (Map.Entry<String, List<String>> e : sel.reasons().entrySet()) {
+            if (e.getValue().contains("NEW_TEST")) newTests.add(e.getKey());
+        }
+        MergeQueueVerifier.PrAttestation att = new MergeQueueVerifier.PrAttestation(
+                prId, baseCommit, sel.changedAtoms(), passed, newTests);
+        MergeQueueVerifier.writeAttestation(outAxp, att);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom-attest] Wrote %s in %d ms | pr=%s | deltaAtoms=%d | passedTests=%d | newTests=%d%n",
+                outAxp, ms, prId, att.deltaAtoms().size(), att.passedTests().size(), att.addedOrModifiedTests().size());
+        return att;
+    }
+
+    public static ApksimBridge.ApksimSelection runApksimSelect(
+            Path repo, Path goldenFile, Path apksimDepsFile, String target, Path outFile) throws IOException {
+        long t0 = System.nanoTime();
+        ApksimBridge.ApksimSelection sel = ApksimBridge.select(repo, goldenFile, apksimDepsFile, target);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        if (outFile != null) {
+            if (outFile.getParent() != null) Files.createDirectories(outFile.getParent());
+            Files.writeString(outFile, sel.amInstrumentClassArg(), StandardCharsets.UTF_8);
+        }
+        int total = sel.selectedTests().size() + sel.skippedTests().size();
+        double skipPct = total == 0 ? 0.0 : (100.0 * sel.skippedTests().size() / total);
+        System.out.printf(
+                "[axiom-apksim] Selected in %d ms | changedClasses=%d | RUN=%d | SKIP=%d (%.1f%%)%s%n",
+                ms, sel.changedClasses().size(), sel.selectedTests().size(), sel.skippedTests().size(), skipPct,
+                sel.fullSuiteFallback() ? (" | FALLBACK=" + sel.fallbackReason()) : "");
+        if (!sel.amInstrumentClassArg().isEmpty()) {
+            System.out.println("  -e class " + sel.amInstrumentClassArg());
+        }
+        return sel;
     }
 
     private static int runVerify(Path repo, Path goldenFile, Path actualWitnessDir, String target) throws IOException {

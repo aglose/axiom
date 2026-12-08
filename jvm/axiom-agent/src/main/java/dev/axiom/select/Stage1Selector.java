@@ -81,6 +81,16 @@ public final class Stage1Selector {
      * (e.g. {@code blundell/monorepo} where peer apps each have their own {@code settings.gradle.kts}).
      */
     public static WorkspaceGraph parseWorkspace(Path repoRoot) throws IOException {
+        return parseWorkspace(repoRoot, null);
+    }
+
+    /**
+     * Parses the workspace statically and optionally merges an exact Gradle-exported module
+     * dependency graph ({@code axiom-graph.init.gradle.kts} TSV: {@code modPath\tmodDir\tdep1,dep2}).
+     * Eliminates blind spots from compiled binary convention plugins that inject hidden
+     * {@code implementation(project(...))} edges not visible in static {@code build.gradle(.kts)} files.
+     */
+    public static WorkspaceGraph parseWorkspace(Path repoRoot, Path exportedGraphFile) throws IOException {
         Map<String, ModuleNode> modules = new TreeMap<>();
         Set<String> composites = new TreeSet<>();
 
@@ -131,7 +141,44 @@ public final class Stage1Selector {
                 }
             }
         }
+
+        // Merge exact Gradle-exported module graph (covers binary convention plugin dependencies)
+        if (exportedGraphFile != null && Files.isRegularFile(exportedGraphFile)) {
+            mergeExportedGraph(repoRoot, exportedGraphFile, modules, composites);
+        }
         return new WorkspaceGraph(modules, composites);
+    }
+
+    private static void mergeExportedGraph(
+            Path repoRoot,
+            Path exportedGraphFile,
+            Map<String, ModuleNode> modules,
+            Set<String> composites) throws IOException {
+        List<String[]> rows = new ArrayList<>();
+        for (String line : Files.readAllLines(exportedGraphFile, StandardCharsets.UTF_8)) {
+            if (line.isBlank() || line.startsWith("#")) continue;
+            String[] parts = line.split("\t", -1);
+            if (parts.length < 2) continue;
+            String modPath = parts[0].trim();
+            if (modPath.isEmpty() || ":".equals(modPath)) continue;
+            Path modDir = Path.of(parts[1].trim());
+            String depsCsv = parts.length >= 3 ? parts[2].trim() : "";
+            rows.add(new String[] {modPath, modDir.toString(), depsCsv});
+            if (!modules.containsKey(modPath)) {
+                composites.add(".");
+                modules.put(modPath, new ModuleNode(modPath, ".", modDir, new TreeSet<>(), new TreeSet<>()));
+            }
+        }
+        for (String[] row : rows) {
+            ModuleNode node = modules.get(row[0]);
+            if (node == null || row[2].isEmpty()) continue;
+            for (String dep : row[2].split(",")) {
+                String d = dep.trim();
+                if (!d.isEmpty() && !d.equals(node.id)) {
+                    wireDep(modules, node, d);
+                }
+            }
+        }
     }
 
     private static void wireDep(Map<String, ModuleNode> modules, ModuleNode node, String dep) {

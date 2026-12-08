@@ -12,6 +12,7 @@ Prints the resolved path inside the installed Axiom bundle (symlink-safe for Hom
 - `axiom path home` — Axiom installation root
 - `axiom path shadow-init` — path to `axiom-shadow.init.gradle.kts`
 - `axiom path export-init` — path to `axiom-export.init.gradle.kts`
+- `axiom path graph-init` — path to `axiom-graph.init.gradle.kts` *(v0.2.0)*
 - `axiom path agent-jar` — path to shaded `axiom-agent-all.jar`
 
 ### `axiom composites`
@@ -66,10 +67,10 @@ axiom verify \
 ```
 
 ### `axiom stage1`
-Runs the out-of-band Stage-1 pre-compile planner for a unified git diff or comma-separated file list.
+Runs the out-of-band Stage-1 pre-compile planner for a unified git diff or comma-separated file list. Pass `--graph` (exported via `axiom-graph.init.gradle.kts`) to include exact dependencies injected by binary Gradle convention plugins.
 
 ```bash
-axiom stage1 --repo <dir> [--golden <golden.axb>] [--diff-file <pr.diff> | --changed <csv>]
+axiom stage1 --repo <dir> [--golden <golden.axb>] [--graph <module-graph.tsv>] [--diff-file <pr.diff> | --changed <csv>]
 ```
 
 ### `axiom run`
@@ -91,11 +92,21 @@ axiom daemon --manifest <classpaths.tsv> [--golden <golden.axb>] [--port 47831] 
 axiom daemon-run --port 47831 --tests <ALL|@selected.txt|csv> [--reload true|false]
 ```
 
-### `axiom merge-check`
-Verifies a batch of PR proof attestations (`.axp`) against `main` drift and reports which tests can be safely reused vs. re-run.
+### `axiom merge-check`, `axiom delta`, `axiom apply-delta`, & `axiom attest`
+Maintain compact `.axd` commit deltas on `main`, generate `.axp` PR attestations, and verify speculative merge-queue batches:
 
 ```bash
+axiom delta --base <m0.axb> --head <m1.axb> --base-sha <sha0> --head-sha <sha1> --out <m0_m1.axd>
+axiom apply-delta --base <m0.axb> --deltas <d1.axd,d2.axd> --out <mN.axb>
+axiom attest --repo <dir> --golden <base.axb> --witness-dir <pr-witness> --pr <id> --base-commit <sha> --out <pr.axp>
 axiom merge-check --golden <golden.axb> --attestations <pr1.axp,pr2.axp> [--main-drift <atomCsv>]
+```
+
+### `axiom apksim-select`
+Intersects an `apksim` `deps.json.gz` UI test recording with Axiom's canonical bytecode & resource diff to output `-e class` arguments for `apksim` `instrument.py` (skipping comment-only edits and unrelated classes in shared files):
+
+```bash
+axiom apksim-select --repo <dir> --golden <golden.axb> --deps <deps.json.gz> [--target android] [--out <classes.txt>]
 ```
 
 ### `axiom graph` & `axiom hash-class`
@@ -118,8 +129,15 @@ Attaches `-javaagent:axiom-agent-all.jar` to every Gradle `Test` task.
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`
-Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath`) for `axiom run` and `axiom daemon`.
+Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps`, including Robolectric/Android `systemProperties`) for `axiom run` and `axiom daemon`.
 
 | System Property / Env Var | Default | Description |
 |---|---|---|
 | `-Daxiom.export.file` / `-Daxiom.manifest` / `AXIOM_MANIFEST` | `$TMPDIR/axiom-classpaths.tsv` | Destination TSV manifest path |
+
+### `axiom-graph.init.gradle.kts`
+Registers `axiomExportGraph` on every project to export exact resolved `ProjectDependency` edges (`modulePath\tprojectDir\tdep1,dep2,...`) for Stage-1 planning on repos with binary Gradle convention plugins.
+
+| System Property / Env Var | Default | Description |
+|---|---|---|
+| `-Daxiom.graph.file` / `AXIOM_GRAPH_FILE` | `$TMPDIR/axiom-module-graph.tsv` | Destination module dependency graph TSV |
