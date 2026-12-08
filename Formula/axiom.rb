@@ -4,22 +4,20 @@ class Axiom < Formula
   license "Apache-2.0"
   version "0.1.0"
 
-  # Populated automatically once the first `v0.1.0` GitHub release tarball is published by .github/workflows/release.yml:
-  # on_macos do
-  #   url "https://github.com/aglose/axiom/releases/download/v0.1.0/axiom-v0.1.0-aarch64-apple-darwin.tar.gz"
-  #   sha256 "REPLACE_WITH_MACOS_SHA256"
-  # end
-  # on_linux do
-  #   url "https://github.com/aglose/axiom/releases/download/v0.1.0/axiom-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
-  #   sha256 "REPLACE_WITH_LINUX_SHA256"
-  # end
+  on_macos do
+    url "https://github.com/aglose/axiom/releases/download/v0.1.0/axiom-v0.1.0-aarch64-apple-darwin.tar.gz"
+    sha256 "a38d7f341fba541c8f1390daab93380ca2f5cdbfd5c0e2b710450044f05f3ad4"
+  end
 
-  depends_on "openjdk@21"
+  on_linux do
+    url "https://github.com/aglose/axiom/releases/download/v0.1.0/axiom-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+    sha256 "43a7d2cdaaef32cfe7bd4f27cd6de345ff175623ae2ec6dce1ebfd0c20faceca"
+  end
 
   def install
     bin.install "bin/axiom"
     libexec.install Dir["libexec/*.jar"]
-    pkgshare.install Dir["gradle/*.init.gradle.kts"] if File.directory?("gradle")
+    pkgshare.install Dir["gradle/*.init.gradle.kts"]
   end
 
   test do
