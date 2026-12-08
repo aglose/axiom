@@ -1,0 +1,10 @@
+.gradle/
+build/
+**/build/
+target/
+.idea/
+*.iml
+.DS_Store
+*.axg
+*.jsonl
+local.properties
