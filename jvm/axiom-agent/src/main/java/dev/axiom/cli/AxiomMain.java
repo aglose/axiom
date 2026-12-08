@@ -3,9 +3,11 @@ package dev.axiom.cli;
 import dev.axiom.hash.AxiomCanonicalHasher;
 import dev.axiom.hash.BytecodeSymbolGraph;
 import dev.axiom.merge.MergeQueueVerifier;
+import dev.axiom.replay.CommitReplayOracle;
 import dev.axiom.runner.AxiomDaemon;
 import dev.axiom.runner.AxiomRunner;
 import dev.axiom.select.Stage1Selector;
+import dev.axiom.store.AxiomBinaryStore;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -87,6 +89,13 @@ public final class AxiomMain {
                         "true".equalsIgnoreCase(flags.getOrDefault("reload", "false")));
                 if (code != 0) System.exit(code);
             }
+            case "pack" -> runPack(
+                    Path.of(require(flags, "golden")),
+                    Path.of(require(flags, "out")));
+            case "replay" -> runReplay(
+                    Path.of(require(flags, "repo")),
+                    flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                    Integer.parseInt(flags.getOrDefault("commits", "50")));
             case "merge-check" -> runMergeCheck(
                     Path.of(require(flags, "golden")),
                     require(flags, "attestations"),
@@ -287,6 +296,57 @@ public final class AxiomMain {
         return s;
     }
 
+    private static void runPack(Path goldenAxg, Path outAxb) throws IOException {
+        long t0 = System.nanoTime();
+        GoldenStore store = readGolden(goldenAxg);
+        AxiomBinaryStore.writeBinary(outAxb, store);
+        long writeMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        long t1 = System.nanoTime();
+        AxiomBinaryStore.IndexedStore loaded = AxiomBinaryStore.readBinary(outAxb);
+        long loadMs = (System.nanoTime() - t1) / 1_000_000L;
+
+        long t2 = System.nanoTime();
+        Set<String> sampleHit = loaded.selectImpactedTests(Set.of(
+                loaded.atomKeys.length > 0 ? loaded.atomKeys[0] : ""));
+        long queryUs = (System.nanoTime() - t2) / 1_000L;
+
+        long textBytes = Files.size(goldenAxg);
+        long binBytes = Files.size(outAxb);
+        double ratio = binBytes == 0 ? 0.0 : (double) textBytes / binBytes;
+        System.out.printf("[axiom-store] Packed %s (%.2f MB) -> %s (%.2f MB) | %.1fx compression | write=%d ms | load=%d ms | query=%d us (%d atoms, %d tests, sampleHits=%d)%n",
+                goldenAxg.getFileName(), textBytes / (1024.0 * 1024.0),
+                outAxb.getFileName(), binBytes / (1024.0 * 1024.0),
+                ratio, writeMs, loadMs, queryUs, loaded.atomKeys.length, loaded.testIds.length, sampleHit.size());
+    }
+
+    private static void runReplay(Path repo, Path goldenFile, int commits) throws Exception {
+        GoldenStore golden = null;
+        if (goldenFile != null && Files.isRegularFile(goldenFile)) {
+            golden = goldenFile.toString().endsWith(".axb")
+                    ? AxiomBinaryStore.readBinary(goldenFile).toGoldenStore()
+                    : readGolden(goldenFile);
+        }
+        CommitReplayOracle.ReplayReport rep = CommitReplayOracle.replayStage1History(repo, golden, commits);
+        System.out.printf("[axiom-replay] Replayed %d real commits in %d ms | zero-compile=%d (%.1f%%) | <=1 module=%d (%.1f%%) | avg module skip=%.1f%% | avg test skip on %d code commits=%.1f%%%n",
+                rep.commitsReplayed(),
+                rep.elapsedMs(),
+                rep.zeroCompileCommits(), 100.0 * rep.zeroCompileCommits() / Math.max(1, rep.commitsReplayed()),
+                rep.singleModuleCommits(), 100.0 * rep.singleModuleCommits() / Math.max(1, rep.commitsReplayed()),
+                rep.avgModuleSkipPct(),
+                rep.codeCommitsAnalyzed(),
+                rep.avgCodeCommitTestSkipPct());
+        int shown = 0;
+        for (CommitReplayOracle.CommitStats c : rep.commits()) {
+            if (shown++ < 15) {
+                System.out.printf("  %s | files=%2d | compile=%2d/%2d | candidates=%4d | %-23s | %s%n",
+                        c.sha(), c.filesChanged(), c.modulesCompiled(), c.totalModules(),
+                        c.candidateTests(), c.primaryKind(),
+                        c.subject().length() > 55 ? c.subject().substring(0, 52) + "..." : c.subject());
+            }
+        }
+    }
+
     private static void runMergeCheck(Path goldenFile, String attestationsCsv, String mainDriftCsv) throws IOException {
         long t0 = System.nanoTime();
         GoldenStore golden = readGolden(goldenFile);
@@ -332,6 +392,9 @@ public final class AxiomMain {
     }
 
     public static GoldenStore readGolden(Path goldenFile) throws IOException {
+        if (goldenFile.toString().endsWith(".axb")) {
+            return AxiomBinaryStore.readBinary(goldenFile).toGoldenStore();
+        }
         Map<String, String> atoms = new HashMap<>();
         Map<String, WitnessRecord> tests = new TreeMap<>();
         try (BufferedReader r = Files.newBufferedReader(goldenFile, StandardCharsets.UTF_8)) {

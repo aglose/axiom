@@ -452,12 +452,37 @@ public final class Stage1Selector {
 
     private static boolean isNonCodeFile(String relPath) {
         String lower = relPath.toLowerCase();
+        // Never treat Gradle version catalogs or build scripts as non-code
+        if (lower.endsWith("libs.versions.toml")
+                || lower.endsWith(".gradle")
+                || lower.endsWith(".gradle.kts")
+                || lower.endsWith("gradle.properties")) {
+            return false;
+        }
         return lower.endsWith(".md")
                 || lower.endsWith(".txt")
                 || lower.endsWith(".png")
                 || lower.endsWith(".svg")
+                || lower.endsWith(".sh")
+                || lower.endsWith(".py")
+                || lower.endsWith(".swift")
+                || lower.endsWith(".plist")
+                || lower.endsWith(".pbxproj")
+                || lower.endsWith(".xcstrings")
+                || lower.endsWith(".editorconfig")
+                || lower.endsWith("dittomark.toml")
                 || lower.startsWith("docs/")
-                || lower.startsWith(".github/");
+                || lower.startsWith(".github/")
+                || lower.startsWith(".claude/")
+                || lower.startsWith(".agents/")
+                || lower.startsWith(".codex/")
+                || lower.startsWith("iosapp/")
+                || lower.startsWith("scripts/")
+                || lower.startsWith("relay/")
+                || lower.startsWith("server/")
+                || lower.startsWith("design/")
+                || lower.startsWith("config/")
+                || lower.startsWith("journeys/");
     }
 
     private static boolean isGlobalBuildConfig(String relPath) {
