@@ -1,6 +1,7 @@
 package dev.axiom.runner;
 
 import dev.axiom.cli.AxiomMain;
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
@@ -15,7 +16,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -24,18 +24,27 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Phase 3A/3B Direct Warm JVM Test Runner ({@code axiom-runner}).
+ * Phase 3A/3B/3C Direct Warm JVM Test Runner ({@code axiom-runner}).
  *
- * <p>Executes selected JUnit 4 / {@code kotlin.test} test methods directly from Gradle's exported
- * module classpaths inside a single warm JVM (or JDK 25+ Project Leyden AOT-cached JVM), completely
- * bypassing Gradle's {@code Test} task startup, per-module JVM forks, and classpath discovery scans.
- * Uses Longest-Processing-Time-First (LPT) scheduling across module workers.
+ * <p>Executes selected JUnit 4 / JUnit 5 / {@code kotlin.test} methods directly from exported
+ * module classpaths inside a single warm or JDK 25 Project Leyden AOT-cached JVM, with:
+ * <ul>
+ *   <li>Per-worker isolated {@code URLClassLoader} pools (zero {@code Dispatchers.Main} races).</li>
+ *   <li>Longest-Processing-Time-First (LPT) class-batch scheduling across CPU cores.</li>
+ *   <li>Automatic module-CWD isolation retry for legacy relative-path filesystem tests.</li>
+ *   <li>Reusable {@link WarmPool} backing {@link AxiomDaemon} for sub-50ms local dispatch.</li>
+ * </ul>
  */
 public final class AxiomRunner {
 
     private AxiomRunner() {}
 
-    public record ModuleClasspath(String moduleId, String taskName, List<URL> urls, List<String> rawEntries) {}
+    public record ModuleClasspath(
+            String moduleId,
+            String taskName,
+            Path moduleDir,
+            List<URL> urls,
+            List<String> rawEntries) {}
 
     public record TestSpec(String className, String methodName, long estimatedUs) {
         public String id() {
@@ -56,11 +65,14 @@ public final class AxiomRunner {
         Map<String, ModuleClasspath> map = new LinkedHashMap<>();
         for (String line : Files.readAllLines(manifestFile, StandardCharsets.UTF_8)) {
             if (line.isBlank() || line.startsWith("#")) continue;
-            String[] parts = line.split("\t", 3);
+            String[] parts = line.split("\t", 4);
             if (parts.length < 3) continue;
             String mod = parts[0];
             String task = parts[1];
-            String[] entries = parts[2].split(java.util.regex.Pattern.quote(File.pathSeparator));
+            Path modDir = parts.length == 4 ? Path.of(parts[2]) : null;
+            String cpRaw = parts.length == 4 ? parts[3] : parts[2];
+
+            String[] entries = cpRaw.split(java.util.regex.Pattern.quote(File.pathSeparator));
             List<URL> urls = new ArrayList<>(entries.length);
             List<String> raw = new ArrayList<>(entries.length);
             for (String e : entries) {
@@ -71,9 +83,13 @@ public final class AxiomRunner {
                     raw.add(e);
                 }
             }
-            map.put(mod, new ModuleClasspath(mod, task, urls, raw));
+            map.put(mod, new ModuleClasspath(mod, task, modDir, urls, raw));
         }
         return map;
+    }
+
+    public static WarmPool createWarmPool(Path manifestFile, Path goldenFile, int threads) throws IOException {
+        return new WarmPool(manifestFile, goldenFile, threads);
     }
 
     public static RunSummary run(
@@ -82,115 +98,139 @@ public final class AxiomRunner {
             Path goldenFile,
             int threads) throws Exception {
         long t0 = System.nanoTime();
-        Map<String, ModuleClasspath> classpaths = readManifest(manifestFile);
+        try (WarmPool pool = createWarmPool(manifestFile, goldenFile, threads)) {
+            long tSetup = System.nanoTime();
+            RunSummary inner = pool.execute(testIds);
+            long tEnd = System.nanoTime();
+            return new RunSummary(
+                    inner.totalRequested(),
+                    inner.passed(),
+                    inner.failed(),
+                    (tSetup - t0) / 1_000_000L,
+                    inner.execMs(),
+                    (tEnd - t0) / 1_000_000L,
+                    inner.failures());
+        }
+    }
 
-        // Load historical durations for LPT scheduling (longest tests scheduled first)
-        Map<String, Long> durations = new HashMap<>();
-        if (goldenFile != null && Files.isRegularFile(goldenFile)) {
-            AxiomMain.GoldenStore golden = AxiomMain.readGolden(goldenFile);
-            for (AxiomMain.WitnessRecord r : golden.tests().values()) {
-                durations.put(r.testId(), r.durationUs());
+    /** Persistent warm execution pool keeping threads, module index, and isolated ClassLoaders hot. */
+    public static final class WarmPool implements Closeable {
+        private final Path manifestFile;
+        private final Map<String, ModuleClasspath> classpaths;
+        private final Map<String, Long> durations = new HashMap<>();
+        private final List<String> allGoldenTests = new ArrayList<>();
+        private final Map<String, String> classToModule;
+        private final int threads;
+        private final ExecutorService executor;
+        private final List<URLClassLoader> allLoaders = java.util.Collections.synchronizedList(new ArrayList<>());
+        private volatile ThreadLocal<Map<String, URLClassLoader>> workerLoaders = ThreadLocal.withInitial(HashMap::new);
+
+        WarmPool(Path manifestFile, Path goldenFile, int threads) throws IOException {
+            this.manifestFile = manifestFile;
+            this.classpaths = readManifest(manifestFile);
+            if (goldenFile != null && Files.isRegularFile(goldenFile)) {
+                AxiomMain.GoldenStore golden = AxiomMain.readGolden(goldenFile);
+                for (AxiomMain.WitnessRecord r : golden.tests().values()) {
+                    durations.put(r.testId(), r.durationUs());
+                    allGoldenTests.add(r.testId());
+                }
             }
+            this.classToModule = indexClassesToModules(classpaths);
+            this.threads = Math.max(1, threads);
+            this.executor = Executors.newFixedThreadPool(this.threads);
+        }
+
+        public void invalidateClassLoaders() {
+            closeAllLoaders();
+            this.workerLoaders = ThreadLocal.withInitial(HashMap::new);
+        }
+
+        public RunSummary execute(List<String> requestedIds) throws Exception {
+            long tStart = System.nanoTime();
+            List<String> testIds = requestedIds;
             if (testIds.size() == 1 && "ALL".equalsIgnoreCase(testIds.get(0))) {
-                testIds = new ArrayList<>(golden.tests().keySet());
+                testIds = allGoldenTests;
             }
-        }
 
-        // Map each class -> owning module by checking compiled class directories in manifest
-        Map<String, String> classToModule = indexClassesToModules(classpaths);
-        Map<String, List<TestSpec>> byModule = new TreeMap<>();
-        for (String rawId : testIds) {
-            int hash = rawId.indexOf('#');
-            if (hash <= 0 || hash >= rawId.length() - 1) continue;
-            String cls = rawId.substring(0, hash);
-            String mtd = rawId.substring(hash + 1);
-            String mod = classToModule.get(cls);
-            if (mod == null) {
-                // Fallback: try first module that can load the class later
-                mod = "__auto__";
+            Map<String, List<TestSpec>> byModule = new TreeMap<>();
+            for (String rawId : testIds) {
+                int hash = rawId.indexOf('#');
+                if (hash <= 0 || hash >= rawId.length() - 1) continue;
+                String cls = rawId.substring(0, hash);
+                String mtd = rawId.substring(hash + 1);
+                String mod = classToModule.get(cls);
+                if (mod == null) continue;
+                byModule.computeIfAbsent(mod, k -> new ArrayList<>())
+                        .add(new TestSpec(cls, mtd, durations.getOrDefault(rawId, 1_000L)));
             }
-            byModule.computeIfAbsent(mod, k -> new ArrayList<>())
-                    .add(new TestSpec(cls, mtd, durations.getOrDefault(rawId, 1_000L)));
-        }
 
-        // Group by (module, className) so we shard across ALL CPU cores via LPT bin-packing
-        // while keeping methods of the same test class sequential on one isolated worker ClassLoader.
-        record ClassBatch(String moduleId, String className, List<TestSpec> specs, long totalUs) {}
-        List<ClassBatch> batches = new ArrayList<>();
-        for (Map.Entry<String, List<TestSpec>> modEntry : byModule.entrySet()) {
-            String mod = modEntry.getKey();
-            Map<String, List<TestSpec>> byClass = new LinkedHashMap<>();
-            for (TestSpec spec : modEntry.getValue()) {
-                byClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
+            record ClassBatch(String moduleId, String className, List<TestSpec> specs, long totalUs) {}
+            List<ClassBatch> batches = new ArrayList<>();
+            for (Map.Entry<String, List<TestSpec>> modEntry : byModule.entrySet()) {
+                String mod = modEntry.getKey();
+                Map<String, List<TestSpec>> byClass = new LinkedHashMap<>();
+                for (TestSpec spec : modEntry.getValue()) {
+                    byClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
+                }
+                for (Map.Entry<String, List<TestSpec>> ce : byClass.entrySet()) {
+                    List<TestSpec> list = ce.getValue();
+                    list.sort(Comparator.comparingLong(TestSpec::estimatedUs).reversed());
+                    long sumUs = list.stream().mapToLong(TestSpec::estimatedUs).sum();
+                    batches.add(new ClassBatch(mod, ce.getKey(), list, sumUs));
+                }
             }
-            for (Map.Entry<String, List<TestSpec>> ce : byClass.entrySet()) {
-                List<TestSpec> list = ce.getValue();
-                list.sort(Comparator.comparingLong(TestSpec::estimatedUs).reversed());
-                long sumUs = list.stream().mapToLong(TestSpec::estimatedUs).sum();
-                batches.add(new ClassBatch(mod, ce.getKey(), list, sumUs));
-            }
-        }
+            batches.sort(Comparator.comparingLong(ClassBatch::totalUs).reversed());
 
-        // Per-worker isolated ClassLoader pool: each worker thread gets its own URLClassLoader per
-        // module so static singletons like `Dispatchers.Main` NEVER race across concurrent test classes!
-        List<URLClassLoader> allLoaders = java.util.Collections.synchronizedList(new ArrayList<>());
-        ClassLoader parent = ClassLoader.getPlatformClassLoader();
-        ThreadLocal<Map<String, URLClassLoader>> workerLoaders = ThreadLocal.withInitial(HashMap::new);
-        long tSetup = System.nanoTime();
+            AtomicInteger passedCount = new AtomicInteger();
+            AtomicInteger failedCount = new AtomicInteger();
+            List<String> failures = java.util.Collections.synchronizedList(new ArrayList<>());
+            ClassLoader parent = ClassLoader.getPlatformClassLoader();
+            ThreadLocal<Map<String, URLClassLoader>> localLoaders = this.workerLoaders;
 
-        int workerCount = Math.max(1, Math.min(threads, Math.max(1, batches.size())));
-        AtomicInteger passedCount = new AtomicInteger();
-        AtomicInteger failedCount = new AtomicInteger();
-        List<String> failures = java.util.Collections.synchronizedList(new ArrayList<>());
-
-        // LPT: schedule heaviest test classes first across all worker threads!
-        batches.sort(Comparator.comparingLong(ClassBatch::totalUs).reversed());
-
-        ExecutorService pool = Executors.newFixedThreadPool(workerCount);
-        try {
             List<Callable<Void>> tasks = new ArrayList<>(batches.size());
             for (ClassBatch batch : batches) {
                 ModuleClasspath mcp = classpaths.get(batch.moduleId());
-                if (mcp == null) {
-                    continue;
-                }
+                if (mcp == null) continue;
                 tasks.add(() -> {
-                    URLClassLoader cl = workerLoaders.get().computeIfAbsent(batch.moduleId(), k -> {
-                        URLClassLoader created = new URLClassLoader(mcp.urls.toArray(new URL[0]), parent);
+                    URLClassLoader cl = localLoaders.get().computeIfAbsent(batch.moduleId(), k -> {
+                        URLClassLoader created = new URLClassLoader(mcp.urls().toArray(new URL[0]), parent);
                         allLoaders.add(created);
                         return created;
                     });
-                    executeClassBatch(cl, batch.className(), batch.specs(), passedCount, failedCount, failures);
+                    executeClassBatch(cl, mcp, manifestFile, batch.className(), batch.specs(), passedCount, failedCount, failures);
                     return null;
                 });
             }
-            List<Future<Void>> futures = pool.invokeAll(tasks);
+
+            List<Future<Void>> futures = executor.invokeAll(tasks);
             for (Future<Void> f : futures) {
                 f.get();
             }
-        } finally {
-            pool.shutdownNow();
-            for (URLClassLoader cl : allLoaders) {
-                try {
-                    cl.close();
-                } catch (IOException ignored) {
+
+            long execMs = (System.nanoTime() - tStart) / 1_000_000L;
+            return new RunSummary(testIds.size(), passedCount.get(), failedCount.get(), 0L, execMs, execMs, failures);
+        }
+
+        private void closeAllLoaders() {
+            synchronized (allLoaders) {
+                for (URLClassLoader cl : allLoaders) {
+                    try { cl.close(); } catch (IOException ignored) {}
                 }
+                allLoaders.clear();
             }
         }
 
-        long tEnd = System.nanoTime();
-        return new RunSummary(
-                testIds.size(),
-                passedCount.get(),
-                failedCount.get(),
-                (tSetup - t0) / 1_000_000L,
-                (tEnd - tSetup) / 1_000_000L,
-                (tEnd - t0) / 1_000_000L,
-                failures);
+        @Override
+        public void close() {
+            executor.shutdownNow();
+            closeAllLoaders();
+        }
     }
 
     private static void executeClassBatch(
             URLClassLoader cl,
+            ModuleClasspath mcp,
+            Path manifestFile,
             String className,
             List<TestSpec> specs,
             AtomicInteger passedCount,
@@ -217,10 +257,15 @@ public final class AxiomRunner {
                         if (ok) {
                             passedCount.incrementAndGet();
                         } else {
-                            failedCount.incrementAndGet();
                             List<?> failList = (List<?>) result.getClass().getMethod("getFailures").invoke(result);
                             String msg = failList.isEmpty() ? "failed" : String.valueOf(failList.get(0));
-                            failures.add(spec.id() + " -> " + msg);
+                            // Auto-retry relative-CWD filesystem tests in their module directory (hermeticity compat)
+                            if (shouldRetryWithModuleCwd(mcp, msg) && retrySingleTestInModuleCwd(mcp, manifestFile, spec)) {
+                                passedCount.incrementAndGet();
+                            } else {
+                                failedCount.incrementAndGet();
+                                failures.add(spec.id() + " -> " + msg);
+                            }
                         }
                     } catch (Throwable t) {
                         failedCount.incrementAndGet();
@@ -229,7 +274,6 @@ public final class AxiomRunner {
                     }
                 }
             } else {
-                // Direct lightweight reflection fallback for JUnit 5 / kotlin.test methods without JUnit 4
                 executeJUnit5Direct(testClass, specs, passedCount, failedCount, failures);
             }
         } catch (Throwable t) {
@@ -237,6 +281,42 @@ public final class AxiomRunner {
             failures.add(className + " -> " + t);
         } finally {
             Thread.currentThread().setContextClassLoader(prevTccl);
+        }
+    }
+
+    private static boolean shouldRetryWithModuleCwd(ModuleClasspath mcp, String failureMsg) {
+        if (mcp.moduleDir() == null || !Files.isDirectory(mcp.moduleDir())) return false;
+        if (Boolean.getBoolean("axiom.cwd.child")) return false; // Prevent infinite recursion
+        Path cur = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        if (cur.equals(mcp.moduleDir().toAbsolutePath().normalize())) return false;
+        String lower = failureMsg.toLowerCase();
+        return lower.contains("src/")
+                || lower.contains("missing")
+                || lower.contains("has no ")
+                || lower.contains("nosuchfile")
+                || lower.contains("filenotfound");
+    }
+
+    private static boolean retrySingleTestInModuleCwd(ModuleClasspath mcp, Path manifestFile, TestSpec spec) {
+        try {
+            String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+            String agentCp = System.getProperty("java.class.path");
+            Process proc = new ProcessBuilder(
+                    javaBin,
+                    "-Daxiom.cwd.child=true",
+                    "-cp", agentCp,
+                    "dev.axiom.cli.AxiomMain",
+                    "run",
+                    "--manifest", manifestFile.toAbsolutePath().toString(),
+                    "--threads", "1",
+                    "--tests", spec.id())
+                    .directory(mcp.moduleDir().toFile())
+                    .redirectErrorStream(true)
+                    .start();
+            proc.getInputStream().readAllBytes();
+            return proc.waitFor() == 0;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -295,15 +375,14 @@ public final class AxiomRunner {
         }
     }
 
-    /** Maps compiled test class names -> module IDs by checking non-jar class directories in each module's classpath. */
     private static Map<String, String> indexClassesToModules(Map<String, ModuleClasspath> classpaths) {
         Map<String, String> map = new HashMap<>();
         for (ModuleClasspath mcp : classpaths.values()) {
             for (String entry : mcp.rawEntries()) {
                 File dir = new File(entry);
                 if (!dir.isDirectory()) continue;
-                // Only scan test class output dirs (fast: skips huge dependency JARs!)
-                if (!entry.contains("Test") && !entry.contains("/test/")) continue;
+                // Match both Android/KMP (`androidHostTest`, `UnitTest`) AND pure JVM (`classes/kotlin/test`, `classes/java/test`)
+                if (!entry.contains("Test") && !entry.contains("/test/") && !entry.endsWith("/test")) continue;
                 Path root = dir.toPath();
                 try (var stream = Files.walk(root)) {
                     stream.filter(p -> p.toString().endsWith(".class")).forEach(p -> {

@@ -176,6 +176,11 @@ public final class AxiomCanonicalHasher {
                     || lower.contains("/classes/kotlin/main/")
                     || lower.contains("/classes/kotlin/test/");
         }
+        if ("desktop".equalsIgnoreCase(targetFilter)) {
+            return lower.contains("/desktop/")
+                    || lower.contains("/classes/kotlin/main/")
+                    || lower.contains("/classes/kotlin/test/");
+        }
         return lower.contains("/" + targetFilter.toLowerCase() + "/");
     }
 

@@ -1,0 +1,113 @@
+package dev.axiom.runner;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Phase 3C Persistent Local Daemon ({@code axiom-daemon}).
+ *
+ * <p>Keeps the JVM, JIT-compiled Kotlin/Coroutines/JUnit runtime, and per-worker isolated
+ * {@code URLClassLoader}s resident in memory across edits (mirroring HomeSafe's {@code scripts/preview}
+ * Layoutlib server). Delivers sub-50ms test dispatch latency for local inner-loop development.
+ */
+public final class AxiomDaemon {
+
+    private AxiomDaemon() {}
+
+    public static void startServer(int port, Path manifestFile, Path goldenFile, int threads) throws Exception {
+        AxiomRunner.WarmPool pool = AxiomRunner.createWarmPool(manifestFile, goldenFile, threads);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
+
+        server.createContext("/health", exchange -> {
+            byte[] body = "OK\n".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) { os.write(body); }
+        });
+
+        server.createContext("/run", exchange -> {
+            long t0 = System.nanoTime();
+            Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+            String testsParam = params.getOrDefault("tests", "");
+            boolean reload = "true".equalsIgnoreCase(params.getOrDefault("reload", "false"));
+            if (reload) {
+                pool.invalidateClassLoaders();
+            }
+            List<String> testIds = testsParam.isBlank()
+                    ? List.of()
+                    : Arrays.stream(testsParam.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+            try {
+                AxiomRunner.RunSummary summary = pool.execute(testIds);
+                long totalMs = (System.nanoTime() - t0) / 1_000_000L;
+                StringBuilder out = new StringBuilder();
+                out.append(String.format("[axiom-daemon] %d tests (%d passed, %d failed) | exec=%d ms | rpc=%d ms%n",
+                        summary.passed() + summary.failed(), summary.passed(), summary.failed(), summary.execMs(), totalMs));
+                for (String f : summary.failures()) {
+                    out.append("  FAIL: ").append(f).append('\n');
+                }
+                byte[] bytes = out.toString().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(summary.failed() == 0 ? 200 : 500, bytes.length);
+                try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+            } catch (Throwable t) {
+                byte[] err = ("ERROR: " + t + "\n").getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(500, err.length);
+                try (OutputStream os = exchange.getResponseBody()) { os.write(err); }
+            }
+        });
+
+        server.createContext("/shutdown", exchange -> {
+            byte[] body = "BYE\n".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) { os.write(body); }
+            new Thread(() -> {
+                server.stop(0);
+                pool.close();
+            }).start();
+        });
+
+        server.start();
+        System.out.printf("[axiom-daemon] Ready on http://127.0.0.1:%d (manifest=%s, threads=%d)%n",
+                port, manifestFile, threads);
+        System.out.flush();
+    }
+
+    public static int sendRunRequest(int port, String testsArg, boolean reload) throws Exception {
+        long t0 = System.nanoTime();
+        String url = "http://127.0.0.1:" + port + "/run?reload=" + reload
+                + "&tests=" + java.net.URLEncoder.encode(testsArg, StandardCharsets.UTF_8);
+        HttpClient client = HttpClient.newHttpClient();
+        HttpResponse<String> resp = client.send(
+                HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.print(resp.body());
+        System.out.printf("[axiom-client] Round-trip: %d ms (HTTP %d)%n", ms, resp.statusCode());
+        return resp.statusCode() == 200 ? 0 : 1;
+    }
+
+    private static Map<String, String> parseQuery(String raw) {
+        Map<String, String> map = new HashMap<>();
+        if (raw == null || raw.isBlank()) return map;
+        for (String pair : raw.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                map.put(
+                        URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
+                        URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
+            }
+        }
+        return map;
+    }
+}

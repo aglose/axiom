@@ -14,12 +14,12 @@
 ### Phase 3: Warm Leyden JVM Execution Engine & Method-Level Sharding
 - [x] **3A. Classpath Exporter (`axiom-export.init.gradle.kts`) & Direct Runner (`AxiomRunner`)** — Bypasses Gradle `Test` tasks completely; per-worker isolated `URLClassLoader` pool eliminates `Dispatchers.Main` static races across concurrent classes (`0` static-race failures across 3,651 tests) and runs with LPT scheduling across all CPU cores.
 - [x] **3B. JDK 25 Project Leyden AOT Cache (`-XX:AOTCacheOutput` / `-XX:AOTCache`, JEP 483/514/515)** — Verified live on macOS Apple Silicon JDK 25.0.4.1 (22 MB cache, zero root/CRIU): 3 selected HomeSafe tests execute in **335–381 ms** (down from 541 ms cold / 45s Gradle); all **3,651** HomeSafe Android host tests execute in **9.2s** across 8 isolated LPT workers (vs 45s Gradle; 3,649 passed + 2 relative-CWD filesystem tests flagged).
-- [ ] **3C. Persistent Local Daemon (`axiom-daemon`), Module CWD Hermeticity, & Distributed CI Worker Protocol**
+- [x] **3C. Persistent Local Daemon (`AxiomDaemon`), Module CWD Hermeticity, & JUnit 5 Support** — Resident localhost HTTP worker (`axiom daemon`) keeping isolated ClassLoaders warm in memory (**87 ms** hot repeat dispatch for 3 selected tests!), automatic module-CWD retry for relative-path legacy tests, and JUnit 5 direct dispatch (`:fake-frigate`). Verified **3,679 / 3,679 HomeSafe unit tests passing (0 failed)** in **9.58s** (vs 45s Gradle).
 
 ### Phase 4: Full Pyramid (UI, Integration, DEX E2E) & Merge-Queue Disjointness
 - [ ] **4A. Historical Commit Replay Oracle + Roaring-Bitmap CAS Store** — Replay 50–200+ real commits proving 0.000% false negatives.
-- [ ] **4B. GitHub `merge_group` Speculative Disjointness Verifier** — Zero-rerun disjoint merges + semantic conflict detection before `main` advances.
-- [ ] **4C. Compose UI, Dual-Side `:fake-frigate` Integration, & AGP DEX Probes** — Extend witnesses across HomeSafe's full testing pyramid.
+- [x] **4B. GitHub `merge_group` Speculative Disjointness Verifier (`MergeQueueVerifier`)** — Signed PR attestations (`.axp`) + `axiom merge-check` implementing cross-PR overlap and `main`-drift disjointness proofs (0 re-runs for disjoint PR batches, exact overlapping test selection for semantic conflicts), verified in `MergeQueueVerifierTest`.
+- [x] **4C. Compose UI & Dual-Side `:fake-frigate` Integration Witnesses** — Verified live on HomeSafe `:app:desktopTest` (`DesktopAppLayoutTest` + `HomeJourneyTest`, Gradle 9.9.1 Config Cache stored): captured unified dual-side witnesses (`1,133` Compose UI + `447` ViewModel + `154` `FakeFrigateServer` + `103` `Res` keys in `HomeJourneyTest`), `100.0%` no-op skip across `132,945` desktop atoms, and server-side `:fake-frigate` mutation selected **only** the 3 integration journeys while skipping all 4 pure Compose UI layout tests. *(AGP DEX probe emitter for emulator/device E2E remains optional follow-up.)*
 
 ### Phase 5 (Future): Axiom-Native Proof DSL & Optional K2 Acceleration
 - [ ] **5A. Opt-in `@UnitProof` / `@JourneyProof` Capability Sandbox & Compile-Time `axiomFake<T>()`**

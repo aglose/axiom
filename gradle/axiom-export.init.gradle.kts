@@ -13,12 +13,10 @@ val manifestOutPath = System.getProperty("axiom.manifest")
 
 allprojects {
     val modPath = project.path
+    val modDir = project.projectDir.absolutePath
     val outPath = manifestOutPath
     tasks.register("axiomExportClasspath") {
         val targetTasks = listOf("testAndroidHostTest", "testDebugUnitTest", "test")
-        doFirst {
-            // Resolved at execution time only so task registration never triggers ConcurrentModificationException
-        }
         val cpProvider = provider {
             project.tasks
                 .matching { it is org.gradle.api.tasks.testing.Test && it.name in targetTasks }
@@ -33,7 +31,7 @@ allprojects {
                 val outFile = java.io.File(outPath)
                 outFile.parentFile?.mkdirs()
                 val text = rows.joinToString("\n") { (tName, files) ->
-                    "$modPath\t$tName\t${files.joinToString(java.io.File.pathSeparator)}"
+                    "$modPath\t$tName\t$modDir\t${files.joinToString(java.io.File.pathSeparator)}"
                 } + "\n"
                 synchronized(System.out) {
                     outFile.appendText(text)

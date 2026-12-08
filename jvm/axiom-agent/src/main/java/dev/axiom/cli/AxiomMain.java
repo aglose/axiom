@@ -2,6 +2,8 @@ package dev.axiom.cli;
 
 import dev.axiom.hash.AxiomCanonicalHasher;
 import dev.axiom.hash.BytecodeSymbolGraph;
+import dev.axiom.merge.MergeQueueVerifier;
+import dev.axiom.runner.AxiomDaemon;
 import dev.axiom.runner.AxiomRunner;
 import dev.axiom.select.Stage1Selector;
 import java.io.BufferedReader;
@@ -73,6 +75,22 @@ public final class AxiomMain {
                     System.exit(1);
                 }
             }
+            case "daemon" -> AxiomDaemon.startServer(
+                    Integer.parseInt(flags.getOrDefault("port", "47831")),
+                    Path.of(require(flags, "manifest")),
+                    flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                    Integer.parseInt(flags.getOrDefault("threads", String.valueOf(Runtime.getRuntime().availableProcessors()))));
+            case "daemon-run" -> {
+                int code = AxiomDaemon.sendRunRequest(
+                        Integer.parseInt(flags.getOrDefault("port", "47831")),
+                        flags.getOrDefault("tests", "ALL"),
+                        "true".equalsIgnoreCase(flags.getOrDefault("reload", "false")));
+                if (code != 0) System.exit(code);
+            }
+            case "merge-check" -> runMergeCheck(
+                    Path.of(require(flags, "golden")),
+                    require(flags, "attestations"),
+                    flags.getOrDefault("main-drift", ""));
             case "verify" -> {
                 int violations = runVerify(
                         Path.of(require(flags, "repo")),
@@ -267,6 +285,33 @@ public final class AxiomMain {
             System.err.println("  FAIL: " + f);
         }
         return s;
+    }
+
+    private static void runMergeCheck(Path goldenFile, String attestationsCsv, String mainDriftCsv) throws IOException {
+        long t0 = System.nanoTime();
+        GoldenStore golden = readGolden(goldenFile);
+        List<MergeQueueVerifier.PrAttestation> batch = new ArrayList<>();
+        for (String p : attestationsCsv.split(",")) {
+            String trimmed = p.trim();
+            if (!trimmed.isEmpty()) batch.add(MergeQueueVerifier.readAttestation(Path.of(trimmed)));
+        }
+        Map<String, Set<String>> driftByBase = new HashMap<>();
+        if (!mainDriftCsv.isBlank()) {
+            Set<String> driftAtoms = new TreeSet<>();
+            for (String a : mainDriftCsv.split(",")) {
+                if (!a.isBlank()) driftAtoms.add(a.trim());
+            }
+            for (MergeQueueVerifier.PrAttestation pr : batch) {
+                driftByBase.put(pr.baseCommit(), driftAtoms);
+            }
+        }
+        MergeQueueVerifier.MergeCheckResult res = MergeQueueVerifier.verifyBatch(golden, driftByBase, batch);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom-mq] Verified %d PRs in %d ms | disjoint=%s | REUSED=%d | MUST_RUN=%d%n",
+                batch.size(), ms, res.disjoint(), res.testsReusedFromPrProofs().size(), res.testsToRunInMergeGroup().size());
+        for (String t : res.testsToRunInMergeGroup()) {
+            System.out.println("  -> MERGE_RUN " + t + " " + res.conflictReasons().getOrDefault(t, List.of()));
+        }
     }
 
     private static int runVerify(Path repo, Path goldenFile, Path actualWitnessDir, String target) throws IOException {
