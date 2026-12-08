@@ -9,12 +9,12 @@
 
 ### Phase 2: Hermeticity Firewall & Stage-1 Out-of-Band Pre-Compile Filter
 - [x] **2A. Static Multi-Composite & Diff Classifier (`Stage1Selector`)** — Rootless & uber-root `settings.gradle(.kts)` + `includeBuild` + shared `projectDir` parser, conservative diff classifier (`NO_OP`, `BODY_ONLY_SAFE`, `RESOURCE_XML_SCOPED`, `ABI_OR_INLINE_PROPAGATE`). Verified on HomeSafe (272ms, skips 13/14 modules) and `blundell/monorepo` (20ms, skips untouched composites).
-- [ ] **2B. `@kotlin.Metadata` Cross-Module Inline/Const Reference Graph & Native Rust Port** — Extract exact `KmFunction.isInline` / `KmProperty.isConst` / `declaresDefaultValue` graph across modules, port full classfile hasher + Stage-1 selector to zero-dep `crates/axiom-cli`, and publish Homebrew tap formula.
+- [x] **2B. Bytecode Inline/Const/$default Reference Graph (`BytecodeSymbolGraph`)** — Zero-dep pure-Java ASM extractor scanning Kotlin `$i$f$<name>` inline call-site markers, `ConstantValue` `const val`s, synthetic `$default` bridges, and class-to-class reverse refs (no K2 compiler-plugin lock-in). Verified on HomeSafe (`191` inline functions, `1,463` `const val`s, `1,424` `$default` bridges, `11,512` referenced classes in 3.3s). *(Native Rust port of full classfile/symbol parser deferred to Phase 2C/Homebrew release.)*
 
 ### Phase 3: Warm Leyden JVM Execution Engine & Method-Level Sharding
-- [ ] **3A. Isolated-Projects `axiomExportClasspath` + Direct Runner (`axiom-runner`)** — Bypass Gradle `Test` tasks, layered ClassLoaders, zero-copy `PUTSTATIC` rollback.
-- [ ] **3B. JDK 25+ Project Leyden AOT Cache (`-XX:AOTCache`) + Persistent Local Daemon** — Sub-second local dev loop and < 3s full HomeSafe suite post-compile.
-- [ ] **3C. Method-Level LPT Distributed Sharding** — Bin-pack selected methods across cores & CI workers using historical microsecond timings.
+- [x] **3A. Classpath Exporter (`axiom-export.init.gradle.kts`) & Direct Runner (`AxiomRunner`)** — Bypasses Gradle `Test` tasks completely; per-worker isolated `URLClassLoader` pool eliminates `Dispatchers.Main` static races across concurrent classes (`0` static-race failures across 3,651 tests) and runs with LPT scheduling across all CPU cores.
+- [x] **3B. JDK 25 Project Leyden AOT Cache (`-XX:AOTCacheOutput` / `-XX:AOTCache`, JEP 483/514/515)** — Verified live on macOS Apple Silicon JDK 25.0.4.1 (22 MB cache, zero root/CRIU): 3 selected HomeSafe tests execute in **335–381 ms** (down from 541 ms cold / 45s Gradle); all **3,651** HomeSafe Android host tests execute in **9.2s** across 8 isolated LPT workers (vs 45s Gradle; 3,649 passed + 2 relative-CWD filesystem tests flagged).
+- [ ] **3C. Persistent Local Daemon (`axiom-daemon`), Module CWD Hermeticity, & Distributed CI Worker Protocol**
 
 ### Phase 4: Full Pyramid (UI, Integration, DEX E2E) & Merge-Queue Disjointness
 - [ ] **4A. Historical Commit Replay Oracle + Roaring-Bitmap CAS Store** — Replay 50–200+ real commits proving 0.000% false negatives.

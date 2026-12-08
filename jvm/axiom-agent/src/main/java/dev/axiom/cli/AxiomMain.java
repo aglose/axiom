@@ -1,6 +1,8 @@
 package dev.axiom.cli;
 
 import dev.axiom.hash.AxiomCanonicalHasher;
+import dev.axiom.hash.BytecodeSymbolGraph;
+import dev.axiom.runner.AxiomRunner;
 import dev.axiom.select.Stage1Selector;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -58,6 +60,19 @@ public final class AxiomMain {
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
                     flags.getOrDefault("changed", ""),
                     flags.getOrDefault("diff-file", ""));
+            case "graph" -> runGraph(
+                    Path.of(require(flags, "repo")),
+                    target);
+            case "run" -> {
+                AxiomRunner.RunSummary summary = runDirect(
+                        Path.of(require(flags, "manifest")),
+                        flags.getOrDefault("tests", "ALL"),
+                        flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                        Integer.parseInt(flags.getOrDefault("threads", String.valueOf(Runtime.getRuntime().availableProcessors()))));
+                if (summary.failed() > 0) {
+                    System.exit(1);
+                }
+            }
             case "verify" -> {
                 int violations = runVerify(
                         Path.of(require(flags, "repo")),
@@ -227,6 +242,33 @@ public final class AxiomMain {
         }
     }
 
+    private static void runGraph(Path repo, String target) throws IOException {
+        long t0 = System.nanoTime();
+        BytecodeSymbolGraph.Graph g = BytecodeSymbolGraph.buildFromRepo(repo, target);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom] Bytecode symbol graph built in %d ms: %d inline functions tracked, %d const vals, %d $default bridges, %d referenced classes%n",
+                ms, g.inlineCallers().size(), g.constVals().size(), g.defaultBridges().size(), g.reverseClassRefs().size());
+    }
+
+    private static AxiomRunner.RunSummary runDirect(Path manifest, String testsArg, Path goldenFile, int threads) throws Exception {
+        List<String> testIds;
+        if (testsArg.startsWith("@")) {
+            testIds = Files.readAllLines(Path.of(testsArg.substring(1)), StandardCharsets.UTF_8).stream()
+                    .map(String::trim).filter(s -> !s.isEmpty()).toList();
+        } else if ("ALL".equalsIgnoreCase(testsArg)) {
+            testIds = List.of("ALL");
+        } else {
+            testIds = java.util.Arrays.stream(testsArg.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+        }
+        AxiomRunner.RunSummary s = AxiomRunner.run(manifest, testIds, goldenFile, threads);
+        System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed) | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
+                s.passed() + s.failed(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), threads);
+        for (String f : s.failures()) {
+            System.err.println("  FAIL: " + f);
+        }
+        return s;
+    }
+
     private static int runVerify(Path repo, Path goldenFile, Path actualWitnessDir, String target) throws IOException {
         SelectionResult res = computeSelection(repo, goldenFile, target);
         Map<String, WitnessRecord> actual = readWitnessDir(actualWitnessDir);
@@ -244,7 +286,7 @@ public final class AxiomMain {
         return violations;
     }
 
-    static GoldenStore readGolden(Path goldenFile) throws IOException {
+    public static GoldenStore readGolden(Path goldenFile) throws IOException {
         Map<String, String> atoms = new HashMap<>();
         Map<String, WitnessRecord> tests = new TreeMap<>();
         try (BufferedReader r = Files.newBufferedReader(goldenFile, StandardCharsets.UTF_8)) {
