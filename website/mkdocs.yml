@@ -1,0 +1,108 @@
+# The Axiom documentation site (https://axiom-ci.web.app/), built by Zensical with the Material theme.
+# Run via scripts/docs-site.py:
+#   scripts/docs-site.py             build into work/site/out
+#   scripts/docs-site.py --serve     live preview on http://localhost:8000
+#   scripts/docs-site.py --deploy    build and deploy to Firebase Hosting (project axiom-ci)
+
+site_name: Axiom
+site_url: https://axiom-ci.web.app/
+site_description: "100% sound deterministic test selection and sub-second execution for Kotlin, Java, and Android Gradle monorepos."
+repo_name: aglose/axiom
+repo_url: https://github.com/aglose/axiom
+docs_dir: docs
+site_dir: out
+
+copyright: 'Axiom is released under the Apache License 2.0.'
+
+theme:
+  name: 'material'
+  logo: site-assets/logo.svg
+  favicon: site-assets/logo.svg
+  palette:
+    - media: '(prefers-color-scheme)'
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: '(prefers-color-scheme: light)'
+      scheme: default
+      primary: 'white'
+      accent: 'indigo'
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: '(prefers-color-scheme: dark)'
+      scheme: slate
+      primary: 'black'
+      accent: 'indigo'
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+  font:
+    text: 'Atkinson Hyperlegible Next'
+    code: 'JetBrains Mono'
+  features:
+    - content.code.copy
+    - content.code.select
+    - content.tabs.link
+    - navigation.tabs
+    - navigation.footer
+    - navigation.top
+    - navigation.instant
+    - search.highlight
+    - search.suggest
+
+plugins:
+  - search
+
+extra_css:
+  - site-assets/site.css
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/aglose/axiom
+
+markdown_extensions:
+  - footnotes
+  - tables
+  - admonition
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.betterem:
+      smart_enable: all
+  - pymdownx.inlinehilite
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.magiclink
+  - pymdownx.superfences
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.tabbed:
+      alternate_style: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+
+nav:
+  - 'Home': index.md
+  - 'Getting Started':
+      - 'Quick Start': quickstart.md
+      - 'Installation': installation.md
+  - 'Architecture & Guides':
+      - 'How It Works': how-it-works.md
+      - 'CI & Merge Queue': ci-and-merge-queue.md
+      - 'Hermetic DSL': hermetic-dsl.md
+  - 'Soundness & Benchmarks':
+      - 'Soundness Proof': soundness.md
+      - 'Benchmarks': benchmarks.md
+  - 'Reference':
+      - 'CLI & Init Scripts': cli-reference.md
+      - 'Changelog': changelog.md
+      - 'Releases ↗': https://github.com/aglose/axiom/releases

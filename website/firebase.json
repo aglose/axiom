@@ -1,0 +1,17 @@
+{
+  "hosting": {
+    "site": "axiom-ci",
+    "public": "out",
+    "ignore": ["**/.*"],
+    "headers": [
+      {
+        "source": "**/assets/**",
+        "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+      },
+      {
+        "source": "**/*.@(html|svg|png|css|json)",
+        "headers": [{ "key": "Cache-Control", "value": "public, max-age=300" }]
+      }
+    ]
+  }
+}

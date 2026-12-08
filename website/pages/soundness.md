@@ -1,0 +1,69 @@
+---
+title: Soundness Proof
+---
+
+# Soundness Proof
+
+Speed without reliability breaks trust on `main`. Axiom is designed around a single non-negotiable invariant:
+
+> **Zero False Negatives:** Every test that would fail when running the full suite on a PR **must** be included in Axiom's selected set (`ActualFailures ∩ AxiomSkipped = ∅`).
+
+## 1. 50-Mutation Real-World Ground-Truth Audit (`v@VERSION@`)
+
+To verify deterministic reliability beyond unit tests, we injected **50 real business-logic bytecode mutations** round-robin across **all 9 HomeSafe modules** (`atlas`, `car3d`, `charging`, `fake-frigate`, `finance`, `fitness`, `packages`, `shared`, `weather`).
+
+Mutations covered forward conditional branch inversions (`BRANCH_FLIP`), arithmetic operator flips (`ARITH_FLIP`), numeric & string constant mutations (`CONST_INT`/`CONST_STR`), and `<clinit>` static initializers. For **every single mutation**, we mounted the mutated bytecode ahead of `classes.jar` and executed **both** `axiom select` and the **entire 3,679-test suite** (zero shortcuts):
+
+| Audit Metric | Verified Result |
+|---|---|
+| **Real production mutations audited** | **50** (all 9 modules) |
+| **Total ground-truth test executions** | **183,950** (`50 × 3,679`) |
+| **Killing mutations (broke ≥ 1 real test)** | **23 / 50 (46.0%)** |
+| **Total actual test failures** | **499** |
+| **Failures caught by Axiom (Recall)** | **499 / 499 (`100.00%`)** |
+| **False Negatives (`ActualFailures ∩ AxiomSkipped`)** | **0** |
+| **Avg suite skipped (all / killing mutations)** | **99.0% / 98.8%** |
+| **Sealed witness rate (`v@VERSION@`)** | **99.7%** (`3,667` sealed, `12` `[UNSEALED]`) |
+
+### Selected Real-Bug Precision Results (out of 3,679 Tests)
+
+| Module | Mutated Method | Mutation | Actual Failed | Axiom Selected | Suite Skipped | Missed |
+|---|---|---|---|---|---|---|
+| `fitness` | `FitnessBoardBuilder#build` | `BRANCH_FLIP` | **202** | 224 | 93.9% | **0** |
+| `fitness` | `FitnessViewModel$1$1#emit` | `CONST_INT` | **130** | 142 | 96.1% | **0** |
+| `fitness` | `ActiveWorkout#getSetCount` | `BRANCH_FLIP` | **41** | 55 | 98.5% | **0** |
+| `fitness` | `FitnessUiState#board` | `BRANCH_FLIP` | **38** | 59 | 98.4% | **0** |
+| `fake-frigate` | `FakeFrigateServer#start` | `BRANCH_FLIP` | **24** | 34 | 99.1% | **0** |
+| `fitness` | `ExerciseBoard#getLastTrainedEpochSeconds` | `BRANCH_FLIP` | **16** | 33 | 99.1% | **0** |
+| `finance` | `BankSyncViewModel$load$2#invokeSuspend` | `BRANCH_FLIP` | **9** | 27 | 99.3% | **0** |
+| `weather` | `WeatherUiState#getSelected` | `BRANCH_FLIP` | **6** | 33 | 99.1% | **0** |
+| `shared` | `AnthropicApi$MessageAssembler#accept` | `CONST_STR` | **5** | 18 | 99.5% | **0** |
+| `car3d` | `LittleEndianReader#tag` | `ARITH_FLIP` | **3** | 15 | 99.6% | **0** |
+
+## 2. 12-Class Automated Adversarial Soundness Suite
+
+Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java) in CI covering 12 classic test-selection failure modes:
+
+1. **Private method body mutation** → selects only callers of that exact `M:` atom.
+2. **Compile-time `const val` inlining** → catches mutated caller bytecode `LDC` and `SFIELDS`.
+3. **`inline fun` caller expansion** → catches mutated caller bytecode + `$i$f$` reverse graph.
+4. **Newly added subclass override** → invalidates polymorphic callers via `H:<Sub>` vtable hash.
+5. **Single XML string key edit** → invalidates only readers of `R:compose:<key>` / `R:android:<type>:<key>`.
+6. **Comment, whitespace, and line-number-only edits** → selects **0** tests.
+7. **Static field mutation (`PUTSTATIC`)** → records cross-test hermeticity leaks.
+8. **Dynamic reflection (`Class.forName` / `ServiceLoader`)** → taints `[UNSEALED]`, never skipped.
+9. **Cached `<clinit>` across tests in the same JVM** → `GETSTATIC` records `H:<owner>` (which folds `<clinit>`), so a second test in the same worker JVM still re-runs when `<clinit>` changes.
+10. **Newly added or renamed `@Test` methods** → automatically discovered via `TDECL:` (`NEW_TEST`).
+11. **`Class.getResourceAsStream`, `System.getenv`, & `Files.readString`** → taints `[UNSEALED]`, never skipped.
+12. **Binary/JSON asset edits (`assets/`, `res/raw/`)** → invalidates `ENV:robolectric` without touching pure JVM tests.
+
+## 3. Honest Limitations & Recommended Rollout
+
+Before switching any internal repository from Shadow Mode to Enforcement Mode, keep three boundaries in mind:
+
+- **Stage-1 custom binary Gradle convention plugins:** Static `build.gradle.kts` scanning cannot see hidden `implementation(project(...))` dependencies injected exclusively inside compiled binary convention plugins. Verify with `axiom composites` or export Gradle's resolved project graph for Stage-1 if your repo uses heavy binary plugins.
+- **Transitive `<clinit>` helper chains:** Direct `<clinit>` edits are folded into `H:<Class>` and caught on every `GETSTATIC` reader; if a static initializer delegates to a deep external helper in another class that only executed during an earlier test, prefer Shadow Mode verification on your repo first.
+- **Flaky or order-dependent tests in the target repo:** Axiom's selection is deterministic, but tests with unguarded mutable global state can behave differently in isolation than in full-suite order.
+
+!!! tip "Zero-Risk Production Rollout"
+    Run Axiom in **Shadow Mode** (`axiom verify`) alongside your existing CI for 1–2 weeks. Assert **`0` soundness violations across 100+ real PRs** before enabling skipping on PRs, and keep `axiom merge-check` / nightly full-suite sweeps as your defense-in-depth safety net.

@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" role="img" aria-label="Axiom architecture: Stage-1 Planner, Bytecode Witness Agent, Compact Binary Store, and Warm Leyden Runner">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3b5bdb"/>
+    </marker>
+    <style>
+      .bg { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; rx: 14; }
+      .box { fill: #ffffff; stroke: #3b5bdb; stroke-width: 1.75; rx: 12; }
+      .box-accent { fill: #eef2ff; stroke: #3b5bdb; stroke-width: 2; rx: 12; }
+      .box-green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.75; rx: 12; }
+      .title { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .sub { font: 500 11.5px ui-monospace, "JetBrains Mono", Menlo, monospace; fill: #334155; }
+      .badge { font: 700 10.5px ui-monospace, "JetBrains Mono", Menlo, monospace; fill: #3b5bdb; }
+      .badge-g { font: 700 10.5px ui-monospace, "JetBrains Mono", Menlo, monospace; fill: #047857; }
+      .edge { stroke: #3b5bdb; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .edge-dash { stroke: #64748b; stroke-width: 1.5; stroke-dasharray: 5 4; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect x="8" y="8" width="944" height="304" class="bg"/>
+
+  <!-- Stage 1 -->
+  <rect x="28" y="42" width="196" height="114" class="box"/>
+  <text x="42" y="65" class="badge">STAGE 1 · PRE-COMPILE</text>
+  <text x="42" y="86" class="title">Out-of-Band Planner</text>
+  <text x="42" y="107" class="sub">settings/build.gradle</text>
+  <text x="42" y="123" class="sub">multi-composite graph</text>
+  <text x="42" y="139" class="sub">75% modules skipped</text>
+
+  <!-- Bytecode Agent -->
+  <rect x="260" y="42" width="212" height="114" class="box-accent"/>
+  <text x="274" y="65" class="badge">STAGE 2 · EXACT PROOF</text>
+  <text x="274" y="86" class="title">Bytecode Witness Agent</text>
+  <text x="274" y="107" class="sub">M: methods · H: vtable+clinit</text>
+  <text x="274" y="123" class="sub">R: XML keys · TDECL: new</text>
+  <text x="274" y="139" class="sub">Taint seal: I/O, reflect</text>
+
+  <!-- Binary Store -->
+  <rect x="508" y="42" width="196" height="114" class="box"/>
+  <text x="522" y="65" class="badge">GOLDEN STORE · .axb</text>
+  <text x="522" y="86" class="title">Inverted BitSet Index</text>
+  <text x="522" y="107" class="sub">34x compressed (~4 MB)</text>
+  <text x="522" y="123" class="sub">0.26 ms BitSet select</text>
+  <text x="522" y="139" class="sub">.axd atomic commit delta</text>
+
+  <!-- Warm Runner -->
+  <rect x="740" y="42" width="192" height="114" class="box-green"/>
+  <text x="754" y="65" class="badge-g">STAGE 3 · EXECUTION</text>
+  <text x="754" y="86" class="title">AxiomRunner / Daemon</text>
+  <text x="754" y="107" class="sub">87 ms warm / 335 ms AOT</text>
+  <text x="754" y="123" class="sub">LPT isolated ClassLoaders</text>
+  <text x="754" y="139" class="sub">4.7x faster full suite</text>
+
+  <!-- Arrows top row -->
+  <line x1="224" y1="99" x2="256" y2="99" class="edge"/>
+  <line x1="472" y1="99" x2="504" y2="99" class="edge"/>
+  <line x1="704" y1="99" x2="736" y2="99" class="edge"/>
+
+  <!-- Bottom verification & merge queue bar -->
+  <rect x="28" y="190" width="290" height="96" class="box"/>
+  <text x="42" y="213" class="badge">ZERO-TOUCH GRADLE INIT</text>
+  <text x="42" y="234" class="title">Config Cache &amp; Isolated Projects</text>
+  <text x="42" y="254" class="sub">axiom-shadow.init.gradle.kts</text>
+  <text x="42" y="270" class="sub">JUnit 4 · JUnit 5 · Robolectric 4.x</text>
+
+  <rect x="342" y="190" width="286" height="96" class="box-green"/>
+  <text x="356" y="213" class="badge-g">SOUNDNESS GUARANTEE</text>
+  <text x="356" y="234" class="title">0 False Negatives Verified</text>
+  <text x="356" y="254" class="sub">499 / 499 failures caught</text>
+  <text x="356" y="270" class="sub">183,950 real ground-truth runs</text>
+
+  <rect x="652" y="190" width="280" height="96" class="box"/>
+  <text x="666" y="213" class="badge">CI &amp; MERGE QUEUE</text>
+  <text x="666" y="234" class="title">Shadow Mode → Merge Proof</text>
+  <text x="666" y="254" class="sub">axiom verify · axiom merge-check</text>
+  <text x="666" y="270" class="sub">Disjoint PR proof reuse (.axp)</text>
+
+  <!-- Vertical connectors -->
+  <line x1="366" y1="156" x2="173" y2="186" class="edge-dash"/>
+  <line x1="606" y1="156" x2="485" y2="186" class="edge-dash"/>
+  <line x1="836" y1="156" x2="792" y2="186" class="edge-dash"/>
+</svg>

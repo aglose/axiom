@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Axiom">
+  <rect x="6" y="6" width="52" height="52" rx="14" fill="#3b5bdb"/>
+  <path d="M32 14L48 21v12c0 10.5-6.9 18.8-16 21.5C22.9 51.8 16 43.5 16 33V21l16-7z" fill="#0f172a"/>
+  <path d="M24 33l5.5 5.5L41 26" fill="none" stroke="#51cf66" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

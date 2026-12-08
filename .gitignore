@@ -6,5 +6,9 @@ target/
 *.iml
 .DS_Store
 *.axg
+*.axb
+*.axd
 *.jsonl
 local.properties
+work/
+crates/axiom-cli/Cargo.lock
