@@ -48,7 +48,7 @@ public final class CommitReplayOracle {
         Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repoRoot);
         int totalModules = Math.max(1, graph.modules().size());
 
-        String logOut = execGit(repoRoot, "log", "-n", String.valueOf(commitCount), "--format=%H\t%s");
+        String logOut = execGit(repoRoot, "log", "--first-parent", "-n", String.valueOf(commitCount), "--format=%H\t%s");
         List<CommitStats> stats = new ArrayList<>();
         int zeroCompile = 0;
         int singleModule = 0;
@@ -65,7 +65,7 @@ public final class CommitReplayOracle {
             String sha = line.substring(0, tab).trim();
             String subject = line.substring(tab + 1).trim();
 
-            String rawDiff = execGit(repoRoot, "diff-tree", "-p", "--no-commit-id", "--root", "-M", sha);
+            String rawDiff = execGit(repoRoot, "diff-tree", "-p", "-m", "--first-parent", "--no-commit-id", "--root", "-M", sha);
             Map<String, String> diffs = splitUnifiedDiff(rawDiff);
             Stage1Selector.Stage1Plan plan = Stage1Selector.plan(repoRoot, graph, golden, diffs);
 

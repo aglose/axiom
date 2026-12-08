@@ -30,11 +30,14 @@ import java.util.regex.Pattern;
 public final class Stage1Selector {
 
     private static final Pattern INCLUDE_BUILD = Pattern.compile("includeBuild\\s*\\(?\\s*[\"']([^\"']+)[\"']");
-    private static final Pattern INCLUDE_MOD = Pattern.compile("include\\s*\\(?\\s*[\"']([^\"']+)[\"']");
+    private static final Pattern INCLUDE_BLOCK = Pattern.compile("\\binclude\\s*\\(([^)]*)\\)", Pattern.DOTALL);
+    private static final Pattern INCLUDE_GROOVY_LINE = Pattern.compile("^\\s*include\\s+(.+)$", Pattern.MULTILINE);
+    private static final Pattern QUOTED_STR = Pattern.compile("[\"']([^\"']+)[\"']");
     private static final Pattern CUSTOM_INCLUDE_CALL = Pattern.compile("\\b[a-zA-Z0-9_]*Include\\s*\\(\\s*[\"']([^\"']+)[\"']\\s*\\)");
     private static final Pattern PROJECT_DIR_TEMPLATE = Pattern.compile("File\\s*\\(\\s*\"([^\"]*)\\$\\w+([^\"]*)\"\\s*\\)");
     private static final Pattern LIST_OF_FEATURES = Pattern.compile("listOf\\(([^)]+)\\)\\.forEach");
     private static final Pattern PROJECT_DEP = Pattern.compile("project\\s*\\(\\s*[\"'](:[^\"']+)[\"']\\s*\\)");
+    private static final Pattern TYPESAFE_PROJECT_DEP = Pattern.compile("\\bprojects\\.([a-zA-Z0-9_.]+)");
     private static final Set<String> IGNORED_SCAN_DIRS = Set.of(
             "buildSrc", "fastlane", "submodules", "node_modules", "gradle", "build", "build-cache", ".git", ".gradle", ".idea");
     private static final Pattern PACKAGE_DECL = Pattern.compile("^\\s*package\\s+([\\w.]+)", Pattern.MULTILINE);
@@ -104,24 +107,42 @@ public final class Stage1Selector {
         }
 
         // Wire module-to-module dependencies by scanning each module's build.gradle(.kts)
+        // Supports both `project(":a:b")` and Gradle `TYPESAFE_PROJECT_ACCESSORS` (`projects.a.b`).
+        Map<String, String> normalizedToModuleId = new HashMap<>();
+        for (String id : modules.keySet()) {
+            normalizedToModuleId.put(id.toLowerCase().replace("-", "").replace("_", ""), id);
+        }
         for (ModuleNode node : modules.values()) {
             Path buildFile = findBuildFile(node.dir);
             if (buildFile == null) continue;
             String content = Files.readString(buildFile, StandardCharsets.UTF_8);
             Matcher m = PROJECT_DEP.matcher(content);
             while (m.find()) {
-                String dep = m.group(1);
-                String qualified = qualifyModule(node.compositeRoot, dep);
-                if (modules.containsKey(qualified)) {
-                    node.directDeps.add(qualified);
-                    modules.get(qualified).reverseDeps.add(node.id);
-                } else if (modules.containsKey(dep)) {
-                    node.directDeps.add(dep);
-                    modules.get(dep).reverseDeps.add(node.id);
+                wireDep(modules, node, m.group(1));
+            }
+            Matcher tm = TYPESAFE_PROJECT_DEP.matcher(content);
+            while (tm.find()) {
+                String accessor = ":" + tm.group(1).replace('.', ':');
+                String norm = qualifyModule(node.compositeRoot, accessor).toLowerCase().replace("-", "").replace("_", "");
+                String resolved = normalizedToModuleId.getOrDefault(norm, normalizedToModuleId.get(accessor.toLowerCase().replace("-", "").replace("_", "")));
+                if (resolved != null && !resolved.equals(node.id)) {
+                    node.directDeps.add(resolved);
+                    modules.get(resolved).reverseDeps.add(node.id);
                 }
             }
         }
         return new WorkspaceGraph(modules, composites);
+    }
+
+    private static void wireDep(Map<String, ModuleNode> modules, ModuleNode node, String dep) {
+        String qualified = qualifyModule(node.compositeRoot, dep);
+        if (modules.containsKey(qualified)) {
+            node.directDeps.add(qualified);
+            modules.get(qualified).reverseDeps.add(node.id);
+        } else if (modules.containsKey(dep)) {
+            node.directDeps.add(dep);
+            modules.get(dep).reverseDeps.add(node.id);
+        }
     }
 
     private static void parseBuildRoot(
@@ -135,17 +156,34 @@ public final class Stage1Selector {
             return;
         }
         composites.add(compositeLabel);
-        String content = Files.readString(settings, StandardCharsets.UTF_8);
+        String rawContent = Files.readString(settings, StandardCharsets.UTF_8);
+        // Strip single-line comments so commented-out `//include(":foo")` entries are ignored
+        String content = rawContent.replaceAll("(?m)^\\s*//.*$", "");
 
-        // 1. Direct include(":foo") / include("app")
-        Matcher modMatcher = INCLUDE_MOD.matcher(content);
-        while (modMatcher.find()) {
-            String raw = modMatcher.group(1);
-            if (raw.contains("$")) continue;
-            String modPath = raw.startsWith(":") ? raw : ":" + raw;
-            Path modDir = rootDir.resolve(modPath.substring(1).replace(':', '/')).normalize();
-            String qid = qualifyModule(compositeLabel, modPath);
-            modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, modDir, new TreeSet<>(), new TreeSet<>()));
+        // 1. Direct include(":a", ":b", ...) blocks (single-line or multi-line) + Groovy `include ':a', ':b'`
+        Matcher blockMatcher = INCLUDE_BLOCK.matcher(content);
+        while (blockMatcher.find()) {
+            Matcher qm = QUOTED_STR.matcher(blockMatcher.group(1));
+            while (qm.find()) {
+                String raw = qm.group(1);
+                if (raw.contains("$")) continue;
+                String modPath = raw.startsWith(":") ? raw : ":" + raw;
+                Path modDir = rootDir.resolve(modPath.substring(1).replace(':', '/')).normalize();
+                String qid = qualifyModule(compositeLabel, modPath);
+                modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, modDir, new TreeSet<>(), new TreeSet<>()));
+            }
+        }
+        Matcher groovyInc = INCLUDE_GROOVY_LINE.matcher(content);
+        while (groovyInc.find()) {
+            Matcher qm = QUOTED_STR.matcher(groovyInc.group(1));
+            while (qm.find()) {
+                String raw = qm.group(1);
+                if (raw.contains("$")) continue;
+                String modPath = raw.startsWith(":") ? raw : ":" + raw;
+                Path modDir = rootDir.resolve(modPath.substring(1).replace(':', '/')).normalize();
+                String qid = qualifyModule(compositeLabel, modPath);
+                modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, modDir, new TreeSet<>(), new TreeSet<>()));
+            }
         }
 
         // 2. Helper patterns like Blundell's `monoInclude("http")` + `File("../mono-libraries/$name")`

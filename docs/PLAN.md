@@ -21,8 +21,9 @@
 - [x] **4B. GitHub `merge_group` Speculative Disjointness Verifier (`MergeQueueVerifier`)** — Signed PR attestations (`.axp`) + `axiom merge-check` implementing cross-PR overlap and `main`-drift disjointness proofs (0 re-runs for disjoint PR batches, exact overlapping test selection for semantic conflicts), verified in `MergeQueueVerifierTest`.
 - [x] **4C. Compose UI & Dual-Side `:fake-frigate` Integration Witnesses** — Verified live on HomeSafe `:app:desktopTest` (`DesktopAppLayoutTest` + `HomeJourneyTest`, Gradle 9.9.1 Config Cache stored): captured unified dual-side witnesses (`1,133` Compose UI + `447` ViewModel + `154` `FakeFrigateServer` + `103` `Res` keys in `HomeJourneyTest`), `100.0%` no-op skip across `132,945` desktop atoms, and server-side `:fake-frigate` mutation selected **only** the 3 integration journeys while skipping all 4 pure Compose UI layout tests. *(AGP DEX probe emitter for emulator/device E2E remains optional follow-up.)*
 
-### Phase 5 (Future): Axiom-Native Proof DSL & Optional K2 Acceleration
-- [ ] **5A. Opt-in `@UnitProof` / `@JourneyProof` Capability Sandbox & Compile-Time `axiomFake<T>()`**
+### Phase 5 (Future): Axiom-Native Proof DSL & Packaging
+- [x] **5A. Opt-in `@UnitProof` Capability Sandbox & Zero-ByteBuddy `AxiomFakes` (`jvm/axiom-dsl`)** — Deterministic `AxiomClock`, `AxiomProofExtension` (UTC timezone, `en_US` locale, fixed PRNG seed), and zero-ByteBuddy JDK interface fakes (`AxiomFakes.fake(Interface.class)`), verified in `AxiomDslTest`.
+- [x] **5B. Native Rust CLI (`crates/axiom-cli`), Multi-Project Benchmarks (`docs/BENCHMARKS.md`), & Homebrew Tap Release Plumbing** — Pure-Rust zero-dep JVM `.class` binary parser + SHA-256 hasher + unit tests (`cargo test`), `.github/workflows/release.yml` (macOS ARM64 + Linux x86_64 tarballs), updated `Formula/axiom.rb` for `aglose/homebrew-tap`, drop-in HomeSafe Shadow Mode CI job (`docs/HOMESAFE_CI_SHADOW.yml`), and **6-repo empirical benchmark suite** (`HomeSafe`, `duckduckgo/Android` 206 modules, `thunderbird/thunderbird-android` 158 modules w/ Isolated Projects, `bitwarden/android`, `gini-mobile-android`, `blundell/monorepo`).
 
 ---
 

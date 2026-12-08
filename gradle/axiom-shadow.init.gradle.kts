@@ -1,38 +1,27 @@
-// Zero-touch Gradle init script for Axiom Shadow Mode.
-// Usage:
-//   ./gradlew -I /path/to/axiom/gradle/axiom-shadow.init.gradle.kts \
-//     -Paxiom.home=/path/to/axiom \
-//     -Paxiom.out=/tmp/axiom-witnesses \
-//     -Paxiom.packages=com.meticulouscreations.homesafe:homesafe \
-//     :shared:testAndroidHostTest
+// Zero-touch, 100% Gradle Isolated Projects & Configuration Cache compliant init script
+// for Axiom Shadow Mode. Reads properties inside `gradle.lifecycle.beforeProject` with zero
+// outer-script `this$0` captures so Gradle 9.x Isolated Projects serializes it cleanly.
 
-val axiomHomeProp = System.getProperty("axiom.home")
-    ?: gradle.startParameter.projectProperties["axiom.home"]
-    ?: System.getenv("AXIOM_HOME")
-    ?: error("Pass -Paxiom.home=/path/to/axiom, -Daxiom.home=..., or set AXIOM_HOME")
+gradle.lifecycle.beforeProject {
+    val axiomHome = System.getProperty("axiom.home")
+        ?: System.getenv("AXIOM_HOME")
+        ?: error("Set AXIOM_HOME or pass -Daxiom.home=/path/to/axiom")
+    val axiomOut = System.getProperty("axiom.out")
+        ?: System.getenv("AXIOM_OUT")
+        ?: "${System.getProperty("java.io.tmpdir")}/axiom-witnesses"
+    val axiomPackages = System.getProperty("axiom.packages")
+        ?: System.getenv("AXIOM_PACKAGES")
+        ?: ""
+    val axiomDebug = System.getProperty("axiom.debug")
+        ?: System.getenv("AXIOM_DEBUG")
+        ?: "false"
 
-val axiomOutProp = System.getProperty("axiom.out")
-    ?: gradle.startParameter.projectProperties["axiom.out"]
-    ?: System.getenv("AXIOM_OUT")
-    ?: "${System.getProperty("java.io.tmpdir")}/axiom-witnesses"
+    val bootJarPath = java.io.File("$axiomHome/jvm/axiom-boot/build/libs/axiom-boot.jar").absolutePath
+    val agentJarPath = java.io.File("$axiomHome/jvm/axiom-agent/build/libs/axiom-agent-all.jar").absolutePath
+    val safeModule = project.path.trim(':').replace(':', '_').ifEmpty { "root" }
 
-val axiomPackagesProp = System.getProperty("axiom.packages")
-    ?: gradle.startParameter.projectProperties["axiom.packages"]
-    ?: System.getenv("AXIOM_PACKAGES")
-    ?: ""
-
-val axiomDebugProp = System.getProperty("axiom.debug")
-    ?: gradle.startParameter.projectProperties["axiom.debug"]
-    ?: System.getenv("AXIOM_DEBUG")
-    ?: "false"
-
-val bootJarPath = java.io.File("$axiomHomeProp/jvm/axiom-boot/build/libs/axiom-boot.jar").absolutePath
-val agentJarPath = java.io.File("$axiomHomeProp/jvm/axiom-agent/build/libs/axiom-agent-all.jar").absolutePath
-
-allprojects {
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
-        val safeModule = project.path.trim(':').replace(':', '_').ifEmpty { "root" }
-        val witnessFilePath = java.io.File("$axiomOutProp/${safeModule}_${name}.jsonl").absolutePath
+        val witnessFilePath = java.io.File("$axiomOut/${safeModule}_${name}.jsonl").absolutePath
         val bPath = bootJarPath
         val aPath = agentJarPath
         doFirst {
@@ -45,10 +34,10 @@ allprojects {
         val agentArg = buildString {
             append("boot=").append(bPath)
             append(",out=").append(witnessFilePath)
-            if (axiomPackagesProp.isNotBlank()) {
-                append(",packages=").append(axiomPackagesProp)
+            if (axiomPackages.isNotBlank()) {
+                append(",packages=").append(axiomPackages)
             }
-            if (axiomDebugProp == "true") {
+            if (axiomDebug == "true") {
                 append(",debug=true")
             }
         }

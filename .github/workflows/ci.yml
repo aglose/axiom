@@ -20,7 +20,7 @@ jobs:
           gradle-version: '8.14.2'
       - name: Build, test, and verify ASM relocation
         run: |
-          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-agent:shadowJar --console=plain
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-dsl:test :jvm:axiom-agent:shadowJar --console=plain
           UNRELOCATED=$(jar tf jvm/axiom-agent/build/libs/axiom-agent-all.jar | grep '^org/objectweb/asm/' | wc -l | tr -d ' ')
           echo "Unrelocated ASM classes: $UNRELOCATED"
           test "$UNRELOCATED" -eq 0
@@ -31,7 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build & check axiom-cli
+      - name: Build, test & check axiom-cli
         run: |
+          cargo test --manifest-path crates/axiom-cli/Cargo.toml
           cargo build --release --manifest-path crates/axiom-cli/Cargo.toml
           ./crates/axiom-cli/target/release/axiom --help

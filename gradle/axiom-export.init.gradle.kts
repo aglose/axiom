@@ -1,22 +1,15 @@
-// Configuration-Cache safe Gradle init script that exports each module's compiled test runtime
-// classpath so `AxiomRunner` can execute selected tests directly in a warm / Project Leyden
-// AOT-cached JVM without Gradle's Test task overhead.
-//
-// Usage:
-//   AXIOM_MANIFEST=/tmp/axiom-homesafe-all/classpaths.tsv \
-//     ./gradlew -I /path/to/axiom/gradle/axiom-export.init.gradle.kts axiomExportClasspath
+// 100% Gradle Isolated Projects & Configuration Cache compliant init script that exports each
+// module's compiled test runtime classpath and module directory for `AxiomRunner` / `AxiomDaemon`.
 
-val manifestOutPath = System.getProperty("axiom.manifest")
-    ?: gradle.startParameter.projectProperties["axiom.manifest"]
-    ?: System.getenv("AXIOM_MANIFEST")
-    ?: "${System.getProperty("java.io.tmpdir")}/axiom-classpaths.tsv"
-
-allprojects {
+gradle.lifecycle.beforeProject {
+    val outPath = System.getProperty("axiom.manifest")
+        ?: System.getenv("AXIOM_MANIFEST")
+        ?: "${System.getProperty("java.io.tmpdir")}/axiom-classpaths.tsv"
     val modPath = project.path
     val modDir = project.projectDir.absolutePath
-    val outPath = manifestOutPath
+
     tasks.register("axiomExportClasspath") {
-        val targetTasks = listOf("testAndroidHostTest", "testDebugUnitTest", "test")
+        val targetTasks = listOf("testAndroidHostTest", "testDebugUnitTest", "jvmTest", "test")
         val cpProvider = provider {
             project.tasks
                 .matching { it is org.gradle.api.tasks.testing.Test && it.name in targetTasks }
