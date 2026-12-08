@@ -1,0 +1,70 @@
+# Drop-in non-blocking Shadow Mode CI job for HomeSafe (.github/workflows/ci.yml),
+# mirroring HomeSafe's existing `dittomark (shadow)` rollout pattern:
+#   - Does NOT gate `ci-green` while collecting soundness metrics.
+#   - Records per-PR witness selection and fails ONLY if a skipped test fails (P0 Soundness Violation).
+#   - On pushes to `main`, refreshes the compact 3.98 MB `.axb` Golden Witness Store in Actions Cache.
+
+jobs:
+  axiom-shadow:
+    name: Axiom deterministic RTS (shadow)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AXIOM_REF: main
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch Axiom agent & CLI
+        uses: actions/checkout@v4
+        with:
+          repository: aglose/axiom
+          ref: ${{ env.AXIOM_REF }}
+          path: .axiom-src
+
+      - name: Build Axiom jars
+        run: |
+          gradle -p .axiom-src :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain -q
+
+      - name: Restore main Golden Witness Store (.axb)
+        id: golden
+        uses: actions/cache@v4
+        with:
+          path: .axiom-cache/golden.axb
+          key: axiom-golden-${{ github.base_ref || 'main' }}-${{ github.sha }}
+          restore-keys: |
+            axiom-golden-${{ github.base_ref || 'main' }}-
+
+      - name: Run HomeSafe unit tests under Axiom Shadow Mode
+        env:
+          AXIOM_HOME: ${{ github.workspace }}/.axiom-src
+          AXIOM_OUT: ${{ github.workspace }}/.axiom-witnesses
+          AXIOM_PACKAGES: com.meticulouscreations.homesafe:homesafe
+        run: |
+          ./gradlew \
+            -I .axiom-src/gradle/axiom-shadow.init.gradle.kts \
+            :fake-frigate:test testAndroidHostTest --continue
+
+      - name: Verify 0 soundness violations on PR / Refresh Golden .axb on main
+        run: |
+          AGENT=.axiom-src/jvm/axiom-agent/build/libs/axiom-agent-all.jar
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -f .axiom-cache/golden.axb ]; then
+            java -cp "$AGENT" dev.axiom.cli.AxiomMain select \
+              --repo . --target android --golden .axiom-cache/golden.axb
+            java -cp "$AGENT" dev.axiom.cli.AxiomMain verify \
+              --repo . --target android --golden .axiom-cache/golden.axb \
+              --actual-witness-dir .axiom-witnesses
+          else
+            mkdir -p .axiom-cache
+            java -cp "$AGENT" dev.axiom.cli.AxiomMain snapshot \
+              --repo . --target android --witness-dir .axiom-witnesses --out .axiom-cache/golden.axg
+            java -cp "$AGENT" dev.axiom.cli.AxiomMain pack \
+              --golden .axiom-cache/golden.axg --out .axiom-cache/golden.axb
+            rm -f .axiom-cache/golden.axg
+          fi

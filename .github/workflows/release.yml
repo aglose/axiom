@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build release bundle (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.2'
+      - name: Build JVM jars and native Rust binary
+        run: |
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar --console=plain
+          cargo test --manifest-path crates/axiom-cli/Cargo.toml
+          cargo build --release --manifest-path crates/axiom-cli/Cargo.toml
+      - name: Package release tarball
+        run: |
+          mkdir -p dist/bin dist/libexec dist/gradle
+          cp crates/axiom-cli/target/release/axiom dist/bin/
+          cp jvm/axiom-boot/build/libs/axiom-boot.jar dist/libexec/
+          cp jvm/axiom-agent/build/libs/axiom-agent-all.jar dist/libexec/
+          cp jvm/axiom-dsl/build/libs/axiom-dsl-*.jar dist/libexec/
+          cp gradle/*.init.gradle.kts dist/gradle/
+          tar -czf "axiom-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: axiom-*.tar.gz

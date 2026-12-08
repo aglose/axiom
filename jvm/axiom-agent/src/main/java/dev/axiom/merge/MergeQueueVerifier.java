@@ -1,0 +1,229 @@
+package dev.axiom.merge;
+
+import dev.axiom.cli.AxiomMain;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+/**
+ * Phase 4B Merge-Queue Speculative Disjointness Verifier.
+ *
+ * <p>Implements the mathematical cross-PR interference theorem for GitHub Merge Queue
+ * ({@code merge_group}) and Uber-SubmitQueue-style speculative batching:
+ * <ol>
+ *   <li>Each PR uploads a compact signed {@link PrAttestation} recording its base commit, changed
+ *       canonical atoms {@code Δ_i}, and the exact set of tests it verified passing.</li>
+ *   <li>When {@code main} advances from {@code B_i -> M} or multiple PRs {@code [PR_1, ..., PR_k]}
+ *       enter a speculative merge group, {@link #verifyBatch} computes the exact Cross-Interference
+ *       Set:
+ *       <ul>
+ *         <li>Tests touched solely by {@code PR_i} whose witness is disjoint from
+ *             {@code Δ(B_i -> M) ∪ ⋃_{j ≠ i} Δ_j} are <b>provably already verified -> SKIP</b>.</li>
+ *         <li>Tests whose witness intersects <b>two or more deltas</b> (semantic conflict risk) or
+ *             were never verified against an intersecting delta <b>MUST RUN in the merge group</b>.</li>
+ *       </ul>
+ *   </li>
+ * </ol>
+ */
+public final class MergeQueueVerifier {
+
+    private MergeQueueVerifier() {}
+
+    public record PrAttestation(
+            String prId,
+            String baseCommit,
+            Set<String> deltaAtoms,
+            Set<String> passedTests,
+            Set<String> addedOrModifiedTests) {}
+
+    public record MergeCheckResult(
+            boolean disjoint,
+            Set<String> testsToRunInMergeGroup,
+            Set<String> testsReusedFromPrProofs,
+            Map<String, List<String>> conflictReasons) {}
+
+    /** Writes a compact line-oriented PR proof attestation ({@code .axp}) for CAS upload. */
+    public static void writeAttestation(Path outFile, PrAttestation att) throws IOException {
+        if (outFile.getParent() != null) {
+            Files.createDirectories(outFile.getParent());
+        }
+        try (BufferedWriter w = Files.newBufferedWriter(outFile, StandardCharsets.UTF_8)) {
+            w.write("#AXIOM-ATTESTATION-V1\n");
+            w.write("PR\t" + att.prId() + "\t" + att.baseCommit() + "\n");
+            for (String a : new TreeSet<>(att.deltaAtoms())) {
+                w.write("D\t" + a + "\n");
+            }
+            for (String t : new TreeSet<>(att.passedTests())) {
+                w.write("P\t" + t + "\n");
+            }
+            for (String t : new TreeSet<>(att.addedOrModifiedTests())) {
+                w.write("N\t" + t + "\n");
+            }
+        }
+    }
+
+    public static PrAttestation readAttestation(Path file) throws IOException {
+        String prId = "unknown";
+        String base = "unknown";
+        Set<String> delta = new TreeSet<>();
+        Set<String> passed = new TreeSet<>();
+        Set<String> added = new TreeSet<>();
+        for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String[] p = line.split("\t", -1);
+            switch (p[0]) {
+                case "PR" -> {
+                    if (p.length >= 3) { prId = p[1]; base = p[2]; }
+                }
+                case "D" -> { if (p.length >= 2) delta.add(p[1]); }
+                case "P" -> { if (p.length >= 2) passed.add(p[1]); }
+                case "N" -> { if (p.length >= 2) added.add(p[1]); }
+                default -> {}
+            }
+        }
+        return new PrAttestation(prId, base, delta, passed, added);
+    }
+
+    /**
+     * Evaluates a speculative merge group {@code [mainDriftAtoms, PR_1, PR_2, ..., PR_k]} against
+     * the Golden Witness Store on {@code main}.
+     *
+     * @param golden           Golden Witness Store at current {@code main} head {@code M}
+     * @param mainDriftByBase  Map from PR base commit {@code B_i} -> atoms changed on {@code main} between {@code B_i} and {@code M}
+     * @param batch            Ordered PR attestations in the merge group
+     */
+    public static MergeCheckResult verifyBatch(
+            AxiomMain.GoldenStore golden,
+            Map<String, Set<String>> mainDriftByBase,
+            List<PrAttestation> batch) {
+
+        // Build inverted index: atom -> Set<testId>
+        Map<String, Set<String>> inverted = new HashMap<>();
+        for (AxiomMain.WitnessRecord rec : golden.tests().values()) {
+            for (String atom : rec.atoms()) {
+                inverted.computeIfAbsent(atom, k -> new HashSet<>()).add(rec.testId());
+            }
+        }
+
+        // For each PR, compute its impacted tests from deltaAtoms
+        Map<String, Set<String>> impactedByPr = new LinkedHashMap<>();
+        Set<String> allBatchAtoms = new TreeSet<>();
+        for (PrAttestation pr : batch) {
+            allBatchAtoms.addAll(pr.deltaAtoms());
+            Set<String> impacted = new TreeSet<>(pr.addedOrModifiedTests());
+            for (String atom : pr.deltaAtoms()) {
+                Set<String> hits = inverted.get(atom);
+                if (hits != null) impacted.addAll(hits);
+            }
+            impactedByPr.put(pr.prId(), impacted);
+        }
+
+        // Track for every impacted test which PRs touched it
+        Map<String, List<String>> testToTouchingPrs = new TreeMap<>();
+        for (Map.Entry<String, Set<String>> e : impactedByPr.entrySet()) {
+            for (String t : e.getValue()) {
+                testToTouchingPrs.computeIfAbsent(t, k -> new ArrayList<>()).add(e.getKey());
+            }
+        }
+
+        Set<String> mustRun = new TreeSet<>();
+        Set<String> reused = new TreeSet<>();
+        Map<String, List<String>> reasons = new TreeMap<>();
+
+        // 1. Direct atom-level collision between any two PRs in the batch (even if a brand-new test touches it!)
+        Map<String, List<String>> atomToPrs = new HashMap<>();
+        for (PrAttestation pr : batch) {
+            for (String a : pr.deltaAtoms()) {
+                atomToPrs.computeIfAbsent(a, k -> new ArrayList<>()).add(pr.prId());
+            }
+        }
+
+        // Index PR attestations by ID
+        Map<String, PrAttestation> prById = new HashMap<>();
+        for (PrAttestation pr : batch) prById.put(pr.prId(), pr);
+
+        for (Map.Entry<String, List<String>> entry : testToTouchingPrs.entrySet()) {
+            String testId = entry.getKey();
+            List<String> touchingPrs = entry.getValue();
+            AxiomMain.WitnessRecord goldenRec = golden.tests().get(testId);
+
+            // Case A: Touched by 2+ PRs in the merge group -> semantic conflict risk -> MUST RUN
+            if (touchingPrs.size() > 1) {
+                mustRun.add(testId);
+                reasons.computeIfAbsent(testId, k -> new ArrayList<>())
+                        .add("CROSS_PR_OVERLAP:" + String.join("+", touchingPrs));
+                continue;
+            }
+
+            String solePrId = touchingPrs.get(0);
+            PrAttestation pr = prById.get(solePrId);
+
+            // Case B: Unsealed test or test was NOT verified passing on its PR -> MUST RUN
+            if ((goldenRec != null && !goldenRec.sealed()) || !pr.passedTests().contains(testId)) {
+                mustRun.add(testId);
+                reasons.computeIfAbsent(testId, k -> new ArrayList<>())
+                        .add("NOT_VERIFIED_ON_PR:" + solePrId);
+                continue;
+            }
+
+            // Case C: Check if main drifted (B_i -> M) on ANY atom in this test's witness!
+            Set<String> drift = mainDriftByBase.getOrDefault(pr.baseCommit(), Set.of());
+            if (!drift.isEmpty()) {
+                if (goldenRec == null) {
+                    // Brand-new test added on PR while main drifted -> conservatively run to prove safe on M!
+                    mustRun.add(testId);
+                    reasons.computeIfAbsent(testId, k -> new ArrayList<>())
+                            .add("NEW_TEST_WITH_MAIN_DRIFT:" + pr.baseCommit());
+                    continue;
+                }
+                List<String> driftHits = new ArrayList<>();
+                for (String a : goldenRec.atoms()) {
+                    if (drift.contains(a)) driftHits.add(a);
+                }
+                if (!driftHits.isEmpty()) {
+                    mustRun.add(testId);
+                    reasons.computeIfAbsent(testId, k -> new ArrayList<>())
+                            .add("MAIN_DRIFT_OVERLAP:" + driftHits.get(0));
+                    continue;
+                }
+            }
+
+            // Case D: Check if a brand-new PR test could be affected by another PR's delta atoms
+            if (goldenRec == null && batch.size() > 1) {
+                mustRun.add(testId);
+                reasons.computeIfAbsent(testId, k -> new ArrayList<>())
+                        .add("NEW_TEST_IN_MULTI_PR_BATCH:" + solePrId);
+                continue;
+            }
+
+            // Provably disjoint from main drift AND all other PRs -> REUSE PR PROOF (0 re-runs!)
+            reused.add(testId);
+        }
+
+        // Also check any PR's delta colliding directly with another PR's delta on an atom with unindexed tests
+        for (Map.Entry<String, List<String>> ae : atomToPrs.entrySet()) {
+            if (ae.getValue().size() > 1) {
+                Set<String> impacted = inverted.getOrDefault(ae.getKey(), Set.of());
+                for (String t : impacted) {
+                    reused.remove(t);
+                    mustRun.add(t);
+                    reasons.computeIfAbsent(t, k -> new ArrayList<>())
+                            .add("SHARED_ATOM_MUTATION:" + ae.getKey());
+                }
+            }
+        }
+
+        return new MergeCheckResult(mustRun.isEmpty(), mustRun, reused, reasons);
+    }
+}

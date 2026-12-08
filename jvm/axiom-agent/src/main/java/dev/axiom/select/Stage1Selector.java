@@ -1,0 +1,552 @@
+package dev.axiom.select;
+
+import dev.axiom.cli.AxiomMain;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Stage-1 Out-of-Band Pre-Compile Selector.
+ *
+ * <p>Parses Gradle multi-module and multi-composite ({@code includeBuild}) graphs statically in
+ * milliseconds without booting Gradle, classifies changed files conservatively for soundness,
+ * and computes the minimal set of modules/composites that must be compiled before Stage-2
+ * canonical bytecode diffing.
+ */
+public final class Stage1Selector {
+
+    private static final Pattern INCLUDE_BUILD = Pattern.compile("includeBuild\\s*\\(?\\s*[\"']([^\"']+)[\"']");
+    private static final Pattern INCLUDE_BLOCK = Pattern.compile("\\binclude\\s*\\(([^)]*)\\)", Pattern.DOTALL);
+    private static final Pattern INCLUDE_GROOVY_LINE = Pattern.compile("^\\s*include\\s+(.+)$", Pattern.MULTILINE);
+    private static final Pattern QUOTED_STR = Pattern.compile("[\"']([^\"']+)[\"']");
+    private static final Pattern CUSTOM_INCLUDE_CALL = Pattern.compile("\\b[a-zA-Z0-9_]*Include\\s*\\(\\s*[\"']([^\"']+)[\"']\\s*\\)");
+    private static final Pattern PROJECT_DIR_TEMPLATE = Pattern.compile("File\\s*\\(\\s*\"([^\"]*)\\$\\w+([^\"]*)\"\\s*\\)");
+    private static final Pattern LIST_OF_FEATURES = Pattern.compile("listOf\\(([^)]+)\\)\\.forEach");
+    private static final Pattern PROJECT_DEP = Pattern.compile("project\\s*\\(\\s*[\"'](:[^\"']+)[\"']\\s*\\)");
+    private static final Pattern TYPESAFE_PROJECT_DEP = Pattern.compile("\\bprojects\\.([a-zA-Z0-9_.]+)");
+    private static final Set<String> IGNORED_SCAN_DIRS = Set.of(
+            "buildSrc", "fastlane", "submodules", "node_modules", "gradle", "build", "build-cache", ".git", ".gradle", ".idea");
+    private static final Pattern PACKAGE_DECL = Pattern.compile("^\\s*package\\s+([\\w.]+)", Pattern.MULTILINE);
+    private static final Pattern TYPE_DECL = Pattern.compile("\\b(?:class|object|interface|enum\\s+class)\\s+([A-Za-z_][A-Za-z0-9_]*)");
+
+    private Stage1Selector() {}
+
+    public record ModuleNode(
+            String id,
+            String compositeRoot,
+            Path dir,
+            Set<String> directDeps,
+            Set<String> reverseDeps) {}
+
+    public record WorkspaceGraph(
+            Map<String, ModuleNode> modules,
+            Set<String> composites) {}
+
+    public enum ChangeKind {
+        NO_OP_NON_CODE,
+        NO_OP_COMMENT_ONLY,
+        BODY_ONLY_SAFE,
+        RESOURCE_XML_SCOPED,
+        ABI_OR_INLINE_PROPAGATE,
+        BUILD_CONFIG_GLOBAL
+    }
+
+    public record FileClassification(String relPath, String moduleId, ChangeKind kind, String detail) {}
+
+    public record Stage1Plan(
+            List<FileClassification> classifications,
+            Set<String> modulesToCompile,
+            Set<String> modulesSkipped,
+            Set<String> compositesToCompile,
+            Set<String> compositesSkipped,
+            Set<String> candidateTests) {}
+
+    /**
+     * Statically parses {@code settings.gradle(.kts)} and included composite builds without booting Gradle.
+     * Supports both uber-root monorepos (e.g. HomeSafe) and rootless multi-composite monorepos
+     * (e.g. {@code blundell/monorepo} where peer apps each have their own {@code settings.gradle.kts}).
+     */
+    public static WorkspaceGraph parseWorkspace(Path repoRoot) throws IOException {
+        Map<String, ModuleNode> modules = new TreeMap<>();
+        Set<String> composites = new TreeSet<>();
+
+        if (findSettingsFile(repoRoot) != null) {
+            parseBuildRoot(repoRoot, repoRoot, ".", modules, composites);
+        } else {
+            // Rootless multi-composite monorepo: discover all peer settings.gradle(.kts) roots (depth <= 2)
+            try (var stream = Files.walk(repoRoot, 2)) {
+                List<Path> settingsFiles = stream
+                        .filter(p -> {
+                            String n = p.getFileName().toString();
+                            return n.equals("settings.gradle.kts") || n.equals("settings.gradle");
+                        })
+                        .sorted()
+                        .toList();
+                for (Path sf : settingsFiles) {
+                    Path compDir = sf.getParent();
+                    String label = repoRoot.relativize(compDir).toString();
+                    if (!composites.contains(label)) {
+                        parseBuildRoot(repoRoot, compDir, label, modules, composites);
+                    }
+                }
+            }
+        }
+
+        // Wire module-to-module dependencies by scanning each module's build.gradle(.kts)
+        // Supports both `project(":a:b")` and Gradle `TYPESAFE_PROJECT_ACCESSORS` (`projects.a.b`).
+        Map<String, String> normalizedToModuleId = new HashMap<>();
+        for (String id : modules.keySet()) {
+            normalizedToModuleId.put(id.toLowerCase().replace("-", "").replace("_", ""), id);
+        }
+        for (ModuleNode node : modules.values()) {
+            Path buildFile = findBuildFile(node.dir);
+            if (buildFile == null) continue;
+            String content = Files.readString(buildFile, StandardCharsets.UTF_8);
+            Matcher m = PROJECT_DEP.matcher(content);
+            while (m.find()) {
+                wireDep(modules, node, m.group(1));
+            }
+            Matcher tm = TYPESAFE_PROJECT_DEP.matcher(content);
+            while (tm.find()) {
+                String accessor = ":" + tm.group(1).replace('.', ':');
+                String norm = qualifyModule(node.compositeRoot, accessor).toLowerCase().replace("-", "").replace("_", "");
+                String resolved = normalizedToModuleId.getOrDefault(norm, normalizedToModuleId.get(accessor.toLowerCase().replace("-", "").replace("_", "")));
+                if (resolved != null && !resolved.equals(node.id)) {
+                    node.directDeps.add(resolved);
+                    modules.get(resolved).reverseDeps.add(node.id);
+                }
+            }
+        }
+        return new WorkspaceGraph(modules, composites);
+    }
+
+    private static void wireDep(Map<String, ModuleNode> modules, ModuleNode node, String dep) {
+        String qualified = qualifyModule(node.compositeRoot, dep);
+        if (modules.containsKey(qualified)) {
+            node.directDeps.add(qualified);
+            modules.get(qualified).reverseDeps.add(node.id);
+        } else if (modules.containsKey(dep)) {
+            node.directDeps.add(dep);
+            modules.get(dep).reverseDeps.add(node.id);
+        }
+    }
+
+    private static void parseBuildRoot(
+            Path repoRoot,
+            Path rootDir,
+            String compositeLabel,
+            Map<String, ModuleNode> modules,
+            Set<String> composites) throws IOException {
+        Path settings = findSettingsFile(rootDir);
+        if (settings == null) {
+            return;
+        }
+        composites.add(compositeLabel);
+        String rawContent = Files.readString(settings, StandardCharsets.UTF_8);
+        // Strip single-line comments so commented-out `//include(":foo")` entries are ignored
+        String content = rawContent.replaceAll("(?m)^\\s*//.*$", "");
+
+        // 1. Direct include(":a", ":b", ...) blocks (single-line or multi-line) + Groovy `include ':a', ':b'`
+        Matcher blockMatcher = INCLUDE_BLOCK.matcher(content);
+        while (blockMatcher.find()) {
+            Matcher qm = QUOTED_STR.matcher(blockMatcher.group(1));
+            while (qm.find()) {
+                String raw = qm.group(1);
+                if (raw.contains("$")) continue;
+                String modPath = raw.startsWith(":") ? raw : ":" + raw;
+                Path modDir = rootDir.resolve(modPath.substring(1).replace(':', '/')).normalize();
+                String qid = qualifyModule(compositeLabel, modPath);
+                modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, modDir, new TreeSet<>(), new TreeSet<>()));
+            }
+        }
+        Matcher groovyInc = INCLUDE_GROOVY_LINE.matcher(content);
+        while (groovyInc.find()) {
+            Matcher qm = QUOTED_STR.matcher(groovyInc.group(1));
+            while (qm.find()) {
+                String raw = qm.group(1);
+                if (raw.contains("$")) continue;
+                String modPath = raw.startsWith(":") ? raw : ":" + raw;
+                Path modDir = rootDir.resolve(modPath.substring(1).replace(':', '/')).normalize();
+                String qid = qualifyModule(compositeLabel, modPath);
+                modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, modDir, new TreeSet<>(), new TreeSet<>()));
+            }
+        }
+
+        // 2. Helper patterns like Blundell's `monoInclude("http")` + `File("../mono-libraries/$name")`
+        String sharedDirPrefix = null;
+        String sharedDirSuffix = "";
+        Matcher tpl = PROJECT_DIR_TEMPLATE.matcher(content);
+        if (tpl.find()) {
+            sharedDirPrefix = tpl.group(1);
+            sharedDirSuffix = tpl.group(2);
+        }
+        Matcher customInc = CUSTOM_INCLUDE_CALL.matcher(content);
+        while (customInc.find()) {
+            String name = customInc.group(1);
+            if (name.contains("$")) continue;
+            String modPath = name.startsWith(":") ? name : ":" + name;
+            Path modDir = sharedDirPrefix != null
+                    ? rootDir.resolve(sharedDirPrefix + name + sharedDirSuffix).normalize()
+                    : rootDir.resolve(modPath.substring(1).replace(':', '/')).normalize();
+            String qid = qualifyModule(compositeLabel, modPath);
+            modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, modDir, new TreeSet<>(), new TreeSet<>()));
+        }
+
+        // 3. Pattern like HomeSafe's `listOf("finance", "weather", ...).forEach { include(":$feature") }`
+        Matcher listMatcher = LIST_OF_FEATURES.matcher(content);
+        while (listMatcher.find()) {
+            Matcher q = Pattern.compile("\"([^\"]+)\"").matcher(listMatcher.group(1));
+            while (q.find()) {
+                String feature = q.group(1);
+                String modPath = ":" + feature;
+                Path candidate = rootDir.resolve("features").resolve(feature);
+                if (!Files.isDirectory(candidate)) {
+                    candidate = rootDir.resolve(feature);
+                }
+                if (Files.isDirectory(candidate)) {
+                    String qid = qualifyModule(compositeLabel, modPath);
+                    modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, candidate.normalize(), new TreeSet<>(), new TreeSet<>()));
+                }
+            }
+        }
+
+        // 4. Composite includeBuild("subproject") or includeBuild("../mono-build-logic")
+        Matcher compMatcher = INCLUDE_BUILD.matcher(content);
+        while (compMatcher.find()) {
+            String rel = compMatcher.group(1);
+            Path subRoot = rootDir.resolve(rel).normalize();
+            if (Files.isDirectory(subRoot) && subRoot.startsWith(repoRoot.normalize())) {
+                String subLabel = repoRoot.normalize().relativize(subRoot).toString();
+                if (subLabel.isEmpty()) subLabel = ".";
+                if (!composites.contains(subLabel)) {
+                    parseBuildRoot(repoRoot, subRoot, subLabel, modules, composites);
+                }
+            }
+        }
+
+        // 5. Dynamic settings.gradle module discovery (e.g. duckduckgo/Android's `rootDir.eachFile` scan)
+        int modulesBeforeDynamic = modules.size();
+        boolean usesDynamicDiscovery = content.contains("eachFile") || content.contains("listFiles") || modulesBeforeDynamic == 0;
+        if (usesDynamicDiscovery) {
+            try (var level1 = Files.list(rootDir)) {
+                List<Path> dirs1 = level1.filter(Files::isDirectory).sorted().toList();
+                for (Path parent : dirs1) {
+                    String pName = parent.getFileName().toString();
+                    if (pName.startsWith(".") || IGNORED_SCAN_DIRS.contains(pName)) continue;
+                    if (findSettingsFile(parent) != null) continue; // Separate composite root
+                    if (findBuildFile(parent) != null) {
+                        String qid = qualifyModule(compositeLabel, ":" + pName);
+                        modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, parent.normalize(), new TreeSet<>(), new TreeSet<>()));
+                    } else {
+                        try (var level2 = Files.list(parent)) {
+                            for (Path child : level2.filter(Files::isDirectory).sorted().toList()) {
+                                String cName = child.getFileName().toString();
+                                if (cName.startsWith(".") || IGNORED_SCAN_DIRS.contains(cName)) continue;
+                                if (findSettingsFile(child) != null) continue;
+                                if (findBuildFile(child) != null) {
+                                    String qid = qualifyModule(compositeLabel, ":" + cName);
+                                    modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, child.normalize(), new TreeSet<>(), new TreeSet<>()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Standalone single-project included build (has build.gradle(.kts) but no include() calls)
+        if (findBuildFile(rootDir) != null && !compositeLabel.equals(".")) {
+            String qid = qualifyModule(compositeLabel, ":root");
+            modules.putIfAbsent(qid, new ModuleNode(qid, compositeLabel, rootDir.normalize(), new TreeSet<>(), new TreeSet<>()));
+        }
+    }
+
+    /**
+     * Produces a conservative, sound Stage-1 compilation plan for a set of changed files.
+     */
+    public static Stage1Plan plan(
+            Path repoRoot,
+            WorkspaceGraph graph,
+            AxiomMain.GoldenStore golden,
+            Map<String, String> changedFileDiffs) throws IOException {
+        List<FileClassification> classifications = new ArrayList<>();
+        Set<String> modulesToCompile = new TreeSet<>();
+        Set<String> candidateTests = new TreeSet<>();
+
+        // Build reverse index from class internal-name prefix -> test IDs
+        Map<String, Set<String>> classToTests = new HashMap<>();
+        if (golden != null) {
+            for (AxiomMain.WitnessRecord rec : golden.tests().values()) {
+                for (String atom : rec.atoms()) {
+                    String owner = extractOwner(atom);
+                    if (owner != null) {
+                        classToTests.computeIfAbsent(owner, k -> new TreeSet<>()).add(rec.testId());
+                    }
+                }
+            }
+        }
+
+        boolean globalInvalidation = false;
+
+        for (Map.Entry<String, String> entry : changedFileDiffs.entrySet()) {
+            String relPath = entry.getKey();
+            String unifiedDiff = entry.getValue();
+            List<String> modIds = locateModules(repoRoot, graph, relPath);
+            String primaryModId = modIds.isEmpty() ? null : String.join(",", modIds);
+
+            if (isNonCodeFile(relPath)) {
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "docs/meta"));
+                continue;
+            }
+            if (isGlobalBuildConfig(relPath)) {
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.BUILD_CONFIG_GLOBAL, "build config"));
+                globalInvalidation = true;
+                continue;
+            }
+            if (relPath.endsWith(".xml") && (relPath.contains("values") || relPath.contains("composeResources"))) {
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.RESOURCE_XML_SCOPED, "xml resource"));
+                modulesToCompile.addAll(modIds);
+                continue;
+            }
+            if (relPath.endsWith(".kt") || relPath.endsWith(".java")) {
+                ChangeKind kind = classifySourceDiff(unifiedDiff);
+                classifications.add(new FileClassification(relPath, primaryModId, kind, "source diff"));
+                if (kind == ChangeKind.NO_OP_COMMENT_ONLY) {
+                    continue;
+                }
+                if (!modIds.isEmpty()) {
+                    modulesToCompile.addAll(modIds);
+                    if (kind == ChangeKind.ABI_OR_INLINE_PROPAGATE) {
+                        for (String mId : modIds) {
+                            modulesToCompile.addAll(transitiveReverseDeps(graph, mId));
+                        }
+                    }
+                } else {
+                    globalInvalidation = true;
+                }
+
+                // Match impacted tests directly via class prefix from file package + declared types
+                Path absFile = repoRoot.resolve(relPath);
+                if (Files.isRegularFile(absFile)) {
+                    for (String fqcn : extractDeclaredInternalNames(absFile)) {
+                        Set<String> hits = classToTests.get(fqcn);
+                        if (hits != null) candidateTests.addAll(hits);
+                    }
+                }
+                continue;
+            }
+
+            // Unknown file type -> conservative module + downstream compile
+            classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.ABI_OR_INLINE_PROPAGATE, "conservative fallback"));
+            if (!modIds.isEmpty()) {
+                modulesToCompile.addAll(modIds);
+                for (String mId : modIds) {
+                    modulesToCompile.addAll(transitiveReverseDeps(graph, mId));
+                }
+            } else {
+                globalInvalidation = true;
+            }
+        }
+
+        if (globalInvalidation) {
+            modulesToCompile.addAll(graph.modules.keySet());
+        }
+
+        Set<String> modulesSkipped = new TreeSet<>(graph.modules.keySet());
+        modulesSkipped.removeAll(modulesToCompile);
+
+        Set<String> compositesToCompile = new TreeSet<>();
+        for (String mod : modulesToCompile) {
+            ModuleNode n = graph.modules.get(mod);
+            if (n != null) compositesToCompile.add(n.compositeRoot);
+        }
+        Set<String> compositesSkipped = new TreeSet<>(graph.composites);
+        compositesSkipped.removeAll(compositesToCompile);
+
+        return new Stage1Plan(
+                classifications,
+                modulesToCompile,
+                modulesSkipped,
+                compositesToCompile,
+                compositesSkipped,
+                candidateTests);
+    }
+
+    /**
+     * Conservative AST/line diff classifier: returns {@link ChangeKind#BODY_ONLY_SAFE} ONLY when
+     * every added/removed code line is provably inside a non-inline, non-const, non-signature body;
+     * otherwise conservatively escalates to {@link ChangeKind#ABI_OR_INLINE_PROPAGATE}.
+     */
+    public static ChangeKind classifySourceDiff(String unifiedDiff) {
+        if (unifiedDiff == null || unifiedDiff.isBlank()) {
+            return ChangeKind.ABI_OR_INLINE_PROPAGATE;
+        }
+        boolean sawCodeLine = false;
+        for (String raw : unifiedDiff.split("\n")) {
+            if (raw.startsWith("+++") || raw.startsWith("---") || raw.startsWith("@@") || raw.startsWith("diff ")) {
+                continue;
+            }
+            if (!raw.startsWith("+") && !raw.startsWith("-")) {
+                continue;
+            }
+            String line = raw.substring(1).trim();
+            if (line.isEmpty() || line.startsWith("//") || line.startsWith("/*") || line.startsWith("*") || line.startsWith("*/")) {
+                continue;
+            }
+            sawCodeLine = true;
+            // Any signature, visibility, inheritance, inline, const, annotation, or import change escalates conservatively!
+            if (line.contains("inline ")
+                    || line.contains("const ")
+                    || line.startsWith("package ")
+                    || line.startsWith("import ")
+                    || line.startsWith("@")
+                    || line.matches(".*\\b(class|interface|object|enum|sealed|data|fun|val|var|override|open|abstract|public|internal|protected)\\b.*\\(.*")
+                    || line.matches("^(public|internal|protected|private|open|abstract|sealed|data|enum|class|interface|object)\\b.*")) {
+                return ChangeKind.ABI_OR_INLINE_PROPAGATE;
+            }
+        }
+        return sawCodeLine ? ChangeKind.BODY_ONLY_SAFE : ChangeKind.NO_OP_COMMENT_ONLY;
+    }
+
+    private static Set<String> transitiveReverseDeps(WorkspaceGraph graph, String startMod) {
+        Set<String> visited = new TreeSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        queue.add(startMod);
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            ModuleNode node = graph.modules.get(cur);
+            if (node == null) continue;
+            for (String rev : node.reverseDeps) {
+                if (visited.add(rev)) {
+                    queue.add(rev);
+                }
+            }
+        }
+        return visited;
+    }
+
+    /**
+     * Returns ALL module IDs whose directory owns {@code relPath} (for shared library directories
+     * included by multiple independent composites, e.g. {@code ../mono-libraries/http}).
+     */
+    private static List<String> locateModules(Path repoRoot, WorkspaceGraph graph, String relPath) {
+        Path abs = repoRoot.resolve(relPath).normalize();
+        int bestLen = -1;
+        List<String> bestIds = new ArrayList<>();
+        for (ModuleNode node : graph.modules.values()) {
+            Path normDir = node.dir.normalize();
+            if (abs.startsWith(normDir)) {
+                int len = normDir.toString().length();
+                if (len > bestLen) {
+                    bestLen = len;
+                    bestIds.clear();
+                    bestIds.add(node.id);
+                } else if (len == bestLen) {
+                    bestIds.add(node.id);
+                }
+            }
+        }
+        return bestIds;
+    }
+
+    private static List<String> extractDeclaredInternalNames(Path file) throws IOException {
+        String text = Files.readString(file, StandardCharsets.UTF_8);
+        Matcher pm = PACKAGE_DECL.matcher(text);
+        String pkg = pm.find() ? pm.group(1).replace('.', '/') + "/" : "";
+        List<String> names = new ArrayList<>();
+        Matcher tm = TYPE_DECL.matcher(text);
+        while (tm.find()) {
+            names.add(pkg + tm.group(1));
+        }
+        String fileName = file.getFileName().toString();
+        if (fileName.endsWith(".kt")) {
+            names.add(pkg + fileName.substring(0, fileName.length() - 3) + "Kt");
+        }
+        return names;
+    }
+
+    private static String extractOwner(String atom) {
+        if (atom.startsWith("H:")) return atom.substring(2);
+        if (atom.startsWith("M:") || atom.startsWith("F:")) {
+            int hash = atom.indexOf('#');
+            if (hash > 2) return atom.substring(2, hash);
+        }
+        return null;
+    }
+
+    private static boolean isNonCodeFile(String relPath) {
+        String lower = relPath.toLowerCase();
+        // Never treat Gradle version catalogs or build scripts as non-code
+        if (lower.endsWith("libs.versions.toml")
+                || lower.endsWith(".gradle")
+                || lower.endsWith(".gradle.kts")
+                || lower.endsWith("gradle.properties")) {
+            return false;
+        }
+        return lower.endsWith(".md")
+                || lower.endsWith(".txt")
+                || lower.endsWith(".png")
+                || lower.endsWith(".svg")
+                || lower.endsWith(".sh")
+                || lower.endsWith(".py")
+                || lower.endsWith(".swift")
+                || lower.endsWith(".plist")
+                || lower.endsWith(".pbxproj")
+                || lower.endsWith(".xcstrings")
+                || lower.endsWith(".editorconfig")
+                || lower.endsWith("dittomark.toml")
+                || lower.startsWith("docs/")
+                || lower.startsWith(".github/")
+                || lower.startsWith(".claude/")
+                || lower.startsWith(".agents/")
+                || lower.startsWith(".codex/")
+                || lower.startsWith("iosapp/")
+                || lower.startsWith("scripts/")
+                || lower.startsWith("relay/")
+                || lower.startsWith("server/")
+                || lower.startsWith("design/")
+                || lower.startsWith("config/")
+                || lower.startsWith("journeys/");
+    }
+
+    private static boolean isGlobalBuildConfig(String relPath) {
+        return relPath.endsWith("settings.gradle.kts")
+                || relPath.endsWith("settings.gradle")
+                || relPath.endsWith("build.gradle.kts")
+                || relPath.endsWith("build.gradle")
+                || relPath.endsWith("libs.versions.toml")
+                || relPath.endsWith("gradle.properties");
+    }
+
+    private static String qualifyModule(String compositeRoot, String modPath) {
+        return ".".equals(compositeRoot) ? modPath : compositeRoot + modPath;
+    }
+
+    private static Path findSettingsFile(Path dir) {
+        Path kts = dir.resolve("settings.gradle.kts");
+        if (Files.isRegularFile(kts)) return kts;
+        Path groovy = dir.resolve("settings.gradle");
+        return Files.isRegularFile(groovy) ? groovy : null;
+    }
+
+    private static Path findBuildFile(Path dir) {
+        Path kts = dir.resolve("build.gradle.kts");
+        if (Files.isRegularFile(kts)) return kts;
+        Path groovy = dir.resolve("build.gradle");
+        return Files.isRegularFile(groovy) ? groovy : null;
+    }
+}

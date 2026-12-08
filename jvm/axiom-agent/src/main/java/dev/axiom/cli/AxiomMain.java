@@ -1,0 +1,560 @@
+package dev.axiom.cli;
+
+import dev.axiom.hash.AxiomCanonicalHasher;
+import dev.axiom.hash.BytecodeSymbolGraph;
+import dev.axiom.merge.MergeQueueVerifier;
+import dev.axiom.replay.CommitReplayOracle;
+import dev.axiom.runner.AxiomDaemon;
+import dev.axiom.runner.AxiomRunner;
+import dev.axiom.select.Stage1Selector;
+import dev.axiom.store.AxiomBinaryStore;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+/**
+ * Phase 1 Axiom CLI ({@code snapshot}, {@code select}, {@code verify}).
+ *
+ * <p>Uses a simple, human-inspectable line-oriented Golden Witness Store ({@code .axg}) shared
+ * identically with the native Rust {@code axiom-cli} binary:
+ * <pre>
+ * A\t<atomKey>\t<hash128>
+ * T\t<testId>\t<passed:1|0>\t<sealed:1|0>\t<duration_us>\t<atom1,atom2,...>
+ * </pre>
+ */
+public final class AxiomMain {
+
+    private AxiomMain() {}
+
+    public static void main(String[] args) throws Exception {
+        if (args.length == 0) {
+            printUsage();
+            System.exit(1);
+        }
+        String cmd = args[0];
+        Map<String, String> flags = parseFlags(args, 1);
+
+        String target = flags.get("target");
+        switch (cmd) {
+            case "snapshot" -> runSnapshot(
+                    Path.of(require(flags, "repo")),
+                    Path.of(require(flags, "witness-dir")),
+                    Path.of(require(flags, "out")),
+                    target);
+            case "select" -> runSelect(
+                    Path.of(require(flags, "repo")),
+                    Path.of(require(flags, "golden")),
+                    target,
+                    flags.containsKey("verbose"));
+            case "stage1" -> runStage1(
+                    Path.of(require(flags, "repo")),
+                    flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                    flags.getOrDefault("changed", ""),
+                    flags.getOrDefault("diff-file", ""));
+            case "graph" -> runGraph(
+                    Path.of(require(flags, "repo")),
+                    target);
+            case "run" -> {
+                AxiomRunner.RunSummary summary = runDirect(
+                        Path.of(require(flags, "manifest")),
+                        flags.getOrDefault("tests", "ALL"),
+                        flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                        Integer.parseInt(flags.getOrDefault("threads", String.valueOf(Runtime.getRuntime().availableProcessors()))));
+                if (summary.failed() > 0) {
+                    System.exit(1);
+                }
+            }
+            case "daemon" -> AxiomDaemon.startServer(
+                    Integer.parseInt(flags.getOrDefault("port", "47831")),
+                    Path.of(require(flags, "manifest")),
+                    flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                    Integer.parseInt(flags.getOrDefault("threads", String.valueOf(Runtime.getRuntime().availableProcessors()))));
+            case "daemon-run" -> {
+                int code = AxiomDaemon.sendRunRequest(
+                        Integer.parseInt(flags.getOrDefault("port", "47831")),
+                        flags.getOrDefault("tests", "ALL"),
+                        "true".equalsIgnoreCase(flags.getOrDefault("reload", "false")));
+                if (code != 0) System.exit(code);
+            }
+            case "pack" -> runPack(
+                    Path.of(require(flags, "golden")),
+                    Path.of(require(flags, "out")));
+            case "replay" -> runReplay(
+                    Path.of(require(flags, "repo")),
+                    flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                    Integer.parseInt(flags.getOrDefault("commits", "50")));
+            case "merge-check" -> runMergeCheck(
+                    Path.of(require(flags, "golden")),
+                    require(flags, "attestations"),
+                    flags.getOrDefault("main-drift", ""));
+            case "verify" -> {
+                int violations = runVerify(
+                        Path.of(require(flags, "repo")),
+                        Path.of(require(flags, "golden")),
+                        Path.of(require(flags, "actual-witness-dir")),
+                        target);
+                if (violations > 0) {
+                    System.exit(2);
+                }
+            }
+            default -> {
+                System.err.println("Unknown command: " + cmd);
+                printUsage();
+                System.exit(1);
+            }
+        }
+    }
+
+    public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target) throws IOException {
+        long t0 = System.nanoTime();
+        Map<String, String> atoms = AxiomCanonicalHasher.hashRepository(repo, target);
+        Map<String, WitnessRecord> witnesses = readWitnessDir(witnessDir);
+
+        if (outFile.getParent() != null) {
+            Files.createDirectories(outFile.getParent());
+        }
+        try (BufferedWriter w = Files.newBufferedWriter(outFile, StandardCharsets.UTF_8)) {
+            w.write("#AXIOM-GOLDEN-V1\n");
+            for (Map.Entry<String, String> e : atoms.entrySet()) {
+                w.write("A\t" + e.getKey() + "\t" + e.getValue() + "\n");
+            }
+            for (WitnessRecord rec : witnesses.values()) {
+                w.write("T\t" + rec.testId + "\t" + (rec.passed ? "1" : "0")
+                        + "\t" + (rec.sealed ? "1" : "0") + "\t" + rec.durationUs + "\t"
+                        + String.join(",", rec.atoms) + "\n");
+            }
+        }
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom] Snapshot complete in %d ms: %d canonical atoms, %d test witnesses -> %s%n",
+                elapsedMs, atoms.size(), witnesses.size(), outFile);
+    }
+
+    public static SelectionResult computeSelection(Path repo, Path goldenFile, String target) throws IOException {
+        GoldenStore golden = readGolden(goldenFile);
+        Map<String, String> currentAtoms = AxiomCanonicalHasher.hashRepository(repo, target);
+
+        Set<String> changedAtoms = new TreeSet<>();
+        for (Map.Entry<String, String> e : golden.atoms.entrySet()) {
+            String cur = currentAtoms.get(e.getKey());
+            if (cur == null || !cur.equals(e.getValue())) {
+                changedAtoms.add(e.getKey());
+            }
+        }
+        for (String curKey : currentAtoms.keySet()) {
+            if (!golden.atoms.containsKey(curKey)) {
+                changedAtoms.add(curKey);
+            }
+        }
+
+        // Build inverted index: atom -> tests
+        Map<String, Set<String>> inverted = new HashMap<>();
+        for (WitnessRecord rec : golden.tests.values()) {
+            for (String atom : rec.atoms) {
+                inverted.computeIfAbsent(atom, k -> new HashSet<>()).add(rec.testId);
+            }
+        }
+
+        Set<String> toRun = new TreeSet<>();
+        Map<String, List<String>> reasons = new TreeMap<>();
+
+        for (String changed : changedAtoms) {
+            Set<String> impacted = inverted.get(changed);
+            if (impacted != null) {
+                for (String testId : impacted) {
+                    toRun.add(testId);
+                    reasons.computeIfAbsent(testId, k -> new ArrayList<>()).add(changed);
+                }
+            }
+        }
+
+        // Conservative soundness: any previously failed, unsealed, or zero-atom test MUST run.
+        for (WitnessRecord rec : golden.tests.values()) {
+            if (!rec.passed) {
+                toRun.add(rec.testId);
+                reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("PREVIOUSLY_FAILED");
+            } else if (!rec.sealed) {
+                toRun.add(rec.testId);
+                reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("UNSEALED");
+            } else if (rec.atoms.isEmpty()) {
+                toRun.add(rec.testId);
+                reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("EMPTY_WITNESS");
+            }
+        }
+
+        Set<String> toSkip = new TreeSet<>(golden.tests.keySet());
+        toSkip.removeAll(toRun);
+        return new SelectionResult(changedAtoms, toRun, toSkip, reasons, golden.tests.size());
+    }
+
+    private static void runSelect(Path repo, Path goldenFile, String target, boolean verbose) throws IOException {
+        long t0 = System.nanoTime();
+        SelectionResult res = computeSelection(repo, goldenFile, target);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        double skipPct = res.totalTests == 0 ? 0.0 : (100.0 * res.toSkip.size() / res.totalTests);
+        System.out.printf("[axiom] Selection complete in %d ms%n", elapsedMs);
+        System.out.printf("  Changed atoms : %d%n", res.changedAtoms.size());
+        System.out.printf("  Total tests   : %d%n", res.totalTests);
+        System.out.printf("  RUN           : %d%n", res.toRun.size());
+        System.out.printf("  SKIP (proven) : %d (%.1f%% skipped)%n", res.toSkip.size(), skipPct);
+
+        if (verbose || res.toRun.size() <= 30) {
+            for (String test : res.toRun) {
+                List<String> why = res.reasons.getOrDefault(test, List.of());
+                String sample = why.size() > 3
+                        ? String.join(", ", why.subList(0, 3)) + " (+" + (why.size() - 3) + " more)"
+                        : String.join(", ", why);
+                System.out.println("  -> RUN " + test + "  [" + sample + "]");
+            }
+        }
+    }
+
+    private static void runStage1(Path repo, Path goldenFile, String changedCsv, String diffFile) throws IOException {
+        long t0 = System.nanoTime();
+        Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repo);
+        GoldenStore golden = goldenFile != null && Files.isRegularFile(goldenFile) ? readGolden(goldenFile) : null;
+
+        Map<String, String> diffs = new LinkedHashMap<>();
+        if (!diffFile.isBlank() && Files.isRegularFile(Path.of(diffFile))) {
+            String raw = Files.readString(Path.of(diffFile), StandardCharsets.UTF_8);
+            String curFile = null;
+            StringBuilder curBuf = new StringBuilder();
+            for (String line : raw.split("\n")) {
+                if (line.startsWith("diff --git ")) {
+                    if (curFile != null) diffs.put(curFile, curBuf.toString());
+                    curBuf.setLength(0);
+                    String[] parts = line.split(" ");
+                    curFile = parts.length >= 4 && parts[3].startsWith("b/") ? parts[3].substring(2) : null;
+                } else {
+                    curBuf.append(line).append('\n');
+                }
+            }
+            if (curFile != null) diffs.put(curFile, curBuf.toString());
+        } else if (!changedCsv.isBlank()) {
+            for (String f : changedCsv.split(",")) {
+                String trimmed = f.trim();
+                if (!trimmed.isEmpty()) diffs.put(trimmed, "+        val bodyOnly = 1\n");
+            }
+        }
+
+        Stage1Selector.Stage1Plan plan = Stage1Selector.plan(repo, graph, golden, diffs);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom] Stage-1 pre-compile plan in %d ms%n", elapsedMs);
+        System.out.printf("  Composites    : %d total | COMPILE=%d %s | SKIP=%d %s%n",
+                graph.composites().size(),
+                plan.compositesToCompile().size(), plan.compositesToCompile(),
+                plan.compositesSkipped().size(), plan.compositesSkipped());
+        System.out.printf("  Modules       : %d total | COMPILE=%d %s | SKIP=%d %s%n",
+                graph.modules().size(),
+                plan.modulesToCompile().size(), plan.modulesToCompile(),
+                plan.modulesSkipped().size(), plan.modulesSkipped());
+        for (Stage1Selector.FileClassification fc : plan.classifications()) {
+            System.out.printf("  File %-60s -> %-24s (module=%s)%n", fc.relPath(), fc.kind(), fc.moduleId());
+        }
+        if (!plan.candidateTests().isEmpty()) {
+            System.out.printf("  Candidate tests from Golden Index: %d%n", plan.candidateTests().size());
+        }
+    }
+
+    private static void runGraph(Path repo, String target) throws IOException {
+        long t0 = System.nanoTime();
+        BytecodeSymbolGraph.Graph g = BytecodeSymbolGraph.buildFromRepo(repo, target);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom] Bytecode symbol graph built in %d ms: %d inline functions tracked, %d const vals, %d $default bridges, %d referenced classes%n",
+                ms, g.inlineCallers().size(), g.constVals().size(), g.defaultBridges().size(), g.reverseClassRefs().size());
+    }
+
+    private static AxiomRunner.RunSummary runDirect(Path manifest, String testsArg, Path goldenFile, int threads) throws Exception {
+        List<String> testIds;
+        if (testsArg.startsWith("@")) {
+            testIds = Files.readAllLines(Path.of(testsArg.substring(1)), StandardCharsets.UTF_8).stream()
+                    .map(String::trim).filter(s -> !s.isEmpty()).toList();
+        } else if ("ALL".equalsIgnoreCase(testsArg)) {
+            testIds = List.of("ALL");
+        } else {
+            testIds = java.util.Arrays.stream(testsArg.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+        }
+        AxiomRunner.RunSummary s = AxiomRunner.run(manifest, testIds, goldenFile, threads);
+        System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed) | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
+                s.passed() + s.failed(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), threads);
+        for (String f : s.failures()) {
+            System.err.println("  FAIL: " + f);
+        }
+        return s;
+    }
+
+    private static void runPack(Path goldenAxg, Path outAxb) throws IOException {
+        long t0 = System.nanoTime();
+        GoldenStore store = readGolden(goldenAxg);
+        AxiomBinaryStore.writeBinary(outAxb, store);
+        long writeMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        long t1 = System.nanoTime();
+        AxiomBinaryStore.IndexedStore loaded = AxiomBinaryStore.readBinary(outAxb);
+        long loadMs = (System.nanoTime() - t1) / 1_000_000L;
+
+        long t2 = System.nanoTime();
+        Set<String> sampleHit = loaded.selectImpactedTests(Set.of(
+                loaded.atomKeys.length > 0 ? loaded.atomKeys[0] : ""));
+        long queryUs = (System.nanoTime() - t2) / 1_000L;
+
+        long textBytes = Files.size(goldenAxg);
+        long binBytes = Files.size(outAxb);
+        double ratio = binBytes == 0 ? 0.0 : (double) textBytes / binBytes;
+        System.out.printf("[axiom-store] Packed %s (%.2f MB) -> %s (%.2f MB) | %.1fx compression | write=%d ms | load=%d ms | query=%d us (%d atoms, %d tests, sampleHits=%d)%n",
+                goldenAxg.getFileName(), textBytes / (1024.0 * 1024.0),
+                outAxb.getFileName(), binBytes / (1024.0 * 1024.0),
+                ratio, writeMs, loadMs, queryUs, loaded.atomKeys.length, loaded.testIds.length, sampleHit.size());
+    }
+
+    private static void runReplay(Path repo, Path goldenFile, int commits) throws Exception {
+        GoldenStore golden = null;
+        if (goldenFile != null && Files.isRegularFile(goldenFile)) {
+            golden = goldenFile.toString().endsWith(".axb")
+                    ? AxiomBinaryStore.readBinary(goldenFile).toGoldenStore()
+                    : readGolden(goldenFile);
+        }
+        CommitReplayOracle.ReplayReport rep = CommitReplayOracle.replayStage1History(repo, golden, commits);
+        System.out.printf("[axiom-replay] Replayed %d real commits in %d ms | zero-compile=%d (%.1f%%) | <=1 module=%d (%.1f%%) | avg module skip=%.1f%% | avg test skip on %d code commits=%.1f%%%n",
+                rep.commitsReplayed(),
+                rep.elapsedMs(),
+                rep.zeroCompileCommits(), 100.0 * rep.zeroCompileCommits() / Math.max(1, rep.commitsReplayed()),
+                rep.singleModuleCommits(), 100.0 * rep.singleModuleCommits() / Math.max(1, rep.commitsReplayed()),
+                rep.avgModuleSkipPct(),
+                rep.codeCommitsAnalyzed(),
+                rep.avgCodeCommitTestSkipPct());
+        int shown = 0;
+        for (CommitReplayOracle.CommitStats c : rep.commits()) {
+            if (shown++ < 15) {
+                System.out.printf("  %s | files=%2d | compile=%2d/%2d | candidates=%4d | %-23s | %s%n",
+                        c.sha(), c.filesChanged(), c.modulesCompiled(), c.totalModules(),
+                        c.candidateTests(), c.primaryKind(),
+                        c.subject().length() > 55 ? c.subject().substring(0, 52) + "..." : c.subject());
+            }
+        }
+    }
+
+    private static void runMergeCheck(Path goldenFile, String attestationsCsv, String mainDriftCsv) throws IOException {
+        long t0 = System.nanoTime();
+        GoldenStore golden = readGolden(goldenFile);
+        List<MergeQueueVerifier.PrAttestation> batch = new ArrayList<>();
+        for (String p : attestationsCsv.split(",")) {
+            String trimmed = p.trim();
+            if (!trimmed.isEmpty()) batch.add(MergeQueueVerifier.readAttestation(Path.of(trimmed)));
+        }
+        Map<String, Set<String>> driftByBase = new HashMap<>();
+        if (!mainDriftCsv.isBlank()) {
+            Set<String> driftAtoms = new TreeSet<>();
+            for (String a : mainDriftCsv.split(",")) {
+                if (!a.isBlank()) driftAtoms.add(a.trim());
+            }
+            for (MergeQueueVerifier.PrAttestation pr : batch) {
+                driftByBase.put(pr.baseCommit(), driftAtoms);
+            }
+        }
+        MergeQueueVerifier.MergeCheckResult res = MergeQueueVerifier.verifyBatch(golden, driftByBase, batch);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        System.out.printf("[axiom-mq] Verified %d PRs in %d ms | disjoint=%s | REUSED=%d | MUST_RUN=%d%n",
+                batch.size(), ms, res.disjoint(), res.testsReusedFromPrProofs().size(), res.testsToRunInMergeGroup().size());
+        for (String t : res.testsToRunInMergeGroup()) {
+            System.out.println("  -> MERGE_RUN " + t + " " + res.conflictReasons().getOrDefault(t, List.of()));
+        }
+    }
+
+    private static int runVerify(Path repo, Path goldenFile, Path actualWitnessDir, String target) throws IOException {
+        SelectionResult res = computeSelection(repo, goldenFile, target);
+        Map<String, WitnessRecord> actual = readWitnessDir(actualWitnessDir);
+
+        int violations = 0;
+        for (String skipped : res.toSkip) {
+            WitnessRecord rec = actual.get(skipped);
+            if (rec != null && !rec.passed) {
+                violations++;
+                System.err.println("[axiom] P0 SOUNDNESS VIOLATION: Skipped test FAILED -> " + skipped);
+            }
+        }
+        System.out.printf("[axiom] Shadow verification: %d skipped tests checked, %d soundness violations%n",
+                res.toSkip.size(), violations);
+        return violations;
+    }
+
+    public static GoldenStore readGolden(Path goldenFile) throws IOException {
+        if (goldenFile.toString().endsWith(".axb")) {
+            return AxiomBinaryStore.readBinary(goldenFile).toGoldenStore();
+        }
+        Map<String, String> atoms = new HashMap<>();
+        Map<String, WitnessRecord> tests = new TreeMap<>();
+        try (BufferedReader r = Files.newBufferedReader(goldenFile, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                String[] parts = line.split("\t", -1);
+                if ("A".equals(parts[0]) && parts.length >= 3) {
+                    atoms.put(parts[1], parts[2]);
+                } else if ("T".equals(parts[0]) && parts.length >= 6) {
+                    List<String> atomList = parts[5].isEmpty()
+                            ? List.of()
+                            : List.of(parts[5].split(","));
+                    tests.put(parts[1], new WitnessRecord(
+                            parts[1],
+                            "1".equals(parts[2]),
+                            "1".equals(parts[3]),
+                            Long.parseLong(parts[4]),
+                            atomList));
+                }
+            }
+        }
+        return new GoldenStore(atoms, tests);
+    }
+
+    static Map<String, WitnessRecord> readWitnessDir(Path witnessDir) throws IOException {
+        Map<String, WitnessRecord> records = new TreeMap<>();
+        if (!Files.exists(witnessDir)) return records;
+        List<Path> files = new ArrayList<>();
+        if (Files.isRegularFile(witnessDir)) {
+            files.add(witnessDir);
+        } else {
+            try (var stream = Files.walk(witnessDir)) {
+                stream.filter(p -> p.toString().endsWith(".jsonl")).forEach(files::add);
+            }
+        }
+        Collections.sort(files);
+        for (Path f : files) {
+            for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) continue;
+                WitnessRecord rec = parseJsonLine(line);
+                if (rec != null) {
+                    records.merge(rec.testId, rec, (a, b) -> {
+                        TreeSet<String> union = new TreeSet<>(a.atoms);
+                        union.addAll(b.atoms);
+                        return new WitnessRecord(
+                                a.testId,
+                                a.passed && b.passed,
+                                a.sealed && b.sealed,
+                                Math.max(a.durationUs, b.durationUs),
+                                new ArrayList<>(union));
+                    });
+                }
+            }
+        }
+        return records;
+    }
+
+    static WitnessRecord parseJsonLine(String line) {
+        String testId = extractJsonString(line, "\"test\":\"");
+        if (testId == null) return null;
+        boolean passed = line.contains("\"passed\":true");
+        boolean sealed = line.contains("\"sealed\":true");
+        long duration = extractJsonLong(line, "\"duration_us\":");
+        List<String> atoms = extractJsonStringArray(line, "\"atoms\":[");
+        return new WitnessRecord(testId, passed, sealed, duration, atoms);
+    }
+
+    private static String extractJsonString(String s, String marker) {
+        int i = s.indexOf(marker);
+        if (i < 0) return null;
+        int start = i + marker.length();
+        StringBuilder sb = new StringBuilder();
+        for (int idx = start; idx < s.length(); idx++) {
+            char c = s.charAt(idx);
+            if (c == '\\' && idx + 1 < s.length()) {
+                sb.append(s.charAt(++idx));
+            } else if (c == '"') {
+                return sb.toString();
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
+    }
+
+    private static long extractJsonLong(String s, String marker) {
+        int i = s.indexOf(marker);
+        if (i < 0) return 0L;
+        int start = i + marker.length();
+        int end = start;
+        while (end < s.length() && Character.isDigit(s.charAt(end))) end++;
+        return end > start ? Long.parseLong(s.substring(start, end)) : 0L;
+    }
+
+    private static List<String> extractJsonStringArray(String s, String marker) {
+        int i = s.indexOf(marker);
+        if (i < 0) return List.of();
+        int idx = i + marker.length();
+        List<String> out = new ArrayList<>();
+        while (idx < s.length()) {
+            char c = s.charAt(idx);
+            if (c == ']') break;
+            if (c == '"') {
+                idx++;
+                StringBuilder sb = new StringBuilder();
+                while (idx < s.length()) {
+                    char ch = s.charAt(idx++);
+                    if (ch == '\\' && idx < s.length()) {
+                        sb.append(s.charAt(idx++));
+                    } else if (ch == '"') {
+                        break;
+                    } else {
+                        sb.append(ch);
+                    }
+                }
+                out.add(sb.toString());
+            } else {
+                idx++;
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, String> parseFlags(String[] args, int offset) {
+        Map<String, String> map = new LinkedHashMap<>();
+        for (int i = offset; i < args.length; i++) {
+            if (args[i].startsWith("--")) {
+                String k = args[i].substring(2);
+                if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
+                    map.put(k, args[++i]);
+                } else {
+                    map.put(k, "true");
+                }
+            }
+        }
+        return map;
+    }
+
+    private static String require(Map<String, String> flags, String key) {
+        String v = flags.get(key);
+        if (v == null || v.isBlank()) {
+            throw new IllegalArgumentException("Missing required flag: --" + key);
+        }
+        return v;
+    }
+
+    private static void printUsage() {
+        System.err.println("Usage: axiom <snapshot|select|verify> [flags]");
+        System.err.println("  snapshot --repo <dir> --witness-dir <dir> --out <golden.axg>");
+        System.err.println("  select   --repo <dir> --golden <golden.axg> [--verbose]");
+        System.err.println("  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir>");
+    }
+
+    public record WitnessRecord(String testId, boolean passed, boolean sealed, long durationUs, List<String> atoms) {}
+    public record GoldenStore(Map<String, String> atoms, Map<String, WitnessRecord> tests) {}
+    public record SelectionResult(
+            Set<String> changedAtoms,
+            Set<String> toRun,
+            Set<String> toSkip,
+            Map<String, List<String>> reasons,
+            int totalTests) {}
+}
