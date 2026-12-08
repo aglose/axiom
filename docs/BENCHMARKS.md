@@ -24,3 +24,28 @@ All measurements below were collected live against real repositories with **zero
 | **Golden Witness Store Size (`149,910` atoms, `3,679` tests)** | 81.70 MB (`.axg` text) | **3.98 MB** (`.axb` dictionary + delta-varint GZIP) | **20.5x smaller** |
 | **Golden Store Load + BitSet Selection Query** | ~1.5s text scan | **97 ms load + 221 µs (0.22 ms) query** | **~15x faster** |
 | **Shaded Agent Footprint** | — | **308 KB** `axiom-agent-all.jar` (`0` unrelocated ASM) + **5.3 KB** `axiom-boot.jar` | Zero classpath clashes |
+
+---
+
+## 3. 50-Mutation Ground-Truth Soundness Audit (`v0.1.1`, HomeSafe)
+
+To verify deterministic reliability beyond synthetic unit tests, Axiom `v0.1.1` was tested against **50 real business-logic bytecode mutations** distributed round-robin across **all 9 HomeSafe modules** (`atlas`, `car3d`, `charging`, `fake-frigate`, `finance`, `fitness`, `packages`, `shared`, `weather`) covering forward conditional branch inversions (`BRANCH_FLIP`), arithmetic flips (`ARITH_FLIP`), numeric/string constants (`CONST_INT`/`CONST_STR`), and `<clinit>` static initializers. For every mutation, **both** `axiom select` and the **entire 3,679-test suite** were executed (`183,950` total ground-truth test runs):
+
+| Soundness Metric | Result |
+|---|---|
+| **Real production mutations audited** | **50** (all 9 modules) |
+| **Total ground-truth test executions** | **183,950** (`50 × 3,679`) |
+| **Killing mutations (broke ≥ 1 real test)** | **23 / 50 (46.0%)** |
+| **Total actual test failures across all runs** | **499** |
+| **Failures caught by Axiom selection (Recall)** | **499 / 499 (100.00%)** |
+| **False Negatives (`ActualFailures ∩ AxiomSkipped`)** | **0** |
+| **Avg suite skipped (all mutations / killing mutations)** | **99.0% / 98.8%** |
+| **Sealed witness rate (`v0.1.1` w/ I/O + env + `<clinit>` hooks)** | **99.7%** (`3,667` sealed, `12` `[UNSEALED]`) |
+
+Selected real-bug precision examples (out of `3,679` tests):
+- `FitnessBoardBuilder#build` (`BRANCH_FLIP`): **202** failed → Axiom ran **224** (**93.9%** skipped) → **202 / 202 caught, 0 missed**
+- `FitnessViewModel$1$1#emit` (`CONST_INT`): **130** failed → Axiom ran **142** (**96.1%** skipped) → **130 / 130 caught, 0 missed**
+- `ActiveWorkout#getSetCount` (`BRANCH_FLIP`): **41** failed → Axiom ran **55** (**98.5%** skipped) → **41 / 41 caught, 0 missed**
+- `FakeFrigateServer#start` (`BRANCH_FLIP`): **24** failed → Axiom ran **34** (**99.1%** skipped) → **24 / 24 caught, 0 missed**
+- `AnthropicApi$MessageAssembler#accept` (`CONST_STR`): **5** failed → Axiom ran **18** (**99.5%** skipped) → **5 / 5 caught, 0 missed**
+- `LittleEndianReader#tag` (`ARITH_FLIP`): **3** failed → Axiom ran **15** (**99.6%** skipped) → **3 / 3 caught, 0 missed**

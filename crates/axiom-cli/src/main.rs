@@ -20,7 +20,7 @@ fn main() {
     }
 
     match args[1].as_str() {
-        "--version" | "-V" => println!("axiom 0.1.0"),
+        "--version" | "-V" => println!("axiom 0.1.1"),
         "path" => {
             let what = args.get(2).map(|s| s.as_str()).unwrap_or("home");
             print_installed_path(what);
@@ -34,9 +34,13 @@ fn main() {
             run_hash_class(&class_path);
         }
         "select" => {
-            let golden = require_flag(&args, "--golden");
-            let current = require_flag(&args, "--current");
-            run_select(&golden, &current);
+            if flag_value(&args, "--repo").is_some() {
+                delegate_to_jvm(&args[1..]);
+            } else {
+                let golden = require_flag(&args, "--golden");
+                let current = require_flag(&args, "--current");
+                run_select(&golden, &current);
+            }
         }
         "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" => {
             delegate_to_jvm(&args[1..]);
@@ -434,6 +438,17 @@ fn run_select(golden_path: &Path, current_atoms_path: &Path) {
         if !rec.passed || !rec.sealed || rec.atoms.is_empty() {
             to_run.insert(test_id.as_str());
         }
+    }
+    let mut new_tests: Vec<&str> = Vec::new();
+    for k in current_atoms.keys() {
+        if let Some(new_id) = k.strip_prefix("TDECL:") {
+            if !golden_atoms.contains_key(k) && !tests.contains_key(new_id) {
+                new_tests.push(new_id);
+            }
+        }
+    }
+    for nt in &new_tests {
+        to_run.insert(nt);
     }
 
     let total = tests.len();

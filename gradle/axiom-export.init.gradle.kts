@@ -3,6 +3,7 @@
 
 gradle.lifecycle.beforeProject {
     val outPath = System.getProperty("axiom.manifest")
+        ?: System.getProperty("axiom.export.file")
         ?: System.getenv("AXIOM_MANIFEST")
         ?: "${System.getProperty("java.io.tmpdir")}/axiom-classpaths.tsv"
     val modPath = project.path

@@ -7,6 +7,7 @@ gradle.lifecycle.beforeProject {
         ?: System.getenv("AXIOM_HOME")
         ?: error("Set AXIOM_HOME or pass -Daxiom.home=/path/to/axiom")
     val axiomOut = System.getProperty("axiom.out")
+        ?: System.getProperty("axiom.witness.dir")
         ?: System.getenv("AXIOM_OUT")
         ?: "${System.getProperty("java.io.tmpdir")}/axiom-witnesses"
     val axiomPackages = System.getProperty("axiom.packages")

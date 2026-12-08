@@ -175,6 +175,145 @@ class AxiomSoundnessSuiteTest {
         assertFalse(sel.toSkip().contains("com.demo.ReflectiveTest#runs"));
     }
 
+    @Test
+    void trap9_cachedClinitInvalidatesSubsequentReaderTestViaGetStatic(@TempDir Path temp) throws Exception {
+        byte[] configV1 = makeStaticConfigClass("com/demo/CachedConfig", 10);
+        byte[] readerRaw = makeStaticReaderClass("com/demo/CachedReader", "com/demo/CachedConfig");
+        AxiomClassTransformer transformer = new AxiomClassTransformer(List.of("com/demo/"), false);
+        byte[] configInst = transformer.transform(null, "com/demo/CachedConfig", null, null, configV1);
+        byte[] readerInst = transformer.transform(null, "com/demo/CachedReader", null, null, readerRaw);
+
+        ClassLoader cl = new ClassLoader(AxiomProbes.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("com.demo.CachedConfig".equals(name)) {
+                    return defineClass(name, configInst, 0, configInst.length);
+                }
+                if ("com.demo.CachedReader".equals(name)) {
+                    return defineClass(name, readerInst, 0, readerInst.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        Class<?> readerCls = cl.loadClass("com.demo.CachedReader");
+
+        Path witnessFile = temp.resolve("witness.jsonl");
+        AxiomProbes.configureOutput(witnessFile);
+
+        // Test A executes FIRST (triggers CachedConfig.<clinit>())
+        AxiomProbes.beginTest("com.demo.ConfigTest#firstTriggersClinit");
+        assertEquals(10, readerCls.getMethod("readTimeout").invoke(null));
+        AxiomProbes.endTest("com.demo.ConfigTest#firstTriggersClinit", true, 50L);
+
+        // Test B executes SECOND in the SAME JVM (CachedConfig.<clinit>() does NOT run again!)
+        AxiomProbes.beginTest("com.demo.ConfigTest#secondReadsCachedStatic");
+        assertEquals(10, readerCls.getMethod("readTimeout").invoke(null));
+        AxiomProbes.endTest("com.demo.ConfigTest#secondReadsCachedStatic", true, 50L);
+
+        // Append unrelated Test C
+        Files.writeString(
+                witnessFile,
+                Files.readString(witnessFile)
+                        + "{\"test\":\"com.demo.UnrelatedTest#noop\",\"passed\":true,\"duration_us\":10,\"sealed\":true,\"taints\":[],\"static_writes\":[],\"atoms\":[\"H:com/demo/Other\",\"M:com/demo/Other#noop()V\"]}\n");
+
+        Path repo = temp.resolve("repo");
+        Path classes = repo.resolve("shared/build/classes/kotlin/android/main/com/demo");
+        Files.createDirectories(classes);
+        Files.write(classes.resolve("CachedConfig.class"), configV1);
+        Files.write(classes.resolve("CachedReader.class"), readerRaw);
+
+        Path golden = temp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, witnessFile, golden, "android");
+
+        // Mutate ONLY CachedConfig.<clinit>() (10 -> 99); CachedReader.class is untouched!
+        Files.write(classes.resolve("CachedConfig.class"), makeStaticConfigClass("com/demo/CachedConfig", 99));
+
+        AxiomMain.SelectionResult sel = AxiomMain.computeSelection(repo, golden, "android");
+        assertTrue(sel.toRun().contains("com.demo.ConfigTest#firstTriggersClinit"));
+        assertTrue(
+                sel.toRun().contains("com.demo.ConfigTest#secondReadsCachedStatic"),
+                "Second test in same JVM MUST re-run when <clinit> mutates even though <clinit> ran earlier");
+        assertTrue(sel.toSkip().contains("com.demo.UnrelatedTest#noop"));
+    }
+
+    @Test
+    void trap10_newlyAddedTestMethodIsAutomaticallyDiscoveredAndRun(@TempDir Path temp) throws Exception {
+        Path repo = temp.resolve("repo");
+        Path classes = repo.resolve("shared/build/classes/kotlin/test/com/demo");
+        Files.createDirectories(classes);
+        Files.write(classes.resolve("SampleTest.class"), makeAnnotatedTestClass("com/demo/SampleTest", false));
+
+        Path witnessDir = temp.resolve("witnesses");
+        Files.createDirectories(witnessDir);
+        Files.writeString(
+                witnessDir.resolve("w.jsonl"),
+                "{\"test\":\"com.demo.SampleTest#existingTest\",\"passed\":true,\"duration_us\":20,\"sealed\":true,\"taints\":[],\"static_writes\":[],\"atoms\":[\"M:com/demo/SampleTest#existingTest()V\"]}\n");
+
+        Path golden = temp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, witnessDir, golden, "android");
+
+        // PR adds brandNewTest to SampleTest without modifying existingTest
+        Files.write(classes.resolve("SampleTest.class"), makeAnnotatedTestClass("com/demo/SampleTest", true));
+
+        AxiomMain.SelectionResult sel = AxiomMain.computeSelection(repo, golden, "android");
+        assertTrue(sel.toRun().contains("com.demo.SampleTest#brandNewTest"), "Newly added @Test must be scheduled");
+        assertEquals(List.of("NEW_TEST"), sel.reasons().get("com.demo.SampleTest#brandNewTest"));
+        assertTrue(sel.toSkip().contains("com.demo.SampleTest#existingTest"), "Unmodified existing @Test stays skipped");
+    }
+
+    @Test
+    void trap11_classGetResourceEnvAndFileReadTriggerTaint(@TempDir Path temp) throws Exception {
+        byte[] raw = makeExternalIoClass("com/demo/ExternalIo");
+        AxiomClassTransformer transformer = new AxiomClassTransformer(List.of("com/demo/"), false);
+        byte[] inst = transformer.transform(null, "com/demo/ExternalIo", null, null, raw);
+        Class<?> cls = new ClassLoader(AxiomProbes.class.getClassLoader()) {
+            Class<?> define(String name, byte[] b) {
+                return defineClass(name, b, 0, b.length);
+            }
+        }.define("com.demo.ExternalIo", inst);
+
+        Path fixture = temp.resolve("fixture.txt");
+        Files.writeString(fixture, "hello");
+        Path outFile = temp.resolve("io-witness.jsonl");
+        AxiomProbes.configureOutput(outFile);
+
+        AxiomProbes.beginTest("com.demo.IoTest#readsExternal");
+        cls.getMethod("touchAll", Path.class).invoke(null, fixture);
+        AxiomProbes.endTest("com.demo.IoTest#readsExternal", true, 50L);
+
+        String json = Files.readString(outFile, StandardCharsets.UTF_8);
+        assertTrue(json.contains("\"sealed\":false"));
+        assertTrue(json.contains("CLASSPATH_RESOURCE_LOOKUP"));
+        assertTrue(json.contains("ENV_VAR_LOOKUP"));
+        assertTrue(json.contains("FILESYSTEM_READ"));
+    }
+
+    @Test
+    void trap12_rawAssetMutationInvalidatesRobolectricEnvNotJvmTests(@TempDir Path temp) throws Exception {
+        Path repo = temp.resolve("repo");
+        Path assets = repo.resolve("app/src/main/assets");
+        Files.createDirectories(assets);
+        Path assetFile = assets.resolve("feature_flags.json");
+        Files.writeString(assetFile, "{\"enabled\":false}");
+
+        Path witnessDir = temp.resolve("witnesses");
+        Files.createDirectories(witnessDir);
+        Files.writeString(
+                witnessDir.resolve("w.jsonl"),
+                "{\"test\":\"com.demo.RoboTest#usesAsset\",\"passed\":true,\"duration_us\":20,\"sealed\":true,\"taints\":[],\"static_writes\":[],\"atoms\":[\"ENV:robolectric\"]}\n"
+                        + "{\"test\":\"com.demo.JvmTest#pureLogic\",\"passed\":true,\"duration_us\":20,\"sealed\":true,\"taints\":[],\"static_writes\":[],\"atoms\":[\"M:com/demo/Pure#calc()I\"]}\n");
+
+        Path golden = temp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, witnessDir, golden, "android");
+
+        // Mutate raw asset JSON
+        Files.writeString(assetFile, "{\"enabled\":true}");
+
+        AxiomMain.SelectionResult sel = AxiomMain.computeSelection(repo, golden, "android");
+        assertEquals(java.util.Set.of("com.demo.RoboTest#usesAsset"), sel.toRun());
+        assertEquals(java.util.Set.of("com.demo.JvmTest#pureLogic"), sel.toSkip());
+    }
+
     private static byte[] makeServiceClass(int returnConst, int lineNum, boolean addFetchOverride, boolean addField) {
         return makeNamedClass("com/demo/Service", returnConst, lineNum, addFetchOverride);
     }
@@ -217,6 +356,85 @@ class AxiomSoundnessSuiteTest {
         mv.visitInsn(Opcodes.POP);
         mv.visitInsn(Opcodes.RETURN);
         mv.visitMaxs(2, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] makeStaticConfigClass(String name, int initialTimeout) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "TIMEOUT", "I", null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitLdcInsn(initialTimeout);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, name, "TIMEOUT", "I");
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(1, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] makeStaticReaderClass(String name, String configOwner) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "readTimeout", "()I", null, null);
+        mv.visitCode();
+        mv.visitFieldInsn(Opcodes.GETSTATIC, configOwner, "TIMEOUT", "I");
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] makeAnnotatedTestClass(String name, boolean includeNewTest) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        MethodVisitor m1 = cw.visitMethod(Opcodes.ACC_PUBLIC, "existingTest", "()V", null, null);
+        m1.visitAnnotation("Lorg/junit/Test;", true).visitEnd();
+        m1.visitCode();
+        m1.visitInsn(Opcodes.RETURN);
+        m1.visitMaxs(0, 1);
+        m1.visitEnd();
+        if (includeNewTest) {
+            MethodVisitor m2 = cw.visitMethod(Opcodes.ACC_PUBLIC, "brandNewTest", "()V", null, null);
+            m2.visitAnnotation("Lorg/junit/Test;", true).visitEnd();
+            m2.visitCode();
+            m2.visitInsn(Opcodes.RETURN);
+            m2.visitMaxs(0, 1);
+            m2.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] makeExternalIoClass(String name) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "touchAll",
+                "(Ljava/nio/file/Path;)V",
+                null,
+                new String[] {"java/lang/Exception"});
+        mv.visitCode();
+        // 1. Class.getResourceAsStream
+        mv.visitLdcInsn(org.objectweb.asm.Type.getObjectType("java/lang/Object"));
+        mv.visitLdcInsn("/nonexistent.txt");
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Class", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", false);
+        mv.visitInsn(Opcodes.POP);
+        // 2. System.getenv
+        mv.visitLdcInsn("AXIOM_TEST_ENV");
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getenv", "(Ljava/lang/String;)Ljava/lang/String;", false);
+        mv.visitInsn(Opcodes.POP);
+        // 3. Files.readString(path)
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/nio/file/Files", "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;", false);
+        mv.visitInsn(Opcodes.POP);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(2, 1);
         mv.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();

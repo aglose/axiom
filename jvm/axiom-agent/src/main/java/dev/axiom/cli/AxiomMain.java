@@ -58,7 +58,8 @@ public final class AxiomMain {
                     Path.of(require(flags, "repo")),
                     Path.of(require(flags, "golden")),
                     target,
-                    flags.containsKey("verbose"));
+                    flags.containsKey("verbose"),
+                    flags.containsKey("out") ? Path.of(flags.get("out")) : null);
             case "stage1" -> runStage1(
                     Path.of(require(flags, "repo")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
@@ -194,15 +195,38 @@ public final class AxiomMain {
             }
         }
 
+        // Soundness: newly added or renamed @Test methods present in HEAD but absent from
+        // baseline golden.atoms MUST always be scheduled to run.
+        for (String curKey : currentAtoms.keySet()) {
+            if (curKey.startsWith("TDECL:") && !golden.atoms.containsKey(curKey)) {
+                String newTestId = curKey.substring("TDECL:".length());
+                if (!golden.tests.containsKey(newTestId)) {
+                    toRun.add(newTestId);
+                    reasons.computeIfAbsent(newTestId, k -> new ArrayList<>()).add("NEW_TEST");
+                }
+            }
+        }
+
         Set<String> toSkip = new TreeSet<>(golden.tests.keySet());
         toSkip.removeAll(toRun);
         return new SelectionResult(changedAtoms, toRun, toSkip, reasons, golden.tests.size());
     }
 
-    private static void runSelect(Path repo, Path goldenFile, String target, boolean verbose) throws IOException {
+    private static void runSelect(Path repo, Path goldenFile, String target, boolean verbose, Path outFile)
+            throws IOException {
         long t0 = System.nanoTime();
         SelectionResult res = computeSelection(repo, goldenFile, target);
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        if (outFile != null) {
+            if (outFile.getParent() != null) {
+                Files.createDirectories(outFile.getParent());
+            }
+            Files.writeString(
+                    outFile,
+                    res.toRun.isEmpty() ? "" : String.join("\n", res.toRun) + "\n",
+                    StandardCharsets.UTF_8);
+        }
 
         double skipPct = res.totalTests == 0 ? 0.0 : (100.0 * res.toSkip.size() / res.totalTests);
         System.out.printf("[axiom] Selection complete in %d ms%n", elapsedMs);

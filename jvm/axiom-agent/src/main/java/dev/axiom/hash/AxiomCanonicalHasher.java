@@ -70,6 +70,7 @@ public final class AxiomCanonicalHasher {
         List<Path> classFiles = new ArrayList<>();
         List<Path> xmlResourceFiles = new ArrayList<>();
         List<Path> manifestFiles = new ArrayList<>();
+        List<Path> rawAssetFiles = new ArrayList<>();
 
         Files.walkFileTree(repoRoot, new SimpleFileVisitor<>() {
             @Override
@@ -99,6 +100,11 @@ public final class AxiomCanonicalHasher {
                     xmlResourceFiles.add(file);
                 } else if (pathStr.endsWith("/AndroidManifest.xml") && !pathStr.contains("/build/")) {
                     manifestFiles.add(file);
+                } else if (!pathStr.contains("/build/")
+                        && (pathStr.contains("/res/raw/")
+                                || pathStr.contains("/assets/")
+                                || pathStr.contains("/composeResources/files/"))) {
+                    rawAssetFiles.add(file);
                 }
                 return FileVisitResult.CONTINUE;
             }
@@ -148,18 +154,27 @@ public final class AxiomCanonicalHasher {
             atoms.put(e.getKey(), sha256Hex16(e.getValue().toString().getBytes(StandardCharsets.UTF_8)));
         }
 
-        // Hash AndroidManifest.xml files into ENV:robolectric so manifest edits always invalidate Robolectric tests
+        // Hash AndroidManifest.xml + raw/assets files into ENV:robolectric so manifest or binary
+        // asset edits always invalidate Robolectric tests.
         Collections.sort(manifestFiles);
-        if (!manifestFiles.isEmpty()) {
-            StringBuilder manifestDigest = new StringBuilder();
+        Collections.sort(rawAssetFiles);
+        if (!manifestFiles.isEmpty() || !rawAssetFiles.isEmpty()) {
+            StringBuilder envDigest = new StringBuilder();
             for (Path mf : manifestFiles) {
                 try {
-                    manifestDigest.append(repoRoot.relativize(mf)).append('\n')
+                    envDigest.append("M:").append(repoRoot.relativize(mf)).append('\n')
                             .append(Files.readString(mf, StandardCharsets.UTF_8)).append('\n');
                 } catch (IOException ignored) {
                 }
             }
-            atoms.put("ENV:robolectric", sha256Hex16(manifestDigest.toString().getBytes(StandardCharsets.UTF_8)));
+            for (Path af : rawAssetFiles) {
+                try {
+                    envDigest.append("A:").append(repoRoot.relativize(af)).append('=')
+                            .append(sha256Hex16(Files.readAllBytes(af))).append('\n');
+                } catch (IOException ignored) {
+                }
+            }
+            atoms.put("ENV:robolectric", sha256Hex16(envDigest.toString().getBytes(StandardCharsets.UTF_8)));
         }
 
         return atoms;
@@ -184,11 +199,14 @@ public final class AxiomCanonicalHasher {
         return lower.contains("/" + targetFilter.toLowerCase() + "/");
     }
 
-    /** Hashes a single JVM classfile into canonical {@code H:}, {@code F:}, and {@code M:} atoms. */
+    /** Hashes a single JVM classfile into canonical {@code H:}, {@code F:}, {@code M:}, and {@code TDECL:} atoms. */
     public static void hashClassBytes(byte[] bytecode, Map<String, String> outAtoms) {
         ClassReader cr = new ClassReader(bytecode);
         List<String> vtableEntries = new ArrayList<>();
+        List<String> staticFieldEntries = new ArrayList<>();
+        String[] clinitHash = new String[1];
         String[] meta = new String[3]; // [0]=name, [1]=superName, [2]=access+interfaces
+        boolean[] isAbstractOrInterface = new boolean[1];
 
         cr.accept(new ClassVisitor(Opcodes.ASM9) {
             private String internalName;
@@ -198,6 +216,7 @@ public final class AxiomCanonicalHasher {
                 this.internalName = name;
                 meta[0] = name;
                 meta[1] = superName == null ? "" : superName;
+                isAbstractOrInterface[0] = (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) != 0;
                 String[] sortedIfaces = interfaces == null ? new String[0] : interfaces.clone();
                 Arrays.sort(sortedIfaces);
                 meta[2] = access + "|" + String.join(",", sortedIfaces) + "|" + (signature == null ? "" : signature);
@@ -208,6 +227,9 @@ public final class AxiomCanonicalHasher {
                 String key = "F:" + internalName + "#" + name;
                 String payload = access + "|" + descriptor + "|" + (signature == null ? "" : signature) + "|" + value;
                 outAtoms.put(key, sha256Hex16(payload.getBytes(StandardCharsets.UTF_8)));
+                if ((access & Opcodes.ACC_STATIC) != 0) {
+                    staticFieldEntries.add(name + "|" + payload);
+                }
                 return null;
             }
 
@@ -217,6 +239,8 @@ public final class AxiomCanonicalHasher {
                 vtableEntries.add(access + "|" + name + descriptor);
 
                 String methodAtomKey = "M:" + internalName + "#" + name + descriptor;
+                boolean isClinit = "<clinit>".equals(name);
+                boolean[] isTestMethod = new boolean[1];
                 ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
                 DataOutputStream dos = new DataOutputStream(baos);
                 Map<Label, Integer> labelIds = new HashMap<>();
@@ -241,6 +265,9 @@ public final class AxiomCanonicalHasher {
 
                     @Override
                     public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                        if (isTestAnnotation(desc)) {
+                            isTestMethod[0] = true;
+                        }
                         writeStr("ANN:" + desc + ":" + visible);
                         return new AnnotationVisitor(Opcodes.ASM9) {
                             @Override public void visit(String n, Object v) { writeStr("AV:" + n + "=" + v); }
@@ -282,7 +309,14 @@ public final class AxiomCanonicalHasher {
 
                     @Override
                     public void visitEnd() {
-                        outAtoms.put(methodAtomKey, sha256Hex16(baos.toByteArray()));
+                        String methodHash = sha256Hex16(baos.toByteArray());
+                        outAtoms.put(methodAtomKey, methodHash);
+                        if (isClinit) {
+                            clinitHash[0] = methodHash;
+                        }
+                        if (isTestMethod[0] && !isAbstractOrInterface[0]) {
+                            outAtoms.put("TDECL:" + internalName.replace('/', '.') + "#" + name, methodHash);
+                        }
                     }
 
                     private void writeInt(int v) {
@@ -297,9 +331,22 @@ public final class AxiomCanonicalHasher {
 
         if (meta[0] != null) {
             Collections.sort(vtableEntries);
-            String hierarchyPayload = meta[0] + "|" + meta[1] + "|" + meta[2] + "|" + String.join(";", vtableEntries);
+            Collections.sort(staticFieldEntries);
+            String hierarchyPayload = meta[0] + "|" + meta[1] + "|" + meta[2]
+                    + "|" + String.join(";", vtableEntries)
+                    + "|CLINIT:" + (clinitHash[0] == null ? "" : clinitHash[0])
+                    + "|SFIELDS:" + String.join(";", staticFieldEntries);
             outAtoms.put("H:" + meta[0], sha256Hex16(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
         }
+    }
+
+    private static boolean isTestAnnotation(String desc) {
+        return "Lorg/junit/Test;".equals(desc)
+                || "Lorg/junit/jupiter/api/Test;".equals(desc)
+                || "Lorg/junit/jupiter/params/ParameterizedTest;".equals(desc)
+                || "Lorg/junit/jupiter/api/RepeatedTest;".equals(desc)
+                || "Lorg/junit/jupiter/api/TestFactory;".equals(desc)
+                || "Lkotlin/test/Test;".equals(desc);
     }
 
     public static String sha256Hex16(byte[] data) {

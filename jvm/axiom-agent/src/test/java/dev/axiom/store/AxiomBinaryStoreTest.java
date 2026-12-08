@@ -60,4 +60,18 @@ class AxiomBinaryStoreTest {
         AxiomMain.GoldenStore applied = AxiomBinaryStore.applyDelta(m0, reloaded);
         assertEquals(m1, applied);
     }
+
+    @Test
+    void witnessOnlyExternalAtomsDoNotPolluteCanonicalAtomMap(@TempDir Path temp) throws Exception {
+        AxiomMain.GoldenStore orig = new AxiomMain.GoldenStore(
+                Map.of("M:com/app/A#foo()V", "1111111111111111"),
+                Map.of("ATest#t1", new AxiomMain.WitnessRecord(
+                        "ATest#t1", true, true, 50L,
+                        List.of("H:io/ktor/ExternalJarClass", "M:com/app/A#foo()V"))));
+        Path axb = temp.resolve("external.axb");
+        AxiomBinaryStore.writeBinary(axb, orig);
+        AxiomMain.GoldenStore roundTripped = AxiomBinaryStore.readBinary(axb).toGoldenStore();
+        assertEquals(orig.atoms(), roundTripped.atoms());
+        assertEquals(orig.tests(), roundTripped.tests());
+    }
 }

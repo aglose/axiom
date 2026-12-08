@@ -144,7 +144,10 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 }
 
                 int methodAtomId = isRoboBody ? -1 : AxiomProbes.registerAtom("M:" + className + "#" + name + descriptor);
-                boolean recordHierarchy = !isRoboBody && ("<init>".equals(name) || "<clinit>".equals(name));
+                // Record H:<className> on every non-trampoline method entry so even when <clinit> or
+                // fixture construction ran during an earlier test in the same JVM, this test still
+                // records a witness on H:<className> (which folds <clinit> + vtable + static fields).
+                boolean recordHierarchy = !isRoboBody;
                 boolean isClinit = "<clinit>".equals(name);
 
                 return new MethodVisitor(Opcodes.ASM9, mv) {
@@ -176,6 +179,17 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                     PROBES_OWNER,
                                     "recordResourceKey",
                                     "(Ljava/lang/String;)V",
+                                    false);
+                        } else if (opcode == Opcodes.GETSTATIC && shouldInstrument(owner)) {
+                            // Reading a static field of an app class depends on its <clinit> & static
+                            // initializer even if <clinit> already executed in an earlier test in this JVM.
+                            int ownerHierarchyId = AxiomProbes.registerAtom("H:" + owner);
+                            mv.visitLdcInsn(ownerHierarchyId);
+                            mv.visitMethodInsn(
+                                    Opcodes.INVOKESTATIC,
+                                    PROBES_OWNER,
+                                    "hitHierarchy",
+                                    "(I)V",
                                     false);
                         }
                         // Track mutable static writes outside <clinit> for hermeticity leak detection
@@ -211,11 +225,35 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                     "recordTaint",
                                     "(Ljava/lang/String;)V",
                                     false);
-                        } else if ("java/lang/ClassLoader".equals(owner)
+                        } else if (("java/lang/ClassLoader".equals(owner) || "java/lang/Class".equals(owner))
                                 && ("getResource".equals(mName)
                                         || "getResources".equals(mName)
                                         || "getResourceAsStream".equals(mName))) {
                             mv.visitLdcInsn("CLASSPATH_RESOURCE_LOOKUP:" + className + "#" + name);
+                            mv.visitMethodInsn(
+                                    Opcodes.INVOKESTATIC,
+                                    PROBES_OWNER,
+                                    "recordTaint",
+                                    "(Ljava/lang/String;)V",
+                                    false);
+                        } else if ("java/lang/System".equals(owner) && "getenv".equals(mName)) {
+                            mv.visitLdcInsn("ENV_VAR_LOOKUP:" + className + "#" + name);
+                            mv.visitMethodInsn(
+                                    Opcodes.INVOKESTATIC,
+                                    PROBES_OWNER,
+                                    "recordTaint",
+                                    "(Ljava/lang/String;)V",
+                                    false);
+                        } else if (("java/nio/file/Files".equals(owner)
+                                        && ("readString".equals(mName)
+                                                || "readAllBytes".equals(mName)
+                                                || "readAllLines".equals(mName)
+                                                || "newInputStream".equals(mName)
+                                                || "newBufferedReader".equals(mName)
+                                                || "lines".equals(mName)))
+                                || (("java/io/FileInputStream".equals(owner) || "java/io/FileReader".equals(owner))
+                                        && "<init>".equals(mName))) {
+                            mv.visitLdcInsn("FILESYSTEM_READ:" + className + "#" + name);
                             mv.visitMethodInsn(
                                     Opcodes.INVOKESTATIC,
                                     PROBES_OWNER,

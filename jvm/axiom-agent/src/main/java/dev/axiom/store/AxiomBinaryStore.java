@@ -96,7 +96,9 @@ public final class AxiomBinaryStore {
         public AxiomMain.GoldenStore toGoldenStore() {
             Map<String, String> atoms = new TreeMap<>();
             for (int i = 0; i < atomKeys.length; i++) {
-                atoms.put(atomKeys[i], atomHashes[i]);
+                if (!atomHashes[i].isEmpty()) {
+                    atoms.put(atomKeys[i], atomHashes[i]);
+                }
             }
             List<List<String>> testAtoms = new ArrayList<>(testIds.length);
             for (int t = 0; t < testIds.length; t++) testAtoms.add(new ArrayList<>());
