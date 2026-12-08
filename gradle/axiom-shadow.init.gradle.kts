@@ -16,8 +16,16 @@ gradle.lifecycle.beforeProject {
         ?: System.getenv("AXIOM_DEBUG")
         ?: "false"
 
-    val bootJarPath = java.io.File("$axiomHome/jvm/axiom-boot/build/libs/axiom-boot.jar").absolutePath
-    val agentJarPath = java.io.File("$axiomHome/jvm/axiom-agent/build/libs/axiom-agent-all.jar").absolutePath
+    val bootJarPath = listOf(
+        "$axiomHome/libexec/axiom-boot.jar",
+        "$axiomHome/jvm/axiom-boot/build/libs/axiom-boot.jar"
+    ).map { java.io.File(it) }.firstOrNull { it.isFile }?.absolutePath
+        ?: java.io.File("$axiomHome/libexec/axiom-boot.jar").absolutePath
+    val agentJarPath = listOf(
+        "$axiomHome/libexec/axiom-agent-all.jar",
+        "$axiomHome/jvm/axiom-agent/build/libs/axiom-agent-all.jar"
+    ).map { java.io.File(it) }.firstOrNull { it.isFile }?.absolutePath
+        ?: java.io.File("$axiomHome/libexec/axiom-agent-all.jar").absolutePath
     val safeModule = project.path.trim(':').replace(':', '_').ifEmpty { "root" }
 
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {

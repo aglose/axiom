@@ -21,6 +21,10 @@ fn main() {
 
     match args[1].as_str() {
         "--version" | "-V" => println!("axiom 0.1.0"),
+        "path" => {
+            let what = args.get(2).map(|s| s.as_str()).unwrap_or("home");
+            print_installed_path(what);
+        }
         "composites" => {
             let repo = flag_value(&args, "--repo").unwrap_or_else(|| ".".to_string());
             list_composites(Path::new(&repo));
@@ -63,19 +67,53 @@ fn delegate_to_jvm(sub_args: &[String]) {
     process::exit(status.code().unwrap_or(1));
 }
 
-fn find_agent_jar() -> Option<PathBuf> {
+fn find_axiom_home() -> Option<PathBuf> {
     if let Ok(home) = env::var("AXIOM_HOME") {
-        for rel in ["jvm/axiom-agent/build/libs/axiom-agent-all.jar", "libexec/axiom-agent-all.jar"] {
-            let p = PathBuf::from(&home).join(rel);
-            if p.is_file() { return Some(p); }
-        }
+        let p = PathBuf::from(home);
+        if p.is_dir() { return Some(p); }
     }
     if let Ok(exe) = env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
+        let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(bin_dir) = resolved.parent() {
             if let Some(prefix) = bin_dir.parent() {
-                let p = prefix.join("libexec/axiom-agent-all.jar");
-                if p.is_file() { return Some(p); }
+                if prefix.join("libexec/axiom-agent-all.jar").is_file() {
+                    return Some(prefix.to_path_buf());
+                }
             }
+        }
+    }
+    None
+}
+
+fn print_installed_path(what: &str) {
+    let home = find_axiom_home().unwrap_or_else(|| {
+        eprintln!("[axiom] Could not resolve Axiom home (set AXIOM_HOME or install via Homebrew).");
+        process::exit(1);
+    });
+    let target = match what {
+        "home" => home,
+        "agent-jar" => find_agent_jar().unwrap_or_else(|| home.join("libexec/axiom-agent-all.jar")),
+        "shadow-init" => {
+            let pkg = home.join("share/axiom/axiom-shadow.init.gradle.kts");
+            if pkg.is_file() { pkg } else { home.join("gradle/axiom-shadow.init.gradle.kts") }
+        }
+        "export-init" => {
+            let pkg = home.join("share/axiom/axiom-export.init.gradle.kts");
+            if pkg.is_file() { pkg } else { home.join("gradle/axiom-export.init.gradle.kts") }
+        }
+        other => {
+            eprintln!("Unknown path target '{other}'. Expected: home | shadow-init | export-init | agent-jar");
+            process::exit(1);
+        }
+    };
+    println!("{}", target.display());
+}
+
+fn find_agent_jar() -> Option<PathBuf> {
+    if let Some(home) = find_axiom_home() {
+        for rel in ["libexec/axiom-agent-all.jar", "jvm/axiom-agent/build/libs/axiom-agent-all.jar"] {
+            let p = home.join(rel);
+            if p.is_file() { return Some(p); }
         }
     }
     None
@@ -452,6 +490,7 @@ fn require_flag(args: &[String], key: &str) -> PathBuf {
 
 fn print_usage() {
     println!("axiom 0.1.0 — 100% sound deterministic test selection & fast execution for Gradle monorepos");
+    println!("  axiom path       <home|shadow-init|export-init|agent-jar>");
     println!("  axiom composites --repo <dir>");
     println!("  axiom hash-class --file <Foo.class>");
     println!("  axiom select     --golden <golden.axg> --current <current.axg>");
