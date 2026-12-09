@@ -4,6 +4,16 @@ title: Changelog
 
 # Changelog
 
+## v0.2.0
+
+### Stage-1 Graph Export, Robolectric Runner, CI Action, & `apksim` Bridge
+- **Exact Gradle Dependency Graph Export (`axiom-graph.init.gradle.kts`):** Added a stateless, Gradle 9.x Isolated Projects & Configuration Cache compliant `axiomExportGraph` init script (`axiom path graph-init`) and `--graph <tsv>` support on `axiom stage1` / `axiom replay` to capture hidden `ProjectDependency` edges from compiled binary convention plugins.
+- **First-Class Robolectric Execution in `AxiomRunner`:** Extended `axiom-export.init.gradle.kts` with a backward-compatible 5th TSV column exporting base64-encoded `testTask.systemProperties`, and updated `AxiomRunner` to apply/restore per-module `systemProperties` safely around `@RunWith(RobolectricTestRunner/AndroidJUnit4)` and Android unit tests.
+- **Atomic `.axd` Delta CLI, `.axp` Attestations, & Turnkey GitHub Action:** Added `axiom delta`, `axiom apply-delta`, and `axiom attest` commands plus a composite GitHub Action (`action.yml`) supporting `mode: install | shadow | select | update-golden | merge-check`.
+- **`apksim` UI Test Selection Bridge (`axiom apksim-select`):** Intersects `apksim`'s gzipped `deps.json.gz` with Axiom's canonical bytecode & resource diff to emit collapsed `-e class` arguments while skipping comment-only edits and unrelated classes in shared files.
+
+---
+
 ## v0.1.1
 
 ### Soundness Hardening
