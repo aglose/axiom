@@ -204,23 +204,19 @@ public final class AxiomCanonicalHasher {
     private static boolean matchesTarget(String pathStr, String targetFilter) {
         String lower = pathStr.toLowerCase();
         if ("android".equalsIgnoreCase(targetFilter)) {
-            // Accept ALL Android variants (including product flavors like homeDebug, AGP 9
-            // built_in_kotlinc, javac/<flavor>Debug, tmp/kotlin-classes/<flavor>Debug) and JVM
-            // libraries (classes/kotlin/main, classes/kotlin/jvm/main, classes/java/main),
-            // while excluding unrelated KMP non-Android targets (desktop/ios/js/wasm/native).
-            if (lower.contains("/desktop/")
-                    || lower.contains("/desktopmain/")
-                    || lower.contains("/desktoptest/")
-                    || lower.contains("/ios/")
-                    || lower.contains("/iosarm")
-                    || lower.contains("/iosx64")
-                    || lower.contains("/iossimulator")
-                    || lower.contains("/macos/")
-                    || lower.contains("/js/")
-                    || lower.contains("/wasm")
-                    || lower.contains("/mingw")
-                    || lower.contains("/linux/")
-                    || lower.contains("/native/")) {
+            // Match non-Android KMP build output prefixes strictly (never package segments like
+            // `com/example/js/` or `com/example/native/`) while accepting all Android variants
+            // (including flavors, AGP 9 built_in_kotlinc) and JVM/Java class directories.
+            if (lower.contains("/build/classes/kotlin/desktop/")
+                    || lower.contains("/build/classes/kotlin/desktopmain/")
+                    || lower.contains("/build/classes/kotlin/desktoptest/")
+                    || lower.contains("/build/classes/kotlin/ios")
+                    || lower.contains("/build/classes/kotlin/macos")
+                    || lower.contains("/build/classes/kotlin/js/")
+                    || lower.contains("/build/classes/kotlin/wasm")
+                    || lower.contains("/build/classes/kotlin/mingw")
+                    || lower.contains("/build/classes/kotlin/linux")
+                    || lower.contains("/build/classes/kotlin/native")) {
                 return false;
             }
             return true;

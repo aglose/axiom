@@ -55,6 +55,9 @@ outputs:
   graph-init:
     description: 'Path to axiom-graph.init.gradle.kts'
     value: ${{ steps.install.outputs.graph-init }}
+  filter-init:
+    description: 'Path to axiom-filter.init.gradle.kts'
+    value: ${{ steps.install.outputs.filter-init }}
   selected-count:
     description: 'Number of tests selected to run (in select mode)'
     value: ${{ steps.run.outputs.selected-count }}
@@ -87,6 +90,7 @@ runs:
         echo "shadow-init=$($INSTALL_DIR/bin/axiom path shadow-init)" >> "$GITHUB_OUTPUT"
         echo "export-init=$($INSTALL_DIR/bin/axiom path export-init)" >> "$GITHUB_OUTPUT"
         echo "graph-init=$($INSTALL_DIR/bin/axiom path graph-init)" >> "$GITHUB_OUTPUT"
+        echo "filter-init=$($INSTALL_DIR/bin/axiom path filter-init)" >> "$GITHUB_OUTPUT"
 
     - name: Execute Axiom mode
       id: run

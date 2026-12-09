@@ -536,12 +536,31 @@ public final class Stage1Selector {
      * included by multiple independent composites, e.g. {@code ../mono-libraries/http}).
      */
     private static List<String> locateModules(Path repoRoot, WorkspaceGraph graph, String relPath) {
-        Path abs = repoRoot.resolve(relPath).normalize();
+        String normalizedRel = relPath.replace('\\', '/');
+        List<String> matched = matchModulesByPath(repoRoot.resolve(normalizedRel).normalize(), graph);
+        if (!matched.isEmpty()) {
+            return matched;
+        }
+        // Auto-strip leading composite directory prefix when diff came from monorepo root
+        // (e.g. `repoRoot = /ws/subapp` and `relPath = subapp/feature/Foo.kt`)
+        Path repoName = repoRoot.toAbsolutePath().normalize().getFileName();
+        if (repoName != null) {
+            String prefix = repoName.toString() + "/";
+            if (normalizedRel.startsWith(prefix)) {
+                String stripped = normalizedRel.substring(prefix.length());
+                return matchModulesByPath(repoRoot.resolve(stripped).normalize(), graph);
+            }
+        }
+        return matched;
+    }
+
+    private static List<String> matchModulesByPath(Path abs, WorkspaceGraph graph) {
+        Path normAbs = abs.toAbsolutePath().normalize();
         int bestLen = -1;
         List<String> bestIds = new ArrayList<>();
         for (ModuleNode node : graph.modules.values()) {
-            Path normDir = node.dir.normalize();
-            if (abs.startsWith(normDir)) {
+            Path normDir = node.dir.toAbsolutePath().normalize();
+            if (normAbs.startsWith(normDir)) {
                 int len = normDir.toString().length();
                 if (len > bestLen) {
                     bestLen = len;
@@ -633,7 +652,10 @@ public final class Stage1Selector {
         }
         // Only root/composite-root build.gradle(.kts) (not owned by a specific module) is global
         if (isModuleBuildScript(norm)) {
-            return owningModules == null || owningModules.isEmpty() || !norm.contains("/");
+            if (owningModules != null && !owningModules.isEmpty()) {
+                return false;
+            }
+            return true;
         }
         return false;
     }

@@ -12,7 +12,8 @@ Prints the resolved path inside the installed Axiom bundle (symlink-safe for Hom
 - `axiom path home` — Axiom installation root
 - `axiom path shadow-init` — path to `axiom-shadow.init.gradle.kts`
 - `axiom path export-init` — path to `axiom-export.init.gradle.kts`
-- `axiom path graph-init` — path to `axiom-graph.init.gradle.kts` *(v0.2.0)*
+- `axiom path graph-init` — path to `axiom-graph.init.gradle.kts`
+- `axiom path filter-init` — path to `axiom-filter.init.gradle.kts` *(v0.3.0)*
 - `axiom path agent-jar` — path to shaded `axiom-agent-all.jar`
 
 ### `axiom composites`
@@ -44,7 +45,7 @@ axiom pack --golden <golden.axg> --out <golden.axb>
 ```
 
 ### `axiom select`
-Computes the exact proven `RUN` and `SKIP` test sets against a `.axb` or `.axg` Golden Witness Store.
+Computes the exact proven `RUN` and `SKIP` test sets against a `.axb` or `.axg` Golden Witness Store. Pass `--manifest` and `--gradle-filter-out` to emit a module-scoped TSV for `axiom-filter.init.gradle.kts`.
 
 ```bash
 axiom select \
@@ -52,6 +53,7 @@ axiom select \
   --golden <golden.axb> \
   [--target android|desktop] \
   [--out <selected.txt>] \
+  [--manifest <classpaths.tsv> --gradle-filter-out <selected-by-module.tsv>] \
   [--verbose]
 ```
 
@@ -74,14 +76,15 @@ axiom stage1 --repo <dir> [--golden <golden.axb>] [--graph <module-graph.tsv>] [
 ```
 
 ### `axiom run`
-Executes selected tests (or `ALL`) directly in parallel isolated `URLClassLoader` pools, bypassing Gradle `Test` tasks.
+Executes selected tests (or `ALL`) directly using either the fast in-process pool (for small PRs) or a parallel forked worker JVM pool (for multi-module, Robolectric, and large suites; recycles workers cleanly so JIT Code Cache never fills). Supports JUnit 4, Robolectric 4.x, JUnit 5, ArchUnit `@ArchTest` fields, and JUnit Platform `[engine:...]` unique IDs. Fails closed if `0` requested tests match the manifest.
 
 ```bash
 axiom run \
   --manifest <classpaths.tsv> \
   --tests <ALL|@selected.txt|Class#method,...> \
   [--golden <golden.axb>] \
-  [--threads 8]
+  [--threads 8] \
+  [--forked | --in-process]
 ```
 
 ### `axiom daemon` & `axiom daemon-run`
@@ -141,3 +144,11 @@ Registers `axiomExportGraph` on every project to export exact resolved `ProjectD
 | System Property / Env Var | Default | Description |
 |---|---|---|
 | `-Daxiom.graph.file` / `AXIOM_GRAPH_FILE` | `$TMPDIR/axiom-module-graph.tsv` | Destination module dependency graph TSV |
+
+### `axiom-filter.init.gradle.kts`
+Applies Axiom's method-level test selection natively inside Gradle `Test` tasks while staying 100% Configuration Cache and Isolated Projects compliant. When fed a module-scoped TSV (`--gradle-filter-out`), unaffected modules have their `Test` tasks disabled (`enabled = false`) at configuration time so Gradle skips spinning up worker JVMs for them completely.
+
+| System Property / Env Var | Default | Description |
+|---|---|---|
+| `-Daxiom.selected.file` / `AXIOM_SELECTED_FILE` | *(required)* | Path to `selected-by-module.tsv` or `selected.txt` |
+| `-Daxiom.force.rerun` | `false` | Set `true` to disable Gradle up-to-date caching on matched tasks |

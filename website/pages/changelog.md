@@ -4,6 +4,19 @@ title: Changelog
 
 # Changelog
 
+## v0.3.0
+
+### Scalable Forked Worker Runner, JUnit Platform / ArchUnit Support, & CC-Compliant Gradle Filtering
+- **Fixed `axiom-export.init.gradle.kts` empty classpaths on AGP 9:** Evaluates `t.classpath.files` and `t.systemProperties` inside an `@Input ListProperty<String>` provider resolved after AGP finishes configuring `Test` tasks — 100% Configuration Cache & Isolated Projects compliant (verified `494–523` real AGP classpath entries per module, `656 ms` CC reuse).
+- **Re-architected `AxiomRunner` with Parallel Forked Worker JVMs (`AxiomWorkerMain`):** Multi-module, Robolectric, and large suites now run across persistent forked worker JVMs with independent `System.getProperties()` (eliminating global `SYSPROP_LOCK` serialization), at most **1 active `URLClassLoader`** per worker (closed immediately on module switch), and automatic worker recycling every 12 chunks to eliminate HotSpot JIT Code Cache exhaustion on 300+ module / 30,000+ test monorepos.
+- **Full JUnit Platform Launcher & ArchUnit Support:** Dispatches JUnit 5, ArchUnit `@ArchTest` fields (`FieldSource`), and `[engine:...]` JUnit Platform unique IDs via `org.junit.platform.launcher.core.LauncherFactory` instead of dropping unique IDs or throwing `NoSuchMethodException`.
+- **Fail-Closed `axiom run` Guard:** Exits non-zero when tests are requested but `0` match any classpath in the manifest (preventing empty manifests from passing CI silently).
+- **Official Gradle-Native Filter Init Script (`axiom-filter.init.gradle.kts` / `axiom path filter-init`):** Method-level `includeTestsMatching` + configuration-time `enabled = false` skipping of unaffected modules, 100% Configuration Cache & Isolated Projects compliant, fed directly by `axiom select --manifest ... --gradle-filter-out ...`.
+- **Automatic Composite Prefix Stripping in Stage-1 & `replay`:** Automatically strips leading composite directory prefixes (`git rev-parse --show-prefix`) when `--repo` points at a sub-composite while diffs come from the monorepo root.
+- **Tightened `--target android` Filter:** Excludes only Gradle KMP non-Android output prefixes (`/build/classes/kotlin/js/`, `/build/classes/kotlin/native/`, etc.) so Java/Kotlin packages containing `/js/` or `/native/` are never excluded.
+
+---
+
 ## v0.2.1
 
 ### Large-Monorepo Trial Fixes (`home` 672-module / 31,571-test evaluation)

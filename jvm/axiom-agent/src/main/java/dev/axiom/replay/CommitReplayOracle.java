@@ -56,6 +56,12 @@ public final class CommitReplayOracle {
         Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repoRoot, exportedGraphFile);
         int totalModules = Math.max(1, graph.modules().size());
 
+        String gitPrefix = "";
+        try {
+            gitPrefix = execGit(repoRoot, "rev-parse", "--show-prefix").trim();
+        } catch (Throwable ignored) {
+        }
+
         String logOut = execGit(repoRoot, "log", "--first-parent", "-n", String.valueOf(commitCount), "--format=%H\t%s");
         List<CommitStats> stats = new ArrayList<>();
         int zeroCompile = 0;
@@ -83,6 +89,18 @@ public final class CommitReplayOracle {
 
             String rawDiff = execGit(repoRoot, "diff-tree", "-p", "-m", "--first-parent", "--no-commit-id", "--root", "-M", sha);
             Map<String, String> diffs = splitUnifiedDiff(rawDiff);
+            if (!gitPrefix.isEmpty()) {
+                Map<String, String> stripped = new LinkedHashMap<>();
+                for (Map.Entry<String, String> de : diffs.entrySet()) {
+                    String k = de.getKey();
+                    if (k.startsWith(gitPrefix)) {
+                        stripped.put(k.substring(gitPrefix.length()), de.getValue());
+                    } else {
+                        stripped.put(k, de.getValue());
+                    }
+                }
+                diffs = stripped;
+            }
             Stage1Selector.Stage1Plan plan = Stage1Selector.plan(repoRoot, graph, golden, diffs);
 
             int compiled = plan.modulesToCompile().size();

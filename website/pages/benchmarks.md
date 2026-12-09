@@ -12,8 +12,9 @@ All measurements below were collected live against real open-source repositories
 |---|---|---|---|
 | **3 Selected PR Tests (`ServerUptimeViewModel`)** | ~3–45 s (`testAndroidHostTest`) | **335–381 ms** (Leyden `-XX:AOTCache`) / **87 ms** (`AxiomDaemon`) | **>98% faster** |
 | **Live 1-Line Bug Catch (`:shared` `"404"->"403"`)** | ~45 s full suite | **~3 s** end-to-end (compile `:shared` + select + 3 tests) | **~93% faster (15×)** |
-| **Full Suite — ALL 3,679 Unit Tests (0% skip)** | ~45 s (Gradle across 9 modules) | **9.58 s** (`3,679 passed, 0 failed`, 8 isolated LPT workers) | **4.7× faster** |
-| **Golden Witness Store (`159,255` atoms, `3,679` tests)** | 144.33 MB (`.axg` text) | **4.23 MB** (`.axb` dictionary + delta-varint GZIP) | **34.2× smaller** |
+| **Full Suite — ALL 3,679 Pure-JVM Unit Tests (0% skip)** | ~45 s (Gradle across 9 modules) | **9.58 s** (`--in-process`) / **22.7 s** (forked workers, `3,679/3,679` passed) | **2–4.7× faster** |
+| **Golden Witness Store (`159,255` atoms, `3,679` tests)** | 144.33 MB (`.axg` text) | **4.23 MB** (`.axb` dictionary + delta-varint GZIP; `~5–37 MB` on 30K-test repos) | **34.2× smaller** |
+| **Atomic Commit Deltas (`.axd`) & Attestations (`.axp`)** | 145–194 MB (v0.2.0) | **~30 KB – 1.4 MB** on 1K–31K test monorepos (`AXD2` + GZIP `.axp`) | **>100× smaller** |
 | **Golden Store Load + Selection Query** | ~1.5 s text scan | **109 ms** load + **0.26 ms (`257 µs`)** BitSet query | **~15× faster** |
 | **Shaded Agent Footprint** | — | **308 KB** `axiom-agent-all.jar` + **5.3 KB** `axiom-boot.jar` | `0` ASM clashes |
 

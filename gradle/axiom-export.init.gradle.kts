@@ -2,8 +2,10 @@
 // module's compiled test runtime classpath, module directory, and base64-encoded systemProperties
 // for `AxiomRunner` / `AxiomDaemon`.
 //
-// Uses a typed DefaultTask with a ListProperty<String> populated at configuration time so ZERO
-// Project, Task, or script (`this$0`) references are captured into the task execution action.
+// Evaluates `t.classpath.files` and `t.systemProperties` inside an `@Input ListProperty<String>`
+// provider so Gradle resolves them AFTER AGP's UnitTestCreationAction finishes configuring each
+// Test task, then serializes ONLY plain Strings into the Configuration Cache (zero Project/Task
+// captures inside `@TaskAction`).
 
 abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.Input
@@ -34,29 +36,35 @@ gradle.lifecycle.beforeProject {
     val modDir = project.projectDir.absolutePath
     val targetTasks = setOf("testAndroidHostTest", "testDebugUnitTest", "jvmTest", "test")
 
-    val exportTask = tasks.register("axiomExportClasspath", AxiomExportClasspathTask::class.java) {
+    tasks.register("axiomExportClasspath", AxiomExportClasspathTask::class.java) {
         outFilePath.set(outPath)
         outputs.upToDateWhen { false }
-    }
-
-    // Use `.all` (not `configureEach` or `afterEvaluate`) so lazily-registered AGP / KMP Test tasks
-    // (registered inside AGP's own afterEvaluate) are realized and wired into rows during configuration.
-    tasks.withType(org.gradle.api.tasks.testing.Test::class.java).all {
-        val tName = name
-        if (tName in targetTasks || tName.endsWith("DebugUnitTest")) {
-            val cpElements = classpath.elements
-            val propsSnapshot = systemProperties.entries
-                .filter { (k, v) -> v != null && !k.startsWith("axiom.") }
-                .sortedBy { it.key }
-                .joinToString("\n") { (k, v) -> "$k=$v" }
-            val propsB64 = java.util.Base64.getEncoder().encodeToString(propsSnapshot.toByteArray(Charsets.UTF_8))
-            val rowProvider = cpElements.map { locs ->
-                val cpStr = locs.joinToString(java.io.File.pathSeparator) { it.asFile.absolutePath }
-                "$modPath\t$tName\t$modDir\t$cpStr\t$propsB64"
+        rows.set(
+            project.provider {
+                val matched = project.tasks
+                    .withType(org.gradle.api.tasks.testing.Test::class.java)
+                    .matching { it.name in targetTasks || it.name.endsWith("DebugUnitTest") }
+                    .toList()
+                matched.mapNotNull { t ->
+                    val cpFiles = try {
+                        t.classpath.files.map { it.absolutePath }
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    if (cpFiles.isEmpty()) {
+                        null
+                    } else {
+                        val cpStr = cpFiles.joinToString(java.io.File.pathSeparator)
+                        val propsSnapshot = t.systemProperties.entries
+                            .filter { (k, v) -> v != null && !k.startsWith("axiom.") }
+                            .sortedBy { it.key }
+                            .joinToString("\n") { (k, v) -> "$k=$v" }
+                        val propsB64 = java.util.Base64.getEncoder()
+                            .encodeToString(propsSnapshot.toByteArray(Charsets.UTF_8))
+                        "$modPath\t${t.name}\t$modDir\t$cpStr\t$propsB64"
+                    }
+                }
             }
-            exportTask.configure {
-                rows.add(rowProvider)
-            }
-        }
+        )
     }
 }

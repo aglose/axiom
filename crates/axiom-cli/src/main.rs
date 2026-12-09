@@ -20,7 +20,7 @@ fn main() {
     }
 
     match args[1].as_str() {
-        "--version" | "-V" => println!("axiom 0.2.1"),
+        "--version" | "-V" => println!("axiom 0.3.0"),
         "path" => {
             let what = args.get(2).map(|s| s.as_str()).unwrap_or("home");
             print_installed_path(what);
@@ -109,8 +109,12 @@ fn print_installed_path(what: &str) {
             let pkg = home.join("share/axiom/axiom-graph.init.gradle.kts");
             if pkg.is_file() { pkg } else { home.join("gradle/axiom-graph.init.gradle.kts") }
         }
+        "filter-init" => {
+            let pkg = home.join("share/axiom/axiom-filter.init.gradle.kts");
+            if pkg.is_file() { pkg } else { home.join("gradle/axiom-filter.init.gradle.kts") }
+        }
         other => {
-            eprintln!("Unknown path target '{other}'. Expected: home | shadow-init | export-init | graph-init | agent-jar");
+            eprintln!("Unknown path target '{other}'. Expected: home | shadow-init | export-init | graph-init | filter-init | agent-jar");
             process::exit(1);
         }
     };

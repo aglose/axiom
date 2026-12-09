@@ -60,7 +60,9 @@ public final class AxiomMain {
                     Path.of(require(flags, "golden")),
                     target,
                     flags.containsKey("verbose"),
-                    flags.containsKey("out") ? Path.of(flags.get("out")) : null);
+                    flags.containsKey("out") ? Path.of(flags.get("out")) : null,
+                    flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null,
+                    flags.containsKey("gradle-filter-out") ? Path.of(flags.get("gradle-filter-out")) : null);
             case "stage1" -> runStage1(
                     Path.of(require(flags, "repo")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
@@ -73,6 +75,12 @@ public final class AxiomMain {
             case "run" -> {
                 if (flags.containsKey("retry-cwd")) {
                     System.setProperty("axiom.retry.cwd", "true");
+                }
+                if (flags.containsKey("in-process")) {
+                    System.setProperty("axiom.runner.inprocess", "true");
+                }
+                if (flags.containsKey("forked")) {
+                    System.setProperty("axiom.runner.forked", "true");
                 }
                 AxiomRunner.RunSummary summary = runDirect(
                         Path.of(require(flags, "manifest")),
@@ -261,7 +269,14 @@ public final class AxiomMain {
         return new SelectionResult(changedAtoms, toRun, toSkip, reasons, golden.tests.size());
     }
 
-    private static void runSelect(Path repo, Path goldenFile, String target, boolean verbose, Path outFile)
+    private static void runSelect(
+            Path repo,
+            Path goldenFile,
+            String target,
+            boolean verbose,
+            Path outFile,
+            Path manifestFile,
+            Path gradleFilterOut)
             throws IOException {
         long t0 = System.nanoTime();
         SelectionResult res = computeSelection(repo, goldenFile, target);
@@ -275,6 +290,25 @@ public final class AxiomMain {
                     outFile,
                     res.toRun.isEmpty() ? "" : String.join("\n", res.toRun) + "\n",
                     StandardCharsets.UTF_8);
+        }
+        if (gradleFilterOut != null) {
+            if (gradleFilterOut.getParent() != null) {
+                Files.createDirectories(gradleFilterOut.getParent());
+            }
+            Map<String, String> clsToMod = manifestFile != null && Files.isRegularFile(manifestFile)
+                    ? AxiomRunner.indexClassesToModules(AxiomRunner.readManifest(manifestFile))
+                    : Map.of();
+            StringBuilder sb = new StringBuilder();
+            for (String tid : res.toRun) {
+                AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
+                String mod = spec != null ? clsToMod.get(spec.className()) : null;
+                if (mod != null) {
+                    sb.append(mod).append('\t').append(tid).append('\n');
+                } else {
+                    sb.append(tid).append('\n');
+                }
+            }
+            Files.writeString(gradleFilterOut, sb.toString(), StandardCharsets.UTF_8);
         }
 
         double skipPct = res.totalTests == 0 ? 0.0 : (100.0 * res.toSkip.size() / res.totalTests);

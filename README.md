@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.2.1/axiom-v0.2.1-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.0/axiom-v0.3.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -60,10 +60,10 @@ See the [Quick start](https://axiom-ci.web.app/quickstart/) and [CI & Merge Queu
 
 Measured on HomeSafe (3,679 unit tests across 9 KMP/Android modules, JDK 25 Apple Silicon) and 5 additional real-world Android monorepos:
 
-| Metric | Gradle Baseline | Axiom `v0.2.1` | Gain |
+| Metric | Gradle Baseline | Axiom `v0.3.0` | Gain |
 |---|---|---|---|
 | **Typical PR (3 selected tests)** | ~3–45 s | **335 ms** (Leyden AOT) / **87 ms** (daemon) | **>98% faster** |
-| **Full Suite (all 3,679 tests, 0 skipped)** | ~45 s | **9.58 s** (8 isolated LPT workers) | **4.7× faster** |
+| **Full Pure-JVM Suite (3,679 tests, 0 skipped)** | ~45 s | **9.58 s** (`--in-process`) / **22.7 s** (forked workers) | **2–4.7× faster** |
 | **Selection Query (`.axb` store)** | ~1.5 s text scan | **109 ms** load + **0.26 ms** BitSet query | **34.2× smaller** (`4.23 MB`) |
 | **50-Mutation Soundness Audit** | Probabilistic (~1–5% miss) | **499 / 499 failures caught (`0` missed)** | **100.00% recall** (`98.8%` skipped) |
 | **Large Monorepo Compile Skip** | 206 / 206 modules | **74.7% avg modules skipped** (`duckduckgo/Android`) | **`388 ms`** Stage-1 plan |
