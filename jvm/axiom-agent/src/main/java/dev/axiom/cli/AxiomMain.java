@@ -71,6 +71,9 @@ public final class AxiomMain {
                     Path.of(require(flags, "repo")),
                     target);
             case "run" -> {
+                if (flags.containsKey("retry-cwd")) {
+                    System.setProperty("axiom.retry.cwd", "true");
+                }
                 AxiomRunner.RunSummary summary = runDirect(
                         Path.of(require(flags, "manifest")),
                         flags.getOrDefault("tests", "ALL"),
@@ -123,7 +126,9 @@ public final class AxiomMain {
                     Path.of(require(flags, "golden")),
                     Path.of(require(flags, "deps")),
                     target,
-                    flags.containsKey("out") ? Path.of(flags.get("out")) : null);
+                    flags.containsKey("out") ? Path.of(flags.get("out")) : null,
+                    flags.containsKey("strict-build-files"),
+                    flags.containsKey("diff-file") ? Path.of(flags.get("diff-file")) : null);
             case "merge-check" -> runMergeCheck(
                     Path.of(require(flags, "golden")),
                     require(flags, "attestations"),
@@ -148,7 +153,8 @@ public final class AxiomMain {
 
     public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target) throws IOException {
         long t0 = System.nanoTime();
-        Map<String, String> atoms = AxiomCanonicalHasher.hashRepository(repo, target);
+        AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
+        Map<String, String> atoms = stats.atoms();
         Map<String, WitnessRecord> witnesses = readWitnessDir(witnessDir);
 
         if (outFile.getParent() != null) {
@@ -166,20 +172,36 @@ public final class AxiomMain {
             }
         }
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-        System.out.printf("[axiom] Snapshot complete in %d ms: %d canonical atoms, %d test witnesses -> %s%n",
-                elapsedMs, atoms.size(), witnesses.size(), outFile);
+        System.out.printf("[axiom] Snapshot complete in %d ms: %d .class files, %d canonical atoms, %d test witnesses -> %s%n",
+                elapsedMs, stats.classFileCount(), atoms.size(), witnesses.size(), outFile);
+        if (stats.classFileCount() == 0 && !witnesses.isEmpty()) {
+            System.err.println("[axiom] WARNING: Hashed 0 .class files under --repo " + repo.toAbsolutePath()
+                    + (target != null ? " (target=" + target + ")" : "")
+                    + ". Ensure --repo points to the workspace root (including sibling composites) and modules are compiled.");
+        }
     }
 
     public static SelectionResult computeSelection(Path repo, Path goldenFile, String target) throws IOException {
         GoldenStore golden = readGolden(goldenFile);
-        Map<String, String> currentAtoms = AxiomCanonicalHasher.hashRepository(repo, target);
+        AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
+        Map<String, String> currentAtoms = stats.atoms();
 
+        int missingFromCurrent = 0;
         Set<String> changedAtoms = new TreeSet<>();
         for (Map.Entry<String, String> e : golden.atoms.entrySet()) {
             String cur = currentAtoms.get(e.getKey());
-            if (cur == null || !cur.equals(e.getValue())) {
+            if (cur == null) {
+                missingFromCurrent++;
+                changedAtoms.add(e.getKey());
+            } else if (!cur.equals(e.getValue())) {
                 changedAtoms.add(e.getKey());
             }
+        }
+        if (golden.atoms.size() >= 100 && missingFromCurrent > golden.atoms.size() / 2) {
+            System.err.printf(
+                    "[axiom] WARNING: %d / %d baseline atoms are missing under --repo %s (%d .class files hashed). "
+                            + "Check that --repo matches the workspace root used for `snapshot` (including sibling composites) and that modules are compiled.%n",
+                    missingFromCurrent, golden.atoms.size(), repo.toAbsolutePath(), stats.classFileCount());
         }
         for (String curKey : currentAtoms.keySet()) {
             if (!golden.atoms.containsKey(curKey)) {
@@ -487,8 +509,31 @@ public final class AxiomMain {
 
     public static ApksimBridge.ApksimSelection runApksimSelect(
             Path repo, Path goldenFile, Path apksimDepsFile, String target, Path outFile) throws IOException {
+        return runApksimSelect(repo, goldenFile, apksimDepsFile, target, outFile, false, null);
+    }
+
+    public static ApksimBridge.ApksimSelection runApksimSelect(
+            Path repo,
+            Path goldenFile,
+            Path apksimDepsFile,
+            String target,
+            Path outFile,
+            boolean strictBuildFiles,
+            Path diffFile) throws IOException {
         long t0 = System.nanoTime();
-        ApksimBridge.ApksimSelection sel = ApksimBridge.select(repo, goldenFile, apksimDepsFile, target);
+        List<String> changedFiles = new ArrayList<>();
+        if (diffFile != null && Files.isRegularFile(diffFile)) {
+            for (String line : Files.readAllLines(diffFile, StandardCharsets.UTF_8)) {
+                if (line.startsWith("diff --git ")) {
+                    String[] parts = line.split(" ");
+                    if (parts.length >= 4 && parts[3].startsWith("b/")) {
+                        changedFiles.add(parts[3].substring(2));
+                    }
+                }
+            }
+        }
+        ApksimBridge.ApksimSelection sel = ApksimBridge.select(
+                repo, goldenFile, apksimDepsFile, target, strictBuildFiles, changedFiles);
         long ms = (System.nanoTime() - t0) / 1_000_000L;
         if (outFile != null) {
             if (outFile.getParent() != null) Files.createDirectories(outFile.getParent());

@@ -106,9 +106,31 @@ public final class ApksimBridge {
             Path goldenFile,
             Path apksimDepsFile,
             String target) throws IOException {
+        return select(repoRoot, goldenFile, apksimDepsFile, target, false, List.of());
+    }
+
+    public static ApksimSelection select(
+            Path repoRoot,
+            Path goldenFile,
+            Path apksimDepsFile,
+            String target,
+            boolean strictBuildFiles,
+            List<String> changedFiles) throws IOException {
         AxiomMain.GoldenStore golden = AxiomMain.readGolden(goldenFile);
         Map<String, String> currentAtoms = AxiomCanonicalHasher.hashRepository(repoRoot, target);
         ApksimDeps deps = readDeps(apksimDepsFile);
+        if (strictBuildFiles && changedFiles != null) {
+            for (String f : changedFiles) {
+                if (f.endsWith(".gradle") || f.endsWith(".gradle.kts")
+                        || f.endsWith("libs.versions.toml") || f.endsWith("gradle.properties")) {
+                    Set<String> all = new TreeSet<>(deps.testToClasses().keySet());
+                    return new ApksimSelection(
+                            Set.of(), all, Set.of(), true,
+                            "BUILD_FILE_CHANGE:" + f,
+                            formatAmInstrumentClassArg(all, deps.testToClasses().keySet()));
+                }
+            }
+        }
         return selectFromAtoms(golden.atoms(), currentAtoms, deps);
     }
 

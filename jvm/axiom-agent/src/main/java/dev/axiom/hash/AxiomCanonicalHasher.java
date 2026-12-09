@@ -67,6 +67,20 @@ public final class AxiomCanonicalHasher {
      *                     to avoid hashing unrelated KMP targets when targeting a specific test runtime.
      */
     public static Map<String, String> hashRepository(Path repoRoot, String targetFilter) throws IOException {
+        Map<String, String> atoms = hashRepositoryInternal(repoRoot, targetFilter, null);
+        return atoms;
+    }
+
+    public record HashStats(int classFileCount, int xmlResourceCount, int manifestAndAssetCount, Map<String, String> atoms) {}
+
+    public static HashStats hashRepositoryWithStats(Path repoRoot, String targetFilter) throws IOException {
+        int[] counts = new int[3];
+        Map<String, String> atoms = hashRepositoryInternal(repoRoot, targetFilter, counts);
+        return new HashStats(counts[0], counts[1], counts[2], atoms);
+    }
+
+    private static Map<String, String> hashRepositoryInternal(
+            Path repoRoot, String targetFilter, int[] outCounts) throws IOException {
         List<Path> classFiles = new ArrayList<>();
         List<Path> xmlResourceFiles = new ArrayList<>();
         List<Path> manifestFiles = new ArrayList<>();
@@ -85,11 +99,13 @@ public final class AxiomCanonicalHasher {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                String pathStr = file.toString();
+                String pathStr = file.toString().replace('\\', '/');
                 if (pathStr.endsWith(".class") && pathStr.contains("/build/")) {
                     if (!pathStr.contains("/transforms/")
                             && !pathStr.contains("/intermediates/dex")
-                            && !pathStr.contains("/intermediates/runtime_library_classes")) {
+                            && !pathStr.contains("/intermediates/runtime_library_classes")
+                            && !pathStr.contains("/intermediates/merged_")
+                            && !pathStr.contains("/intermediates/asm_instrumented")) {
                         if (targetFilter == null || targetFilter.isBlank() || matchesTarget(pathStr, targetFilter)) {
                             classFiles.add(file);
                         }
@@ -109,6 +125,11 @@ public final class AxiomCanonicalHasher {
                 return FileVisitResult.CONTINUE;
             }
         });
+        if (outCounts != null) {
+            outCounts[0] = classFiles.size();
+            outCounts[1] = xmlResourceFiles.size();
+            outCounts[2] = manifestFiles.size() + rawAssetFiles.size();
+        }
 
         // Sort deterministically before parallel hashing + deterministic merge so duplicate
         // multi-target class names can NEVER race across runs.
@@ -183,18 +204,33 @@ public final class AxiomCanonicalHasher {
     private static boolean matchesTarget(String pathStr, String targetFilter) {
         String lower = pathStr.toLowerCase();
         if ("android".equalsIgnoreCase(targetFilter)) {
-            return lower.contains("/kotlin/android/")
-                    || lower.contains("/androidhosttest/")
-                    || lower.contains("/androidmain/")
-                    || lower.contains("/javac/debug")
-                    || lower.contains("/tmp/kotlin-classes/debug")
-                    || lower.contains("/classes/kotlin/main/")
-                    || lower.contains("/classes/kotlin/test/");
+            // Accept ALL Android variants (including product flavors like homeDebug, AGP 9
+            // built_in_kotlinc, javac/<flavor>Debug, tmp/kotlin-classes/<flavor>Debug) and JVM
+            // libraries (classes/kotlin/main, classes/kotlin/jvm/main, classes/java/main),
+            // while excluding unrelated KMP non-Android targets (desktop/ios/js/wasm/native).
+            if (lower.contains("/desktop/")
+                    || lower.contains("/desktopmain/")
+                    || lower.contains("/desktoptest/")
+                    || lower.contains("/ios/")
+                    || lower.contains("/iosarm")
+                    || lower.contains("/iosx64")
+                    || lower.contains("/iossimulator")
+                    || lower.contains("/macos/")
+                    || lower.contains("/js/")
+                    || lower.contains("/wasm")
+                    || lower.contains("/mingw")
+                    || lower.contains("/linux/")
+                    || lower.contains("/native/")) {
+                return false;
+            }
+            return true;
         }
         if ("desktop".equalsIgnoreCase(targetFilter)) {
             return lower.contains("/desktop/")
                     || lower.contains("/classes/kotlin/main/")
-                    || lower.contains("/classes/kotlin/test/");
+                    || lower.contains("/classes/kotlin/test/")
+                    || lower.contains("/classes/kotlin/jvm/")
+                    || lower.contains("/classes/java/");
         }
         return lower.contains("/" + targetFilter.toLowerCase() + "/");
     }

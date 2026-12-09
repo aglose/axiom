@@ -1,11 +1,18 @@
 package dev.axiom.merge;
 
 import dev.axiom.cli.AxiomMain;
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -53,12 +60,13 @@ public final class MergeQueueVerifier {
             Set<String> testsReusedFromPrProofs,
             Map<String, List<String>> conflictReasons) {}
 
-    /** Writes a compact line-oriented PR proof attestation ({@code .axp}) for CAS upload. */
+    /** Writes a compact GZIP-compressed PR proof attestation ({@code .axp}) for CAS upload. */
     public static void writeAttestation(Path outFile, PrAttestation att) throws IOException {
         if (outFile.getParent() != null) {
             Files.createDirectories(outFile.getParent());
         }
-        try (BufferedWriter w = Files.newBufferedWriter(outFile, StandardCharsets.UTF_8)) {
+        try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(
+                new GZIPOutputStream(Files.newOutputStream(outFile)), StandardCharsets.UTF_8))) {
             w.write("#AXIOM-ATTESTATION-V1\n");
             w.write("PR\t" + att.prId() + "\t" + att.baseCommit() + "\n");
             for (String a : new TreeSet<>(att.deltaAtoms())) {
@@ -79,17 +87,27 @@ public final class MergeQueueVerifier {
         Set<String> delta = new TreeSet<>();
         Set<String> passed = new TreeSet<>();
         Set<String> added = new TreeSet<>();
-        for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-            if (line.isEmpty() || line.startsWith("#")) continue;
-            String[] p = line.split("\t", -1);
-            switch (p[0]) {
-                case "PR" -> {
-                    if (p.length >= 3) { prId = p[1]; base = p[2]; }
+        try (InputStream raw = new BufferedInputStream(Files.newInputStream(file))) {
+            raw.mark(2);
+            int b0 = raw.read();
+            int b1 = raw.read();
+            raw.reset();
+            InputStream in = (b0 == 0x1F && b1 == 0x8B) ? new GZIPInputStream(raw) : raw;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    String[] p = line.split("\t", -1);
+                    switch (p[0]) {
+                        case "PR" -> {
+                            if (p.length >= 3) { prId = p[1]; base = p[2]; }
+                        }
+                        case "D" -> { if (p.length >= 2) delta.add(p[1]); }
+                        case "P" -> { if (p.length >= 2) passed.add(p[1]); }
+                        case "N" -> { if (p.length >= 2) added.add(p[1]); }
+                        default -> {}
+                    }
                 }
-                case "D" -> { if (p.length >= 2) delta.add(p[1]); }
-                case "P" -> { if (p.length >= 2) passed.add(p[1]); }
-                case "N" -> { if (p.length >= 2) added.add(p[1]); }
-                default -> {}
             }
         }
         return new PrAttestation(prId, base, delta, passed, added);

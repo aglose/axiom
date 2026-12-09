@@ -34,7 +34,8 @@ import java.util.zip.GZIPOutputStream;
 public final class AxiomBinaryStore {
 
     private static final int MAGIC_STORE = 0x41584231; // "AXB1"
-    private static final int MAGIC_DELTA = 0x41584431; // "AXD1"
+    private static final int MAGIC_DELTA_V1 = 0x41584431; // "AXD1"
+    private static final int MAGIC_DELTA = 0x41584432; // "AXD2" (dictionary + delta-varint encoded)
 
     private AxiomBinaryStore() {}
 
@@ -252,8 +253,14 @@ public final class AxiomBinaryStore {
         }
         Map<String, AxiomMain.WitnessRecord> updatedTests = new TreeMap<>();
         for (Map.Entry<String, AxiomMain.WitnessRecord> e : after.tests().entrySet()) {
-            if (!e.getValue().equals(before.tests().get(e.getKey()))) {
-                updatedTests.put(e.getKey(), e.getValue());
+            AxiomMain.WitnessRecord prev = before.tests().get(e.getKey());
+            AxiomMain.WitnessRecord cur = e.getValue();
+            // Ignore durationUs timing jitter — only emit a test delta if semantic witness changed!
+            if (prev == null
+                    || prev.passed() != cur.passed()
+                    || prev.sealed() != cur.sealed()
+                    || !prev.atoms().equals(cur.atoms())) {
+                updatedTests.put(e.getKey(), cur);
             }
         }
         return new CommitDelta(commitSha, parentSha, upserted, removed, updatedTests);
@@ -272,8 +279,17 @@ public final class AxiomBinaryStore {
 
     public static void writeDelta(Path outFile, CommitDelta delta) throws IOException {
         if (outFile.getParent() != null) Files.createDirectories(outFile.getParent());
+        // Build deduplicated local atom dictionary for updated tests (eliminates 100MB+ repeated strings)
+        TreeSet<String> dictSet = new TreeSet<>();
+        for (AxiomMain.WitnessRecord rec : delta.updatedTests().values()) {
+            dictSet.addAll(rec.atoms());
+        }
+        List<String> dict = new ArrayList<>(dictSet);
+        Map<String, Integer> atomToId = new HashMap<>(dict.size() * 2);
+        for (int i = 0; i < dict.size(); i++) atomToId.put(dict.get(i), i);
+
         try (DataOutputStream dos = new DataOutputStream(
-                new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(outFile))))) {
+                new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(outFile), 65536)))) {
             dos.writeInt(MAGIC_DELTA);
             dos.writeUTF(delta.commitSha());
             dos.writeUTF(delta.parentSha());
@@ -284,21 +300,37 @@ public final class AxiomBinaryStore {
             }
             dos.writeInt(delta.removedAtoms().size());
             for (String r : delta.removedAtoms()) dos.writeUTF(r);
+            dos.writeInt(dict.size());
+            for (String a : dict) dos.writeUTF(a);
             dos.writeInt(delta.updatedTests().size());
             for (AxiomMain.WitnessRecord rec : delta.updatedTests().values()) {
                 dos.writeUTF(rec.testId());
                 dos.writeByte((rec.passed() ? 1 : 0) | (rec.sealed() ? 2 : 0));
                 writeVarLong(dos, rec.durationUs());
-                dos.writeInt(rec.atoms().size());
-                for (String a : rec.atoms()) dos.writeUTF(a);
+                int[] ids = new int[rec.atoms().size()];
+                int n = 0;
+                for (String a : rec.atoms()) {
+                    Integer id = atomToId.get(a);
+                    if (id != null) ids[n++] = id;
+                }
+                java.util.Arrays.sort(ids, 0, n);
+                writeVarInt(dos, n);
+                int prev = 0;
+                for (int i = 0; i < n; i++) {
+                    writeVarInt(dos, ids[i] - prev);
+                    prev = ids[i];
+                }
             }
         }
     }
 
     public static CommitDelta readDelta(Path inFile) throws IOException {
         try (DataInputStream dis = new DataInputStream(
-                new BufferedInputStream(new GZIPInputStream(Files.newInputStream(inFile))))) {
-            if (dis.readInt() != MAGIC_DELTA) throw new IOException("Invalid AXD magic");
+                new BufferedInputStream(new GZIPInputStream(Files.newInputStream(inFile), 65536)))) {
+            int magic = dis.readInt();
+            if (magic != MAGIC_DELTA && magic != MAGIC_DELTA_V1) {
+                throw new IOException("Invalid AXD magic: 0x" + Integer.toHexString(magic));
+            }
             String commitSha = dis.readUTF();
             String parentSha = dis.readUTF();
             int upCount = dis.readInt();
@@ -307,15 +339,34 @@ public final class AxiomBinaryStore {
             int remCount = dis.readInt();
             Set<String> removed = new TreeSet<>();
             for (int i = 0; i < remCount; i++) removed.add(dis.readUTF());
+
+            String[] dict = null;
+            if (magic == MAGIC_DELTA) {
+                int dictSize = dis.readInt();
+                dict = new String[dictSize];
+                for (int i = 0; i < dictSize; i++) dict[i] = dis.readUTF();
+            }
+
             int testCount = dis.readInt();
             Map<String, AxiomMain.WitnessRecord> tests = new TreeMap<>();
             for (int i = 0; i < testCount; i++) {
                 String id = dis.readUTF();
                 int flags = dis.readUnsignedByte();
                 long dur = readVarLong(dis);
-                int aCount = dis.readInt();
-                List<String> atoms = new ArrayList<>(aCount);
-                for (int j = 0; j < aCount; j++) atoms.add(dis.readUTF());
+                List<String> atoms;
+                if (magic == MAGIC_DELTA) {
+                    int aCount = readVarInt(dis);
+                    atoms = new ArrayList<>(aCount);
+                    int prev = 0;
+                    for (int j = 0; j < aCount; j++) {
+                        prev += readVarInt(dis);
+                        atoms.add(dict[prev]);
+                    }
+                } else {
+                    int aCount = dis.readInt();
+                    atoms = new ArrayList<>(aCount);
+                    for (int j = 0; j < aCount; j++) atoms.add(dis.readUTF());
+                }
                 tests.put(id, new AxiomMain.WitnessRecord(id, (flags & 1) != 0, (flags & 2) != 0, dur, atoms));
             }
             return new CommitDelta(commitSha, parentSha, upserted, removed, tests);

@@ -38,6 +38,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AxiomRunner {
 
     private static final Object SYSPROP_LOCK = new Object();
+    private static final int MAX_CWD_RETRIES = 10;
+    private static final AtomicInteger CWD_RETRY_BUDGET = new AtomicInteger(0);
 
     private AxiomRunner() {}
 
@@ -371,20 +373,36 @@ public final class AxiomRunner {
     }
 
     private static boolean shouldRetryWithModuleCwd(ModuleClasspath mcp, String failureMsg) {
+        // Opt-in via -Daxiom.retry.cwd=true (disabled by default to prevent child-JVM storms on
+        // failing DI/Robolectric tests in large multi-hundred-module suites).
+        if (!Boolean.getBoolean("axiom.retry.cwd")) return false;
         if (mcp.moduleDir() == null || !Files.isDirectory(mcp.moduleDir())) return false;
-        if (Boolean.getBoolean("axiom.cwd.child")) return false; // Prevent infinite recursion
+        if (Boolean.getBoolean("axiom.cwd.child")) return false;
+        if (CWD_RETRY_BUDGET.incrementAndGet() > MAX_CWD_RETRIES) return false;
         Path cur = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         if (cur.equals(mcp.moduleDir().toAbsolutePath().normalize())) return false;
         String lower = failureMsg.toLowerCase();
         return lower.contains("src/")
-                || lower.contains("missing")
-                || lower.contains("has no ")
                 || lower.contains("nosuchfile")
                 || lower.contains("filenotfound");
     }
 
     private static boolean retrySingleTestInModuleCwd(ModuleClasspath mcp, Path manifestFile, TestSpec spec) {
+        Path singleManifest = null;
         try {
+            // Write a 1-module manifest so the child JVM doesn't re-index 300+ unrelated modules
+            singleManifest = Files.createTempFile("axiom-cwd-", ".tsv");
+            String propsB64 = mcp.systemProperties().isEmpty() ? "" : java.util.Base64.getEncoder().encodeToString(
+                    mcp.systemProperties().entrySet().stream()
+                            .map(e -> e.getKey() + "=" + e.getValue())
+                            .collect(java.util.stream.Collectors.joining("\n"))
+                            .getBytes(StandardCharsets.UTF_8));
+            Files.writeString(
+                    singleManifest,
+                    mcp.moduleId() + "\t" + mcp.taskName() + "\t" + mcp.moduleDir() + "\t"
+                            + String.join(File.pathSeparator, mcp.rawEntries()) + "\t" + propsB64 + "\n",
+                    StandardCharsets.UTF_8);
+
             String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
             String agentCp = System.getProperty("java.class.path");
             Process proc = new ProcessBuilder(
@@ -393,16 +411,24 @@ public final class AxiomRunner {
                     "-cp", agentCp,
                     "dev.axiom.cli.AxiomMain",
                     "run",
-                    "--manifest", manifestFile.toAbsolutePath().toString(),
+                    "--manifest", singleManifest.toAbsolutePath().toString(),
                     "--threads", "1",
                     "--tests", spec.id())
                     .directory(mcp.moduleDir().toFile())
                     .redirectErrorStream(true)
                     .start();
-            proc.getInputStream().readAllBytes();
-            return proc.waitFor() == 0;
+            boolean finished = proc.waitFor(15, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                return false;
+            }
+            return proc.exitValue() == 0;
         } catch (Exception e) {
             return false;
+        } finally {
+            if (singleManifest != null) {
+                try { Files.deleteIfExists(singleManifest); } catch (IOException ignored) {}
+            }
         }
     }
 
@@ -462,12 +488,12 @@ public final class AxiomRunner {
     }
 
     private static Map<String, String> indexClassesToModules(Map<String, ModuleClasspath> classpaths) {
-        Map<String, String> map = new HashMap<>();
-        for (ModuleClasspath mcp : classpaths.values()) {
+        java.util.concurrent.ConcurrentHashMap<String, String> map = new java.util.concurrent.ConcurrentHashMap<>();
+        classpaths.values().parallelStream().forEach(mcp -> {
             for (String entry : mcp.rawEntries()) {
                 File dir = new File(entry);
                 if (!dir.isDirectory()) continue;
-                // Match both Android/KMP (`androidHostTest`, `UnitTest`) AND pure JVM (`classes/kotlin/test`, `classes/java/test`)
+                // Match Android/KMP (`androidHostTest`, `UnitTest`, `DebugUnitTest`) AND pure JVM (`classes/kotlin/test`, `classes/java/test`)
                 if (!entry.contains("Test") && !entry.contains("/test/") && !entry.endsWith("/test")) continue;
                 Path root = dir.toPath();
                 try (var stream = Files.walk(root)) {
@@ -481,7 +507,7 @@ public final class AxiomRunner {
                 } catch (IOException ignored) {
                 }
             }
-        }
+        });
         return map;
     }
 }

@@ -17,11 +17,18 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            rust_target: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Install musl-tools (Linux static linking, zero GLIBC dependency)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,11 +40,11 @@ jobs:
         run: |
           gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar --console=plain
           cargo test --manifest-path crates/axiom-cli/Cargo.toml
-          cargo build --release --manifest-path crates/axiom-cli/Cargo.toml
+          cargo build --release --target ${{ matrix.rust_target }} --manifest-path crates/axiom-cli/Cargo.toml
       - name: Package release tarball
         run: |
           mkdir -p dist/bin dist/libexec dist/gradle
-          cp crates/axiom-cli/target/release/axiom dist/bin/
+          cp crates/axiom-cli/target/${{ matrix.rust_target }}/release/axiom dist/bin/
           cp jvm/axiom-boot/build/libs/axiom-boot.jar dist/libexec/
           cp jvm/axiom-agent/build/libs/axiom-agent-all.jar dist/libexec/
           cp jvm/axiom-dsl/build/libs/axiom-dsl-*.jar dist/libexec/

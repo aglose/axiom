@@ -154,31 +154,63 @@ public final class Stage1Selector {
             Path exportedGraphFile,
             Map<String, ModuleNode> modules,
             Set<String> composites) throws IOException {
+        // Index existing statically-discovered modules by normalized absolute directory so a
+        // sub-composite's exported graph (e.g. `:foo` at `/ws/home/foo`) merges cleanly into
+        // `home:foo` instead of creating duplicate un-wired nodes!
+        Map<Path, String> dirToExistingId = new HashMap<>();
+        for (ModuleNode n : modules.values()) {
+            dirToExistingId.put(n.dir.toAbsolutePath().normalize(), n.id);
+        }
+
         List<String[]> rows = new ArrayList<>();
+        Map<String, String> exportedPathToCanonicalId = new HashMap<>();
         for (String line : Files.readAllLines(exportedGraphFile, StandardCharsets.UTF_8)) {
             if (line.isBlank() || line.startsWith("#")) continue;
             String[] parts = line.split("\t", -1);
             if (parts.length < 2) continue;
             String modPath = parts[0].trim();
             if (modPath.isEmpty() || ":".equals(modPath)) continue;
-            Path modDir = Path.of(parts[1].trim());
+            Path modDir = Path.of(parts[1].trim()).toAbsolutePath().normalize();
             String depsCsv = parts.length >= 3 ? parts[2].trim() : "";
-            rows.add(new String[] {modPath, modDir.toString(), depsCsv});
-            if (!modules.containsKey(modPath)) {
-                composites.add(".");
-                modules.put(modPath, new ModuleNode(modPath, ".", modDir, new TreeSet<>(), new TreeSet<>()));
+
+            String canonicalId = dirToExistingId.get(modDir);
+            if (canonicalId == null) {
+                String compLabel = inferCompositeLabel(repoRoot, modDir, composites);
+                canonicalId = qualifyModule(compLabel, modPath);
+                composites.add(compLabel);
+                modules.putIfAbsent(canonicalId, new ModuleNode(canonicalId, compLabel, modDir, new TreeSet<>(), new TreeSet<>()));
+                dirToExistingId.put(modDir, canonicalId);
             }
+            exportedPathToCanonicalId.put(modPath, canonicalId);
+            rows.add(new String[] {canonicalId, depsCsv});
         }
         for (String[] row : rows) {
             ModuleNode node = modules.get(row[0]);
-            if (node == null || row[2].isEmpty()) continue;
-            for (String dep : row[2].split(",")) {
+            if (node == null || row[1].isEmpty()) continue;
+            for (String dep : row[1].split(",")) {
                 String d = dep.trim();
-                if (!d.isEmpty() && !d.equals(node.id)) {
-                    wireDep(modules, node, d);
+                if (d.isEmpty()) continue;
+                String resolved = exportedPathToCanonicalId.getOrDefault(d, d);
+                if (!resolved.equals(node.id)) {
+                    wireDep(modules, node, resolved);
                 }
             }
         }
+    }
+
+    private static String inferCompositeLabel(Path repoRoot, Path modDir, Set<String> composites) {
+        Path normRoot = repoRoot.toAbsolutePath().normalize();
+        String best = ".";
+        int bestLen = -1;
+        for (String comp : composites) {
+            if (".".equals(comp)) continue;
+            Path compDir = normRoot.resolve(comp).normalize();
+            if (modDir.startsWith(compDir) && compDir.toString().length() > bestLen) {
+                bestLen = compDir.toString().length();
+                best = comp;
+            }
+        }
+        return best;
     }
 
     private static void wireDep(Map<String, ModuleNode> modules, ModuleNode node, String dep) {
@@ -359,9 +391,22 @@ public final class Stage1Selector {
                 classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "docs/meta"));
                 continue;
             }
-            if (isGlobalBuildConfig(relPath)) {
-                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.BUILD_CONFIG_GLOBAL, "build config"));
+            if (isGlobalBuildConfig(relPath, modIds)) {
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.BUILD_CONFIG_GLOBAL, "global build config"));
                 globalInvalidation = true;
+                continue;
+            }
+            if (isModuleBuildScript(relPath)) {
+                // Leaf/module build.gradle(.kts) only invalidates that module + its reverse dependents!
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.ABI_OR_INLINE_PROPAGATE, "module build script"));
+                if (!modIds.isEmpty()) {
+                    modulesToCompile.addAll(modIds);
+                    for (String mId : modIds) {
+                        modulesToCompile.addAll(transitiveReverseDeps(graph, mId));
+                    }
+                } else {
+                    globalInvalidation = true;
+                }
                 continue;
             }
             if (relPath.endsWith(".xml") && (relPath.contains("values") || relPath.contains("composeResources"))) {
@@ -570,13 +615,27 @@ public final class Stage1Selector {
                 || lower.startsWith("journeys/");
     }
 
-    private static boolean isGlobalBuildConfig(String relPath) {
-        return relPath.endsWith("settings.gradle.kts")
-                || relPath.endsWith("settings.gradle")
-                || relPath.endsWith("build.gradle.kts")
-                || relPath.endsWith("build.gradle")
-                || relPath.endsWith("libs.versions.toml")
-                || relPath.endsWith("gradle.properties");
+    private static boolean isModuleBuildScript(String relPath) {
+        return relPath.endsWith("build.gradle.kts") || relPath.endsWith("build.gradle");
+    }
+
+    private static boolean isGlobalBuildConfig(String relPath, List<String> owningModules) {
+        String norm = relPath.replace('\\', '/');
+        if (norm.endsWith("settings.gradle.kts")
+                || norm.endsWith("settings.gradle")
+                || norm.endsWith("libs.versions.toml")
+                || norm.endsWith("gradle.properties")
+                || norm.startsWith("buildSrc/")
+                || norm.startsWith("build-logic/")
+                || norm.contains("/build-logic/")
+                || norm.contains("/buildSrc/")) {
+            return true;
+        }
+        // Only root/composite-root build.gradle(.kts) (not owned by a specific module) is global
+        if (isModuleBuildScript(norm)) {
+            return owningModules == null || owningModules.isEmpty() || !norm.contains("/");
+        }
+        return false;
     }
 
     private static String qualifyModule(String compositeRoot, String modPath) {

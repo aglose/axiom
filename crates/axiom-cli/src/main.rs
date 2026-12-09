@@ -20,7 +20,7 @@ fn main() {
     }
 
     match args[1].as_str() {
-        "--version" | "-V" => println!("axiom 0.2.0"),
+        "--version" | "-V" => println!("axiom 0.2.1"),
         "path" => {
             let what = args.get(2).map(|s| s.as_str()).unwrap_or("home");
             print_installed_path(what);

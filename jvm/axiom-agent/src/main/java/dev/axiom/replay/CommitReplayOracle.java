@@ -63,6 +63,14 @@ public final class CommitReplayOracle {
         double sumSkipPct = 0.0;
 
         int totalTests = golden == null ? 0 : golden.tests().size();
+        java.util.Set<String> alwaysRunUnsealed = new java.util.HashSet<>();
+        if (golden != null) {
+            for (AxiomMain.WitnessRecord r : golden.tests().values()) {
+                if (!r.passed() || !r.sealed() || r.atoms().isEmpty()) {
+                    alwaysRunUnsealed.add(r.testId());
+                }
+            }
+        }
         double sumTestSkipPct = 0.0;
         int codeCommits = 0;
 
@@ -90,7 +98,16 @@ public final class CommitReplayOracle {
                             .max(String::compareTo)
                             .orElse("UNKNOWN");
 
-            int candTests = "BUILD_CONFIG_GLOBAL".equals(primaryKind) ? totalTests : plan.candidateTests().size();
+            int candTests;
+            if ("BUILD_CONFIG_GLOBAL".equals(primaryKind)) {
+                candTests = totalTests;
+            } else if (totalTests > 0) {
+                java.util.Set<String> combined = new java.util.HashSet<>(plan.candidateTests());
+                combined.addAll(alwaysRunUnsealed);
+                candTests = combined.size();
+            } else {
+                candTests = plan.candidateTests().size();
+            }
             if (totalTests > 0 && compiled > 0 && !"BUILD_CONFIG_GLOBAL".equals(primaryKind)) {
                 codeCommits++;
                 sumTestSkipPct += 100.0 * (totalTests - candTests) / totalTests;

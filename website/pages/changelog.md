@@ -4,6 +4,19 @@ title: Changelog
 
 # Changelog
 
+## v0.2.1
+
+### Large-Monorepo Trial Fixes (`home` 672-module / 31,571-test evaluation)
+- **Fixed `--target android` silent `.class` filtering:** Inverted `--target android` to accept all flavored Android variants (`homeDebug`, `prodDebug`), AGP 9 `built_in_kotlinc`, and pure Java/JVM class directories while excluding non-Android KMP targets (`desktop`/`ios`/`js`/`wasm`/`native`). Added `.class` file counts and `--repo` mismatch warnings on `snapshot` & `select`.
+- **Fixed `.axd` (`194 MB → <50 KB`) & `.axp` (`145 MB → <50 KB`) bloat:** Ignored `durationUs` timing jitter in `AxiomBinaryStore.computeDelta`, added dictionary + delta-varint encoding (`AXD2`) to `.axd`, and GZIP-compressed `.axp` attestations (backward-compatible reader).
+- **Fixed `axiom run` child-JVM hang:** Disabled unbounded child-JVM CWD retries by default (opt-in via `--retry-cwd`, capped with a 15 s timeout and single-module manifest) and parallelized `indexClassesToModules`.
+- **Fixed Stage-1 leaf `build.gradle.kts` over-invalidation:** Scoped module-owned `build.gradle(.kts)` edits to that module + reverse dependents (only root/composite build config is global), and merged sub-composite `axiomExportGraph` paths by normalized module directory.
+- **Fixed Gradle 9.7+ Configuration Cache & Isolated Projects in `axiom-export` & `axiom-graph`:** Replaced execution-time `provider { project... }` lambdas with typed `DefaultTask` subclasses using `ListProperty`/`SetProperty` inputs (zero `Project` captures) and added `*DebugUnitTest` flavor matching.
+- **Static `musl` Linux CLI binary:** Eliminates `GLIBC_2.39 not found` on Ubuntu 22.04 and older Linux CI runners.
+- **Honest `replay` unsealed floor & `apksim-select --strict-build-files`:** Included `[UNSEALED]` tests in `axiom replay` candidate counts and added explicit `--strict-build-files` policy on `axiom apksim-select`.
+
+---
+
 ## v0.2.0
 
 ### Stage-1 Graph Export, Robolectric Runner, CI Action, & `apksim` Bridge

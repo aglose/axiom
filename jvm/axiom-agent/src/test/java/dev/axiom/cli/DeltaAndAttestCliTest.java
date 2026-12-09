@@ -29,7 +29,7 @@ class DeltaAndAttestCliTest {
         AxiomMain.GoldenStore m1 = new AxiomMain.GoldenStore(
                 Map.of("M:com/demo/A#f()I", "h1_v2", "M:com/demo/B#g()I", "h2"),
                 Map.of(
-                        "com.demo.ATest#t1", new AxiomMain.WitnessRecord("com.demo.ATest#t1", true, true, 120L, List.of("M:com/demo/A#f()I")),
+                        "com.demo.ATest#t1", new AxiomMain.WitnessRecord("com.demo.ATest#t1", true, true, 120L, List.of("M:com/demo/A#f()I", "M:com/demo/B#g()I")),
                         "com.demo.BTest#t2", new AxiomMain.WitnessRecord("com.demo.BTest#t2", true, true, 100L, List.of("M:com/demo/B#g()I"))));
 
         Path m0Axb = temp.resolve("m0.axb");
