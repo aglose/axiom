@@ -77,6 +77,22 @@ public final class DynamicAtoms {
         return atomKey.startsWith(FILE_PREFIX) || atomKey.startsWith(RES_PREFIX) || atomKey.startsWith(SVC_PREFIX);
     }
 
+    /** The {@code FILE:} / {@code RES:} / {@code SVC:} keys among those of {@code atoms}. */
+    public static List<String> dynamicKeys(Map<String, String> atoms) {
+        if (atoms instanceof java.util.SortedMap && ((java.util.SortedMap<String, String>) atoms).comparator() == null) {
+            List<String> keys = new ArrayList<>();
+            for (String prefix : new String[] {FILE_PREFIX, RES_PREFIX, SVC_PREFIX}) {
+                keys.addAll(AscendingMaps.keysWithPrefix(atoms, prefix));
+            }
+            return keys;
+        }
+        List<String> keys = new ArrayList<>();
+        for (String key : atoms.keySet()) {
+            if (isDynamic(key)) keys.add(key);
+        }
+        return keys;
+    }
+
     /** Outcome of resolving one recorded lookup: the atoms to depend on, or why it cannot be tracked. */
     public record Resolution(List<String> atoms, String unsealedReason) {
         static Resolution tracked(String... atoms) {
@@ -97,13 +113,31 @@ public final class DynamicAtoms {
         }
     }
 
+    /**
+     * What a walk of {@code root} that skips tool state directories found outside {@code build}
+     * directories: the files {@link RepoIndex} would find by walking {@code root} itself, in no
+     * particular order.
+     */
+    public record SourceFiles(Path root, List<Path> files) {}
+
     /** Repository source files by file name, built on first use (only when a witness needs it). */
     public static final class RepoIndex {
         private final Path repo;
-        private Map<String, List<String>> byFileName;
+        private final SourceFiles walked;
+        private volatile Map<String, List<String>> byFileName;
 
         public RepoIndex(Path repo) {
+            this(repo, null);
+        }
+
+        /**
+         * @param stats the hash of the same tree, or null; when it has the source files of
+         *     {@code repo}, they are used instead of walking the repository again
+         */
+        public RepoIndex(Path repo, AxiomCanonicalHasher.HashStats stats) {
             this.repo = realPath(repo);
+            SourceFiles known = stats != null ? stats.sourceFiles() : null;
+            this.walked = known != null && known.root().equals(repo) ? known : null;
         }
 
         Path repo() {
@@ -111,18 +145,42 @@ public final class DynamicAtoms {
         }
 
         /** Repo-relative paths ({@code /}-separated, sorted) of source files whose path ends with {@code resourceName}. */
-        synchronized List<String> sourcesNamed(String resourceName) {
-            if (byFileName == null) {
-                byFileName = scan(repo);
+        List<String> sourcesNamed(String resourceName) {
+            Map<String, List<String>> byName = byFileName;
+            if (byName == null) {
+                synchronized (this) {
+                    if (byFileName == null) {
+                        byFileName = walked != null ? index(walked) : scan(repo);
+                    }
+                    byName = byFileName;
+                }
             }
             String name = resourceName.replace('\\', '/');
             String last = name.substring(name.lastIndexOf('/') + 1);
             List<String> out = new ArrayList<>();
-            for (String rel : byFileName.getOrDefault(last, List.of())) {
+            for (String rel : byName.getOrDefault(last, List.of())) {
                 if (rel.equals(name) || rel.endsWith("/" + name)) out.add(rel);
             }
             Collections.sort(out);
             return out;
+        }
+
+        private static Map<String, List<String>> index(SourceFiles walked) {
+            // A file of the walk is the root plus names: what relativize gives is the rest of its string
+            String root = walked.root().toString();
+            String prefix = root.endsWith(java.io.File.separator) ? root : root + java.io.File.separator;
+            // The lists come out in no particular order; sourcesNamed sorts what it returns
+            return walked.files().parallelStream().collect(java.util.stream.Collectors.groupingByConcurrent(
+                    file -> file.getFileName().toString(),
+                    java.util.stream.Collectors.mapping(
+                            file -> {
+                                String path = file.toString();
+                                String rel = !root.isEmpty() && path.startsWith(prefix)
+                                        ? path.substring(prefix.length())
+                                        : walked.root().relativize(file).toString();
+                                return rel.replace('\\', '/');
+                            },
+                            java.util.stream.Collectors.toList())));
         }
 
         private static Map<String, List<String>> scan(Path repo) {
@@ -236,43 +294,61 @@ public final class DynamicAtoms {
      */
     public static Map<String, String> compute(
             Path repoRoot, Collection<String> atomKeys, AxiomCanonicalHasher.HashStats stats) {
-        Map<String, String> out = new TreeMap<>();
-        RepoIndex index = new RepoIndex(repoRoot);
-        Map<String, List<Path>> serviceFilesByName = null;
-        for (String key : atomKeys) {
-            if (key.startsWith(FILE_PREFIX)) {
-                out.put(key, hashFile(index.repo().resolve(AxiomProbes.decodeField(key.substring(FILE_PREFIX.length())))));
-            } else if (key.startsWith(RES_PREFIX)) {
-                List<String> sources = index.sourcesNamed(AxiomProbes.decodeField(key.substring(RES_PREFIX.length())));
-                if (sources.isEmpty()) {
-                    out.put(key, ABSENT);
-                    continue;
+        return compute(new RepoIndex(repoRoot, stats), atomKeys, stats);
+    }
+
+    /** As {@link #compute(Path, Collection, AxiomCanonicalHasher.HashStats)}, with an index that already exists. */
+    public static Map<String, String> compute(
+            RepoIndex index, Collection<String> atomKeys, AxiomCanonicalHasher.HashStats stats) {
+        List<String> keys = new ArrayList<>(atomKeys);
+        Map<String, List<Path>> serviceFilesByName = new HashMap<>();
+        for (String key : keys) {
+            if (key.startsWith(SVC_PREFIX)) {
+                for (Path f : stats.serviceFiles()) {
+                    serviceFilesByName.computeIfAbsent(f.getFileName().toString(), k -> new ArrayList<>()).add(f);
                 }
-                StringBuilder digest = new StringBuilder();
-                for (String rel : sources) {
-                    digest.append(rel).append('=').append(hashFile(index.repo().resolve(rel))).append('\n');
-                }
-                out.put(key, sha256Hex16(digest.toString().getBytes(StandardCharsets.UTF_8)));
-            } else if (key.startsWith(SVC_PREFIX)) {
-                if (serviceFilesByName == null) {
-                    serviceFilesByName = new HashMap<>();
-                    for (Path f : stats.serviceFiles()) {
-                        serviceFilesByName.computeIfAbsent(f.getFileName().toString(), k -> new ArrayList<>()).add(f);
-                    }
-                }
-                String service = AxiomProbes.decodeField(key.substring(SVC_PREFIX.length()));
-                java.util.TreeSet<String> providers = new java.util.TreeSet<>();
-                for (Path f : serviceFilesByName.getOrDefault(service, List.of())) {
-                    for (String provider : providersIn(f)) {
-                        if (stats.atoms().containsKey("H:" + provider.replace('.', '/'))) providers.add(provider);
-                    }
-                }
-                out.put(key, providers.isEmpty()
-                        ? ABSENT
-                        : sha256Hex16(String.join("\n", providers).getBytes(StandardCharsets.UTF_8)));
+                break;
             }
         }
+        // The value of an atom depends on the working tree and on nothing else: all in parallel
+        List<String> values = keys.parallelStream()
+                .map(key -> valueOf(key, index, stats, serviceFilesByName))
+                .collect(java.util.stream.Collectors.toList());
+        Map<String, String> out = new TreeMap<>();
+        for (int i = 0; i < keys.size(); i++) {
+            if (values.get(i) != null) out.put(keys.get(i), values.get(i));
+        }
         return out;
+    }
+
+    /** The current value of one {@code FILE:} / {@code RES:} / {@code SVC:} atom; null for any other key. */
+    private static String valueOf(
+            String key, RepoIndex index, AxiomCanonicalHasher.HashStats stats, Map<String, List<Path>> serviceFilesByName) {
+        if (key.startsWith(FILE_PREFIX)) {
+            return hashFile(index.repo().resolve(AxiomProbes.decodeField(key.substring(FILE_PREFIX.length()))));
+        } else if (key.startsWith(RES_PREFIX)) {
+            List<String> sources = index.sourcesNamed(AxiomProbes.decodeField(key.substring(RES_PREFIX.length())));
+            if (sources.isEmpty()) {
+                return ABSENT;
+            }
+            StringBuilder digest = new StringBuilder();
+            for (String rel : sources) {
+                digest.append(rel).append('=').append(hashFile(index.repo().resolve(rel))).append('\n');
+            }
+            return sha256Hex16(digest.toString().getBytes(StandardCharsets.UTF_8));
+        } else if (key.startsWith(SVC_PREFIX)) {
+            String service = AxiomProbes.decodeField(key.substring(SVC_PREFIX.length()));
+            java.util.TreeSet<String> providers = new java.util.TreeSet<>();
+            for (Path f : serviceFilesByName.getOrDefault(service, List.of())) {
+                for (String provider : providersIn(f)) {
+                    if (stats.atoms().containsKey("H:" + provider.replace('.', '/'))) providers.add(provider);
+                }
+            }
+            return providers.isEmpty()
+                    ? ABSENT
+                    : sha256Hex16(String.join("\n", providers).getBytes(StandardCharsets.UTF_8));
+        }
+        return null;
     }
 
     /** Provider class names in a {@code META-INF/services} file: one per line, {@code #} starts a comment. */

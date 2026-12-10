@@ -64,14 +64,21 @@ class V031RegressionTest {
     }
 
     @Test
-    void jupiterSelectionThatDiscoversNothingFailsClosed(@TempDir Path temp) throws Exception {
+    void aJupiterNameThatIsGoneIsCoveredByRunningItsClassAndAnEmptyClassFailsClosed(@TempDir Path temp) throws Exception {
         Map<String, Boolean> methods = new LinkedHashMap<>();
         methods.put("passes", true);
         Path manifest = fixtureManifest(temp, Map.of(
-                "fixture/JupiterSampleTest", testClass("fixture/JupiterSampleTest", JUPITER_TEST, methods)));
+                "fixture/JupiterSampleTest", testClass("fixture/JupiterSampleTest", JUPITER_TEST, methods),
+                "fixture/JupiterEmptyTest", testClass("fixture/JupiterEmptyTest", JUPITER_TEST, Map.of())));
 
+        // Renamed or removed since the ids were recorded: the class's current tests stand in, and a note says so
         AxiomRunner.RunSummary s = AxiomRunner.run(manifest, List.of("fixture.JupiterSampleTest#removed"), null, 1);
-        assertEquals(1, s.failed(), "a requested test that no longer exists must not pass silently");
+        assertEquals(0, s.failed(), s.failures().toString());
+        assertEquals(1, s.passed());
+        assertTrue(s.notes().toString().contains("[removed]"), "never silently: " + s.notes());
+
+        AxiomRunner.RunSummary none = AxiomRunner.run(manifest, List.of("fixture.JupiterEmptyTest#removed"), null, 1);
+        assertEquals(1, none.failed(), "a request that leads to no test at all being run must not pass");
     }
 
     // ---- JUnit 4 names --------------------------------------------------------------------

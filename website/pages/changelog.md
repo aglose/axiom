@@ -4,6 +4,18 @@ title: Changelog
 
 # Changelog
 
+## v0.3.3
+
+### Gradle-faithful per-module workers, faster `select`/`snapshot`, and Gradle filter CC reuse
+- **Gradle-faithful per-module workers:** every worker JVM now serves one manifest row (one Gradle `Test` task) with the task's working directory as the process CWD, the task's test runtime classpath on the application `-cp` (Axiom's worker classes extracted and placed last), and the task's JVM arguments and system properties passed on the command line (keeping Mockito-style agents while dropping JaCoCo/debug agents). Fixes ArchUnit freeze stores, `ClassLoader.getSystemResource`, `java.class.path` scans, and relative-path fixtures without mutating `user.dir`.
+- **Lower worker memory & live memory governor:** workers start with `-Xms` capped at `64m`, `-XX:-UsePerfData`, and `-XX:+UseSerialGC` (unless the Gradle task or `--worker-jvm-args` selects another GC), cutting peak RSS by 38–41% across multi-module suites. A live memory governor on Linux pauses/preempts normal workers under memory pressure and budgets headroom for running Gradle/Kotlin daemons.
+- **Test discovery & composite-build fixes:** JUnit 4 classes with `@RunWith` and no `@Test` methods (such as ArchUnit classes) and JUnit 3 `TestCase` subclasses are now dispatched properly; stale JUnit Platform unique IDs fall back to running their class with a note instead of being dropped silently; classes execute in Gradle's scan order; duplicate class names across modules and flavor/included-build rows no longer overwrite each other in the manifest.
+- **2.4–3.7× faster `axiom select` and faster `snapshot`:** repository hashing runs in parallel across cores concurrently with golden store loading, `AxiomBinaryStore` uses a compact streaming/array-based representation, `AtomDiff` diffs sorted atom tables in parallel, selection scans only changed atoms instead of building a full inverted index, and witness files are parsed in parallel while reusing the repository walk for dynamic atoms. Outputs remain byte-for-byte identical.
+- **Configuration-cache reuse in `axiom-filter.init.gradle.kts`:** the selection file is read via a `ValueSource` at execution time so updating the selection file at the same path reuses Gradle's configuration cache (verified on Gradle 8.14.2 and 9.7.0–9.9.3). An existing empty selection file now skips all test tasks instead of running unfiltered.
+- **Manifest:** `axiom-export.init.gradle.kts` writes a seventh column with per-task launch metadata (working directory, toolchain `javaExecutable`, JVM args, `forkEvery`, `tmpDir`). Older manifests still load.
+
+---
+
 ## v0.3.2
 
 ### Heavy classes, JUnit 4 display names, memory reserve, and exact `ServiceLoader` lookups

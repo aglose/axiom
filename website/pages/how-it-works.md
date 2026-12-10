@@ -73,7 +73,8 @@ Any previously failed test (`PREVIOUSLY_FAILED`) or zero-atom test (`EMPTY_WITNE
 
 Gradle `Test` tasks incur seconds of daemon coordination and worker startup even for 3 tests. `AxiomRunner` executes JUnit 4 and JUnit 5 tests directly from the exported `classpaths.tsv` manifest:
 
-- **Per-worker isolated `URLClassLoader` pools (`ThreadLocal`)** eliminate `Dispatchers.Main` and static-singleton races across parallel classes.
+- **Worker JVMs launched like Gradle's:** one worker per `Test` task, started in the task's working directory with its classpath as the application class path and its system properties and JVM arguments, so relative paths, `getSystemResource`, ArchUnit freeze stores and `-ea` behave as under Gradle.
 - **LPT (Longest Processing Time) class-batch sharding** balances workers using recorded `duration_us` witnesses.
-- **Automatic module-CWD retry** keeps legacy relative-path tests passing without modification.
+- **Memory-aware:** workers are sized from the memory that is free, and paused or stopped while the run is short of it.
+- **Order-dependent classes** that fail after other classes in the same JVM are run again alone before they count as failed.
 - **Project Leyden `-XX:AOTCache` (JDK 25)** cuts cold selected runs to **`335–381 ms`**; **`AxiomDaemon`** keeps workers hot in memory for **`87 ms`** runs.

@@ -64,7 +64,8 @@ public final class AxiomMain {
                     flags.containsKey("verbose"),
                     flags.containsKey("out") ? Path.of(flags.get("out")) : null,
                     flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null,
-                    flags.containsKey("gradle-filter-out") ? Path.of(flags.get("gradle-filter-out")) : null);
+                    flags.containsKey("gradle-filter-out") ? Path.of(flags.get("gradle-filter-out")) : null,
+                    flags.containsKey("gradle-tasks-out") ? Path.of(flags.get("gradle-tasks-out")) : null);
             case "stage1" -> runStage1(
                     Path.of(require(flags, "repo")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
@@ -75,13 +76,20 @@ public final class AxiomMain {
                     Path.of(require(flags, "repo")),
                     target);
             case "run" -> {
-                if (flags.containsKey("retry-cwd")) {
-                    System.setProperty("axiom.retry.cwd", "true");
+                // --retry-cwd is accepted and ignored: every worker now runs in its module's working directory
+                if (flags.containsKey("isolated-retries")) {
+                    System.setProperty("axiom.runner.isolated.retries", flags.get("isolated-retries"));
                 }
+                if (flags.containsKey("worker-jvm-args")) {
+                    System.setProperty("axiom.worker.jvmargs", flags.get("worker-jvm-args"));
+                }
+                // A test needs its module's working directory, class path and JVM arguments to behave
+                // as it does under Gradle, and only a forked worker has them. The fraction of a second
+                // that a JVM start costs is not worth a false failure, so forking is the default
+                // (--forked is still accepted).
                 if (flags.containsKey("in-process")) {
                     System.setProperty("axiom.runner.inprocess", "true");
-                }
-                if (flags.containsKey("forked")) {
+                } else {
                     System.setProperty("axiom.runner.forked", "true");
                 }
                 if (flags.containsKey("trace")) {
@@ -173,10 +181,12 @@ public final class AxiomMain {
         long t0 = System.nanoTime();
         AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
         Map<String, String> atoms = stats.atoms();
-        WitnessSet witnessSet = readWitnesses(witnessDir, repo);
+        // The walk that hashed the repository has listed its source files: no second and third walk
+        DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats);
+        WitnessSet witnessSet = settleWitnesses(witnessDir, sources);
         Map<String, WitnessRecord> witnesses = witnessSet.records();
         // Files, resources and services that tests looked up: hashed now, re-hashed from the working tree by `select`
-        atoms.putAll(DynamicAtoms.compute(repo, witnessSet.dynamicAtoms(), stats));
+        atoms.putAll(DynamicAtoms.compute(sources, witnessSet.dynamicAtoms(), stats));
 
         if (outFile.getParent() != null) {
             Files.createDirectories(outFile.getParent());
@@ -241,58 +251,50 @@ public final class AxiomMain {
     }
 
     public static SelectionResult computeSelection(Path repo, Path goldenFile, String target) throws IOException {
-        GoldenStore golden = readGolden(goldenFile);
-        AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
+        GoldenStore golden;
+        AxiomCanonicalHasher.HashStats stats;
+        // The repository is hashed while the golden store loads: neither needs the other
+        try (AxiomCanonicalHasher.PendingHash hashing = AxiomCanonicalHasher.startHashingRepository(repo, target)) {
+            golden = readGolden(goldenFile);
+            stats = hashing.await();
+        }
         Map<String, String> currentAtoms = stats.atoms();
         // FILE:/RES:/SVC: atoms exist only because a test looked that up; re-hash exactly those
-        List<String> dynamicKeys = new ArrayList<>();
-        for (String key : golden.atoms.keySet()) {
-            if (DynamicAtoms.isDynamic(key)) dynamicKeys.add(key);
-        }
+        List<String> dynamicKeys = DynamicAtoms.dynamicKeys(golden.atoms);
         if (!dynamicKeys.isEmpty()) {
             currentAtoms.putAll(DynamicAtoms.compute(repo, dynamicKeys, stats));
         }
 
-        int missingFromCurrent = 0;
-        Set<String> changedAtoms = new TreeSet<>();
-        for (Map.Entry<String, String> e : golden.atoms.entrySet()) {
-            String cur = currentAtoms.get(e.getKey());
-            if (cur == null) {
-                missingFromCurrent++;
-                changedAtoms.add(e.getKey());
-            } else if (!cur.equals(e.getValue())) {
-                changedAtoms.add(e.getKey());
-            }
-        }
+        // Changed: another hash than in the baseline, gone since, or new
+        dev.axiom.store.AtomDiff.Changed diff = dev.axiom.store.AtomDiff.between(golden.atoms, currentAtoms);
+        int missingFromCurrent = diff.missingFromCurrent();
+        Set<String> changedAtoms = diff.atoms();
         if (golden.atoms.size() >= 100 && missingFromCurrent > golden.atoms.size() / 2) {
             System.err.printf(
                     "[axiom] WARNING: %d / %d baseline atoms are missing under --repo %s (%d .class files hashed). "
                             + "Check that --repo matches the workspace root used for `snapshot` (including sibling composites) and that modules are compiled.%n",
                     missingFromCurrent, golden.atoms.size(), repo.toAbsolutePath(), stats.classFileCount());
         }
-        for (String curKey : currentAtoms.keySet()) {
-            if (!golden.atoms.containsKey(curKey)) {
-                changedAtoms.add(curKey);
-            }
-        }
-
-        // Build inverted index: atom -> tests
-        Map<String, Set<String>> inverted = new HashMap<>();
-        for (WitnessRecord rec : golden.tests.values()) {
-            for (String atom : rec.atoms) {
-                inverted.computeIfAbsent(atom, k -> new HashSet<>()).add(rec.testId);
-            }
-        }
 
         Set<String> toRun = new TreeSet<>();
         Map<String, List<String>> reasons = new TreeMap<>();
 
-        for (String changed : changedAtoms) {
-            Set<String> impacted = inverted.get(changed);
-            if (impacted != null) {
-                for (String testId : impacted) {
-                    toRun.add(testId);
-                    reasons.computeIfAbsent(testId, k -> new ArrayList<>()).add(changed);
+        // A test is impacted by each changed atom its witness holds. Few atoms change, so the
+        // witnesses are scanned for them; an atom -> tests index of every atom is not needed.
+        Set<String> changedLookup = new HashSet<>(changedAtoms);
+        if (!changedLookup.isEmpty()) {
+            for (WitnessRecord rec : golden.tests.values()) {
+                Set<String> impactedBy = null;
+                for (String atom : rec.atoms) {
+                    if (changedLookup.contains(atom)) {
+                        if (impactedBy == null) impactedBy = new TreeSet<>();
+                        impactedBy.add(atom);
+                    }
+                }
+                if (impactedBy != null) {
+                    toRun.add(rec.testId);
+                    // Each atom once, in ascending order
+                    reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).addAll(impactedBy);
                 }
             }
         }
@@ -313,7 +315,7 @@ public final class AxiomMain {
 
         // Soundness: newly added or renamed @Test methods present in HEAD but absent from
         // baseline golden.atoms MUST always be scheduled to run.
-        for (String curKey : currentAtoms.keySet()) {
+        for (String curKey : dev.axiom.hash.AscendingMaps.keysWithPrefix(currentAtoms, "TDECL:")) {
             if (curKey.startsWith("TDECL:") && !golden.atoms.containsKey(curKey)) {
                 String newTestId = curKey.substring("TDECL:".length());
                 if (!golden.tests.containsKey(newTestId)) {
@@ -335,7 +337,8 @@ public final class AxiomMain {
             boolean verbose,
             Path outFile,
             Path manifestFile,
-            Path gradleFilterOut)
+            Path gradleFilterOut,
+            Path gradleTasksOut)
             throws IOException {
         long t0 = System.nanoTime();
         SelectionResult res = computeSelection(repo, goldenFile, target);
@@ -350,18 +353,44 @@ public final class AxiomMain {
                     res.toRun.isEmpty() ? "" : String.join("\n", res.toRun) + "\n",
                     StandardCharsets.UTF_8);
         }
-        if (gradleFilterOut != null) {
-            if (gradleFilterOut.getParent() != null) {
-                Files.createDirectories(gradleFilterOut.getParent());
-            }
-            Map<String, AxiomRunner.ClassLocation> index = manifestFile != null && Files.isRegularFile(manifestFile)
-                    ? AxiomRunner.indexTestClasses(AxiomRunner.readManifest(manifestFile))
+        if (gradleFilterOut != null || gradleTasksOut != null) {
+            Map<String, AxiomRunner.ModuleClasspath> rows = manifestFile != null && Files.isRegularFile(manifestFile)
+                    ? AxiomRunner.readManifest(manifestFile)
                     : Map.of();
-            GradleFilter filter = buildGradleFilter(res, index);
-            Files.writeString(
-                    gradleFilterOut,
-                    filter.lines().isEmpty() ? "" : String.join("\n", filter.lines()) + "\n",
-                    StandardCharsets.UTF_8);
+            GradleFilter filter = buildGradleFilterForRows(res, AxiomRunner.indexTestClassRows(rows));
+            if (gradleFilterOut != null) {
+                if (gradleFilterOut.getParent() != null) {
+                    Files.createDirectories(gradleFilterOut.getParent());
+                }
+                Files.writeString(
+                        gradleFilterOut,
+                        filter.lines().isEmpty() ? "" : String.join("\n", filter.lines()) + "\n",
+                        StandardCharsets.UTF_8);
+            }
+            if (gradleTasksOut != null) {
+                // The test tasks that have a selected test. Asking Gradle for these instead of
+                // every test task spares it the up-to-date checks of everything the others depend on.
+                // Sorted: Gradle keeps one configuration cache entry per task list as typed, order included
+                Set<String> taskPaths = new java.util.TreeSet<>();
+                for (String key : filter.rows()) {
+                    AxiomRunner.ModuleClasspath row = rows.get(key);
+                    if (row != null) taskPaths.add(row.taskPath());
+                }
+                if (gradleTasksOut.getParent() != null) {
+                    Files.createDirectories(gradleTasksOut.getParent());
+                }
+                Files.writeString(
+                        gradleTasksOut,
+                        taskPaths.isEmpty() ? "" : String.join("\n", taskPaths) + "\n",
+                        StandardCharsets.UTF_8);
+            }
+            if (filter.unlocatedTests() > 0) {
+                System.out.printf(
+                        "[axiom] Gradle filter: %d selected test(s) are in no test task of the manifest (a test class that was"
+                                + " deleted, a module that was not exported, or a stale manifest). Gradle will NOT run them."
+                                + " Export the manifest from the commit under test.%n",
+                        filter.unlocatedTests());
+            }
             if (filter.testTasks() > 0) {
                 // Every module in the filter file costs one Gradle test task (JVM fork, classpath,
                 // Robolectric start-up) however few tests it runs, so say how many the floor adds.
@@ -397,12 +426,23 @@ public final class AxiomMain {
     }
 
     /**
-     * @param lines content of the {@code --gradle-filter-out} file: {@code module<TAB>test id},
-     *     or a bare test id when the module is unknown
+     * @param lines content of the {@code --gradle-filter-out} file: {@code row<TAB>test id},
+     *     or a bare test id when no test task has the class. The row is the Gradle project
+     *     path, or the task path when the project has several test tasks
      * @param wholeClassTests selected tests that are filtered by class instead of by name
+     * @param rows keys of the manifest rows (test tasks) that have a selected test
+     * @param unlocatedTests selected tests whose class no test task of the manifest has
      */
     public record GradleFilter(
-            List<String> lines, int testTasks, int floorOnlyTestTasks, int floorTests, int wholeClassTests) {}
+            List<String> lines, int testTasks, int floorOnlyTestTasks, int floorTests, int wholeClassTests,
+            Set<String> rows, int unlocatedTests) {}
+
+    /** {@link #buildGradleFilterForRows} for an index that lists one test task per class. */
+    public static GradleFilter buildGradleFilter(SelectionResult res, Map<String, AxiomRunner.ClassLocation> index) {
+        Map<String, List<AxiomRunner.ClassLocation>> rows = new HashMap<>();
+        index.forEach((cls, loc) -> rows.put(cls, List.of(loc)));
+        return buildGradleFilterForRows(res, rows);
+    }
 
     /**
      * Turns a selection into the lines {@code axiom-filter.init.gradle.kts} reads.
@@ -412,51 +452,68 @@ public final class AxiomMain {
      * with {@code @TestCaseName}). A pattern made from such a display name matches nothing and
      * Gradle would drop the test without a word. So when the name of a selected test is not a
      * method its class (or a superclass that can be read) declares, the whole class is selected.
+     *
+     * <p>A class that several test tasks have (product flavors, or the same class name in two
+     * modules) is selected in each of them: the id does not say which one it was recorded in.
      */
-    public static GradleFilter buildGradleFilter(SelectionResult res, Map<String, AxiomRunner.ClassLocation> index) {
+    public static GradleFilter buildGradleFilterForRows(
+            SelectionResult res, Map<String, List<AxiomRunner.ClassLocation>> index) {
         Set<String> lines = new java.util.LinkedHashSet<>();
-        // Per module: does any selected test there exist because of the change itself?
-        Map<String, Boolean> moduleHasImpactedTest = new TreeMap<>();
+        // Per row: does any selected test there exist because of the change itself?
+        Map<String, Boolean> rowHasImpactedTest = new TreeMap<>();
         Map<String, Set<String>> methodNames = new HashMap<>();
         int floorTests = 0;
         int wholeClass = 0;
+        int unlocated = 0;
         for (String tid : res.toRun) {
             AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
-            AxiomRunner.ClassLocation loc = spec != null ? AxiomRunner.locate(index, spec.className()) : null;
+            List<AxiomRunner.ClassLocation> locs =
+                    spec != null ? AxiomRunner.locateAll(index, spec.className()) : List.of();
             boolean floorOnly = ALWAYS_RUN_REASONS.containsAll(res.reasons.getOrDefault(tid, List.of()));
             if (floorOnly) floorTests++;
-            if (loc == null) {
+            if (locs.isEmpty()) {
                 lines.add(tid);
+                unlocated++;
                 continue;
             }
-            moduleHasImpactedTest.merge(loc.moduleId(), !floorOnly, Boolean::logicalOr);
-            if (spec.uniqueId() == null && !namesAMethod(index, spec, methodNames)) {
-                wholeClass++;
-                lines.add(loc.moduleId() + "\t" + spec.className());
-            } else {
-                lines.add(loc.moduleId() + "\t" + tid);
+            boolean whole = false;
+            for (AxiomRunner.ClassLocation loc : locs) {
+                rowHasImpactedTest.merge(loc.moduleId(), !floorOnly, Boolean::logicalOr);
+                if (spec.uniqueId() == null && !namesAMethod(index, loc.moduleId(), spec, methodNames)) {
+                    whole = true;
+                    lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + spec.className());
+                } else {
+                    lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + tid);
+                }
             }
+            if (whole) wholeClass++;
         }
-        long floorOnlyModules = moduleHasImpactedTest.values().stream().filter(v -> !v).count();
+        long floorOnlyRows = rowHasImpactedTest.values().stream().filter(v -> !v).count();
         return new GradleFilter(
-                new ArrayList<>(lines), moduleHasImpactedTest.size(), (int) floorOnlyModules, floorTests, wholeClass);
+                new ArrayList<>(lines), rowHasImpactedTest.size(), (int) floorOnlyRows, floorTests, wholeClass,
+                new java.util.LinkedHashSet<>(rowHasImpactedTest.keySet()), unlocated);
     }
 
     /**
      * Whether the test's name, or its part before the first {@code [} or {@code (} (which is
-     * what the filter script keeps of a parameterized name), is a method of its class.
+     * what the filter script keeps of a parameterized name), is a method of its class in the
+     * given row.
      */
     private static boolean namesAMethod(
-            Map<String, AxiomRunner.ClassLocation> index, AxiomRunner.TestSpec spec, Map<String, Set<String>> cache) {
-        Set<String> declared = cache.computeIfAbsent(spec.className(), cls -> {
+            Map<String, List<AxiomRunner.ClassLocation>> index, String row, AxiomRunner.TestSpec spec,
+            Map<String, Set<String>> cache) {
+        Set<String> declared = cache.computeIfAbsent(row + "\t" + spec.className(), k -> {
             Set<String> names = new HashSet<>();
-            String current = cls;
-            // Follow superclasses for as long as their class files are among the test classes
+            String current = spec.className();
+            // Follow superclasses for as long as their class files are among the row's test classes
             for (int depth = 0; current != null && depth < 32; depth++) {
-                AxiomRunner.ClassLocation loc = AxiomRunner.locate(index, current);
-                if (loc == null) break;
+                Path classFile = null;
+                for (AxiomRunner.ClassLocation loc : AxiomRunner.locateAll(index, current)) {
+                    if (loc.moduleId().equals(row)) classFile = loc.classFile();
+                }
+                if (classFile == null) break;
                 try {
-                    org.objectweb.asm.ClassReader cr = new org.objectweb.asm.ClassReader(Files.readAllBytes(loc.classFile()));
+                    org.objectweb.asm.ClassReader cr = new org.objectweb.asm.ClassReader(Files.readAllBytes(classFile));
                     cr.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
                         @Override
                         public org.objectweb.asm.MethodVisitor visitMethod(
@@ -539,30 +596,55 @@ public final class AxiomMain {
     }
 
     /**
-     * Sizes the forked worker pool from {@code --threads} / {@code --worker-heap} /
-     * {@code --heavy-heap} / {@code --memory-reserve} (each optional) and the memory available
-     * right now, applies the result, and returns the worker count.
+     * Sizes the forked worker pool from {@code --threads} / {@code --max-workers} /
+     * {@code --worker-heap} / {@code --heavy-heap} / {@code --memory-reserve} (each optional)
+     * and the memory available right now, applies the result, and returns the worker count.
      */
     private static int resolveThreads(Map<String, String> flags) {
         Integer threads = flags.containsKey("threads") ? Integer.valueOf(flags.get("threads")) : null;
         String heap = flags.containsKey("worker-heap") ? flags.get("worker-heap") : System.getProperty("axiom.worker.xmx");
         String heavy = flags.containsKey("heavy-heap") ? flags.get("heavy-heap") : System.getProperty("axiom.worker.heavy.xmx");
+        long available = AxiomRunner.availableMemoryBytes();
         long reserve = -1L;
         if (flags.containsKey("memory-reserve")) {
             reserve = AxiomRunner.parseMemorySize(flags.get("memory-reserve"));
             if (reserve < 0L) {
                 throw new IllegalArgumentException("--memory-reserve expects a size such as 4g or 512m, got: " + flags.get("memory-reserve"));
             }
+        } else if (available > 0L) {
+            // Daemons of the build that just ran are still alive and may grow: leave them room
+            List<AxiomRunner.BuildDaemon> daemons = AxiomRunner.findBuildDaemons();
+            long growth = AxiomRunner.daemonGrowthBytes(daemons);
+            if (growth > 0L) {
+                double gib = 1024.0 * 1024.0 * 1024.0;
+                reserve = AxiomRunner.reserveWithDaemons(available, growth);
+                System.out.printf(
+                        "[axiom-runner] %d Gradle/Kotlin daemon(s) are alive and may grow by up to %.1f GiB: %.1f GiB is kept"
+                                + " free instead of %.1f GiB. Stopping them first (./gradlew --stop) leaves more memory for workers.%n",
+                        daemons.size(), growth / gib, reserve / gib, AxiomRunner.defaultMemoryReserve(available) / gib);
+            }
         }
-        AxiomRunner.WorkerSizing sizing = AxiomRunner.sizeWorkers(
-                Runtime.getRuntime().availableProcessors(), AxiomRunner.availableMemoryBytes(), threads, heap, reserve, heavy);
+        int cpus = Runtime.getRuntime().availableProcessors();
+        // A cap, unlike --threads: memory may still give fewer workers
+        String maxWorkers = flags.containsKey("max-workers") ? flags.get("max-workers") : System.getenv("AXIOM_MAX_WORKERS");
+        int cap = cpus;
+        if (maxWorkers != null && !maxWorkers.isBlank()) {
+            try {
+                cap = Math.max(1, Math.min(cpus, Integer.parseInt(maxWorkers.trim())));
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("--max-workers (or AXIOM_MAX_WORKERS) expects a number, got: " + maxWorkers);
+            }
+        }
+        AxiomRunner.WorkerSizing sizing = AxiomRunner.sizeWorkers(cap, available, threads, heap, reserve, heavy);
         System.setProperty("axiom.worker.xmx", sizing.heap());
         System.setProperty("axiom.worker.heavy.xmx", sizing.heavyHeap());
         if (sizing.budgetBytes() > 0L) {
             System.setProperty("axiom.worker.budget.bytes", Long.toString(sizing.budgetBytes()));
+            System.setProperty("axiom.worker.reserve.bytes", Long.toString(Math.max(0L, available - sizing.budgetBytes())));
         }
-        System.out.printf("[axiom-runner] Up to %d workers x -Xmx%s (%d CPUs; %s; classes that need more get -Xmx%s)%n",
-                sizing.workers(), sizing.heap(), Runtime.getRuntime().availableProcessors(), sizing.reason(), sizing.heavyHeap());
+        System.out.printf("[axiom-runner] Up to %d workers x -Xmx%s (%d CPUs%s; %s; classes that need more get -Xmx%s)%n",
+                sizing.workers(), sizing.heap(), cpus, cap < cpus ? ", capped at " + cap + " workers" : "",
+                sizing.reason(), sizing.heavyHeap());
         return sizing.workers();
     }
 
@@ -583,6 +665,9 @@ public final class AxiomMain {
             double gib = 1024.0 * 1024.0 * 1024.0;
             System.out.printf("[axiom-runner] Memory: %.1f GiB available at the start, never less than %.1f GiB during the run%n",
                     startBytes / gib, lowestBytes / gib);
+        }
+        for (String n : s.notes()) {
+            System.err.println("  NOTE: " + n);
         }
         for (String f : s.failures()) {
             System.err.println("  FAIL: " + f);
@@ -790,7 +875,7 @@ public final class AxiomMain {
 
     public static GoldenStore readGolden(Path goldenFile) throws IOException {
         if (goldenFile.toString().endsWith(".axb")) {
-            return AxiomBinaryStore.readBinary(goldenFile).toGoldenStore();
+            return AxiomBinaryStore.readGoldenStore(goldenFile);
         }
         Map<String, String> atoms = new HashMap<>();
         Map<String, WitnessRecord> tests = new TreeMap<>();
@@ -851,6 +936,33 @@ public final class AxiomMain {
      * unsealed. With {@code repo == null} nothing can be settled and every lookup unseals.
      */
     public static WitnessSet readWitnesses(Path witnessDir, Path repo) throws IOException {
+        return settleWitnesses(witnessDir, repo != null ? new DynamicAtoms.RepoIndex(repo) : null);
+    }
+
+    /** The witnesses of one file by test id; lines of the same test are merged. */
+    private static Map<String, RawWitness> readWitnessFile(Path f) throws IOException {
+        Map<String, RawWitness> raws = new HashMap<>();
+        try (BufferedReader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.isBlank()) continue;
+                String testId = extractJsonString(line, "\"test\":\"");
+                if (testId == null) continue;
+                RawWitness raw = raws.computeIfAbsent(testId, k -> new RawWitness());
+                raw.passed &= line.contains("\"passed\":true");
+                raw.durationUs = Math.max(raw.durationUs, extractJsonLong(line, "\"duration_us\":"));
+                raw.atoms.addAll(extractJsonStringArray(line, "\"atoms\":["));
+                raw.taints.addAll(extractJsonStringArray(line, "\"taints\":["));
+                raw.lookups.addAll(extractJsonStringArray(line, "\"lookups\":["));
+                if (!line.contains("\"sealed\":true") && !line.contains("\"taints\":[\"")) {
+                    raw.taints.add("UNSEALED_BY_RECORDER"); // witness from an agent that gives no reason
+                }
+            }
+        }
+        return raws;
+    }
+
+    private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
         if (Files.exists(witnessDir)) {
             List<Path> files = new ArrayList<>();
@@ -862,28 +974,37 @@ public final class AxiomMain {
                 }
             }
             Collections.sort(files);
-            for (Path f : files) {
-                try (BufferedReader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
-                    String line;
-                    while ((line = r.readLine()) != null) {
-                        if (line.isBlank()) continue;
-                        String testId = extractJsonString(line, "\"test\":\"");
-                        if (testId == null) continue;
-                        RawWitness raw = raws.computeIfAbsent(testId, k -> new RawWitness());
-                        raw.passed &= line.contains("\"passed\":true");
-                        raw.durationUs = Math.max(raw.durationUs, extractJsonLong(line, "\"duration_us\":"));
-                        raw.atoms.addAll(extractJsonStringArray(line, "\"atoms\":["));
-                        raw.taints.addAll(extractJsonStringArray(line, "\"taints\":["));
-                        raw.lookups.addAll(extractJsonStringArray(line, "\"lookups\":["));
-                        if (!line.contains("\"sealed\":true") && !line.contains("\"taints\":[\"")) {
-                            raw.taints.add("UNSEALED_BY_RECORDER"); // witness from an agent that gives no reason
-                        }
+            // Files are parsed in parallel. Merging the witnesses of a test is a union of sets, an
+            // AND and a maximum: the result does not depend on the order, which is kept anyway.
+            List<Map<String, RawWitness>> perFile;
+            try {
+                perFile = files.parallelStream()
+                        .map(f -> {
+                            try {
+                                return readWitnessFile(f);
+                            } catch (IOException e) {
+                                throw new java.io.UncheckedIOException(e);
+                            }
+                        })
+                        .collect(java.util.stream.Collectors.toList());
+            } catch (java.io.UncheckedIOException e) {
+                throw e.getCause();
+            }
+            for (Map<String, RawWitness> fileRaws : perFile) {
+                for (Map.Entry<String, RawWitness> e : fileRaws.entrySet()) {
+                    RawWitness more = e.getValue();
+                    RawWitness raw = raws.putIfAbsent(e.getKey(), more);
+                    if (raw != null) {
+                        raw.passed &= more.passed;
+                        raw.durationUs = Math.max(raw.durationUs, more.durationUs);
+                        raw.atoms.addAll(more.atoms);
+                        raw.taints.addAll(more.taints);
+                        raw.lookups.addAll(more.lookups);
                     }
                 }
             }
         }
 
-        DynamicAtoms.RepoIndex index = repo != null ? new DynamicAtoms.RepoIndex(repo) : null;
         Map<String, DynamicAtoms.Resolution> resolved = new HashMap<>();
         Map<String, WitnessRecord> records = new TreeMap<>();
         Map<String, List<String>> unsealedTests = new TreeMap<>();
@@ -991,7 +1112,11 @@ public final class AxiomMain {
         for (int i = offset; i < args.length; i++) {
             if (args[i].startsWith("--")) {
                 String k = args[i].substring(2);
-                if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
+                // --flag=value, for values that themselves start with "--" (--worker-jvm-args=--add-opens=...)
+                int eq = k.indexOf('=');
+                if (eq > 0) {
+                    map.put(k.substring(0, eq), k.substring(eq + 1));
+                } else if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
                     map.put(k, args[++i]);
                 } else {
                     map.put(k, "true");

@@ -1,0 +1,464 @@
+package dev.axiom.runner;
+
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+
+/**
+ * Starts worker JVMs the way Gradle starts the test JVM of a {@code Test} task.
+ *
+ * <p>One worker serves one row of the manifest (one Gradle test task). Its process working
+ * directory is the task's working directory, its application class path is the task's test
+ * runtime classpath, and the task's system properties and JVM arguments are real command-line
+ * arguments. A test that opens {@code src/test/resources/x.json}, an ArchUnit freeze store, a
+ * {@code ClassLoader.getSystemResource} lookup or a {@code java.class.path} scan therefore
+ * behaves as it does under Gradle. None of that can be had by setting {@code user.dir} or by
+ * loading the classpath through a {@code URLClassLoader} inside a shared JVM: the JDK resolves
+ * relative paths against the directory the process was started in.
+ *
+ * <p>The only thing added to the classpath is a directory with the three worker classes
+ * ({@link AxiomWorkerMain}, {@link TestExecution}, {@code junit4.Junit4ClassRun}), last, so
+ * the rest of Axiom (the agent, its relocated ASM, its JUnit Platform listener registration)
+ * never becomes visible to tests.
+ */
+final class WorkerLauncher implements AutoCloseable {
+
+    /** Packages (as resource prefixes) whose classes a worker JVM needs. */
+    private static final String[] WORKER_CLASS_PREFIXES = {
+        "dev/axiom/runner/AxiomWorkerMain", "dev/axiom/runner/TestExecution", "dev/axiom/runner/junit4/"
+    };
+    /** JVM arguments of a Gradle test task that the runner decides itself or must not repeat. */
+    private static final String[] DROPPED_ARG_PREFIXES = {
+        "-Xmx", "-Xms", "-agentlib:", "-agentpath:", "-XX:MaxHeapSize", "-XX:InitialHeapSize",
+        "-XX:+HeapDumpOnOutOfMemoryError", "-XX:HeapDumpPath", "-XX:OnOutOfMemoryError", "-XX:+ExitOnOutOfMemoryError",
+        "-XX:+CrashOnOutOfMemoryError", "-Xdebug", "-Xrunjdwp", "-Daxiom."
+    };
+    private static final int LAST_OUTPUT_BYTES = 4096;
+
+    private final String defaultJava = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    private final List<String> extraJvmArgs;
+    private final boolean trace;
+    private final AtomicInteger workerIds = new AtomicInteger();
+    private final Map<String, String> javaByExecutable = new ConcurrentHashMap<>();
+    private Path runDir;
+    private Path workerClasses;
+
+    WorkerLauncher() {
+        this.extraJvmArgs = splitArgs(System.getProperty("axiom.worker.jvmargs", ""));
+        this.trace = Boolean.getBoolean("axiom.runner.trace");
+    }
+
+    /** Whitespace-separated JVM arguments ({@code --worker-jvm-args}). */
+    static List<String> splitArgs(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        for (String a : text.trim().split("\\s+")) {
+            if (!a.isEmpty()) out.add(a);
+        }
+        return out;
+    }
+
+    private synchronized Path runDir() throws IOException {
+        if (runDir == null) {
+            runDir = Files.createTempDirectory("axiom-run-");
+        }
+        return runDir;
+    }
+
+    /** A directory holding only the classes a worker needs, copied out of this JVM's classpath once per run. */
+    private synchronized Path workerClasses() throws IOException {
+        if (workerClasses != null) return workerClasses;
+        Path out = Files.createDirectories(runDir().resolve("worker-classes"));
+        Path source;
+        try {
+            source = Path.of(WorkerLauncher.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        } catch (URISyntaxException | RuntimeException e) {
+            throw new IOException("cannot locate Axiom's own classes: " + e, e);
+        }
+        int copied = 0;
+        if (Files.isDirectory(source)) {
+            try (var stream = Files.walk(source)) {
+                for (Path p : (Iterable<Path>) stream.filter(Files::isRegularFile)::iterator) {
+                    String rel = source.relativize(p).toString().replace(File.separatorChar, '/');
+                    if (isWorkerClass(rel)) {
+                        Path target = out.resolve(rel);
+                        Files.createDirectories(target.getParent());
+                        Files.copy(p, target);
+                        copied++;
+                    }
+                }
+            }
+        } else {
+            try (JarFile jar = new JarFile(source.toFile())) {
+                for (Enumeration<JarEntry> e = jar.entries(); e.hasMoreElements(); ) {
+                    JarEntry entry = e.nextElement();
+                    if (entry.isDirectory() || !isWorkerClass(entry.getName())) continue;
+                    Path target = out.resolve(entry.getName());
+                    Files.createDirectories(target.getParent());
+                    try (InputStream in = jar.getInputStream(entry)) {
+                        Files.copy(in, target);
+                    }
+                    copied++;
+                }
+            }
+        }
+        if (copied == 0) {
+            throw new IOException("no worker classes found in " + source);
+        }
+        workerClasses = out;
+        return out;
+    }
+
+    private static boolean isWorkerClass(String resource) {
+        if (!resource.endsWith(".class")) return false;
+        for (String prefix : WORKER_CLASS_PREFIXES) {
+            if (resource.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The JVM arguments of a worker, in command-line order, without the classpath.
+     *
+     * <ol>
+     *   <li>the Gradle task's own arguments from the manifest (assertions, {@code --add-opens},
+     *       encoding and locale, anything the build sets), minus heap sizes and agents; without
+     *       them, what Gradle adds by default: {@code -ea};</li>
+     *   <li>what the runner decides: heap, die at once when out of memory, a small start-up
+     *       footprint;</li>
+     *   <li>the task's system properties, then {@code --worker-jvm-args}, which therefore win.</li>
+     * </ol>
+     */
+    List<String> jvmArgs(AxiomRunner.ModuleClasspath row, String heap, int workerId) {
+        List<String> args = new ArrayList<>();
+        // A flag of another JDK version in the build's arguments must not stop the worker from starting
+        args.add("-XX:+IgnoreUnrecognizedVMOptions");
+        AxiomRunner.Launch launch = row.launch();
+        if (launch.jvmArgs().isEmpty()) {
+            args.add("-ea");
+        } else {
+            for (String a : launch.jvmArgs()) {
+                if (!isDropped(a)) args.add(a);
+            }
+        }
+        args.add("-Xmx" + heap);
+        // Start small and grow: most modules need a fraction of the max heap, and what a JVM
+        // never touches is memory the next worker can have
+        args.add("-Xms" + initialHeap(heap));
+        // SerialGC avoids G1's per-worker GC thread pools and remembered-set RSS overhead across
+        // many single-threaded workers; skipped if the build or --worker-jvm-args picks a GC.
+        if (!hasGcFlag(launch.jvmArgs()) && !hasGcFlag(extraJvmArgs)) {
+            args.add("-XX:+UseSerialGC");
+        }
+        // Die at once on OOM so the coordinator retries the class with more heap, instead of a
+        // JVM that spins in GC until the CI runner goes down
+        args.add("-XX:+ExitOnOutOfMemoryError");
+        args.add("-XX:-UsePerfData");
+        for (Map.Entry<String, String> e : row.systemProperties().entrySet()) {
+            args.add("-D" + e.getKey() + "=" + e.getValue());
+        }
+        // Gradle numbers its test workers; builds use this to keep parallel forks apart (ports, temp dirs)
+        if (!row.systemProperties().containsKey("org.gradle.test.worker")) {
+            args.add("-Dorg.gradle.test.worker=" + workerId);
+        }
+        // Gradle leaves java.io.tmpdir alone and gives ProjectBuilder and TestKit this directory
+        if (launch.tmpDir() != null && !row.systemProperties().containsKey("org.gradle.internal.worker.tmpdir")) {
+            Path work = launch.tmpDir().resolve("work");
+            if (usableTmpDir(work)) args.add("-Dorg.gradle.internal.worker.tmpdir=" + work);
+        }
+        args.addAll(extraJvmArgs);
+        return args;
+    }
+
+    private static boolean isDropped(String arg) {
+        for (String prefix : DROPPED_ARG_PREFIXES) {
+            if (arg.startsWith(prefix)) return true;
+        }
+        // An agent the tests need (Mockito's inline mock maker) stays; coverage and Axiom's own
+        // recording agent are not part of a plain run
+        if (arg.startsWith("-javaagent:")) {
+            String lower = arg.toLowerCase(Locale.ROOT);
+            return lower.contains("jacoco") || lower.contains("axiom-agent");
+        }
+        return false;
+    }
+
+    private static boolean hasGcFlag(List<String> args) {
+        for (String a : args) {
+            if (a.startsWith("-XX:+Use") && a.endsWith("GC")) return true;
+        }
+        return false;
+    }
+
+    private static String initialHeap(String maxHeap) {
+        long max = AxiomRunner.parseMemorySize(maxHeap);
+        long mb = max <= 0L ? 64L : Math.max(16L, Math.min(64L, max / (1024L * 1024L)));
+        return mb + "m";
+    }
+
+    private static boolean usableTmpDir(Path dir) {
+        try {
+            Files.createDirectories(dir);
+            return Files.isWritable(dir);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * The java binary for a row: the one the Gradle task launches (its toolchain) when the
+     * manifest names it and it can run the worker classes, otherwise this JVM's.
+     */
+    String javaFor(AxiomRunner.ModuleClasspath row) {
+        String wanted = row.launch().javaExecutable();
+        if (wanted == null || wanted.isBlank()) return defaultJava;
+        return javaByExecutable.computeIfAbsent(wanted, exe -> {
+            Path bin = Path.of(exe);
+            if (!Files.isExecutable(bin)) return defaultJava;
+            int feature = javaFeatureVersion(bin);
+            // The worker classes are compiled for Java 17
+            if (feature > 0 && feature < 17) {
+                System.err.printf(
+                        "[axiom-runner] %s is Java %d, older than the 17 the worker needs: its tests run on %s instead%n",
+                        exe, feature, defaultJava);
+                return defaultJava;
+            }
+            return exe;
+        });
+    }
+
+    /** Feature version from {@code <java home>/release}, or -1 if it cannot be read. */
+    static int javaFeatureVersion(Path javaBinary) {
+        try {
+            Path home = javaBinary.toRealPath().getParent().getParent();
+            for (String line : Files.readAllLines(home.resolve("release"), StandardCharsets.UTF_8)) {
+                if (line.startsWith("JAVA_VERSION=")) {
+                    String v = line.substring("JAVA_VERSION=".length()).replace("\"", "").trim();
+                    if (v.startsWith("1.")) v = v.substring(2);
+                    int end = 0;
+                    while (end < v.length() && Character.isDigit(v.charAt(end))) end++;
+                    return end == 0 ? -1 : Integer.parseInt(v.substring(0, end));
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // unknown
+        }
+        return -1;
+    }
+
+    /** One argument per line, quoted per the JDK's {@code @argfile} rules. */
+    static String argFileContent(List<String> args) {
+        StringBuilder sb = new StringBuilder();
+        for (String a : args) {
+            sb.append('"');
+            for (int i = 0; i < a.length(); i++) {
+                char c = a.charAt(i);
+                switch (c) {
+                    case '\\' -> sb.append("\\\\");
+                    case '"' -> sb.append("\\\"");
+                    case '\n' -> sb.append("\\n");
+                    case '\r' -> sb.append("\\r");
+                    case '\t' -> sb.append("\\t");
+                    case '\f' -> sb.append("\\f");
+                    default -> sb.append(c);
+                }
+            }
+            sb.append("\"\n");
+        }
+        return sb.toString();
+    }
+
+    /** Starts a worker for {@code row} with the given max heap. */
+    Worker start(AxiomRunner.ModuleClasspath row, String heap) throws IOException {
+        int id = workerIds.incrementAndGet();
+        List<String> args = new ArrayList<>(jvmArgs(row, heap, id));
+        args.add("-cp");
+        args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + workerClasses());
+        args.add("dev.axiom.runner.AxiomWorkerMain");
+        // The classpath of an Android module is far longer than a command line may be
+        Path argFile = runDir().resolve("worker-" + id + ".args");
+        Files.writeString(argFile, argFileContent(args), StandardCharsets.UTF_8);
+
+        String java = javaFor(row);
+        ProcessBuilder pb = new ProcessBuilder(java, "@" + argFile);
+        Path cwd = row.workingDir();
+        if (cwd != null && Files.isDirectory(cwd)) {
+            pb.directory(cwd.toFile());
+        }
+        // The environment is inherited as it is, as a Gradle test worker inherits the daemon's
+        Map<String, String> env = pb.environment();
+        // glibc keeps one malloc arena per thread and never gives them back; two is the usual
+        // cap for JVMs in containers and costs nothing measurable
+        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux")) {
+            env.putIfAbsent("MALLOC_ARENA_MAX", "2");
+        }
+        if (trace) {
+            System.err.printf("[axiom-trace] start worker %d for %s: %s @%s (cwd %s)%n",
+                    id, row.key(), java, argFile, pb.directory() == null ? "inherited" : pb.directory());
+        }
+        return new Worker(id, row.key(), heap, pb.start(), argFile);
+    }
+
+    /** A live worker JVM and the pipes to it. */
+    static final class Worker {
+        final int id;
+        final String rowKey;
+        final String heap;
+        final Process proc;
+        private final Path argFile;
+        private final BufferedWriter to;
+        private final BufferedReader from;
+        private final byte[] lastOutput = new byte[LAST_OUTPUT_BYTES];
+        private long outputBytes;
+        /** Chunks this JVM has finished: a class that fails in a JVM that ran others first may be a victim of them. */
+        int chunksDone;
+        /** Set before the coordinator kills the worker itself (memory pressure): its chunk is not a crash. */
+        volatile boolean preempted;
+        /** When the chunk it is running was sent, or 0 while idle. */
+        volatile long chunkStartNanos;
+
+        Worker(int id, String rowKey, String heap, Process proc, Path argFile) {
+            this.id = id;
+            this.rowKey = rowKey;
+            this.heap = heap;
+            this.proc = proc;
+            this.argFile = argFile;
+            this.to = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
+            this.from = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+            // Test output is not kept, but its tail says why a JVM died or never started
+            Thread drain = new Thread(this::drainStderr, "axiom-worker-" + id + "-stderr");
+            drain.setDaemon(true);
+            drain.start();
+        }
+
+        private void drainStderr() {
+            byte[] buf = new byte[8192];
+            try (InputStream err = proc.getErrorStream()) {
+                int n;
+                while ((n = err.read(buf)) > 0) {
+                    synchronized (lastOutput) {
+                        for (int i = 0; i < n; i++) {
+                            lastOutput[(int) (outputBytes++ % LAST_OUTPUT_BYTES)] = buf[i];
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+                // the worker is gone
+            }
+        }
+
+        /** The last lines the worker wrote, for the message about a JVM that died. */
+        String lastOutput(int maxLines) {
+            byte[] copy;
+            synchronized (lastOutput) {
+                int len = (int) Math.min(outputBytes, LAST_OUTPUT_BYTES);
+                copy = new byte[len];
+                long start = outputBytes - len;
+                for (int i = 0; i < len; i++) {
+                    copy[i] = lastOutput[(int) ((start + i) % LAST_OUTPUT_BYTES)];
+                }
+            }
+            String[] lines = new String(copy, StandardCharsets.UTF_8).split("\\R");
+            List<String> tail = new ArrayList<>();
+            for (int i = lines.length - 1; i >= 0 && tail.size() < maxLines; i--) {
+                if (!lines[i].isBlank()) tail.add(0, lines[i].strip());
+            }
+            return String.join(" | ", tail);
+        }
+
+        boolean isAlive() {
+            return proc.isAlive();
+        }
+
+        /** Sends one chunk and waits for the reply; null if the worker died first. */
+        String run(List<String> testIds) {
+            chunkStartNanos = System.nanoTime();
+            try {
+                to.write("RUN_CHUNK\t" + AxiomWorkerMain.b64(String.join("\n", testIds)) + "\n");
+                to.flush();
+                String line;
+                while ((line = from.readLine()) != null) {
+                    if (line.startsWith(AxiomWorkerMain.PROTO_PREFIX)) {
+                        chunksDone++;
+                        return line.substring(AxiomWorkerMain.PROTO_PREFIX.length());
+                    }
+                }
+            } catch (IOException workerGone) {
+                // Broken pipe: same as a worker that exited without replying
+            } finally {
+                chunkStartNanos = 0L;
+            }
+            return null;
+        }
+
+        /** Asks the worker to exit and makes sure it does. */
+        void stop() {
+            try {
+                to.write("QUIT\n");
+                to.flush();
+                to.close();
+                if (!proc.waitFor(3, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly();
+                }
+            } catch (IOException | RuntimeException e) {
+                proc.destroyForcibly();
+            } catch (InterruptedException e) {
+                proc.destroyForcibly();
+                Thread.currentThread().interrupt();
+            } finally {
+                try {
+                    to.close();
+                } catch (IOException ignored) {
+                }
+                try {
+                    from.close();
+                } catch (IOException ignored) {
+                }
+            }
+            try {
+                Files.deleteIfExists(argFile);
+            } catch (IOException ignored) {
+            }
+        }
+
+        /** Kills the JVM now. The thread that waits for its reply sees it as gone. */
+        void kill() {
+            proc.destroyForcibly();
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        if (runDir == null) return;
+        try (var stream = Files.walk(runDir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (IOException ignored) {
+        }
+        runDir = null;
+        workerClasses = null;
+    }
+}

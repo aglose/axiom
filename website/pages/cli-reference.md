@@ -45,7 +45,7 @@ axiom pack --golden <golden.axg> --out <golden.axb>
 ```
 
 ### `axiom select`
-Computes the exact proven `RUN` and `SKIP` test sets against a `.axb` or `.axg` Golden Witness Store. Pass `--manifest` and `--gradle-filter-out` to emit a module-scoped TSV for `axiom-filter.init.gradle.kts`.
+Computes the exact proven `RUN` and `SKIP` test sets against a `.axb` or `.axg` Golden Witness Store. Pass `--manifest` and `--gradle-filter-out` to emit a task-scoped TSV for `axiom-filter.init.gradle.kts`, and `--gradle-tasks-out` to get the paths of the test tasks that have selected tests, one per line, so the Gradle invocation can name exactly those tasks.
 
 ```bash
 axiom select \
@@ -53,7 +53,7 @@ axiom select \
   --golden <golden.axb> \
   [--target android|desktop] \
   [--out <selected.txt>] \
-  [--manifest <classpaths.tsv> --gradle-filter-out <selected-by-module.tsv>] \
+  [--manifest <classpaths.tsv> --gradle-filter-out <selected-by-module.tsv> [--gradle-tasks-out <tasks.txt>]] \
   [--verbose]
 ```
 
@@ -76,7 +76,7 @@ axiom stage1 --repo <dir> [--golden <golden.axb>] [--graph <module-graph.tsv>] [
 ```
 
 ### `axiom run`
-Executes selected tests (or `ALL`) directly using either the fast in-process pool (for small PRs) or a parallel forked worker JVM pool (for multi-module, Robolectric, and large suites; recycles workers cleanly so JIT Code Cache never fills). Supports JUnit 4, Robolectric 4.x, JUnit 5, ArchUnit `@ArchTest` fields, and JUnit Platform `[engine:...]` unique IDs. Fails closed if `0` requested tests match the manifest.
+Executes selected tests (or `ALL`) on forked worker JVMs that are started the way Gradle starts the test JVM of each `Test` task. Supports JUnit 4, Robolectric 4.x, JUnit 5, ArchUnit `@ArchTest` fields, and JUnit Platform `[engine:...]` unique IDs. Fails closed if `0` requested tests match the manifest.
 
 ```bash
 axiom run \
@@ -84,20 +84,29 @@ axiom run \
   --tests <ALL|@selected.txt|Class#method,...> \
   [--golden <golden.axb>] \
   [--threads 8] \
+  [--max-workers 6] \
   [--worker-heap 2g] \
   [--heavy-heap 4g] \
   [--memory-reserve 4g] \
-  [--forked | --in-process] \
+  [--isolated-retries 20] \
+  [--worker-jvm-args "-XX:+UseSerialGC"] \
+  [--in-process] \
   [--trace]
 ```
 
 - **Test ids are matched exactly.** Kotlin backtick names may contain commas or end in a space, so prefer `--tests @selected.txt` (one id per line, never trimmed). In a comma-separated list, a comma only separates ids where a new `Class#` or `[engine:` id starts.
-- **Workers.** Axiom starts one forked worker per CPU and sizes them from the memory that is free when the run starts (on Linux it reads the cgroup limit and what other processes, such as Gradle daemons, already hold). A reserve is left alone for what Axiom does not control, such as daemons that grow: 15% of the free memory, at least 2 GiB, or `--memory-reserve SIZE`. Each worker is budgeted its heap plus 512 MB out of the rest. When memory is short the heap gives way first, from `2g` down to `1g`, and only then the worker count. `--threads N` and `--worker-heap SIZE` are used as given; the first line of output shows what was chosen and why. On Linux the last lines of output include the lowest free memory seen during the run (page cache is not counted as used).
+- **A worker is a Gradle test JVM.** Each worker serves one test task of the manifest. Its process working directory is the task's working directory (the module directory), its class path is the task's test runtime classpath on the application class loader, and the task's system properties and JVM arguments (`-ea`, `--add-opens`, encoding and locale, the toolchain's `java`, `org.gradle.test.worker`) are real command-line arguments. Relative paths (`src/test/resources/…`, an ArchUnit freeze store), `ClassLoader.getSystemResource` and `java.class.path` therefore behave as under Gradle. Heap sizes are not copied (Axiom sizes the heap itself), nor are debug agents and the JaCoCo agent; other Java agents, such as Mockito's, are. A task with `forkEvery` gets a new JVM as often as Gradle gives it one. The environment is inherited from the shell that runs `axiom run`; variables that the build sets with `environment(...)` are not exported, so export them in that shell.
+- **Modules with several test tasks.** Every `Test` task is a row of the manifest (flavors, build types). A class that several tasks compile runs in each of them.
+- **Workers.** Axiom starts one forked worker per CPU and sizes them from the memory that is free when the run starts (on Linux it reads the cgroup limit and what other processes, such as Gradle daemons, already hold). A reserve is left alone for what Axiom does not control: 15% of the free memory, at least 2 GiB, or `--memory-reserve SIZE`. If Gradle or Kotlin daemons are alive and have not yet grown to their `-Xmx`, the reserve is raised by what they can still take (at most doubled). Each worker is budgeted its heap plus 512 MB out of the rest. When memory is short the heap gives way first, from `2g` down to `1g`, and only then the worker count. `--threads N` and `--worker-heap SIZE` are used as given; `--max-workers N` (or `AXIOM_MAX_WORKERS`) only caps what Axiom would choose. The first line of output shows what was chosen and why. On Linux the last lines of output include the lowest free memory seen during the run (page cache is not counted as used).
+- **Memory pressure during the run.** On Linux the runner samples the free memory four times a second. When it falls below half the reserve, one worker pauses at its next chunk boundary; when it falls below a quarter, one worker is stopped at once and its tests run again later. Workers come back when memory has recovered. The log says each time this happens. A run next to a build that suddenly needs memory gets slower instead of taking the machine down.
 - **Heavy classes.** A class that needs more heap than a worker has runs alone on a worker with `--heavy-heap` (default `4g`; the module's Gradle `maxHeapSize` from the manifest if that is larger; never more than the memory budget). Classes that use ArchUnit go there from the start; any other class goes there after it has killed a normal worker on its own. No memory is set aside for this: normal workers stop at their next chunk boundary until the heavy class is done.
-- **Scheduling.** Work is cut into chunks of whole classes balanced by recorded run time (pass `--golden` so durations are known), so a slow class gets a worker to itself instead of queueing behind others. A worker keeps the module it has loaded for as long as that module has work. The wall time of a full run is bounded below by the slowest single test class.
-- **Crashes.** If a worker JVM dies (out of memory, `System.exit`, native crash), its chunk is retried on fresh workers, one class at a time. A class that then kills its worker alone gets one more run with the heavy heap, and only if that worker dies too is the class reported as failed, with the exit code (`3` is out of memory, `137` is usually the container's memory limit).
-- **JUnit 4 names.** A test is found by the name it was recorded under, including JUnitParams `@TestCaseName` names that do not contain the method name. If that name no longer exists but its method does (an edited parameter row, a name that contains a hash code), every test of the method runs in its place.
-- **`--trace`** prints one line per finished chunk (when, how long, which module) to show where the time goes.
+- **Scheduling.** Work is cut into chunks of whole classes balanced by recorded run time (pass `--golden` so durations are known), so a slow class gets a worker to itself instead of queueing behind others. A worker keeps the task it has loaded for as long as that task has work. The wall time of a full run is bounded below by the slowest single test class.
+- **Crashes.** If a worker JVM dies (out of memory, `System.exit`, native crash), its chunk is retried on fresh workers, one class at a time. A class that then kills its worker alone gets one more run with the heavy heap, and only if that worker dies too is the class reported as failed, with the exit code (`3` is out of memory, `137` is usually the container's memory limit) and the last lines the JVM printed.
+- **Classes that fail only after other classes.** A class that fails in a JVM that had already run other classes (a leaked static, a Mockito matcher left behind by an earlier test) is run once more, alone in a fresh JVM, and that result is the one that counts. If it passes there it is listed under `NOTE:` at the end of the run, because it depends on what runs before it. `--isolated-retries N` limits how many classes get this second run (default 20; `0` turns it off).
+- **Names that no longer exist.** A test is found by the name it was recorded under, including JUnitParams `@TestCaseName` names that do not contain the method name. If the name is gone but its method is still there (an edited parameter row, a name that contains a hash code), every test of the method runs in its place. If the method is gone too (the PR renamed or removed the test), the rest of the class runs in its place and the old name is listed under `NOTE:`; it fails only if a test that ran in its place fails, or if the class has no tests left at all.
+- **`--in-process`** runs the tests inside Axiom's own JVM instead, through one class loader per task. That saves the start of a JVM, but the tests see Axiom's working directory and JVM arguments, not the task's; use it for pure-JVM tests on a developer machine only. `axiom daemon` works this way for small requests.
+- **`--worker-jvm-args "…"`** appends JVM arguments (separated by spaces) to every worker, after the task's own. Write `--worker-jvm-args=--add-opens=…` when the value itself starts with `--`.
+- **`--trace`** prints one line per finished chunk (when, how long, which task) and one per worker start, to show where the time goes.
 
 ### `axiom daemon` & `axiom daemon-run`
 Starts a persistent localhost worker pool for sub-100 ms local edit-test loops.
@@ -144,7 +153,7 @@ Attaches `-javaagent:axiom-agent-all.jar` to every Gradle `Test` task.
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`
-Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps\tmaxHeap`, including Robolectric/Android `systemProperties` and the task's `maxHeapSize`) for `axiom run` and `axiom daemon`.
+Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps\tmaxHeap\tbase64Launch`) for `axiom run` and `axiom daemon`: one row per `Test` task with its classpath, system properties and `maxHeapSize`, and in the seventh column how Gradle launches its test JVMs (working directory, toolchain `java`, test classes directories, `forkEvery`, JVM arguments). The environment is never exported. The task appends, so delete the file before exporting; if a row is there twice, the last one is used. Manifests of older exports (five or six columns) still load.
 
 | System Property / Env Var | Default | Description |
 |---|---|---|
@@ -158,7 +167,14 @@ Registers `axiomExportGraph` on every project to export exact resolved `ProjectD
 | `-Daxiom.graph.file` / `AXIOM_GRAPH_FILE` | `$TMPDIR/axiom-module-graph.tsv` | Destination module dependency graph TSV |
 
 ### `axiom-filter.init.gradle.kts`
-Applies Axiom's method-level test selection natively inside Gradle `Test` tasks while staying 100% Configuration Cache and Isolated Projects compliant. When fed a module-scoped TSV (`--gradle-filter-out`), unaffected modules have their `Test` tasks disabled (`enabled = false`) at configuration time so Gradle skips spinning up worker JVMs for them completely.
+Applies Axiom's method-level test selection natively inside Gradle `Test` tasks while staying 100% Configuration Cache and Isolated Projects compliant. When fed a task-scoped TSV (`--gradle-filter-out`; the first column is a project path or a task path), `Test` tasks without a selected test are skipped (`onlyIf`), so Gradle starts no test JVM for them.
+
+The selection file is read when the tasks execute, not while the build is configured. Only its *path* is a configuration input, so a new selection written to the same path reuses the configuration cache. Two things still decide whether the cache is hit:
+
+- **The task list.** Gradle keeps one cache entry per list of requested tasks as typed, order included. A fixed list (`testDebugUnitTest`) always hits, but Gradle then checks or builds everything every test task depends on. The tasks from `--gradle-tasks-out` (sorted) build only what the selection needs, and miss the cache whenever the set of tasks is new. Use the fixed list where compilation is warm or build-cached and the selected tasks on cold runners.
+- **The init scripts.** A different set of `-I` scripts for the same task list rewrites the entry. Keep the recording (`shadow-init`), export and filter invocations on different task lists or accept the miss when alternating.
+
+The patterns a task gets are one of its inputs: a task whose selection changed runs again, and results of another selection never come out of the build cache. A skipped task keeps the `TEST-*.xml` files of its last run on disk. In a composite build the first column is matched inside each build, and `--gradle-tasks-out` lists paths relative to the build that owns the task.
 
 | System Property / Env Var | Default | Description |
 |---|---|---|
