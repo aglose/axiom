@@ -85,14 +85,18 @@ axiom run \
   [--golden <golden.axb>] \
   [--threads 8] \
   [--worker-heap 2g] \
+  [--heavy-heap 4g] \
+  [--memory-reserve 4g] \
   [--forked | --in-process] \
   [--trace]
 ```
 
 - **Test ids are matched exactly.** Kotlin backtick names may contain commas or end in a space, so prefer `--tests @selected.txt` (one id per line, never trimmed). In a comma-separated list, a comma only separates ids where a new `Class#` or `[engine:` id starts.
-- **Workers.** Axiom starts one forked worker per CPU and sizes them from the memory that is free when the run starts (on Linux it reads the cgroup limit and what other processes, such as Gradle daemons, already hold). All workers together may use 90% of that; each is budgeted its heap plus 512 MB. When memory is short the heap gives way first, from `2g` down to `1g`, and only then the worker count. `--threads N` and `--worker-heap SIZE` are used as given; the first line of output shows what was chosen and why.
+- **Workers.** Axiom starts one forked worker per CPU and sizes them from the memory that is free when the run starts (on Linux it reads the cgroup limit and what other processes, such as Gradle daemons, already hold). A reserve is left alone for what Axiom does not control, such as daemons that grow: 15% of the free memory, at least 2 GiB, or `--memory-reserve SIZE`. Each worker is budgeted its heap plus 512 MB out of the rest. When memory is short the heap gives way first, from `2g` down to `1g`, and only then the worker count. `--threads N` and `--worker-heap SIZE` are used as given; the first line of output shows what was chosen and why. On Linux the last lines of output include the lowest free memory seen during the run (page cache is not counted as used).
+- **Heavy classes.** A class that needs more heap than a worker has runs alone on a worker with `--heavy-heap` (default `4g`; the module's Gradle `maxHeapSize` from the manifest if that is larger; never more than the memory budget). Classes that use ArchUnit go there from the start; any other class goes there after it has killed a normal worker on its own. No memory is set aside for this: normal workers stop at their next chunk boundary until the heavy class is done.
 - **Scheduling.** Work is cut into chunks of whole classes balanced by recorded run time (pass `--golden` so durations are known), so a slow class gets a worker to itself instead of queueing behind others. A worker keeps the module it has loaded for as long as that module has work. The wall time of a full run is bounded below by the slowest single test class.
-- **Crashes.** If a worker JVM dies (out of memory, `System.exit`, native crash), its chunk is retried once on a fresh worker, one class at a time; only a class that kills its worker twice is reported as failed.
+- **Crashes.** If a worker JVM dies (out of memory, `System.exit`, native crash), its chunk is retried on fresh workers, one class at a time. A class that then kills its worker alone gets one more run with the heavy heap, and only if that worker dies too is the class reported as failed, with the exit code (`3` is out of memory, `137` is usually the container's memory limit).
+- **JUnit 4 names.** A test is found by the name it was recorded under, including JUnitParams `@TestCaseName` names that do not contain the method name. If that name no longer exists but its method does (an edited parameter row, a name that contains a hash code), every test of the method runs in its place.
 - **`--trace`** prints one line per finished chunk (when, how long, which module) to show where the time goes.
 
 ### `axiom daemon` & `axiom daemon-run`
@@ -140,7 +144,7 @@ Attaches `-javaagent:axiom-agent-all.jar` to every Gradle `Test` task.
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`
-Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps`, including Robolectric/Android `systemProperties`) for `axiom run` and `axiom daemon`.
+Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps\tmaxHeap`, including Robolectric/Android `systemProperties` and the task's `maxHeapSize`) for `axiom run` and `axiom daemon`.
 
 | System Property / Env Var | Default | Description |
 |---|---|---|

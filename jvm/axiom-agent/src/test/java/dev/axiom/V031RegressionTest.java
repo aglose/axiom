@@ -116,8 +116,16 @@ class V031RegressionTest {
         assertTrue(mixed.failures().get(0).startsWith(cls + "#addsWithOneWrongRow(2, 2, 5) [1] -> "),
                 mixed.failures().toString());
 
-        // A parameter set that no longer exists must not ride along with its siblings
-        AxiomRunner.RunSummary stale = AxiomRunner.run(manifest, List.of(cls + "#adds(9, 9, 18) [7]"), null, 1);
+        // A parameter row that no longer exists is checked by running the method's current rows
+        AxiomRunner.RunSummary edited = AxiomRunner.run(manifest, List.of(cls + "#adds(9, 9, 18) [7]"), null, 1);
+        assertEquals(0, edited.failed(), edited.failures().toString());
+        assertEquals(1, edited.passed());
+        AxiomRunner.RunSummary editedBad = AxiomRunner.run(
+                manifest, List.of(cls + "#addsWithOneWrongRow(9, 9, 18) [7]"), null, 1);
+        assertEquals(1, editedBad.failed(), "a failing current row must fail the id it stands in for");
+
+        // A method that no longer exists must fail
+        AxiomRunner.RunSummary stale = AxiomRunner.run(manifest, List.of(cls + "#removed(9, 9, 18) [7]"), null, 1);
         assertEquals(1, stale.failed(), "an id that matches no test must fail");
     }
 
@@ -137,8 +145,9 @@ class V031RegressionTest {
                     "fixture.GoodNeighbourTest#passes"), null, 2);
             assertEquals(1, s.passed(), () -> "the class sharing a chunk with the crash must still pass: " + s.failures());
             assertEquals(1, s.failed(), s.failures().toString());
-            assertTrue(s.failures().get(0).contains("terminated unexpectedly twice on fixture.KillsJvmTest"),
+            assertTrue(s.failures().get(0).contains("terminated unexpectedly on fixture.KillsJvmTest"),
                     s.failures().toString());
+            assertTrue(s.failures().get(0).contains("exit code 137"), "the failure says how the JVM went away");
         } finally {
             System.clearProperty("axiom.runner.forked");
         }
@@ -207,14 +216,14 @@ class V031RegressionTest {
         // Too little for 15 workers even at the 1g floor: now the count drops
         AxiomRunner.WorkerSizing starved = AxiomRunner.sizeWorkers(15, 10 * gib, null, null);
         assertEquals("1g", starved.heap());
-        assertEquals(6, starved.workers());
+        assertEquals(5, starved.workers(), "2 GiB of the 10 are kept free");
 
         // Explicit flags are honoured
         assertEquals(15, AxiomRunner.sizeWorkers(15, 10 * gib, 15, "2g").workers());
         assertEquals("2g", AxiomRunner.sizeWorkers(15, 10 * gib, 15, "2g").heap());
         assertEquals(15, AxiomRunner.sizeWorkers(15, 10 * gib, 15, null).workers());
         assertEquals("1024m", AxiomRunner.sizeWorkers(15, 10 * gib, 15, null).heap());
-        assertEquals(2, AxiomRunner.sizeWorkers(15, 10 * gib, null, "4g").workers());
+        assertEquals(1, AxiomRunner.sizeWorkers(15, 10 * gib, null, "4g").workers());
         assertEquals(4, AxiomRunner.sizeWorkers(4, -1L, null, null).workers(), "unknown memory -> CPU count");
 
         assertEquals(2 * gib, AxiomRunner.parseMemorySize("2g"));

@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.1/axiom-v0.3.1-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.2/axiom-v0.3.2-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -75,7 +75,7 @@ See [Benchmarks](https://axiom-ci.web.app/benchmarks/) and [Soundness Proof](htt
 [![Axiom architecture](docs/architecture.svg)](https://axiom-ci.web.app/how-it-works/)
 
 1. **Stage 1 — Out-of-band pre-compile planner:** Parses single-root and rootless multi-composite `settings.gradle(.kts)` and `build.gradle(.kts)` graphs in milliseconds (no Gradle invocation) to skip unaffected modules before compiling.
-2. **Stage 2 — Exact bytecode witness agent (`axiom-boot` + `axiom-agent`):** A 308 KB shaded ASM agent hooks JUnit 4 `RunNotifier`, JUnit 5 `TestExecutionListener`, and Robolectric 4.x `SandboxClassLoader` automatically. Every test records canonical SHA-256 atoms for executed methods (`M:`), class hierarchy + vtable + `<clinit>` (`H:`), per-key XML resources (`R:`), manifests & binary assets (`ENV:`), and new `@Test` declarations (`TDECL:`). Tests invoking reflection, `ServiceLoader`, classpath resources, `System.getenv`, or filesystem reads are automatically marked `[UNSEALED]` and never skipped.
+2. **Stage 2 — Exact bytecode witness agent (`axiom-boot` + `axiom-agent`):** A 308 KB shaded ASM agent hooks JUnit 4 `RunNotifier`, JUnit 5 `TestExecutionListener`, and Robolectric 4.x `SandboxClassLoader` automatically. Every test records canonical SHA-256 atoms for executed methods (`M:`), class hierarchy + vtable + `<clinit>` (`H:`), per-key XML resources (`R:`), manifests & binary assets (`ENV:`), and new `@Test` declarations (`TDECL:`). Reflection by name, `ServiceLoader`, classpath resources and file reads are recorded as exact lookups; tests whose lookups cannot be tracked (`System.getenv`, generated resources, files outside the repository) are marked `[UNSEALED]` and never skipped.
 3. **Stage 3 — Warm isolated execution (`AxiomRunner` & `AxiomDaemon`):** Bypasses Gradle `Test` task overhead using per-worker isolated `URLClassLoader` pools, LPT test-class sharding, JDK 25 Project Leyden `-XX:AOTCache`, and an optional resident HTTP daemon (`87 ms` warm runs).
 4. **CI Shadow Mode & Merge-Queue Verifier:** Deploy in zero-risk Shadow Mode with `axiom verify` (exits non-zero if any skipped test ever fails in CI), then reuse disjoint PR proofs across merge-queue batches with `axiom merge-check`.
 

@@ -79,7 +79,7 @@ axiom replay --repo . --commits 50
 
 -   **Conservative taint sealing**
 
-    A test that reads a file, opens a classpath resource or loads a class by name depends on exactly that file, resource or class. Lookups that cannot be tracked (`ServiceLoader`, `System.getenv`, files outside the repository, generated resources) mark the test `[UNSEALED]`, and it is never skipped.
+    A test that reads a file, opens a classpath resource, loads a class by name or loads a service depends on exactly that file, resource, class or service registration. Lookups that cannot be tracked (`System.getenv`, files outside the repository, generated resources and service files) mark the test `[UNSEALED]`, and it is never skipped.
 
     [Soundness proof →](soundness.md)
 

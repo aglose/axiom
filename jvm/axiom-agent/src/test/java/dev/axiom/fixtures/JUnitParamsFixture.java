@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
+import junitparams.naming.TestCaseName;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -23,6 +24,21 @@ public class JUnitParamsFixture {
     @Test
     @Parameters({"1, 1, 2", "2, 2, 5"})
     public void addsWithOneWrongRow(int a, int b, int sum) {
+        assertEquals(sum, a + b);
+    }
+
+    /** The display name has nothing in common with the Java method name. */
+    @Test
+    @Parameters({"1, 2, 3", "2, 3, 5"})
+    @TestCaseName("sum of {0} and {1} is {2}")
+    public void addsWithCustomName(int a, int b, int sum) {
+        assertEquals(sum, a + b);
+    }
+
+    @Test
+    @Parameters({"1, 1, 2", "2, 2, 5"})
+    @TestCaseName("[{index}] {params} ({method})")
+    public void oldDefaultNameFormat(int a, int b, int sum) {
         assertEquals(sum, a + b);
     }
 

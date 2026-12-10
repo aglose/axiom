@@ -1,6 +1,6 @@
 // 100% Gradle 9.x Isolated Projects & Configuration Cache compliant init script that exports each
-// module's compiled test runtime classpath, module directory, and base64-encoded systemProperties
-// for `AxiomRunner` / `AxiomDaemon`.
+// module's compiled test runtime classpath, module directory, base64-encoded systemProperties and
+// max heap size for `AxiomRunner` / `AxiomDaemon`.
 //
 // Evaluates `t.classpath.files` and `t.systemProperties` inside an `@Input ListProperty<String>`
 // provider so Gradle resolves them AFTER AGP's UnitTestCreationAction finishes configuring each
@@ -61,7 +61,16 @@ gradle.lifecycle.beforeProject {
                             .joinToString("\n") { (k, v) -> "$k=$v" }
                         val propsB64 = java.util.Base64.getEncoder()
                             .encodeToString(propsSnapshot.toByteArray(Charsets.UTF_8))
-                        "$modPath\t${t.name}\t$modDir\t$cpStr\t$propsB64"
+                        // The heap Gradle gives this task's test JVMs, if the build sets one: axiom
+                        // gives at least as much to a class that needs more than a normal worker has.
+                        val maxHeap = try {
+                            t.maxHeapSize
+                                ?: t.jvmArgs?.lastOrNull { it.startsWith("-Xmx") }?.removePrefix("-Xmx")
+                                ?: ""
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        "$modPath\t${t.name}\t$modDir\t$cpStr\t$propsB64\t$maxHeap"
                     }
                 }
             }

@@ -175,8 +175,8 @@ public final class AxiomMain {
         Map<String, String> atoms = stats.atoms();
         WitnessSet witnessSet = readWitnesses(witnessDir, repo);
         Map<String, WitnessRecord> witnesses = witnessSet.records();
-        // Files and resources that tests read: hashed now, re-hashed from the working tree by `select`
-        atoms.putAll(DynamicAtoms.compute(repo, witnessSet.dynamicAtoms()));
+        // Files, resources and services that tests looked up: hashed now, re-hashed from the working tree by `select`
+        atoms.putAll(DynamicAtoms.compute(repo, witnessSet.dynamicAtoms(), stats));
 
         if (outFile.getParent() != null) {
             Files.createDirectories(outFile.getParent());
@@ -215,7 +215,7 @@ public final class AxiomMain {
     private static void printUnsealedReport(WitnessSet ws) {
         int total = ws.records().size();
         int unsealed = ws.unsealedTests().size();
-        System.out.printf("[axiom] Unsealed tests (run on every PR): %d of %d | tests with exactly tracked lookups: %d (%d file/resource atoms)%n",
+        System.out.printf("[axiom] Unsealed tests (run on every PR): %d of %d | tests with exactly tracked lookups: %d (%d file/resource/service atoms)%n",
                 unsealed, total, ws.testsWithTrackedLookups(), ws.dynamicAtoms().size());
         if (unsealed == 0) return;
         Map<String, Integer> byKind = new TreeMap<>();
@@ -244,13 +244,13 @@ public final class AxiomMain {
         GoldenStore golden = readGolden(goldenFile);
         AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
         Map<String, String> currentAtoms = stats.atoms();
-        // FILE:/RES: atoms exist only because a test read that file; re-hash exactly those
+        // FILE:/RES:/SVC: atoms exist only because a test looked that up; re-hash exactly those
         List<String> dynamicKeys = new ArrayList<>();
         for (String key : golden.atoms.keySet()) {
             if (DynamicAtoms.isDynamic(key)) dynamicKeys.add(key);
         }
         if (!dynamicKeys.isEmpty()) {
-            currentAtoms.putAll(DynamicAtoms.compute(repo, dynamicKeys));
+            currentAtoms.putAll(DynamicAtoms.compute(repo, dynamicKeys, stats));
         }
 
         int missingFromCurrent = 0;
@@ -354,37 +354,27 @@ public final class AxiomMain {
             if (gradleFilterOut.getParent() != null) {
                 Files.createDirectories(gradleFilterOut.getParent());
             }
-            Map<String, String> clsToMod = manifestFile != null && Files.isRegularFile(manifestFile)
-                    ? AxiomRunner.indexClassesToModules(AxiomRunner.readManifest(manifestFile))
+            Map<String, AxiomRunner.ClassLocation> index = manifestFile != null && Files.isRegularFile(manifestFile)
+                    ? AxiomRunner.indexTestClasses(AxiomRunner.readManifest(manifestFile))
                     : Map.of();
-            StringBuilder sb = new StringBuilder();
-            // Per module: does any selected test there exist because of the change itself?
-            Map<String, Boolean> moduleHasImpactedTest = new TreeMap<>();
-            int floorTests = 0;
-            for (String tid : res.toRun) {
-                AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
-                String mod = spec != null ? clsToMod.get(spec.className()) : null;
-                if (mod == null && spec != null && spec.className().indexOf('$') > 0) {
-                    mod = clsToMod.get(spec.className().substring(0, spec.className().indexOf('$')));
-                }
-                boolean floorOnly = ALWAYS_RUN_REASONS.containsAll(res.reasons.getOrDefault(tid, List.of()));
-                if (floorOnly) floorTests++;
-                if (mod != null) {
-                    sb.append(mod).append('\t').append(tid).append('\n');
-                    moduleHasImpactedTest.merge(mod, !floorOnly, Boolean::logicalOr);
-                } else {
-                    sb.append(tid).append('\n');
-                }
-            }
-            Files.writeString(gradleFilterOut, sb.toString(), StandardCharsets.UTF_8);
-            if (!moduleHasImpactedTest.isEmpty()) {
+            GradleFilter filter = buildGradleFilter(res, index);
+            Files.writeString(
+                    gradleFilterOut,
+                    filter.lines().isEmpty() ? "" : String.join("\n", filter.lines()) + "\n",
+                    StandardCharsets.UTF_8);
+            if (filter.testTasks() > 0) {
                 // Every module in the filter file costs one Gradle test task (JVM fork, classpath,
                 // Robolectric start-up) however few tests it runs, so say how many the floor adds.
-                long floorOnlyModules = moduleHasImpactedTest.values().stream().filter(v -> !v).count();
                 System.out.printf(
                         "[axiom] Gradle filter: %d test task(s) will run; %d of them only for the %d always-run test(s)"
                                 + " (unsealed, previously failed or no witness). `axiom snapshot` lists what unseals tests.%n",
-                        moduleHasImpactedTest.size(), floorOnlyModules, floorTests);
+                        filter.testTasks(), filter.floorOnlyTestTasks(), filter.floorTests());
+            }
+            if (filter.wholeClassTests() > 0) {
+                System.out.printf(
+                        "[axiom] Gradle filter: %d selected test(s) have a display name that is not a method name"
+                                + " (for example JUnitParams @TestCaseName); their classes run whole.%n",
+                        filter.wholeClassTests());
             }
         }
 
@@ -404,6 +394,92 @@ public final class AxiomMain {
                 System.out.println("  -> RUN " + test + "  [" + sample + "]");
             }
         }
+    }
+
+    /**
+     * @param lines content of the {@code --gradle-filter-out} file: {@code module<TAB>test id},
+     *     or a bare test id when the module is unknown
+     * @param wholeClassTests selected tests that are filtered by class instead of by name
+     */
+    public record GradleFilter(
+            List<String> lines, int testTasks, int floorOnlyTestTasks, int floorTests, int wholeClassTests) {}
+
+    /**
+     * Turns a selection into the lines {@code axiom-filter.init.gradle.kts} reads.
+     *
+     * <p>Gradle filters JUnit 4 tests by the name the runner offers it, which for some runners
+     * is the Java method even when the test is later reported under another name (JUnitParams
+     * with {@code @TestCaseName}). A pattern made from such a display name matches nothing and
+     * Gradle would drop the test without a word. So when the name of a selected test is not a
+     * method its class (or a superclass that can be read) declares, the whole class is selected.
+     */
+    public static GradleFilter buildGradleFilter(SelectionResult res, Map<String, AxiomRunner.ClassLocation> index) {
+        Set<String> lines = new java.util.LinkedHashSet<>();
+        // Per module: does any selected test there exist because of the change itself?
+        Map<String, Boolean> moduleHasImpactedTest = new TreeMap<>();
+        Map<String, Set<String>> methodNames = new HashMap<>();
+        int floorTests = 0;
+        int wholeClass = 0;
+        for (String tid : res.toRun) {
+            AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
+            AxiomRunner.ClassLocation loc = spec != null ? AxiomRunner.locate(index, spec.className()) : null;
+            boolean floorOnly = ALWAYS_RUN_REASONS.containsAll(res.reasons.getOrDefault(tid, List.of()));
+            if (floorOnly) floorTests++;
+            if (loc == null) {
+                lines.add(tid);
+                continue;
+            }
+            moduleHasImpactedTest.merge(loc.moduleId(), !floorOnly, Boolean::logicalOr);
+            if (spec.uniqueId() == null && !namesAMethod(index, spec, methodNames)) {
+                wholeClass++;
+                lines.add(loc.moduleId() + "\t" + spec.className());
+            } else {
+                lines.add(loc.moduleId() + "\t" + tid);
+            }
+        }
+        long floorOnlyModules = moduleHasImpactedTest.values().stream().filter(v -> !v).count();
+        return new GradleFilter(
+                new ArrayList<>(lines), moduleHasImpactedTest.size(), (int) floorOnlyModules, floorTests, wholeClass);
+    }
+
+    /**
+     * Whether the test's name, or its part before the first {@code [} or {@code (} (which is
+     * what the filter script keeps of a parameterized name), is a method of its class.
+     */
+    private static boolean namesAMethod(
+            Map<String, AxiomRunner.ClassLocation> index, AxiomRunner.TestSpec spec, Map<String, Set<String>> cache) {
+        Set<String> declared = cache.computeIfAbsent(spec.className(), cls -> {
+            Set<String> names = new HashSet<>();
+            String current = cls;
+            // Follow superclasses for as long as their class files are among the test classes
+            for (int depth = 0; current != null && depth < 32; depth++) {
+                AxiomRunner.ClassLocation loc = AxiomRunner.locate(index, current);
+                if (loc == null) break;
+                try {
+                    org.objectweb.asm.ClassReader cr = new org.objectweb.asm.ClassReader(Files.readAllBytes(loc.classFile()));
+                    cr.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                        @Override
+                        public org.objectweb.asm.MethodVisitor visitMethod(
+                                int access, String name, String descriptor, String signature, String[] exceptions) {
+                            names.add(name);
+                            return null;
+                        }
+                    }, org.objectweb.asm.ClassReader.SKIP_CODE | org.objectweb.asm.ClassReader.SKIP_DEBUG);
+                    String superName = cr.getSuperName();
+                    current = superName == null ? null : superName.replace('/', '.');
+                } catch (IOException | RuntimeException e) {
+                    break;
+                }
+            }
+            return names;
+        });
+        String name = spec.methodName();
+        if (declared.contains(name)) return true;
+        for (int i = 1; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '[' || c == '(') return declared.contains(name.substring(0, i));
+        }
+        return false;
     }
 
     private static void runStage1(
@@ -463,25 +539,51 @@ public final class AxiomMain {
     }
 
     /**
-     * Sizes the forked worker pool from {@code --threads} / {@code --worker-heap} (each optional)
-     * and the memory available right now, applies the chosen heap, and returns the worker count.
+     * Sizes the forked worker pool from {@code --threads} / {@code --worker-heap} /
+     * {@code --heavy-heap} / {@code --memory-reserve} (each optional) and the memory available
+     * right now, applies the result, and returns the worker count.
      */
     private static int resolveThreads(Map<String, String> flags) {
         Integer threads = flags.containsKey("threads") ? Integer.valueOf(flags.get("threads")) : null;
         String heap = flags.containsKey("worker-heap") ? flags.get("worker-heap") : System.getProperty("axiom.worker.xmx");
+        String heavy = flags.containsKey("heavy-heap") ? flags.get("heavy-heap") : System.getProperty("axiom.worker.heavy.xmx");
+        long reserve = -1L;
+        if (flags.containsKey("memory-reserve")) {
+            reserve = AxiomRunner.parseMemorySize(flags.get("memory-reserve"));
+            if (reserve < 0L) {
+                throw new IllegalArgumentException("--memory-reserve expects a size such as 4g or 512m, got: " + flags.get("memory-reserve"));
+            }
+        }
         AxiomRunner.WorkerSizing sizing = AxiomRunner.sizeWorkers(
-                Runtime.getRuntime().availableProcessors(), AxiomRunner.availableMemoryBytes(), threads, heap);
+                Runtime.getRuntime().availableProcessors(), AxiomRunner.availableMemoryBytes(), threads, heap, reserve, heavy);
         System.setProperty("axiom.worker.xmx", sizing.heap());
-        System.out.printf("[axiom-runner] Up to %d workers x -Xmx%s (%d CPUs; %s)%n",
-                sizing.workers(), sizing.heap(), Runtime.getRuntime().availableProcessors(), sizing.reason());
+        System.setProperty("axiom.worker.heavy.xmx", sizing.heavyHeap());
+        if (sizing.budgetBytes() > 0L) {
+            System.setProperty("axiom.worker.budget.bytes", Long.toString(sizing.budgetBytes()));
+        }
+        System.out.printf("[axiom-runner] Up to %d workers x -Xmx%s (%d CPUs; %s; classes that need more get -Xmx%s)%n",
+                sizing.workers(), sizing.heap(), Runtime.getRuntime().availableProcessors(), sizing.reason(), sizing.heavyHeap());
         return sizing.workers();
     }
 
     private static AxiomRunner.RunSummary runDirect(Path manifest, String testsArg, Path goldenFile, int threads) throws Exception {
         List<String> testIds = AxiomRunner.parseTestsArg(testsArg);
-        AxiomRunner.RunSummary s = AxiomRunner.run(manifest, testIds, goldenFile, threads);
+        AxiomRunner.RunSummary s;
+        long lowestBytes;
+        long startBytes;
+        try (AxiomRunner.MemoryWatch watch = new AxiomRunner.MemoryWatch()) {
+            s = AxiomRunner.run(manifest, testIds, goldenFile, threads);
+            lowestBytes = watch.lowestBytes();
+            startBytes = watch.startBytes();
+        }
         System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed) | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
                 s.passed() + s.failed(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), threads);
+        if (lowestBytes > 0L) {
+            // Page cache is not counted as used: it is given back before anything is killed
+            double gib = 1024.0 * 1024.0 * 1024.0;
+            System.out.printf("[axiom-runner] Memory: %.1f GiB available at the start, never less than %.1f GiB during the run%n",
+                    startBytes / gib, lowestBytes / gib);
+        }
         for (String f : s.failures()) {
             System.err.println("  FAIL: " + f);
         }

@@ -185,6 +185,112 @@ class ExactLookupTest {
         assertNull(DynamicAtoms.Lookup.parse("garbage"));
     }
 
+    // ---- ServiceLoader -----------------------------------------------------------------------
+
+    private static final String SERVICE = "com.demo.Plugin";
+    private static final String SERVICE_FILE = "META-INF/services/" + SERVICE;
+
+    @Test
+    void serviceLoaderCallsRecordWhichRegistrationFilesTheLoaderSaw() throws Exception {
+        String json = runInstrumented(serviceLoadingClass("com/demo/Loader"), "com.demo.Loader", "unused");
+        // junit-jupiter-engine registers a TestEngine; nothing registers a Runnable
+        for (String method : List.of("loadDefault", "loadWithLoader")) {
+            assertTrue(json.contains("\"SVC|org.junit.platform.engine.TestEngine|jar:file:"), json);
+            assertTrue(json.contains("|com/demo/Loader#" + method + "\""), method + " must record its lookup: " + json);
+        }
+        assertTrue(json.contains("\"SVC|java.lang.Runnable||com/demo/Loader#loadNothing\""), json);
+        assertTrue(json.contains("\"sealed\":true"), "ServiceLoader.load is no longer a taint: " + json);
+        assertFalse(json.contains("REFLECTION_SERVICE_LOADER"), json);
+    }
+
+    @Test
+    void aServiceWithOnlyLibraryProvidersIsSealedUntilTheRepositoryRegistersOne() throws Exception {
+        Path jar = Files.createTempFile("lib", ".jar"); // java.io.tmpdir is outside the fake repo
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry(SERVICE_FILE));
+            out.write("org.lib.LibraryPlugin\n".getBytes(StandardCharsets.UTF_8));
+            out.closeEntry();
+        }
+        Path golden = snapshot(witness(lookup("SVC", SERVICE, "jar:" + jar.toUri() + "!/" + SERVICE_FILE)));
+        String stored = Files.readString(golden);
+        assertTrue(stored.contains("A\tRES:" + SERVICE_FILE + "\tabsent"), stored);
+        assertTrue(stored.contains("A\tSVC:" + SERVICE + "\tabsent"), stored);
+        assertTrue(select(golden).toSkip().contains(TEST_ID), "library providers are trusted like library code");
+
+        // A hand-written registration appears in some module
+        Path source = write("feature/src/main/resources/" + SERVICE_FILE, "com.demo.PluginImpl\n");
+        AxiomMain.SelectionResult sel = select(golden);
+        assertTrue(sel.toRun().contains(TEST_ID));
+        assertEquals(List.of("RES:" + SERVICE_FILE), sel.reasons().get(TEST_ID));
+        Files.delete(source);
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+        Files.delete(jar);
+    }
+
+    @Test
+    void aRegistrationWrittenByAnAnnotationProcessorSelectsTestsThatLoadedTheService() throws Exception {
+        // The test found no provider at all when it was recorded
+        Path golden = snapshot(witness(lookup("SVC", SERVICE, "")));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+
+        // A PR adds `@AutoService(Plugin::class) class PluginImpl`: there is no source file to
+        // watch, only the processor's output in a build directory and the new class.
+        Path generated = write("feature/build/generated/ksp/debug/resources/" + SERVICE_FILE, "com.demo.PluginImpl\n");
+        assertTrue(select(golden).toSkip().contains(TEST_ID), "a name without a compiled class is not a provider yet");
+        Path classes = Files.createDirectories(repo.resolve("feature/build/classes/kotlin/main/com/demo"));
+        Files.write(classes.resolve("PluginImpl.class"), namedClass("com/demo/PluginImpl"));
+        AxiomMain.SelectionResult sel = select(golden);
+        assertTrue(sel.toRun().contains(TEST_ID));
+        assertTrue(sel.reasons().get(TEST_ID).contains("SVC:" + SERVICE), sel.reasons().toString());
+
+        // Removing the registration again restores the recorded state
+        Files.delete(generated);
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+    }
+
+    @Test
+    void aHandWrittenRegistrationIsTrackedThroughItsSourceAndBuildCopiesDoNotMatter() throws Exception {
+        Path classes = Files.createDirectories(repo.resolve("app/build/classes/kotlin/main/com/demo"));
+        Files.write(classes.resolve("PluginImpl.class"), namedClass("com/demo/PluginImpl"));
+        Files.write(classes.resolve("OtherPlugin.class"), namedClass("com/demo/OtherPlugin"));
+        Path source = write("app/src/main/resources/" + SERVICE_FILE, "com.demo.PluginImpl\n");
+        Path built = write("app/build/resources/main/" + SERVICE_FILE, "com.demo.PluginImpl\n");
+        // What a full test run leaves behind and a compile-only PR job does not have: a merged
+        // copy that also lists a provider from a library
+        Path merged = write("app/build/intermediates/java_res/debug/out/" + SERVICE_FILE,
+                "# merged\ncom.demo.PluginImpl\norg.lib.LibraryPlugin\n");
+
+        Path golden = snapshot(witness(lookup("SVC", SERVICE, built.toUri().toString())));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+        Files.delete(merged);
+        Files.delete(built);
+        assertTrue(select(golden).toSkip().contains(TEST_ID), "the same providers are registered: nothing changed");
+
+        Files.writeString(source, "com.demo.PluginImpl\ncom.demo.OtherPlugin\n");
+        assertTrue(select(golden).toRun().contains(TEST_ID), "a second provider was registered");
+        Files.writeString(source, "com.demo.OtherPlugin\n");
+        assertTrue(select(golden).toRun().contains(TEST_ID), "the provider was swapped");
+    }
+
+    @Test
+    void aRegistrationThatWasGeneratedWhenTheTestRanKeepsItUnsealed() throws Exception {
+        Path generated = write("app/build/generated/ksp/debugUnitTest/resources/" + SERVICE_FILE, "com.demo.PluginImpl\n");
+        assertUnsealed(lookup("SVC", SERVICE, generated.toUri().toString()), "SERVICE_FILE_GENERATED");
+    }
+
+    @Test
+    void aGradleUserHomeInsideTheWorkspaceHoldsLibrariesNotProjectFiles() throws Exception {
+        Path jar = repo.resolve(".gradle/caches/modules-2/files-2.1/org.lib/lib/1.0/lib-1.0.jar");
+        Files.createDirectories(jar.getParent());
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry(SERVICE_FILE));
+            out.write("org.lib.LibraryPlugin\n".getBytes(StandardCharsets.UTF_8));
+            out.closeEntry();
+        }
+        Path golden = snapshot(witness(lookup("SVC", SERVICE, "jar:" + jar.toUri() + "!/" + SERVICE_FILE)));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+    }
+
     // ---- helpers ----------------------------------------------------------------------------
 
     private void assertUnsealed(String lookup, String reason) throws Exception {
@@ -391,6 +497,67 @@ class ExactLookupTest {
             m.visitMaxs(0, 0);
             m.visitEnd();
         }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] namedClass(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    /**
+     * {@code readAll(String)} calls {@code ServiceLoader.load(Class)},
+     * {@code ServiceLoader.load(Class, ClassLoader)} and a load that finds nothing, each from its
+     * own method so the recorded call site names the shape.
+     */
+    private static byte[] serviceLoadingClass(String name) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        org.objectweb.asm.Type engine = org.objectweb.asm.Type.getObjectType("org/junit/platform/engine/TestEngine");
+        org.objectweb.asm.Type runnable = org.objectweb.asm.Type.getObjectType("java/lang/Runnable");
+
+        MethodVisitor a = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "loadDefault", "()V", null, null);
+        a.visitCode();
+        a.visitLdcInsn(engine);
+        a.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/ServiceLoader", "load",
+                "(Ljava/lang/Class;)Ljava/util/ServiceLoader;", false);
+        a.visitInsn(Opcodes.POP);
+        a.visitInsn(Opcodes.RETURN);
+        a.visitMaxs(0, 0);
+        a.visitEnd();
+
+        MethodVisitor b = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "loadWithLoader", "()V", null, null);
+        b.visitCode();
+        b.visitLdcInsn(engine);
+        b.visitInsn(Opcodes.ACONST_NULL); // null loader: the system class loader
+        b.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/ServiceLoader", "load",
+                "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;", false);
+        b.visitInsn(Opcodes.POP);
+        b.visitInsn(Opcodes.RETURN);
+        b.visitMaxs(0, 0);
+        b.visitEnd();
+
+        MethodVisitor c = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "loadNothing", "()V", null, null);
+        c.visitCode();
+        c.visitLdcInsn(runnable);
+        c.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/ServiceLoader", "load",
+                "(Ljava/lang/Class;)Ljava/util/ServiceLoader;", false);
+        c.visitInsn(Opcodes.POP);
+        c.visitInsn(Opcodes.RETURN);
+        c.visitMaxs(0, 0);
+        c.visitEnd();
+
+        MethodVisitor all = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "readAll", "(Ljava/lang/String;)V", null, null);
+        all.visitCode();
+        for (String m : List.of("loadDefault", "loadWithLoader", "loadNothing")) {
+            all.visitMethodInsn(Opcodes.INVOKESTATIC, name, m, "()V", false);
+        }
+        all.visitInsn(Opcodes.RETURN);
+        all.visitMaxs(0, 0);
+        all.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
     }

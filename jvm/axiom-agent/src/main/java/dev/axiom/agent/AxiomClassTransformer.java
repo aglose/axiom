@@ -221,7 +221,17 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                 taint("REFLECTION_CLASS_FOR_NAME:" + site);
                             }
                         } else if ("java/util/ServiceLoader".equals(owner) && "load".equals(mName)) {
-                            taint("REFLECTION_SERVICE_LOADER:" + site);
+                            if ("(Ljava/lang/Class;)Ljava/util/ServiceLoader;".equals(mDesc)) {
+                                mv.visitInsn(Opcodes.DUP); // service
+                                lookupCall("recordServiceLookup", "(Ljava/lang/Class;Ljava/lang/String;)V", site);
+                            } else if ("(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;".equals(mDesc)) {
+                                mv.visitInsn(Opcodes.DUP2); // service, loader
+                                lookupCall("recordServiceLookup",
+                                        "(Ljava/lang/Class;Ljava/lang/ClassLoader;Ljava/lang/String;)V", site);
+                            } else {
+                                // load(ModuleLayer, Class): providers come from module descriptors
+                                taint("REFLECTION_SERVICE_LOADER:" + site);
+                            }
                         } else if (isLoaderOwner
                                 && ("getResource".equals(mName)
                                         || "getResources".equals(mName)

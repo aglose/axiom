@@ -74,8 +74,15 @@ public final class AxiomRunner {
     private static final String DEFAULT_WORKER_HEAP = "2g";
     /** Smallest heap the automatic sizing will give a worker before it starts fewer workers instead. */
     private static final String MIN_AUTO_WORKER_HEAP = "1g";
-    private static final int WORKER_MEMORY_BUDGET_PERCENT = 90;
+    /** Heap of the one-class worker that runs classes a normal worker is too small for. */
+    private static final String DEFAULT_HEAVY_HEAP = "4g";
+    /** Share of the available memory that is left alone, and the least that is left alone. */
+    private static final int MEMORY_RESERVE_PERCENT = 15;
+    private static final long MIN_MEMORY_RESERVE_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long GIB = 1024L * 1024L * 1024L;
+    private static final long MIB = 1024L * 1024L;
+    /** Present in the constant pool of every class that uses ArchUnit, which imports whole classpaths. */
+    private static final byte[] ARCHUNIT_MARKER = "com/tngtech/archunit/".getBytes(StandardCharsets.US_ASCII);
     /** Metaspace, code cache, thread stacks and native memory budgeted per worker on top of its heap. */
     private static final long WORKER_NON_HEAP_BYTES = GIB / 2L;
 
@@ -87,9 +94,16 @@ public final class AxiomRunner {
             Path moduleDir,
             List<URL> urls,
             List<String> rawEntries,
-            Map<String, String> systemProperties) {
+            Map<String, String> systemProperties,
+            String maxHeap) {
         public ModuleClasspath(String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries) {
-            this(moduleId, taskName, moduleDir, urls, rawEntries, Map.of());
+            this(moduleId, taskName, moduleDir, urls, rawEntries, Map.of(), "");
+        }
+
+        public ModuleClasspath(
+                String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries,
+                Map<String, String> systemProperties) {
+            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, "");
         }
     }
 
@@ -182,15 +196,37 @@ public final class AxiomRunner {
         }
     }
 
-    /** How many forked workers to start and the max heap each gets. */
-    public record WorkerSizing(int workers, String heap, String reason) {}
+    /**
+     * How many forked workers to start and the max heap each gets.
+     *
+     * @param heavyHeap max heap of the one-class worker for classes that need more than {@code heap}
+     * @param budgetBytes memory all workers together may use, or {@code <= 0} if unknown
+     */
+    public record WorkerSizing(int workers, String heap, String reason, String heavyHeap, long budgetBytes) {}
+
+    /**
+     * Memory left alone when none is asked for: {@value #MEMORY_RESERVE_PERCENT}% of what is
+     * available, at least 2 GiB, never more than half. It is the margin for what axiom does not
+     * control: Gradle and Kotlin daemons that are still alive and may grow, and worker memory
+     * outside the Java heap that exceeds its estimate.
+     */
+    public static long defaultMemoryReserve(long availableBytes) {
+        if (availableBytes <= 0L) return 0L;
+        return Math.min(availableBytes / 2L,
+                Math.max(MIN_MEMORY_RESERVE_BYTES, availableBytes * MEMORY_RESERVE_PERCENT / 100L));
+    }
+
+    public static WorkerSizing sizeWorkers(int cpus, long availableBytes, Integer explicitThreads, String explicitHeap) {
+        return sizeWorkers(cpus, availableBytes, explicitThreads, explicitHeap, -1L, null);
+    }
 
     /**
      * Sizes the forked worker pool for speed first: one worker per CPU, and the heap is what gives
      * way when memory is short.
      *
-     * <p>All workers together may use {@value #WORKER_MEMORY_BUDGET_PERCENT}% of the memory that is
-     * available right now; each is budgeted its max heap plus {@code WORKER_NON_HEAP_BYTES}.
+     * <p>The budget for all workers together is the memory that is available right now minus a
+     * reserve ({@link #defaultMemoryReserve} unless given); each worker is budgeted its max heap
+     * plus {@code WORKER_NON_HEAP_BYTES}.
      * <ul>
      *   <li>Nothing given: keep {@code cpus} workers and shrink the heap from
      *       {@value #DEFAULT_WORKER_HEAP} down to {@value #MIN_AUTO_WORKER_HEAP}; only below that
@@ -201,37 +237,144 @@ public final class AxiomRunner {
      *   <li>Both given, or memory unknown: used as given.</li>
      * </ul>
      *
+     * <p>The heavy heap ({@value #DEFAULT_HEAVY_HEAP} unless given) is not added to the budget:
+     * a class that needs it waits until enough normal workers have stopped, so it is only capped
+     * to what the budget can hold at all.
+     *
      * @param availableBytes memory available to new processes, or {@code <= 0} if unknown
+     * @param reserveBytes memory to leave alone, or {@code < 0} for the default
+     * @param explicitHeavyHeap heap for classes that need a large one, or null for the default
      */
-    public static WorkerSizing sizeWorkers(int cpus, long availableBytes, Integer explicitThreads, String explicitHeap) {
+    public static WorkerSizing sizeWorkers(
+            int cpus, long availableBytes, Integer explicitThreads, String explicitHeap,
+            long reserveBytes, String explicitHeavyHeap) {
         int workers = Math.max(1, explicitThreads != null ? explicitThreads : cpus);
         String heap = explicitHeap != null ? explicitHeap : DEFAULT_WORKER_HEAP;
+        String heavy = explicitHeavyHeap != null ? explicitHeavyHeap : DEFAULT_HEAVY_HEAP;
         long heapBytes = parseMemorySize(heap);
-        if (availableBytes <= 0L || heapBytes <= 0L || (explicitThreads != null && explicitHeap != null)) {
-            return new WorkerSizing(workers, heap, availableBytes <= 0L ? "available memory unknown" : "as requested");
+        if (availableBytes <= 0L || heapBytes <= 0L) {
+            return new WorkerSizing(workers, heap, "available memory unknown", heavy, -1L);
         }
-        long budget = (long) (availableBytes * (WORKER_MEMORY_BUDGET_PERCENT / 100.0));
-        String avail = String.format(java.util.Locale.ROOT, "%.1f GiB available", availableBytes / (double) GIB);
+        long reserve = Math.min(availableBytes, reserveBytes >= 0L ? reserveBytes : defaultMemoryReserve(availableBytes));
+        long budget = availableBytes - reserve;
+        String avail = String.format(java.util.Locale.ROOT, "%.1f GiB available, %.1f GiB of it kept free",
+                availableBytes / (double) GIB, reserve / (double) GIB);
+        if (explicitHeavyHeap == null) {
+            // Never more than the whole budget can hold; never less than a normal worker
+            long cap = Math.max(parseMemorySize(MIN_AUTO_WORKER_HEAP), budget - WORKER_NON_HEAP_BYTES);
+            if (parseMemorySize(heavy) > cap) heavy = (cap / MIB / 64L * 64L) + "m";
+        }
+        if (explicitThreads != null && explicitHeap != null) {
+            return new WorkerSizing(workers, heap, "as requested; " + avail, heavy, budget);
+        }
         if (explicitHeap != null) {
             int fit = (int) Math.max(1L, Math.min(workers, budget / (heapBytes + WORKER_NON_HEAP_BYTES)));
-            return new WorkerSizing(fit, heap, fit < workers ? "worker count limited by memory, " + avail : avail);
+            return new WorkerSizing(fit, heap, fit < workers ? "worker count limited by memory, " + avail : avail, heavy, budget);
         }
         long floor = parseMemorySize(MIN_AUTO_WORKER_HEAP);
         long perWorkerHeap = budget / workers - WORKER_NON_HEAP_BYTES;
         if (perWorkerHeap >= heapBytes) {
-            return new WorkerSizing(workers, heap, avail);
+            return new WorkerSizing(workers, heap, avail, heavy, budget);
         }
         if (perWorkerHeap >= floor || explicitThreads != null) {
-            long mb = Math.max(floor, perWorkerHeap) / (1024L * 1024L) / 64L * 64L;
-            return new WorkerSizing(workers, mb + "m", "heap reduced to keep every worker, " + avail);
+            long mb = Math.max(floor, perWorkerHeap) / MIB / 64L * 64L;
+            return new WorkerSizing(workers, mb + "m", "heap reduced to keep every worker, " + avail, heavy, budget);
         }
         int fit = (int) Math.max(1L, Math.min(workers, budget / (floor + WORKER_NON_HEAP_BYTES)));
-        return new WorkerSizing(fit, MIN_AUTO_WORKER_HEAP, "worker count limited by memory, " + avail);
+        return new WorkerSizing(fit, MIN_AUTO_WORKER_HEAP, "worker count limited by memory, " + avail, heavy, budget);
     }
 
     /** Max heap given to each forked worker ({@code -Daxiom.worker.xmx}, default {@code 2g}). */
     public static String workerHeap() {
         return System.getProperty("axiom.worker.xmx", DEFAULT_WORKER_HEAP);
+    }
+
+    /** Max heap of the one-class worker for heavy classes ({@code -Daxiom.worker.heavy.xmx}, default {@code 4g}). */
+    public static String heavyWorkerHeap() {
+        return System.getProperty("axiom.worker.heavy.xmx", DEFAULT_HEAVY_HEAP);
+    }
+
+    /**
+     * Memory accounting of one forked run, in MiB. A normal worker holds {@code normalMb}
+     * permits while its JVM is alive, a heavy-class worker holds its own, larger amount, and
+     * together they never hold more than {@code totalMb}.
+     */
+    record MemoryPlan(long heapBytes, String heavyHeap, long heavyBytes, int normalMb, int totalMb) {
+
+        static MemoryPlan of(int workers, String heap, String heavyHeap, long budgetBytes) {
+            long heapBytes = parseMemorySize(heap);
+            if (heapBytes <= 0L) heapBytes = parseMemorySize(DEFAULT_WORKER_HEAP);
+            long heavyBytes = parseMemorySize(heavyHeap);
+            if (heavyBytes < heapBytes) {
+                heavyBytes = heapBytes;
+                heavyHeap = heap;
+            }
+            int normalMb = (int) ((heapBytes + WORKER_NON_HEAP_BYTES) / MIB);
+            // Explicit --threads/--worker-heap are honoured even past the budget
+            long totalMb = Math.max((long) workers * normalMb, (heavyBytes + WORKER_NON_HEAP_BYTES) / MIB);
+            if (budgetBytes > 0L) totalMb = Math.max(totalMb, budgetBytes / MIB);
+            return new MemoryPlan(heapBytes, heavyHeap, heavyBytes, normalMb, (int) Math.min(Integer.MAX_VALUE, totalMb));
+        }
+
+        /** Heap for a heavy class of a module whose Gradle test task asks for {@code moduleMaxHeap}. */
+        String heavyHeapFor(String moduleMaxHeap) {
+            long wanted = Math.max(heavyBytes, parseMemorySize(moduleMaxHeap));
+            long cap = (long) totalMb * MIB - WORKER_NON_HEAP_BYTES;
+            if (wanted > cap) wanted = cap;
+            return wanted == heavyBytes ? heavyHeap : (wanted / MIB) + "m";
+        }
+
+        int permitsFor(String heap) {
+            return (int) Math.min(totalMb, (parseMemorySize(heap) + WORKER_NON_HEAP_BYTES) / MIB);
+        }
+    }
+
+    /**
+     * Watches the memory that is still available while tests run and remembers the lowest value,
+     * so a run can say how close it came to the limit. Linux only (it needs the cgroup or
+     * {@code /proc/meminfo} numbers); elsewhere {@link #lowestBytes} stays -1.
+     */
+    public static final class MemoryWatch implements Closeable {
+        private final long startBytes;
+        private volatile long lowest;
+        private final Thread sampler;
+
+        public MemoryWatch() {
+            boolean linux = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("linux");
+            this.startBytes = linux ? linuxAvailableBytes(Path.of("/proc"), Path.of("/sys/fs/cgroup")) : -1L;
+            this.lowest = startBytes;
+            if (startBytes <= 0L) {
+                this.sampler = null;
+                return;
+            }
+            this.sampler = new Thread(() -> {
+                try {
+                    while (true) {
+                        Thread.sleep(500L);
+                        long now = linuxAvailableBytes(Path.of("/proc"), Path.of("/sys/fs/cgroup"));
+                        if (now > 0L && now < lowest) lowest = now;
+                    }
+                } catch (InterruptedException done) {
+                    // closed
+                }
+            }, "axiom-memory-watch");
+            this.sampler.setDaemon(true);
+            this.sampler.start();
+        }
+
+        public long startBytes() {
+            return startBytes;
+        }
+
+        /** Lowest available memory seen so far, or -1 if it cannot be measured here. */
+        public long lowestBytes() {
+            return startBytes <= 0L ? -1L : lowest;
+        }
+
+        @Override
+        public void close() {
+            if (sampler != null) sampler.interrupt();
+        }
     }
 
     /**
@@ -332,7 +475,7 @@ public final class AxiomRunner {
         Map<String, ModuleClasspath> map = new LinkedHashMap<>();
         for (String line : Files.readAllLines(manifestFile, StandardCharsets.UTF_8)) {
             if (line.isBlank() || line.startsWith("#")) continue;
-            String[] parts = line.split("\t", 5);
+            String[] parts = line.split("\t", 6);
             if (parts.length < 3) continue;
             String mod = parts[0];
             String task = parts[1];
@@ -353,8 +496,9 @@ public final class AxiomRunner {
                     raw.add(e);
                 }
             }
+            String maxHeap = parts.length >= 6 ? parts[5].trim() : "";
             if (!raw.isEmpty()) {
-                map.put(mod, new ModuleClasspath(mod, task, modDir, urls, raw, sysProps));
+                map.put(mod, new ModuleClasspath(mod, task, modDir, urls, raw, sysProps, maxHeap));
             }
         }
         return map;
@@ -384,9 +528,12 @@ public final class AxiomRunner {
         return Base64.getEncoder().encodeToString(sb.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    /** Public helper for CLI (`axiom select --manifest ... --gradle-filter-out ...`) to map test classes to modules. */
-    public static Map<String, String> indexClassesToModules(Map<String, ModuleClasspath> classpaths) {
-        ConcurrentHashMap<String, String> map = new ConcurrentHashMap<>();
+    /** Where a test class lives: the module whose test classpath has it, and its class file. */
+    public record ClassLocation(String moduleId, Path classFile) {}
+
+    /** Top-level test classes of every module in the manifest, by fully qualified name. */
+    public static Map<String, ClassLocation> indexTestClasses(Map<String, ModuleClasspath> classpaths) {
+        ConcurrentHashMap<String, ClassLocation> map = new ConcurrentHashMap<>();
         classpaths.values().parallelStream().forEach(mcp -> {
             for (String entry : mcp.rawEntries()) {
                 File dir = new File(entry);
@@ -398,7 +545,7 @@ public final class AxiomRunner {
                         String rel = root.relativize(p).toString();
                         String fqcn = rel.substring(0, rel.length() - 6).replace(File.separatorChar, '.');
                         if (!fqcn.contains("$")) {
-                            map.putIfAbsent(fqcn, mcp.moduleId());
+                            map.putIfAbsent(fqcn, new ClassLocation(mcp.moduleId(), p));
                         }
                     });
                 } catch (IOException ignored) {
@@ -406,6 +553,67 @@ public final class AxiomRunner {
             }
         });
         return map;
+    }
+
+    /** The location of {@code className}; a nested class is found next to its outer class. */
+    public static ClassLocation locate(Map<String, ClassLocation> index, String className) {
+        ClassLocation direct = index.get(className);
+        if (direct != null) return direct;
+        int dollar = className.indexOf('$');
+        if (dollar <= 0) return null;
+        // Nested test classes (JUnit 4 Enclosed, Jupiter @Nested) live with their outer class
+        ClassLocation outer = index.get(className.substring(0, dollar));
+        if (outer == null) return null;
+        String simple = className.substring(className.lastIndexOf('.') + 1);
+        return new ClassLocation(outer.moduleId(), outer.classFile().resolveSibling(simple + ".class"));
+    }
+
+    /** Public helper for CLI (`axiom select --manifest ... --gradle-filter-out ...`) to map test classes to modules. */
+    public static Map<String, String> indexClassesToModules(Map<String, ModuleClasspath> classpaths) {
+        Map<String, String> out = new HashMap<>();
+        indexTestClasses(classpaths).forEach((cls, loc) -> out.put(cls, loc.moduleId()));
+        return out;
+    }
+
+    /**
+     * Whether a class should get the large heap up front instead of dying in a normal worker
+     * first: it uses ArchUnit, whose importer holds a model of every class on the classpath.
+     */
+    static boolean needsLargeHeap(Path classFile) {
+        try {
+            return indexOf(Files.readAllBytes(classFile), ARCHUNIT_MARKER) >= 0;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static int indexOf(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i <= haystack.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    /** Why a worker JVM that sent no reply is gone, for the log and the failure text. */
+    static String describeExit(Process proc, String heap) {
+        try {
+            if (!proc.waitFor(5, TimeUnit.SECONDS)) return "it stopped answering";
+            int code = proc.exitValue();
+            return switch (code) {
+                // -XX:+ExitOnOutOfMemoryError
+                case 3 -> "exit code 3: out of memory with -Xmx" + heap;
+                case 137 -> "exit code 137: killed, usually by the memory limit of the container";
+                case 134 -> "exit code 134: the JVM aborted";
+                default -> "exit code " + code;
+            };
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "interrupted";
+        }
     }
 
     public static WarmPool createWarmPool(Path manifestFile, Path goldenFile, int threads) throws IOException {
@@ -559,6 +767,11 @@ public final class AxiomRunner {
                 remainingUs.merge(c.moduleId(), c.totalUs(), Long::sum);
             }
         }
+
+        /** A worker that stops working on {@code module} without asking for its next chunk. */
+        synchronized void leave(String module) {
+            if (module != null) workersOn.merge(module, -1, Integer::sum);
+        }
     }
 
     /** Persistent warm execution pool supporting both fast in-process and scalable forked execution. */
@@ -567,7 +780,7 @@ public final class AxiomRunner {
         private final Map<String, ModuleClasspath> classpaths;
         private final Map<String, Long> durations = new HashMap<>();
         private final List<String> allGoldenTests = new ArrayList<>();
-        private final Map<String, String> classToModule;
+        private final Map<String, ClassLocation> classIndex;
         private final int threads;
         private final ExecutorService executor;
         private final List<URLClassLoader> allLoaders = Collections.synchronizedList(new ArrayList<>());
@@ -584,7 +797,7 @@ public final class AxiomRunner {
                     allGoldenTests.add(r.testId());
                 }
             }
-            this.classToModule = indexClassesToModules(classpaths);
+            this.classIndex = indexTestClasses(classpaths);
             this.threads = Math.max(1, threads);
             this.executor = Executors.newFixedThreadPool(this.threads);
         }
@@ -622,11 +835,8 @@ public final class AxiomRunner {
             List<String> unmatched = new ArrayList<>();
             for (String rawId : testIds) {
                 TestSpec spec = parseTestSpec(rawId, durations.getOrDefault(rawId, 1_000L));
-                String mod = spec == null ? null : classToModule.get(spec.className());
-                if (mod == null && spec != null && spec.className().indexOf('$') > 0) {
-                    // Nested test classes (JUnit 4 Enclosed, Jupiter @Nested) live with their outer class
-                    mod = classToModule.get(spec.className().substring(0, spec.className().indexOf('$')));
-                }
+                ClassLocation loc = spec == null ? null : locate(classIndex, spec.className());
+                String mod = loc == null ? null : loc.moduleId();
                 if (mod == null) {
                     unmatched.add(rawId);
                     continue;
@@ -647,7 +857,7 @@ public final class AxiomRunner {
                 throw new IllegalStateException(
                         "[axiom-runner] ERROR: 0 of " + testIds.size()
                                 + " requested tests matched any module classpath in " + manifestFile
-                                + " (indexed " + classToModule.size() + " classes across " + classpaths.size()
+                                + " (indexed " + classIndex.size() + " classes across " + classpaths.size()
                                 + " modules). Verify that axiom-export produced non-empty classpaths.");
             }
 
@@ -728,146 +938,344 @@ public final class AxiomRunner {
          * Parallel forked worker JVM execution. Tests are cut into time-balanced chunks
          * ({@link #planChunks}) and handed out by a {@link ChunkScheduler} that keeps each worker
          * on the module it already has loaded. A worker JVM is replaced after
-         * {@value #WORKER_RECYCLE_AFTER_MODULES} modules (never in the middle of one), and a chunk
-         * whose worker dies is retried once, class by class, on a fresh worker.
+         * {@value #WORKER_RECYCLE_AFTER_MODULES} modules (never in the middle of one).
+         *
+         * <p><b>Worker deaths.</b> A worker JVM that dies (out of memory, {@code System.exit},
+         * native crash) is not a test result. The classes of its chunk are retried one per chunk
+         * on fresh workers; a class that then kills its worker alone is a heavy class.
+         *
+         * <p><b>Heavy classes.</b> A class that needs more heap than a normal worker has runs
+         * alone on a worker with the heavy heap: classes that use ArchUnit from the start, and
+         * classes that killed a normal worker on their own. Only a class that also kills that
+         * worker is reported as failed. The memory for the heavy heap is not set aside. Every worker JVM holds permits for its heap while it is alive; a
+         * heavy class asks for its larger amount and, at their next chunk boundary, as many
+         * normal workers as needed stop and wait until it is done.
          */
         private RunSummary executeWithForkedWorkers(
                 Map<String, List<TestSpec>> byModule, int totalRequested, long tStart) throws Exception {
-            List<ModuleChunk> chunks = planChunks(byModule, this.threads);
-            ChunkScheduler scheduler = new ChunkScheduler(chunks);
-            int workerCount = Math.min(this.threads, Math.max(1, chunks.size()));
-            AtomicInteger passedCount = new AtomicInteger();
-            AtomicInteger failedCount = new AtomicInteger();
-            AtomicInteger cwdRetries = new AtomicInteger();
-            List<String> failures = Collections.synchronizedList(new ArrayList<>());
+            MemoryPlan mem = MemoryPlan.of(
+                    this.threads, workerHeap(), heavyWorkerHeap(), Long.getLong("axiom.worker.budget.bytes", -1L));
 
-            String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-            String agentCp = System.getProperty("java.class.path");
+            // Classes known to need the large heap never go to a normal worker
+            Map<String, List<TestSpec>> normal = new TreeMap<>();
+            java.util.concurrent.ConcurrentLinkedDeque<ModuleChunk> heavyQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
+            for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
+                ModuleClasspath mcp = classpaths.get(e.getKey());
+                boolean largerHeapExists = mcp != null
+                        && parseMemorySize(mem.heavyHeapFor(mcp.maxHeap())) > mem.heapBytes();
+                Map<String, List<TestSpec>> heavyByClass = new LinkedHashMap<>();
+                Map<String, Boolean> isHeavy = new HashMap<>();
+                List<TestSpec> rest = new ArrayList<>();
+                for (TestSpec spec : e.getValue()) {
+                    boolean heavy = largerHeapExists && isHeavy.computeIfAbsent(spec.className(), cls -> {
+                        ClassLocation loc = locate(classIndex, cls);
+                        return loc != null && needsLargeHeap(loc.classFile());
+                    });
+                    if (heavy) heavyByClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
+                    else rest.add(spec);
+                }
+                if (!rest.isEmpty()) normal.put(e.getKey(), rest);
+                for (List<TestSpec> specs : heavyByClass.values()) {
+                    long us = 0L;
+                    for (TestSpec spec : specs) us += spec.estimatedUs();
+                    heavyQueue.add(new ModuleChunk(e.getKey(), specs, us, 0));
+                    System.err.printf("[axiom-runner] %s uses ArchUnit: it runs on its own worker with -Xmx%s%n",
+                            specs.get(0).className(), mem.heavyHeapFor(mcp.maxHeap()));
+                }
+            }
 
+            List<ModuleChunk> chunks = planChunks(normal, this.threads);
+            ForkedRun run = new ForkedRun(new ChunkScheduler(chunks), heavyQueue, mem, tStart);
+            int workerCount = Math.min(this.threads, Math.max(1, chunks.size() + heavyQueue.size()));
             List<Callable<Void>> workers = new ArrayList<>(workerCount);
             for (int w = 0; w < workerCount; w++) {
                 workers.add(() -> {
-                    Process proc = null;
-                    BufferedWriter toWorker = null;
-                    BufferedReader fromWorker = null;
-                    String loadedModule = null;
-                    int modulesLoaded = 0;
-                    try {
-                        ModuleChunk chunk;
-                        while ((chunk = scheduler.next(loadedModule)) != null) {
-                            ModuleClasspath mcp = classpaths.get(chunk.moduleId());
-                            if (mcp == null) continue;
-
-                            boolean switchingModule = !chunk.moduleId().equals(loadedModule);
-                            if (proc == null || !proc.isAlive()
-                                    || (switchingModule && modulesLoaded >= WORKER_RECYCLE_AFTER_MODULES)) {
-                                stopWorker(proc, toWorker);
-                                proc = startWorkerProcess(javaBin, agentCp);
-                                toWorker = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
-                                fromWorker = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
-                                modulesLoaded = 0;
-                                switchingModule = true;
-                            }
-                            if (switchingModule) modulesLoaded++;
-                            loadedModule = chunk.moduleId();
-
-                            String modDirB64 = AxiomWorkerMain.b64(mcp.moduleDir() != null ? mcp.moduleDir().toString() : "");
-                            String propsB64 = encodeSystemProperties(mcp.systemProperties());
-                            String cpB64 = AxiomWorkerMain.b64(String.join(File.pathSeparator, mcp.rawEntries()));
-                            StringBuilder testsPayload = new StringBuilder();
-                            for (TestSpec s : chunk.specs()) {
-                                if (testsPayload.length() > 0) testsPayload.append('\n');
-                                testsPayload.append(s.id());
-                            }
-                            String testsB64 = AxiomWorkerMain.b64(testsPayload.toString());
-
-                            long chunkStart = System.nanoTime();
-                            String reply = null;
-                            try {
-                                toWorker.write("RUN_CHUNK\t" + chunk.moduleId() + "\t" + modDirB64 + "\t"
-                                        + propsB64 + "\t" + cpB64 + "\t" + testsB64 + "\n");
-                                toWorker.flush();
-                                String line;
-                                while ((line = fromWorker.readLine()) != null) {
-                                    if (line.startsWith(AxiomWorkerMain.PROTO_PREFIX)) {
-                                        reply = line;
-                                        break;
-                                    }
-                                }
-                            } catch (IOException workerGone) {
-                                // Broken pipe: same as a worker that exited without replying
-                            }
-                            if (reply == null) {
-                                // The worker JVM died mid-chunk (OOM, System.exit, native crash). That is
-                                // not a test result: retry once on a fresh JVM, one class per chunk, so
-                                // only a class that kills its worker twice is reported as failed.
-                                stopWorker(proc, toWorker);
-                                proc = null;
-                                if (chunk.attempt() == 0) {
-                                    System.err.printf(
-                                            "[axiom-runner] Worker JVM died on %s (%d tests); retrying on a fresh worker%n",
-                                            chunk.moduleId(), chunk.specs().size());
-                                    scheduler.requeue(splitByClass(chunk));
-                                } else {
-                                    failedCount.addAndGet(chunk.specs().size());
-                                    failures.add(chunk.moduleId() + " -> forked worker terminated unexpectedly twice on "
-                                            + chunk.specs().get(0).className() + " (" + chunk.specs().size() + " tests)");
-                                }
-                                continue;
-                            }
-                            if (TRACE) {
-                                System.err.printf("[axiom-trace] t=%6d ms | chunk %6d ms | %-28s | %4d tests | est %6d ms%n",
-                                        (System.nanoTime() - tStart) / 1_000_000L,
-                                        (System.nanoTime() - chunkStart) / 1_000_000L,
-                                        chunk.moduleId(), chunk.specs().size(), chunk.totalUs() / 1_000L);
-                            }
-                            String[] rp = reply.split("\t", 4);
-                            int chunkPassed = Integer.parseInt(rp[1]);
-                            int chunkFailed = Integer.parseInt(rp[2]);
-                            List<String> chunkFailures = new ArrayList<>();
-                            if (rp.length >= 4 && !rp[3].isBlank()) {
-                                for (String f : AxiomWorkerMain.unb64(rp[3]).split("\n")) {
-                                    if (!f.isBlank()) chunkFailures.add(f);
-                                }
-                            }
-                            // Bounded OS-CWD retry (max 10 total, 15s timeout) ONLY for clear relative-path
-                            // filesystem errors (never triggers on DI/Robolectric/MockK failures).
-                            if (!chunkFailures.isEmpty() && mcp.moduleDir() != null && Files.isDirectory(mcp.moduleDir())) {
-                                List<String> remaining = new ArrayList<>();
-                                for (String f : chunkFailures) {
-                                    String lower = f.toLowerCase();
-                                    int sep = f.indexOf(" -> ");
-                                    String failedId = sep > 0 ? f.substring(0, sep) : null;
-                                    if (failedId != null
-                                            && (lower.contains("src/") || lower.contains("nosuchfile") || lower.contains("filenotfound") || lower.contains("has no "))
-                                            && cwdRetries.incrementAndGet() <= 10
-                                            && retryTestInModuleDir(javaBin, agentCp, mcp, failedId)) {
-                                        chunkPassed++;
-                                        chunkFailed = Math.max(0, chunkFailed - 1);
-                                    } else {
-                                        remaining.add(f);
-                                    }
-                                }
-                                chunkFailures = remaining;
-                            }
-                            passedCount.addAndGet(chunkPassed);
-                            failedCount.addAndGet(chunkFailed);
-                            failures.addAll(chunkFailures);
-                        }
-                    } finally {
-                        stopWorker(proc, toWorker);
-                    }
+                    run.workerLoop();
                     return null;
                 });
             }
-
             List<Future<Void>> futures = executor.invokeAll(workers);
             for (Future<Void> f : futures) {
                 f.get();
             }
 
             long execMs = (System.nanoTime() - tStart) / 1_000_000L;
-            return new RunSummary(totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs, failures);
+            return new RunSummary(totalRequested, run.passedCount.get(), run.failedCount.get(), 0L, execMs, execMs, run.failures);
+        }
+
+        /** A live worker JVM and the pipes to it. */
+        private static final class WorkerProcess {
+            final Process proc;
+            final BufferedWriter to;
+            final BufferedReader from;
+            final String heap;
+
+            WorkerProcess(String javaBin, String agentCp, String heap) throws IOException {
+                this.proc = startWorkerProcess(javaBin, agentCp, heap);
+                this.to = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
+                this.from = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+                this.heap = heap;
+            }
+
+            void stop() {
+                stopWorker(proc, to);
+            }
+        }
+
+        /** State shared by the worker threads of one forked run. */
+        private final class ForkedRun {
+            final ChunkScheduler scheduler;
+            final java.util.concurrent.ConcurrentLinkedDeque<ModuleChunk> heavyQueue;
+            final MemoryPlan mem;
+            final long tStart;
+            /** Fair, so a heavy class that is waiting for memory is served before workers that restart. */
+            final java.util.concurrent.Semaphore memory;
+            /** Normal workers that should stop at their next chunk boundary to make room for a heavy class. */
+            final AtomicInteger yieldTickets = new AtomicInteger();
+            final AtomicInteger passedCount = new AtomicInteger();
+            final AtomicInteger failedCount = new AtomicInteger();
+            final AtomicInteger cwdRetries = new AtomicInteger();
+            final List<String> failures = Collections.synchronizedList(new ArrayList<>());
+            final String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+            final String agentCp = System.getProperty("java.class.path");
+
+            ForkedRun(
+                    ChunkScheduler scheduler,
+                    java.util.concurrent.ConcurrentLinkedDeque<ModuleChunk> heavyQueue,
+                    MemoryPlan mem,
+                    long tStart) {
+                this.scheduler = scheduler;
+                this.heavyQueue = heavyQueue;
+                this.mem = mem;
+                this.tStart = tStart;
+                this.memory = new java.util.concurrent.Semaphore(mem.totalMb(), true);
+            }
+
+            /**
+             * One worker thread. It never waits for memory while holding any: it gives its own
+             * worker's permits back before it asks for the heavy amount, so the threads cannot
+             * block each other. A thread that puts chunks on the heavy queue keeps looping, so
+             * queued work always has a thread that will take it.
+             */
+            void workerLoop() throws Exception {
+                WorkerProcess worker = null;
+                String loadedModule = null;
+                int modulesLoaded = 0;
+                try {
+                    while (true) {
+                        ModuleChunk heavy = heavyQueue.pollFirst();
+                        boolean yield = heavy == null && worker != null && takeYieldTicket();
+                        if (heavy != null || yield) {
+                            if (worker != null) {
+                                worker.stop();
+                                worker = null;
+                                memory.release(mem.normalMb());
+                            }
+                            scheduler.leave(loadedModule);
+                            loadedModule = null;
+                            modulesLoaded = 0;
+                        }
+                        if (heavy != null) {
+                            runHeavy(heavy);
+                            continue;
+                        }
+
+                        if (worker == null) {
+                            memory.acquire(mem.normalMb());
+                        }
+                        ModuleChunk chunk;
+                        try {
+                            chunk = scheduler.next(loadedModule);
+                        } catch (RuntimeException | Error e) {
+                            if (worker == null) memory.release(mem.normalMb());
+                            throw e;
+                        }
+                        ModuleClasspath mcp = chunk == null ? null : classpaths.get(chunk.moduleId());
+                        if (chunk == null || mcp == null) {
+                            if (worker == null) memory.release(mem.normalMb());
+                            if (chunk == null) {
+                                if (heavyQueue.isEmpty()) break;
+                                // Normal work is done but a heavy class is queued: take it next round
+                                if (worker != null) {
+                                    worker.stop();
+                                    worker = null;
+                                    memory.release(mem.normalMb());
+                                }
+                                loadedModule = null;
+                            }
+                            continue;
+                        }
+
+                        boolean switchingModule = !chunk.moduleId().equals(loadedModule);
+                        if (worker == null || !worker.proc.isAlive()
+                                || (switchingModule && modulesLoaded >= WORKER_RECYCLE_AFTER_MODULES)) {
+                            if (worker != null) worker.stop();
+                            worker = null; // the permits stay with this thread while the JVM is replaced
+                            try {
+                                worker = new WorkerProcess(javaBin, agentCp, workerHeap());
+                            } catch (IOException | RuntimeException e) {
+                                memory.release(mem.normalMb());
+                                throw e;
+                            }
+                            modulesLoaded = 0;
+                            switchingModule = true;
+                        }
+                        if (switchingModule) modulesLoaded++;
+                        loadedModule = chunk.moduleId();
+
+                        String reply = sendChunk(worker, chunk, mcp);
+                        if (reply == null) {
+                            String why = describeExit(worker.proc, worker.heap);
+                            worker.stop();
+                            worker = null;
+                            memory.release(mem.normalMb());
+                            scheduler.leave(loadedModule);
+                            loadedModule = null;
+                            modulesLoaded = 0;
+                            normalWorkerDied(chunk, mcp, why);
+                            continue;
+                        }
+                        recordReply(reply, chunk, mcp);
+                    }
+                } finally {
+                    if (worker != null) {
+                        worker.stop();
+                        memory.release(mem.normalMb());
+                    }
+                }
+            }
+
+            private boolean takeYieldTicket() {
+                return yieldTickets.getAndUpdate(t -> t > 0 ? t - 1 : 0) > 0;
+            }
+
+            /** Runs one class alone on a worker with the heavy heap; the caller holds no permits. */
+            private void runHeavy(ModuleChunk chunk) throws Exception {
+                ModuleClasspath mcp = classpaths.get(chunk.moduleId());
+                if (mcp == null) return;
+                String heap = mem.heavyHeapFor(mcp.maxHeap());
+                int permits = mem.permitsFor(heap);
+                int missing = permits - memory.availablePermits();
+                if (missing > 0) {
+                    yieldTickets.addAndGet((missing + mem.normalMb() - 1) / mem.normalMb());
+                }
+                memory.acquire(permits);
+                yieldTickets.set(0);
+                String reply;
+                String why = null;
+                try {
+                    WorkerProcess worker = new WorkerProcess(javaBin, agentCp, heap);
+                    try {
+                        reply = sendChunk(worker, chunk, mcp);
+                        if (reply == null) why = describeExit(worker.proc, heap);
+                    } finally {
+                        worker.stop();
+                    }
+                } finally {
+                    memory.release(permits);
+                }
+                if (reply == null) {
+                    failedCount.addAndGet(chunk.specs().size());
+                    failures.add(chunk.moduleId() + " -> forked worker terminated unexpectedly on "
+                            + chunk.specs().get(0).className() + " (" + chunk.specs().size()
+                            + " tests), run alone with -Xmx" + heap + ": " + why
+                            + ". If the class needs more memory, raise --heavy-heap");
+                } else {
+                    recordReply(reply, chunk, mcp);
+                }
+            }
+
+            /**
+             * A normal worker died. A chunk of several classes is retried one class per chunk, so
+             * the classes that merely shared the chunk pass on an ordinary worker. A class that
+             * was alone when the worker died goes to the heavy queue.
+             */
+            private void normalWorkerDied(ModuleChunk chunk, ModuleClasspath mcp, String why) {
+                List<ModuleChunk> perClass = splitByClass(chunk);
+                if (chunk.attempt() == 0 && perClass.size() > 1) {
+                    System.err.printf(
+                            "[axiom-runner] Worker JVM died on %s (%d tests; %s); retrying each class on a fresh worker%n",
+                            chunk.moduleId(), chunk.specs().size(), why);
+                    scheduler.requeue(perClass);
+                    return;
+                }
+                System.err.printf(
+                        "[axiom-runner] Worker JVM died on %s (%s); retrying it on its own worker with -Xmx%s%n",
+                        chunk.specs().get(0).className(), why, mem.heavyHeapFor(mcp.maxHeap()));
+                for (int i = perClass.size() - 1; i >= 0; i--) heavyQueue.addFirst(perClass.get(i));
+            }
+
+            /** Sends one chunk and waits for the reply line; null if the worker died first. */
+            private String sendChunk(WorkerProcess worker, ModuleChunk chunk, ModuleClasspath mcp) {
+                String modDirB64 = AxiomWorkerMain.b64(mcp.moduleDir() != null ? mcp.moduleDir().toString() : "");
+                String propsB64 = encodeSystemProperties(mcp.systemProperties());
+                String cpB64 = AxiomWorkerMain.b64(String.join(File.pathSeparator, mcp.rawEntries()));
+                StringBuilder testsPayload = new StringBuilder();
+                for (TestSpec s : chunk.specs()) {
+                    if (testsPayload.length() > 0) testsPayload.append('\n');
+                    testsPayload.append(s.id());
+                }
+                String testsB64 = AxiomWorkerMain.b64(testsPayload.toString());
+
+                long chunkStart = System.nanoTime();
+                String reply = null;
+                try {
+                    worker.to.write("RUN_CHUNK\t" + chunk.moduleId() + "\t" + modDirB64 + "\t"
+                            + propsB64 + "\t" + cpB64 + "\t" + testsB64 + "\n");
+                    worker.to.flush();
+                    String line;
+                    while ((line = worker.from.readLine()) != null) {
+                        if (line.startsWith(AxiomWorkerMain.PROTO_PREFIX)) {
+                            reply = line;
+                            break;
+                        }
+                    }
+                } catch (IOException workerGone) {
+                    // Broken pipe: same as a worker that exited without replying
+                }
+                if (TRACE && reply != null) {
+                    System.err.printf("[axiom-trace] t=%6d ms | chunk %6d ms | %-28s | %4d tests | est %6d ms | -Xmx%s%n",
+                            (System.nanoTime() - tStart) / 1_000_000L,
+                            (System.nanoTime() - chunkStart) / 1_000_000L,
+                            chunk.moduleId(), chunk.specs().size(), chunk.totalUs() / 1_000L, worker.heap);
+                }
+                return reply;
+            }
+
+            private void recordReply(String reply, ModuleChunk chunk, ModuleClasspath mcp) {
+                String[] rp = reply.split("\t", 4);
+                int chunkPassed = Integer.parseInt(rp[1]);
+                int chunkFailed = Integer.parseInt(rp[2]);
+                List<String> chunkFailures = new ArrayList<>();
+                if (rp.length >= 4 && !rp[3].isBlank()) {
+                    for (String f : AxiomWorkerMain.unb64(rp[3]).split("\n")) {
+                        if (!f.isBlank()) chunkFailures.add(f);
+                    }
+                }
+                // Bounded OS-CWD retry (max 10 total, 15s timeout) ONLY for clear relative-path
+                // filesystem errors (never triggers on DI/Robolectric/MockK failures).
+                if (!chunkFailures.isEmpty() && mcp.moduleDir() != null && Files.isDirectory(mcp.moduleDir())) {
+                    List<String> remaining = new ArrayList<>();
+                    for (String f : chunkFailures) {
+                        String lower = f.toLowerCase();
+                        int sep = f.indexOf(" -> ");
+                        String failedId = sep > 0 ? f.substring(0, sep) : null;
+                        if (failedId != null
+                                && (lower.contains("src/") || lower.contains("nosuchfile") || lower.contains("filenotfound") || lower.contains("has no "))
+                                && cwdRetries.incrementAndGet() <= 10
+                                && retryTestInModuleDir(javaBin, agentCp, mcp, failedId)) {
+                            chunkPassed++;
+                            chunkFailed = Math.max(0, chunkFailed - 1);
+                        } else {
+                            remaining.add(f);
+                        }
+                    }
+                    chunkFailures = remaining;
+                }
+                passedCount.addAndGet(chunkPassed);
+                failedCount.addAndGet(chunkFailed);
+                failures.addAll(chunkFailures);
+            }
         }
 
         private static boolean retryTestInModuleDir(
@@ -908,10 +1316,10 @@ public final class AxiomRunner {
             }
         }
 
-        private static Process startWorkerProcess(String javaBin, String agentCp) throws IOException {
+        private static Process startWorkerProcess(String javaBin, String agentCp, String heap) throws IOException {
             ProcessBuilder pb = new ProcessBuilder(
                     javaBin,
-                    "-Xmx" + workerHeap(),
+                    "-Xmx" + heap,
                     "-XX:ReservedCodeCacheSize=512m",
                     "-XX:+UseCodeCacheFlushing",
                     // Die at once on OOM so the coordinator reports the chunk and starts a fresh
