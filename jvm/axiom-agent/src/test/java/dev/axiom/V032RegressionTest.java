@@ -57,10 +57,10 @@ class V032RegressionTest {
         assertTrue(old.failures().get(0).startsWith(PARAMS + "#[1] 2, 2, 5 (oldDefaultNameFormat) -> "),
                 old.failures().toString());
 
-        // A custom name that no longer exists still fails closed, and says what the class has
+        // A custom name that no longer exists is checked by the rest of its class (see V033RegressionTest)
         AxiomRunner.RunSummary stale = AxiomRunner.run(manifest, List.of(PARAMS + "#sum of 9 and 9 is 18"), null, 1);
-        assertEquals(1, stale.failed(), "an id that matches no test must fail");
-        assertTrue(stale.failures().get(0).contains("No tests found matching"), stale.failures().toString());
+        assertEquals(1, stale.failed(), "the fixture has rows that fail, and one of them may be what the name stood for");
+        assertFalse(stale.failures().get(0).contains("No tests found matching"), stale.failures().toString());
     }
 
     @Test

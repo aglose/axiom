@@ -1,6 +1,6 @@
 [package]
 name = "axiom"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "100% sound deterministic test selection and fast execution CLI for Kotlin/Java/Android Gradle monorepos."
 license = "Apache-2.0"

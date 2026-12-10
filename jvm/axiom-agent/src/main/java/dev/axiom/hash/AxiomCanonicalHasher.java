@@ -1,26 +1,31 @@
 package dev.axiom.hash;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileVisitResult;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.DigestException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.RecursiveAction;
+import java.util.function.BiConsumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -67,156 +72,489 @@ public final class AxiomCanonicalHasher {
      *                     to avoid hashing unrelated KMP targets when targeting a specific test runtime.
      */
     public static Map<String, String> hashRepository(Path repoRoot, String targetFilter) throws IOException {
-        Map<String, String> atoms = hashRepositoryInternal(repoRoot, targetFilter, null);
-        return atoms;
+        return hashRepositoryInternal(repoRoot, targetFilter, false).atoms();
     }
 
     /**
      * @param serviceFiles every {@code META-INF/services/*} file in the repository, sources and
      *     build outputs alike (see {@code DynamicAtoms}, {@code SVC:} atoms)
+     * @param sourceFiles the files outside build directories that the same walk saw, so that
+     *     {@code DynamicAtoms} need not walk the repository a second time; null when not known
      */
     public record HashStats(
             int classFileCount,
             int xmlResourceCount,
             int manifestAndAssetCount,
             Map<String, String> atoms,
-            List<Path> serviceFiles) {}
+            List<Path> serviceFiles,
+            DynamicAtoms.SourceFiles sourceFiles) {
+
+        public HashStats(
+                int classFileCount,
+                int xmlResourceCount,
+                int manifestAndAssetCount,
+                Map<String, String> atoms,
+                List<Path> serviceFiles) {
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null);
+        }
+    }
 
     public static HashStats hashRepositoryWithStats(Path repoRoot, String targetFilter) throws IOException {
-        int[] counts = new int[3];
-        List<Path> serviceFiles = new ArrayList<>();
-        Map<String, String> atoms = hashRepositoryInternal(repoRoot, targetFilter, counts, serviceFiles);
-        Collections.sort(serviceFiles);
-        return new HashStats(counts[0], counts[1], counts[2], atoms, serviceFiles);
+        return hashRepositoryInternal(repoRoot, targetFilter, true);
     }
 
-    private static Map<String, String> hashRepositoryInternal(
-            Path repoRoot, String targetFilter, int[] outCounts) throws IOException {
-        return hashRepositoryInternal(repoRoot, targetFilter, outCounts, null);
+    /**
+     * Starts {@link #hashRepositoryWithStats} on threads of its own, for a caller that has other
+     * work to do meanwhile (loading the golden store). As many threads hash as when the caller
+     * hashes itself. Closing abandons a hash that is still running.
+     */
+    public static PendingHash startHashingRepository(Path repoRoot, String targetFilter) {
+        return new PendingHash(repoRoot, targetFilter);
     }
 
-    private static Map<String, String> hashRepositoryInternal(
-            Path repoRoot, String targetFilter, int[] outCounts, List<Path> outServiceFiles) throws IOException {
-        List<Path> classFiles = new ArrayList<>();
-        List<Path> xmlResourceFiles = new ArrayList<>();
-        List<Path> manifestFiles = new ArrayList<>();
-        List<Path> rawAssetFiles = new ArrayList<>();
+    /** A repository hash in progress; see {@link #startHashingRepository}. */
+    public static final class PendingHash implements AutoCloseable {
+        // The common pool plus the calling thread is what a parallel stream started by the caller uses
+        private final ForkJoinPool pool = new ForkJoinPool(ForkJoinPool.getCommonPoolParallelism() + 1);
+        private final ForkJoinTask<?> task;
+        private volatile HashStats stats;
+        private volatile Throwable failure;
 
-        Files.walkFileTree(repoRoot, new SimpleFileVisitor<>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                String name = dir.getFileName() != null ? dir.getFileName().toString() : "";
-                if (name.equals(".git") || name.equals(".gradle") || name.equals(".idea")
-                        || name.equals("node_modules") || name.equals(".kotlin")) {
-                    return FileVisitResult.SKIP_SUBTREE;
+        private PendingHash(Path repoRoot, String targetFilter) {
+            task = pool.submit(() -> {
+                try {
+                    stats = hashRepositoryInternal(repoRoot, targetFilter, true);
+                } catch (Throwable t) {
+                    failure = t;
                 }
-                return FileVisitResult.CONTINUE;
+            });
+        }
+
+        /** Waits for the hash; fails exactly as {@link #hashRepositoryWithStats} would have. */
+        public HashStats await() throws IOException {
+            task.join();
+            Throwable t = failure;
+            if (t instanceof IOException) throw (IOException) t;
+            if (t instanceof RuntimeException) throw (RuntimeException) t;
+            if (t instanceof Error) throw (Error) t;
+            if (t != null) throw new IllegalStateException(t);
+            return stats;
+        }
+
+        @Override
+        public void close() {
+            pool.shutdownNow();
+        }
+    }
+
+    // ---- Repository walk --------------------------------------------------------------------
+
+    /**
+     * One walk of the repository, directories in parallel. It visits exactly the files a
+     * {@code Files.walkFileTree} that does not follow links visits; the order of the visits is
+     * undefined, so every list it fills is sorted before use. Class files are hashed by the same
+     * pool as soon as their directory has been listed: opening files and listing directories then
+     * overlap instead of following each other.
+     */
+    private static final class RepoWalk {
+        /** Class files hashed by one task: small enough for a large directory to spread over all threads. */
+        private static final int HASH_BATCH = 32;
+
+        final String targetFilter;
+        final boolean withStats;
+        final ConcurrentLinkedQueue<AtomList> classFiles = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<Path> xmlResourceFiles = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<Path> manifestFiles = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<Path> rawAssetFiles = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<Path> serviceFiles = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<Path> sourceFiles = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<Map.Entry<Path, IOException>> failures = new ConcurrentLinkedQueue<>();
+
+        RepoWalk(String targetFilter, boolean withStats) {
+            this.targetFilter = targetFilter;
+            this.withStats = withStats;
+        }
+
+        /** @return whether {@code root} was walked as a directory, that is whether {@link #sourceFiles} is complete */
+        boolean walk(Path root) throws IOException {
+            BasicFileAttributes attrs = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            boolean walkedAsDirectory = false;
+            if (!attrs.isDirectory()) {
+                if (visitFile(root, true)) {
+                    classFiles.add(hashClassFile(root));
+                }
+            } else if (!isSkippedDir(root)) {
+                new DirTask(root, false).invoke();
+                walkedAsDirectory = true;
+            }
+            if (!failures.isEmpty()) {
+                // A serial walk stops at the first entry it cannot read. Fail in the same way, and
+                // always with the same entry.
+                throw Collections.min(failures, Map.Entry.comparingByKey()).getValue();
+            }
+            return walkedAsDirectory;
+        }
+
+        static boolean isSkippedDir(Path dir) {
+            String name = dir.getFileName() != null ? dir.getFileName().toString() : "";
+            return name.equals(".git") || name.equals(".gradle") || name.equals(".idea")
+                    || name.equals("node_modules") || name.equals(".kotlin");
+        }
+
+        /**
+         * @param underBuildDir whether a directory between the root and {@code file} is named {@code build}
+         * @return whether {@code file} is a class file to hash
+         */
+        boolean visitFile(Path file, boolean underBuildDir) {
+            if (withStats && !underBuildDir) {
+                sourceFiles.add(file);
+            }
+            String pathStr = file.toString().replace('\\', '/');
+            if (withStats && pathStr.contains("/META-INF/services/")) {
+                serviceFiles.add(file);
+            }
+            if (pathStr.endsWith(".class") && pathStr.contains("/build/")) {
+                if (!pathStr.contains("/transforms/")
+                        && !pathStr.contains("/intermediates/dex")
+                        && !pathStr.contains("/intermediates/runtime_library_classes")
+                        && !pathStr.contains("/intermediates/merged_")
+                        && !pathStr.contains("/intermediates/asm_instrumented")) {
+                    if (targetFilter == null || targetFilter.isBlank() || matchesTarget(pathStr, targetFilter)) {
+                        return true;
+                    }
+                }
+            } else if (pathStr.endsWith(".xml")
+                    && (pathStr.contains("/composeResources/values") || pathStr.contains("/res/values"))
+                    && !pathStr.contains("/build/")) {
+                xmlResourceFiles.add(file);
+            } else if (pathStr.endsWith("/AndroidManifest.xml") && !pathStr.contains("/build/")) {
+                manifestFiles.add(file);
+            } else if (!pathStr.contains("/build/")
+                    && (pathStr.contains("/res/raw/")
+                            || pathStr.contains("/assets/")
+                            || pathStr.contains("/composeResources/files/"))) {
+                rawAssetFiles.add(file);
+            }
+            return false;
+        }
+
+        private final class HashTask extends RecursiveAction {
+            private final List<Path> files;
+
+            HashTask(List<Path> files) {
+                this.files = files;
             }
 
             @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                String pathStr = file.toString().replace('\\', '/');
-                if (outServiceFiles != null && pathStr.contains("/META-INF/services/")) {
-                    outServiceFiles.add(file);
+            protected void compute() {
+                for (Path file : files) {
+                    classFiles.add(hashClassFile(file));
                 }
-                if (pathStr.endsWith(".class") && pathStr.contains("/build/")) {
-                    if (!pathStr.contains("/transforms/")
-                            && !pathStr.contains("/intermediates/dex")
-                            && !pathStr.contains("/intermediates/runtime_library_classes")
-                            && !pathStr.contains("/intermediates/merged_")
-                            && !pathStr.contains("/intermediates/asm_instrumented")) {
-                        if (targetFilter == null || targetFilter.isBlank() || matchesTarget(pathStr, targetFilter)) {
-                            classFiles.add(file);
+            }
+        }
+
+        private final class DirTask extends RecursiveAction {
+            private final Path dir;
+            private final boolean underBuildDir;
+
+            DirTask(Path dir, boolean underBuildDir) {
+                this.dir = dir;
+                this.underBuildDir = underBuildDir;
+            }
+
+            @Override
+            protected void compute() {
+                List<RecursiveAction> tasks = new ArrayList<>();
+                List<Path> toHash = new ArrayList<>();
+                try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir)) {
+                    for (Path entry : entries) {
+                        BasicFileAttributes attrs;
+                        try {
+                            attrs = Files.readAttributes(entry, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                        } catch (IOException e) {
+                            failures.add(Map.entry(entry, e));
+                            continue;
+                        }
+                        if (!attrs.isDirectory()) {
+                            if (visitFile(entry, underBuildDir)) {
+                                toHash.add(entry);
+                            }
+                        } else if (!isSkippedDir(entry)) {
+                            tasks.add(new DirTask(
+                                    entry, underBuildDir || "build".equals(entry.getFileName().toString())));
                         }
                     }
-                } else if (pathStr.endsWith(".xml")
-                        && (pathStr.contains("/composeResources/values") || pathStr.contains("/res/values"))
-                        && !pathStr.contains("/build/")) {
-                    xmlResourceFiles.add(file);
-                } else if (pathStr.endsWith("/AndroidManifest.xml") && !pathStr.contains("/build/")) {
-                    manifestFiles.add(file);
-                } else if (!pathStr.contains("/build/")
-                        && (pathStr.contains("/res/raw/")
-                                || pathStr.contains("/assets/")
-                                || pathStr.contains("/composeResources/files/"))) {
-                    rawAssetFiles.add(file);
+                } catch (DirectoryIteratorException e) {
+                    failures.add(Map.entry(dir, e.getCause()));
+                } catch (IOException e) {
+                    failures.add(Map.entry(dir, e));
                 }
-                return FileVisitResult.CONTINUE;
+                for (int from = 0; from < toHash.size(); from += HASH_BATCH) {
+                    tasks.add(new HashTask(toHash.subList(from, Math.min(from + HASH_BATCH, toHash.size()))));
+                }
+                // The directory is closed by now: open handles do not pile up along the depth of the tree
+                invokeAll(tasks);
             }
-        });
-        if (outCounts != null) {
-            outCounts[0] = classFiles.size();
-            outCounts[1] = xmlResourceFiles.size();
-            outCounts[2] = manifestFiles.size() + rawAssetFiles.size();
+        }
+    }
+
+    private static List<Path> sorted(ConcurrentLinkedQueue<Path> files) {
+        Path[] array = files.toArray(new Path[0]);
+        Arrays.parallelSort(array);
+        return new ArrayList<>(Arrays.asList(array));
+    }
+
+    // ---- Atoms of all class files, merged ---------------------------------------------------
+
+    /** One atom as a class file produced it. */
+    private static final class AtomEntry implements Map.Entry<String, String> {
+        final String key;
+        final String hash;
+        final AtomList file;
+        /** Position among the sorted atoms of the file. */
+        int index;
+
+        AtomEntry(String key, String hash, AtomList file) {
+            this.key = key;
+            this.hash = hash;
+            this.file = file;
         }
 
-        // Sort deterministically before parallel hashing + deterministic merge so duplicate
+        @Override
+        public String getKey() {
+            return key;
+        }
+
+        @Override
+        public String getValue() {
+            return hash;
+        }
+
+        @Override
+        public String setValue(String value) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final Comparator<AtomEntry> BY_KEY = (a, b) -> a.key.compareTo(b.key);
+
+    /** Atoms with the same key: by file, in the order of the paths, then in the order the file yielded them. */
+    private static final Comparator<AtomEntry> BY_KEY_THEN_ORIGIN = (a, b) -> {
+        int c = a.key.compareTo(b.key);
+        if (c != 0) return c;
+        return a.file != b.file ? a.file.file.compareTo(b.file.file) : Integer.compare(a.index, b.index);
+    };
+
+    /** The atoms of one class file. */
+    private static final class AtomList implements BiConsumer<String, String> {
+        final Path file;
+        AtomEntry[] entries = new AtomEntry[16];
+        int size;
+        /** Of the class the {@code H:} atom is for; null when the file has none (not a readable class file). */
+        String className;
+        /** Once sorted: where the atoms end whose key starts with a character up to F, up to H, up to M. */
+        final int[] kindEnd = new int[3];
+
+        AtomList(Path file) {
+            this.file = file;
+        }
+
+        @Override
+        public void accept(String key, String hash) {
+            if (size == entries.length) entries = Arrays.copyOf(entries, size * 2);
+            entries[size++] = new AtomEntry(key, hash, this);
+        }
+    }
+
+    private static final char[] KINDS = {'F', 'H', 'M'}; // F:, H:, M: and what sorts after them (TDECL:)
+
+    /** Never fails: a file that cannot be read or parsed yields the atoms found before the failure. */
+    private static AtomList hashClassFile(Path file) {
+        AtomList atoms = new AtomList(file);
+        try {
+            hashClass(Files.readAllBytes(file), atoms);
+        } catch (Throwable ignored) {
+        }
+        // Sorted here, while the atoms are in this thread's cache. Stable: atoms of one class with
+        // the same key (overloaded test methods share a TDECL: atom) stay in the order they were found.
+        Arrays.sort(atoms.entries, 0, atoms.size, BY_KEY);
+        int kind = 0;
+        for (int i = 0; i < atoms.size; i++) {
+            AtomEntry e = atoms.entries[i];
+            e.index = i;
+            char first = e.key.charAt(0);
+            while (kind < KINDS.length && first > KINDS[kind]) atoms.kindEnd[kind++] = i;
+            if (first == 'H' && e.key.startsWith("H:")) atoms.className = e.key.substring(2);
+        }
+        while (kind < KINDS.length) atoms.kindEnd[kind++] = atoms.size;
+        return atoms;
+    }
+
+    private static final Comparator<AtomList> BY_CLASS_NAME = (a, b) -> {
+        if (a.className == null || b.className == null) {
+            return a.className == b.className ? 0 : a.className == null ? 1 : -1;
+        }
+        return a.className.compareTo(b.className);
+    };
+
+    /**
+     * Merges the atoms of all class files into what putting every atom into one map would give,
+     * file after file in the order of their paths and atom after atom as the file yields them:
+     * where several class files (build variants, targets) or several members of one class yield
+     * the same atom key, the last one wins, whatever the scheduling of the threads has been.
+     */
+    static TreeMap<String, String> mergeAtoms(AtomList[] files) {
+        int total = 0;
+        for (AtomList file : files) total += file.size;
+
+        // A million keys with long common prefixes are costly to sort from scratch, and need not
+        // be. Kind by kind (F:, H:, M:, TDECL:), with the classes in the order of their names and
+        // each class's atoms sorted, they are in ascending order already, but for unusual class
+        // names and for classes that several files define. So: arrange them that way, and sort only
+        // if a look at every neighbouring pair finds the order wanting. The check and the sort are
+        // what make the result right; the arrangement only makes it quick.
+        Arrays.parallelSort(files, BY_CLASS_NAME);
+        AtomEntry[] all = new AtomEntry[total];
+        int n = 0;
+        for (int kind = 0; kind <= KINDS.length; kind++) {
+            for (AtomList file : files) {
+                int from = kind == 0 ? 0 : file.kindEnd[kind - 1];
+                int to = kind == KINDS.length ? file.size : file.kindEnd[kind];
+                System.arraycopy(file.entries, from, all, n, to - from);
+                n += to - from;
+            }
+        }
+        final int count = total;
+        boolean strictlyAscending = java.util.stream.IntStream.range(0, Math.max(0, count - 1))
+                .parallel()
+                .allMatch(i -> all[i].key.compareTo(all[i + 1].key) < 0);
+        int unique = count;
+        if (!strictlyAscending) {
+            Arrays.parallelSort(all, BY_KEY_THEN_ORIGIN);
+            // Of atoms with the same key, the last one wins
+            boolean[] superseded = new boolean[count];
+            java.util.stream.IntStream.range(0, count - 1).parallel().forEach(i -> {
+                if (all[i].key.equals(all[i + 1].key)) superseded[i] = true;
+            });
+            unique = 0;
+            for (int i = 0; i < count; i++) {
+                if (!superseded[i]) all[unique++] = all[i];
+            }
+        }
+        // Ascending and unique: the tree is built in linear time, without comparing keys again
+        return AscendingMaps.treeMap(all, unique);
+    }
+
+    private static HashStats hashRepositoryInternal(Path repoRoot, String targetFilter, boolean withStats)
+            throws IOException {
+        RepoWalk walk = new RepoWalk(targetFilter, withStats);
+        boolean walkedAsDirectory = walk.walk(repoRoot);
+
+        // Hashed in parallel, merged deterministically (in the order of the paths) so duplicate
         // multi-target class names can NEVER race across runs.
-        Collections.sort(classFiles);
-        List<Map<String, String>> perFileResults = classFiles.parallelStream()
-                .map(path -> {
-                    Map<String, String> local = new HashMap<>();
-                    try {
-                        hashClassBytes(Files.readAllBytes(path), local);
-                    } catch (Throwable ignored) {
-                    }
-                    return local;
-                })
-                .toList();
+        AtomList[] classFiles = walk.classFiles.toArray(new AtomList[0]);
+        List<Path> xmlResourceFiles = sorted(walk.xmlResourceFiles);
+        List<Path> manifestFiles = sorted(walk.manifestFiles);
+        List<Path> rawAssetFiles = sorted(walk.rawAssetFiles);
 
+        // Resources are read and hashed while the class atoms are merged
+        ForkJoinTask<Map<String, String>> resources = ForkJoinTask.adapt(
+                () -> hashResources(repoRoot, xmlResourceFiles, manifestFiles, rawAssetFiles)).fork();
+        Map<String, String> atoms = mergeAtoms(classFiles);
+        atoms.putAll(resources.join());
+
+        return new HashStats(
+                classFiles.length,
+                xmlResourceFiles.size(),
+                manifestFiles.size() + rawAssetFiles.size(),
+                atoms,
+                withStats ? sorted(walk.serviceFiles) : new ArrayList<>(),
+                withStats && walkedAsDirectory
+                        ? new DynamicAtoms.SourceFiles(repoRoot, new ArrayList<>(walk.sourceFiles))
+                        : null);
+    }
+
+    /** The {@code R:} atoms of the XML resource files and {@code ENV:robolectric}; each list sorted. */
+    private static Map<String, String> hashResources(
+            Path repoRoot, List<Path> xmlResourceFiles, List<Path> manifestFiles, List<Path> rawAssetFiles) {
         Map<String, String> atoms = new TreeMap<>();
-        for (Map<String, String> local : perFileResults) {
-            atoms.putAll(local);
-        }
 
-        // Deterministic per-key XML resource hashing (aggregates across locales sorted by relative path)
-        Collections.sort(xmlResourceFiles);
+        // Deterministic per-key XML resource hashing (aggregates across locales sorted by relative path).
+        // The files are read and matched in parallel, their entries appended file after file.
+        List<List<String[]>> xmlEntries = xmlResourceFiles.parallelStream()
+                .map(xml -> {
+                    List<String[]> entries = new ArrayList<>();
+                    try {
+                        String rel = repoRoot.relativize(xml).toString();
+                        boolean isCompose = rel.contains("composeResources");
+                        String content = Files.readString(xml, StandardCharsets.UTF_8);
+                        Matcher m = XML_RESOURCE_ENTRY.matcher(content);
+                        while (m.find()) {
+                            String tag = m.group(1);
+                            String key = m.group(2);
+                            String body = m.group(3).trim();
+                            String androidType = "string-array".equals(tag) ? "array" : tag;
+                            String atomKey = isCompose ? ("R:compose:" + key) : ("R:android:" + androidType + ":" + key);
+                            entries.add(new String[] {atomKey, rel, tag, body});
+                        }
+                    } catch (IOException ignored) {
+                    }
+                    return entries;
+                })
+                .collect(Collectors.toList());
         Map<String, StringBuilder> resourceValues = new TreeMap<>();
-        for (Path xml : xmlResourceFiles) {
-            try {
-                String rel = repoRoot.relativize(xml).toString();
-                boolean isCompose = rel.contains("composeResources");
-                String content = Files.readString(xml, StandardCharsets.UTF_8);
-                Matcher m = XML_RESOURCE_ENTRY.matcher(content);
-                while (m.find()) {
-                    String tag = m.group(1);
-                    String key = m.group(2);
-                    String body = m.group(3).trim();
-                    String androidType = "string-array".equals(tag) ? "array" : tag;
-                    String atomKey = isCompose ? ("R:compose:" + key) : ("R:android:" + androidType + ":" + key);
-                    resourceValues.computeIfAbsent(atomKey, k -> new StringBuilder())
-                            .append(rel).append('|').append(tag).append('|').append(body).append('\n');
-                }
-            } catch (IOException ignored) {
+        for (List<String[]> entries : xmlEntries) {
+            for (String[] e : entries) {
+                resourceValues.computeIfAbsent(e[0], k -> new StringBuilder())
+                        .append(e[1]).append('|').append(e[2]).append('|').append(e[3]).append('\n');
             }
         }
-        for (Map.Entry<String, StringBuilder> e : resourceValues.entrySet()) {
-            atoms.put(e.getKey(), sha256Hex16(e.getValue().toString().getBytes(StandardCharsets.UTF_8)));
+        List<Map.Entry<String, StringBuilder>> values = new ArrayList<>(resourceValues.entrySet());
+        List<String> valueHashes = values.parallelStream()
+                .map(e -> sha256Hex16(e.getValue().toString().getBytes(StandardCharsets.UTF_8)))
+                .collect(Collectors.toList());
+        for (int i = 0; i < values.size(); i++) {
+            atoms.put(values.get(i).getKey(), valueHashes.get(i));
         }
 
         // Hash AndroidManifest.xml + raw/assets files into ENV:robolectric so manifest or binary
         // asset edits always invalidate Robolectric tests.
-        Collections.sort(manifestFiles);
-        Collections.sort(rawAssetFiles);
         if (!manifestFiles.isEmpty() || !rawAssetFiles.isEmpty()) {
+            // Read and hash in parallel (null: unreadable), then assemble the digest in file order
+            List<String> manifestContents = manifestFiles.parallelStream()
+                    .map(mf -> {
+                        try {
+                            return Files.readString(mf, StandardCharsets.UTF_8);
+                        } catch (IOException e) {
+                            return null;
+                        }
+                    })
+                    .collect(Collectors.toList());
+            List<String> assetHashes = rawAssetFiles.parallelStream()
+                    .map(af -> {
+                        try {
+                            return sha256Hex16(Files.readAllBytes(af));
+                        } catch (IOException e) {
+                            return null;
+                        }
+                    })
+                    .collect(Collectors.toList());
             StringBuilder envDigest = new StringBuilder();
-            for (Path mf : manifestFiles) {
-                try {
-                    envDigest.append("M:").append(repoRoot.relativize(mf)).append('\n')
-                            .append(Files.readString(mf, StandardCharsets.UTF_8)).append('\n');
-                } catch (IOException ignored) {
+            for (int i = 0; i < manifestFiles.size(); i++) {
+                // The path line of an unreadable file has always been part of the digest: keep it so
+                envDigest.append("M:").append(repoRoot.relativize(manifestFiles.get(i))).append('\n');
+                if (manifestContents.get(i) != null) {
+                    envDigest.append(manifestContents.get(i)).append('\n');
                 }
             }
-            for (Path af : rawAssetFiles) {
-                try {
-                    envDigest.append("A:").append(repoRoot.relativize(af)).append('=')
-                            .append(sha256Hex16(Files.readAllBytes(af))).append('\n');
-                } catch (IOException ignored) {
+            for (int i = 0; i < rawAssetFiles.size(); i++) {
+                envDigest.append("A:").append(repoRoot.relativize(rawAssetFiles.get(i))).append('=');
+                if (assetHashes.get(i) != null) {
+                    envDigest.append(assetHashes.get(i)).append('\n');
                 }
             }
             atoms.put("ENV:robolectric", sha256Hex16(envDigest.toString().getBytes(StandardCharsets.UTF_8)));
         }
-
         return atoms;
     }
 
@@ -250,8 +588,161 @@ public final class AxiomCanonicalHasher {
         return lower.contains("/" + targetFilter.toLowerCase() + "/");
     }
 
+    // ---- One class file ---------------------------------------------------------------------
+
+    /**
+     * Per-thread working state: the SHA-256 instance and the buffer a method's canonical form is
+     * written to. The bytes written are those {@code java.io.DataOutputStream} writes for the
+     * same calls ({@code writeInt}, {@code writeUTF}); only the allocations are gone.
+     */
+    private static final class Scratch {
+        private static final byte[] HEX = "0123456789abcdef".getBytes(StandardCharsets.ISO_8859_1);
+        private static final int MAX_UTF_LENGTH = 65535;
+
+        private final MessageDigest sha256;
+        private final byte[] digest = new byte[32];
+        private final byte[] hex = new byte[32]; // 128-bit prefix (16 bytes -> 32 hex chars)
+        private byte[] buf = new byte[4096];
+        private int len;
+
+        Scratch() {
+            try {
+                sha256 = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        void reset() {
+            len = 0;
+        }
+
+        private void ensure(int extra) {
+            if (len + extra > buf.length) {
+                buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + extra));
+            }
+        }
+
+        void writeInt(int v) {
+            ensure(4);
+            byte[] b = buf;
+            int p = len;
+            b[p] = (byte) (v >>> 24);
+            b[p + 1] = (byte) (v >>> 16);
+            b[p + 2] = (byte) (v >>> 8);
+            b[p + 3] = (byte) v;
+            len = p + 4;
+        }
+
+        /**
+         * {@code DataOutputStream.writeUTF(s)}. Returns false, having written nothing, where that
+         * throws (more than 65535 encoded bytes), which the callers have always ignored.
+         */
+        boolean writeUTF(String s) {
+            int mark = beginUTF();
+            append(s);
+            return endUTF(mark);
+        }
+
+        /** Starts a string that is written in pieces: {@code beginUTF}, {@code append}..., {@code endUTF}. */
+        int beginUTF() {
+            ensure(2);
+            int mark = len;
+            len += 2;
+            return mark;
+        }
+
+        /** Appends as string concatenation does: null is the four characters {@code null}. */
+        void append(String s) {
+            if (s == null) s = "null";
+            int n = s.length();
+            ensure(3 * n);
+            byte[] b = buf;
+            int p = len;
+            for (int i = 0; i < n; i++) {
+                char c = s.charAt(i);
+                if (c >= 0x0001 && c <= 0x007F) {
+                    b[p++] = (byte) c;
+                } else if (c > 0x07FF) {
+                    b[p++] = (byte) (0xE0 | ((c >> 12) & 0x0F));
+                    b[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                    b[p++] = (byte) (0x80 | (c & 0x3F));
+                } else {
+                    b[p++] = (byte) (0xC0 | ((c >> 6) & 0x1F));
+                    b[p++] = (byte) (0x80 | (c & 0x3F));
+                }
+            }
+            len = p;
+        }
+
+        void append(char ascii) {
+            ensure(1);
+            buf[len++] = (byte) ascii;
+        }
+
+        /** Appends the decimal digits of {@code v}. */
+        void append(int v) {
+            if (v < 0) {
+                append(Integer.toString(v));
+                return;
+            }
+            ensure(10);
+            int digits = 1;
+            for (int t = v; t >= 10; t /= 10) digits++;
+            int p = len + digits;
+            len = p;
+            do {
+                buf[--p] = (byte) ('0' + v % 10);
+                v /= 10;
+            } while (v > 0);
+        }
+
+        boolean endUTF(int mark) {
+            int utfLength = len - mark - 2;
+            if (utfLength > MAX_UTF_LENGTH) {
+                len = mark;
+                return false;
+            }
+            buf[mark] = (byte) (utfLength >>> 8);
+            buf[mark + 1] = (byte) utfLength;
+            return true;
+        }
+
+        /** Hex of the first 128 bits of the SHA-256 of what was written since {@link #reset}. */
+        String hashWritten() {
+            sha256.update(buf, 0, len);
+            return finish();
+        }
+
+        String hash(byte[] data) {
+            sha256.update(data, 0, data.length);
+            return finish();
+        }
+
+        private String finish() {
+            try {
+                sha256.digest(digest, 0, digest.length); // also resets the instance
+            } catch (DigestException e) {
+                throw new IllegalStateException(e);
+            }
+            for (int i = 0; i < 16; i++) {
+                int v = digest[i] & 0xFF;
+                hex[i * 2] = HEX[v >>> 4];
+                hex[i * 2 + 1] = HEX[v & 0x0F];
+            }
+            return new String(hex, StandardCharsets.ISO_8859_1);
+        }
+    }
+
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+
     /** Hashes a single JVM classfile into canonical {@code H:}, {@code F:}, {@code M:}, and {@code TDECL:} atoms. */
     public static void hashClassBytes(byte[] bytecode, Map<String, String> outAtoms) {
+        hashClass(bytecode, outAtoms::put);
+    }
+
+    private static void hashClass(byte[] bytecode, BiConsumer<String, String> outAtoms) {
+        final Scratch out = SCRATCH.get();
         ClassReader cr = new ClassReader(bytecode);
         List<String> vtableEntries = new ArrayList<>();
         List<String> staticFieldEntries = new ArrayList<>();
@@ -277,7 +768,7 @@ public final class AxiomCanonicalHasher {
             public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
                 String key = "F:" + internalName + "#" + name;
                 String payload = access + "|" + descriptor + "|" + (signature == null ? "" : signature) + "|" + value;
-                outAtoms.put(key, sha256Hex16(payload.getBytes(StandardCharsets.UTF_8)));
+                outAtoms.accept(key, out.hash(payload.getBytes(StandardCharsets.UTF_8)));
                 if ((access & Opcodes.ACC_STATIC) != 0) {
                     staticFieldEntries.add(name + "|" + payload);
                 }
@@ -291,33 +782,41 @@ public final class AxiomCanonicalHasher {
 
                 String methodAtomKey = "M:" + internalName + "#" + name + descriptor;
                 boolean isClinit = "<clinit>".equals(name);
-                boolean[] isTestMethod = new boolean[1];
-                ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
-                DataOutputStream dos = new DataOutputStream(baos);
-                Map<Label, Integer> labelIds = new HashMap<>();
 
-                try {
-                    dos.writeInt(access);
-                    dos.writeUTF(name);
-                    dos.writeUTF(descriptor);
-                    dos.writeUTF(signature == null ? "" : signature);
-                    if (exceptions != null) {
-                        String[] sortedEx = exceptions.clone();
-                        Arrays.sort(sortedEx);
-                        for (String ex : sortedEx) dos.writeUTF(ex);
+                // Methods are visited one after the other, each to its visitEnd: one buffer serves them all
+                out.reset();
+                out.writeInt(access);
+                if (out.writeUTF(name)
+                        && out.writeUTF(descriptor)
+                        && out.writeUTF(signature == null ? "" : signature)
+                        && exceptions != null) {
+                    String[] sortedEx = exceptions.clone();
+                    Arrays.sort(sortedEx);
+                    for (String ex : sortedEx) {
+                        if (!out.writeUTF(ex)) break;
                     }
-                } catch (IOException ignored) {
                 }
 
                 return new MethodVisitor(Opcodes.ASM9) {
+                    private boolean isTestMethod;
+                    private int labelCount;
+
+                    /** Labels are numbered in the order this method first mentions them. */
                     private int labelId(Label l) {
-                        return labelIds.computeIfAbsent(l, k -> labelIds.size());
+                        // ClassReader makes fresh labels for every method and leaves `info` to the visitor
+                        Object id = l.info;
+                        if (id == null) {
+                            int next = labelCount++;
+                            l.info = next;
+                            return next;
+                        }
+                        return (Integer) id;
                     }
 
                     @Override
                     public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
                         if (isTestAnnotation(desc)) {
-                            isTestMethod[0] = true;
+                            isTestMethod = true;
                         }
                         writeStr("ANN:" + desc + ":" + visible);
                         return new AnnotationVisitor(Opcodes.ASM9) {
@@ -337,12 +836,29 @@ public final class AxiomCanonicalHasher {
                         writeInt(opcode); writeStr(owner); writeStr(n); writeStr(d); writeInt(isIface ? 1 : 0);
                     }
                     @Override public void visitInvokeDynamicInsn(String n, String d, Handle bsm, Object... args) {
-                        writeStr("INDY:" + n + d + "|" + bsm.getOwner() + "#" + bsm.getName() + bsm.getDesc());
+                        // "INDY:" + n + d + "|" + bsm.getOwner() + "#" + bsm.getName() + bsm.getDesc()
+                        int mark = out.beginUTF();
+                        out.append("INDY:"); out.append(n); out.append(d); out.append('|');
+                        out.append(bsm.getOwner()); out.append('#'); out.append(bsm.getName()); out.append(bsm.getDesc());
+                        out.endUTF(mark);
                         for (Object a : args) writeStr(String.valueOf(a));
                     }
                     @Override public void visitJumpInsn(int opcode, Label label) { writeInt(opcode); writeInt(labelId(label)); }
-                    @Override public void visitLabel(Label label) { writeStr("L:" + labelId(label)); }
-                    @Override public void visitLdcInsn(Object value) { writeStr("LDC:" + value.getClass().getName() + ":" + value); }
+                    @Override public void visitLabel(Label label) {
+                        // "L:" + labelId(label)
+                        int id = labelId(label);
+                        int mark = out.beginUTF();
+                        out.append('L'); out.append(':'); out.append(id);
+                        out.endUTF(mark);
+                    }
+                    @Override public void visitLdcInsn(Object value) {
+                        // "LDC:" + value.getClass().getName() + ":" + value
+                        String className = value.getClass().getName();
+                        String text = String.valueOf(value);
+                        int mark = out.beginUTF();
+                        out.append("LDC:"); out.append(className); out.append(':'); out.append(text);
+                        out.endUTF(mark);
+                    }
                     @Override public void visitIincInsn(int varIndex, int increment) { writeInt(132); writeInt(varIndex); writeInt(increment); }
                     @Override public void visitTableSwitchInsn(int min, int max, Label dflt, Label... labels) {
                         writeInt(170); writeInt(min); writeInt(max); writeInt(labelId(dflt));
@@ -354,27 +870,34 @@ public final class AxiomCanonicalHasher {
                     }
                     @Override public void visitMultiANewArrayInsn(String d, int dims) { writeStr("MANEW:" + d); writeInt(dims); }
                     @Override public void visitTryCatchBlock(Label s, Label e, Label h, String type) {
-                        writeStr("TCB:" + labelId(s) + ":" + labelId(e) + ":" + labelId(h) + ":" + type);
+                        // "TCB:" + labelId(s) + ":" + labelId(e) + ":" + labelId(h) + ":" + type
+                        int start = labelId(s);
+                        int end = labelId(e);
+                        int handler = labelId(h);
+                        int mark = out.beginUTF();
+                        out.append("TCB:"); out.append(start); out.append(':'); out.append(end); out.append(':');
+                        out.append(handler); out.append(':'); out.append(type);
+                        out.endUTF(mark);
                     }
                     // Intentionally ignore visitLineNumber & visitLocalVariable (non-semantic noise!)
 
                     @Override
                     public void visitEnd() {
-                        String methodHash = sha256Hex16(baos.toByteArray());
-                        outAtoms.put(methodAtomKey, methodHash);
+                        String methodHash = out.hashWritten();
+                        outAtoms.accept(methodAtomKey, methodHash);
                         if (isClinit) {
                             clinitHash[0] = methodHash;
                         }
-                        if (isTestMethod[0] && !isAbstractOrInterface[0]) {
-                            outAtoms.put("TDECL:" + internalName.replace('/', '.') + "#" + name, methodHash);
+                        if (isTestMethod && !isAbstractOrInterface[0]) {
+                            outAtoms.accept("TDECL:" + internalName.replace('/', '.') + "#" + name, methodHash);
                         }
                     }
 
                     private void writeInt(int v) {
-                        try { dos.writeInt(v); } catch (IOException ignored) {}
+                        out.writeInt(v);
                     }
                     private void writeStr(String s) {
-                        try { dos.writeUTF(s == null ? "" : s); } catch (IOException ignored) {}
+                        out.writeUTF(s == null ? "" : s);
                     }
                 };
             }
@@ -387,7 +910,7 @@ public final class AxiomCanonicalHasher {
                     + "|" + String.join(";", vtableEntries)
                     + "|CLINIT:" + (clinitHash[0] == null ? "" : clinitHash[0])
                     + "|SFIELDS:" + String.join(";", staticFieldEntries);
-            outAtoms.put("H:" + meta[0], sha256Hex16(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
+            outAtoms.accept("H:" + meta[0], out.hash(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
         }
     }
 
@@ -401,19 +924,6 @@ public final class AxiomCanonicalHasher {
     }
 
     public static String sha256Hex16(byte[] data) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(data);
-            char[] hex = new char[32]; // 128-bit prefix (16 bytes -> 32 hex chars)
-            final char[] digits = "0123456789abcdef".toCharArray();
-            for (int i = 0; i < 16; i++) {
-                int v = digest[i] & 0xFF;
-                hex[i * 2] = digits[v >>> 4];
-                hex[i * 2 + 1] = digits[v & 0x0F];
-            }
-            return new String(hex);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        return SCRATCH.get().hash(data);
     }
 }

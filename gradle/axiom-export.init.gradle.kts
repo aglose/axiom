@@ -1,11 +1,42 @@
-// 100% Gradle 9.x Isolated Projects & Configuration Cache compliant init script that exports each
-// module's compiled test runtime classpath, module directory, base64-encoded systemProperties and
-// max heap size for `AxiomRunner` / `AxiomDaemon`.
+// Gradle 9.x Isolated Projects & Configuration Cache compliant init script that exports, for each
+// module's unit Test task, what `AxiomRunner` / `AxiomDaemon` need to run its tests the way Gradle
+// does. Task `axiomExportClasspath` appends one TSV row per Test task to the manifest
+// (-Daxiom.manifest=..., -Daxiom.export.file=..., env AXIOM_MANIFEST, default
+// ${java.io.tmpdir}/axiom-classpaths.tsv):
 //
-// Evaluates `t.classpath.files` and `t.systemProperties` inside an `@Input ListProperty<String>`
-// provider so Gradle resolves them AFTER AGP's UnitTestCreationAction finishes configuring each
-// Test task, then serializes ONLY plain Strings into the Configuration Cache (zero Project/Task
-// captures inside `@TaskAction`).
+//   1  modPath      Gradle project path (":feature:foo")
+//   2  taskName     name of the Test task ("testDebugUnitTest")
+//   3  modDir       absolute project directory
+//   4  classpath    the task's test runtime classpath, joined with the platform path separator
+//   5  sysPropsB64  Base64(UTF-8) of LF-separated "key=value" lines: the task's systemProperties,
+//                   sorted by key, without "axiom.*" keys
+//   6  maxHeap      the task's max heap ("2g"), or empty when the build sets none
+//   7  launchB64    Base64(UTF-8) of LF-separated "key=value" lines that describe how Gradle
+//                   launches the task's test JVMs. A key may repeat; readers ignore keys they do
+//                   not know and tolerate a missing key (a getter an older Gradle does not have
+//                   only omits its key). No value contains a line break.
+//                     workingDir=<absolute working directory of the test JVMs>
+//                     javaExecutable=<absolute path of the java binary of the task's javaLauncher>
+//                     testClassesDir=<absolute path>   one line per test classes directory
+//                     forkEvery=<long>                 0 when unset
+//                     maxParallelForks=<int>
+//                     tmpDir=<absolute path of the task's temporary directory>
+//                     jvmArg=<one JVM argument>        one line per argument, in Gradle's order
+//                   jvmArg lines are the task's allJvmArgs (jvmArgs, jvmArgumentProviders and the
+//                   arguments Gradle adds itself, such as -ea and -Dfile.encoding=...) WITHOUT:
+//                   -Xmx*/-Xms* (column 6), -agentlib:*, -agentpath:*, -javaagent:* of JaCoCo and
+//                   of axiom itself (other Java agents, such as Mockito's, are kept), -D<key>[=...]
+//                   whose key is one of the task's systemProperties (column 5) or starts with
+//                   "axiom.", -cp/-classpath/--class-path with its value (column 4), and any
+//                   argument that contains a line break.
+//                   The process environment is never exported: it holds CI secrets.
+//
+// Readers must accept rows with fewer columns (older exports) and ignore columns after the 7th.
+//
+// Evaluates `t.classpath.files`, `t.systemProperties` and the launch settings inside an
+// `@Input ListProperty<String>` provider so Gradle resolves them AFTER AGP's UnitTestCreationAction
+// finishes configuring each Test task, then serializes ONLY plain Strings into the Configuration
+// Cache (zero Project/Task captures inside `@TaskAction`).
 
 abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.Input
@@ -70,7 +101,78 @@ gradle.lifecycle.beforeProject {
                         } catch (_: Throwable) {
                             ""
                         }
-                        "$modPath\t${t.name}\t$modDir\t$cpStr\t$propsB64\t$maxHeap"
+
+                        // Column 7: how Gradle launches this task's test JVMs. Every lookup stands
+                        // alone, so a getter that fails or that this Gradle does not have only
+                        // omits its own key.
+                        val launch = ArrayList<String>()
+                        val put = { key: String, value: String? ->
+                            if (value != null && value.indexOf('\n') < 0 && value.indexOf('\r') < 0) {
+                                launch.add("$key=$value")
+                            }
+                        }
+                        try {
+                            put("workingDir", t.workingDir.absolutePath)
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            put("javaExecutable", t.javaLauncher.orNull?.executablePath?.asFile?.absolutePath)
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            for (dir in t.testClassesDirs.files) put("testClassesDir", dir.absolutePath)
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            put("forkEvery", t.forkEvery.toString())
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            put("maxParallelForks", t.maxParallelForks.toString())
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            put("tmpDir", t.temporaryDir.absolutePath)
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            val sysPropKeys = HashSet<String>(t.systemProperties.keys)
+                            val all = t.allJvmArgs
+                            val kept = ArrayList<String>()
+                            var i = 0
+                            while (i < all.size) {
+                                val arg = all[i]
+                                i++
+                                if (arg == "-cp" || arg == "-classpath" || arg == "--class-path") {
+                                    i++ // the classpath itself
+                                    continue
+                                }
+                                if (arg.startsWith("--class-path=")) continue
+                                if (arg.startsWith("-Xmx") || arg.startsWith("-Xms")) continue
+                                if (arg.startsWith("-agentlib:") || arg.startsWith("-agentpath:")) continue
+                                // A Java agent the tests need (Mockito's inline mock maker) is kept;
+                                // coverage and axiom's own recording agent are not part of a plain run.
+                                if (arg.startsWith("-javaagent:") &&
+                                    (arg.contains("jacoco", ignoreCase = true) || arg.contains("axiom-agent"))
+                                ) {
+                                    continue
+                                }
+                                if (arg.startsWith("-D")) {
+                                    val eq = arg.indexOf('=')
+                                    val key = if (eq >= 0) arg.substring(2, eq) else arg.substring(2)
+                                    if (key in sysPropKeys || key.startsWith("axiom.")) continue
+                                }
+                                kept.add(arg)
+                            }
+                            // Added only when the whole list was read, so a failure cannot leave
+                            // half of the arguments behind.
+                            for (arg in kept) put("jvmArg", arg)
+                        } catch (_: Throwable) {
+                        }
+                        val launchB64 = java.util.Base64.getEncoder()
+                            .encodeToString(launch.joinToString("\n").toByteArray(Charsets.UTF_8))
+
+                        "$modPath\t${t.name}\t$modDir\t$cpStr\t$propsB64\t$maxHeap\t$launchB64"
                     }
                 }
             }

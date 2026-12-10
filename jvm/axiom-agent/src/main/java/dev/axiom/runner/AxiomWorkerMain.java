@@ -1,33 +1,28 @@
 package dev.axiom.runner;
 
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
-import java.net.URL;
-import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Persistent isolated forked worker JVM spawned by {@link AxiomRunner} for multi-module,
- * Robolectric, and large-suite runs.
+ * A worker JVM of {@link AxiomRunner}. It serves ONE Gradle test task and is started the way
+ * Gradle starts that task's test JVM: the working directory is the task's working directory,
+ * the test runtime classpath is the application class path, and the task's system properties
+ * and JVM arguments are on the command line. Tests therefore see the same relative paths,
+ * {@code java.class.path}, system class loader and properties as under Gradle.
  *
- * <p>Solves the three scaling bottlenecks of in-process multi-module runners:
- * <ol>
- *   <li><b>100% parallel Robolectric:</b> Each worker owns its own {@code System.getProperties()},
- *       {@code user.dir}, and {@code Dispatchers.Main} — zero global {@code SYSPROP_LOCK}.</li>
- *   <li><b>Zero JIT Code Cache exhaustion:</b> Opens at most ONE {@code URLClassLoader} at a time,
- *       closes it immediately after each module chunk, and recycles the worker JVM periodically.</li>
- *   <li><b>Protocol isolation:</b> Redirects {@code System.out} to {@code System.err} so noisy
- *       test logs never corrupt the coordinator protocol on the original stdout stream.</li>
- * </ol>
+ * <p>Protocol, one line each way per chunk of work:
+ * <pre>
+ * coordinator: RUN_CHUNK \t base64(test ids, one per line)
+ * worker:      AXIOM_DONE \t base64(one line per class: class \t passed \t failed \t base64(failures) \t base64(notes))
+ * </pre>
+ * Everything the tests print goes to stderr, so the protocol stream stays clean.
  */
 public final class AxiomWorkerMain {
 
@@ -36,14 +31,14 @@ public final class AxiomWorkerMain {
     private AxiomWorkerMain() {}
 
     public static void main(String[] args) throws Exception {
+        // The name of the thread Gradle runs tests on; it shows up in logs, thread dumps and
+        // the occasional assertion
+        Thread.currentThread().setName("Test worker");
         PrintStream protoOut = System.out;
-        // Redirect user test System.out -> System.err so protocol lines on protoOut stay 100% clean
         System.setOut(System.err);
 
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-        ClassLoader platformCl = ClassLoader.getPlatformClassLoader();
-        String activeModuleId = null;
-        URLClassLoader activeCl = null;
+        ClassLoader loader = ClassLoader.getSystemClassLoader();
         String line;
         while ((line = in.readLine()) != null) {
             if ("QUIT".equals(line)) {
@@ -52,97 +47,66 @@ public final class AxiomWorkerMain {
             if (!line.startsWith("RUN_CHUNK\t")) {
                 continue;
             }
-            // RUN_CHUNK \t moduleId \t moduleDirB64 \t sysPropsB64 \t cpB64 \t testsB64
-            String[] parts = line.split("\t", 6);
-            if (parts.length < 6) {
-                protoOut.println(PROTO_PREFIX + "0\t1\t" + b64("Malformed RUN_CHUNK command"));
-                protoOut.flush();
-                continue;
-            }
-            String moduleId = parts[1];
-            String moduleDir = unb64(parts[2]);
-            Map<String, String> sysProps = AxiomRunner.decodeSystemProperties(parts[3]);
-            String cpRaw = unb64(parts[4]);
-            String testsRaw = unb64(parts[5]);
+            String testsRaw = unb64(line.substring("RUN_CHUNK\t".length()));
 
-            AtomicInteger passed = new AtomicInteger();
-            AtomicInteger failed = new AtomicInteger();
-            List<String> failures = Collections.synchronizedList(new ArrayList<>());
-
-            Map<String, String> prevProps = applyPropertiesWithCwd(sysProps, moduleDir);
-            ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
-            try {
-                // Keep at most ONE live URLClassLoader per worker JVM: reuse across consecutive
-                // chunks of the same module, and close immediately when switching modules!
-                if (activeCl == null || !moduleId.equals(activeModuleId)) {
-                    if (activeCl != null) {
-                        try { activeCl.close(); } catch (Throwable ignored) {}
-                        activeCl = null;
-                    }
-                    List<URL> urls = new ArrayList<>();
-                    for (String entry : cpRaw.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
-                        if (entry.isBlank()) continue;
-                        File f = new File(entry);
-                        if (f.exists()) urls.add(f.toURI().toURL());
-                    }
-                    activeCl = new URLClassLoader(urls.toArray(new URL[0]), platformCl);
-                    activeModuleId = moduleId;
+            // Group the requested tests by class, in the order they were sent
+            Map<String, List<TestExecution.Requested>> byClass = new LinkedHashMap<>();
+            for (String rawId : testsRaw.split("\n")) {
+                // Never trim: a Kotlin backtick test name may legitimately end in a space
+                if (rawId.isBlank()) continue;
+                TestExecution.Requested spec = TestExecution.parse(rawId);
+                if (spec != null) {
+                    byClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
                 }
-                Thread.currentThread().setContextClassLoader(activeCl);
-
-                // Group requested tests in this chunk by className (preserving order)
-                Map<String, List<AxiomRunner.TestSpec>> byClass = new LinkedHashMap<>();
-                for (String rawId : testsRaw.split("\n")) {
-                    // Never trim: a Kotlin backtick test name may legitimately end in a space
-                    if (rawId.isBlank()) continue;
-                    AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(rawId, 1_000L);
-                    if (spec != null) {
-                        byClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
-                    }
-                }
-
-                for (Map.Entry<String, List<AxiomRunner.TestSpec>> ce : byClass.entrySet()) {
-                    AxiomRunner.executeLoadedClass(
-                            activeCl, ce.getKey(), ce.getValue(), passed, failed, failures);
-                }
-            } catch (Throwable t) {
-                failed.incrementAndGet();
-                failures.add(moduleId + " -> " + t);
-            } finally {
-                Thread.currentThread().setContextClassLoader(prevTccl);
-                restoreProperties(prevProps);
             }
 
-            String failPayload = failures.isEmpty() ? "" : b64(String.join("\n", failures));
-            protoOut.println(PROTO_PREFIX + passed.get() + "\t" + failed.get() + "\t" + failPayload);
+            StringBuilder reply = new StringBuilder();
+            for (Map.Entry<String, List<TestExecution.Requested>> ce : byClass.entrySet()) {
+                Thread.currentThread().setContextClassLoader(loader);
+                Thread.currentThread().setName("Test worker");
+                TestExecution.ClassResult r = TestExecution.runClass(loader, ce.getKey(), ce.getValue());
+                if (reply.length() > 0) reply.append('\n');
+                reply.append(ce.getKey()).append('\t')
+                        .append(r.passed()).append('\t')
+                        .append(r.failed()).append('\t')
+                        .append(b64(String.join("\n", flatten(r.failures())))).append('\t')
+                        .append(b64(String.join("\n", flatten(r.notes()))));
+            }
+            // Leading newline prevents native/JNI output lacking a trailing '\n' from prefixing the reply
+            protoOut.println();
+            protoOut.println(PROTO_PREFIX + b64(reply.toString()));
             protoOut.flush();
         }
-        if (activeCl != null) {
-            try { activeCl.close(); } catch (Throwable ignored) {}
-        }
+        exit();
     }
 
-    private static Map<String, String> applyPropertiesWithCwd(Map<String, String> sysProps, String moduleDir) {
-        Map<String, String> prev = new LinkedHashMap<>();
-        if (moduleDir != null && !moduleDir.isBlank()) {
-            prev.put("user.dir", System.getProperty("user.dir"));
-            System.setProperty("user.dir", moduleDir);
-        }
-        for (Map.Entry<String, String> e : sysProps.entrySet()) {
-            prev.put(e.getKey(), System.getProperty(e.getKey()));
-            System.setProperty(e.getKey(), e.getValue());
-        }
-        return prev;
-    }
-
-    private static void restoreProperties(Map<String, String> prev) {
-        for (Map.Entry<String, String> e : prev.entrySet()) {
-            if (e.getValue() == null) {
-                System.clearProperty(e.getKey());
-            } else {
-                System.setProperty(e.getKey(), e.getValue());
+    /**
+     * Ends the JVM the way Gradle ends a test worker: {@code System.exit}, so shutdown hooks
+     * run but threads that tests left behind (executors, timers, OkHttp) cannot keep the
+     * process alive. Returning from {@code main} would wait for every one of them, and the
+     * coordinator would wait with it. A hook that hangs is cut short.
+     */
+    private static void exit() {
+        Thread watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(2_000L);
+            } catch (InterruptedException ignored) {
+                // halt anyway
             }
+            Runtime.getRuntime().halt(0);
+        }, "axiom-worker-exit");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        System.exit(0);
+    }
+
+    /** One line per entry: a failure text may span lines (stack traces, multi-line messages). */
+    private static List<String> flatten(List<String> entries) {
+        List<String> out = new ArrayList<>(entries.size());
+        for (String e : entries) {
+            out.add(e.replace("\r\n", " | ").replace('\n', ' ').replace('\r', ' '));
         }
+        return out;
     }
 
     static String b64(String s) {

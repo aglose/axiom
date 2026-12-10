@@ -1,15 +1,9 @@
 package dev.axiom.runner;
 
 import dev.axiom.cli.AxiomMain;
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -29,33 +23,29 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Direct Parallel JVM Test Runner ({@code axiom-runner}).
+ * Direct parallel JVM test runner ({@code axiom run}, {@code axiom daemon}).
  *
- * <p>v0.3.0 2-tier architecture:
  * <ul>
- *   <li><b>Tier 1 (In-process warm pool / {@link AxiomDaemon}):</b> For small PR selections
- *       ({@code <= 2} pure-JVM modules and {@code <= 25} test classes), runs directly in-process
- *       for sub-100 ms warm / ~335 ms Leyden AOT latency with a bounded per-worker LRU
- *       {@code URLClassLoader} cache (max 2 live loaders per thread).</li>
- *   <li><b>Tier 2 (Parallel forked worker JVM pool):</b> For multi-module, Robolectric, or large
- *       test suites, spawns {@code min(threads, chunks)} persistent {@link AxiomWorkerMain} JVMs
- *       that run 100% in parallel with independent {@code System.getProperties()}, {@code user.dir},
- *       single active {@code URLClassLoader} closed after every chunk, and automatic worker
- *       recycling every 12 chunks — eliminating both global {@code SYSPROP_LOCK} serialization and
- *       HotSpot JIT Code Cache exhaustion across 300+ modules / 30,000+ tests.</li>
- *   <li><b>Full Framework Support:</b> Dispatches JUnit 4 / Robolectric 4.x via {@code JUnitCore}
- *       and JUnit 5 / ArchUnit ({@code @ArchTest} fields) / JUnit Platform {@code [engine:...]}
- *       unique IDs via {@code org.junit.platform.launcher.core.LauncherFactory}.</li>
+ *   <li><b>Forked workers ({@link ForkedRun}, {@link WorkerLauncher}, {@link AxiomWorkerMain}):</b>
+ *       the normal path. Each worker JVM serves one Gradle test task and is started the way
+ *       Gradle starts that task's test JVM: in the task's working directory, with the test
+ *       runtime classpath as the application class path and the task's system properties and
+ *       JVM arguments on the command line. Workers run in parallel, sized by the memory that
+ *       is available and watched while they run.</li>
+ *   <li><b>In-process ({@link WarmPool}):</b> a handful of pure-JVM classes run inside this
+ *       JVM through per-module class loaders. This is what keeps {@link AxiomDaemon} at tens of
+ *       milliseconds per request; {@code axiom run} uses it only with {@code --in-process}.</li>
+ *   <li><b>Frameworks ({@link TestExecution}):</b> JUnit 4 and Robolectric through one JUnit 4
+ *       runner per class; Jupiter, ArchUnit and {@code [engine:...]} unique ids through the
+ *       JUnit Platform launcher.</li>
  * </ul>
  */
 public final class AxiomRunner {
@@ -63,14 +53,10 @@ public final class AxiomRunner {
     private static final Object SYSPROP_LOCK = new Object();
     private static final int MAX_LIVE_LOADERS_PER_THREAD = 2;
     private static final int FORK_CHUNK_MAX_CLASSES = 20;
-    private static final int WORKER_RECYCLE_AFTER_MODULES = 12;
     private static final int CHUNKS_PER_WORKER = 8;
     private static final long MIN_CHUNK_US = 250_000L;
-    private static final Pattern UNIQUE_ID_CLASS = Pattern.compile("\\[(?:runner|class):([^\\]]+)\\]");
     /** A comma, when it is followed by the start of another test id. */
     private static final Pattern TEST_ID_SEPARATOR = Pattern.compile(",(?=\\s*(?:[\\w$.]+#|\\[engine:))");
-    /** {@code -Daxiom.runner.trace=true}: one stderr line per finished chunk (when, how long, which module). */
-    private static final boolean TRACE = Boolean.getBoolean("axiom.runner.trace");
     private static final String DEFAULT_WORKER_HEAP = "2g";
     /** Smallest heap the automatic sizing will give a worker before it starts fewer workers instead. */
     private static final String MIN_AUTO_WORKER_HEAP = "1g";
@@ -88,6 +74,92 @@ public final class AxiomRunner {
 
     private AxiomRunner() {}
 
+    /**
+     * How Gradle launches the test JVM of a task, from the seventh manifest column. Everything
+     * is optional: a manifest written by an older export script has none of it.
+     *
+     * @param workingDir the task's working directory, or null (then the module directory is used)
+     * @param javaExecutable the java binary the task launches (its toolchain), or null
+     * @param jvmArgs the task's JVM arguments other than heap sizes, agents and the system
+     *     properties that are in the properties column
+     * @param testClassesDirs the directories Gradle scans for this task's test classes
+     * @param forkEvery classes per test JVM, or 0 for one JVM for the whole task
+     * @param tmpDir the task's temporary directory, or null. Gradle passes {@code <tmpDir>/work} as
+     *     {@code org.gradle.internal.worker.tmpdir} (ProjectBuilder and TestKit use it);
+     *     {@code java.io.tmpdir} stays the JVM's default
+     */
+    public record Launch(
+            Path workingDir,
+            String javaExecutable,
+            List<String> jvmArgs,
+            List<Path> testClassesDirs,
+            long forkEvery,
+            Path tmpDir) {
+        public static final Launch NONE = new Launch(null, null, List.of(), List.of(), 0L, null);
+
+        /** Decodes the manifest column: Base64 of {@code key=value} lines; keys may repeat, unknown keys are ignored. */
+        public static Launch decode(String base64) {
+            if (base64 == null || base64.isBlank()) return NONE;
+            String text;
+            try {
+                text = new String(Base64.getDecoder().decode(base64.trim()), StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException e) {
+                return NONE;
+            }
+            Path workingDir = null;
+            String java = null;
+            List<String> jvmArgs = new ArrayList<>();
+            List<Path> classesDirs = new ArrayList<>();
+            long forkEvery = 0L;
+            Path tmpDir = null;
+            for (String line : text.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String key = line.substring(0, eq);
+                String value = line.substring(eq + 1);
+                try {
+                    switch (key) {
+                        case "workingDir" -> workingDir = value.isBlank() ? null : Path.of(value);
+                        case "javaExecutable" -> java = value.isBlank() ? null : value;
+                        case "jvmArg" -> {
+                            if (!value.isEmpty()) jvmArgs.add(value);
+                        }
+                        case "testClassesDir" -> {
+                            if (!value.isBlank()) classesDirs.add(Path.of(value));
+                        }
+                        case "forkEvery" -> forkEvery = Math.max(0L, parseLongOr(value, 0L));
+                        case "tmpDir" -> tmpDir = value.isBlank() ? null : Path.of(value);
+                        default -> {
+                            // written by a newer export script
+                        }
+                    }
+                } catch (RuntimeException badValue) {
+                    // one unusable value must not cost the row
+                }
+            }
+            return new Launch(workingDir, java, List.copyOf(jvmArgs), List.copyOf(classesDirs), forkEvery, tmpDir);
+        }
+
+        /** The manifest column for this launch (what the export script writes). */
+        public String encode() {
+            StringBuilder sb = new StringBuilder();
+            if (workingDir != null) sb.append("workingDir=").append(workingDir).append('\n');
+            if (javaExecutable != null) sb.append("javaExecutable=").append(javaExecutable).append('\n');
+            for (Path d : testClassesDirs) sb.append("testClassesDir=").append(d).append('\n');
+            sb.append("forkEvery=").append(forkEvery).append('\n');
+            if (tmpDir != null) sb.append("tmpDir=").append(tmpDir).append('\n');
+            for (String a : jvmArgs) sb.append("jvmArg=").append(a).append('\n');
+            return Base64.getEncoder().encodeToString(sb.toString().getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * One row of the manifest: one Gradle test task.
+     *
+     * @param moduleId the Gradle project path
+     * @param key what the row is known by everywhere else: the project path, or the task path
+     *     ({@code :app:testFreeDebugUnitTest}) when the project has several test tasks
+     */
     public record ModuleClasspath(
             String moduleId,
             String taskName,
@@ -95,15 +167,37 @@ public final class AxiomRunner {
             List<URL> urls,
             List<String> rawEntries,
             Map<String, String> systemProperties,
-            String maxHeap) {
+            String maxHeap,
+            Launch launch,
+            String key) {
         public ModuleClasspath(String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries) {
-            this(moduleId, taskName, moduleDir, urls, rawEntries, Map.of(), "");
+            this(moduleId, taskName, moduleDir, urls, rawEntries, Map.of(), "", Launch.NONE, moduleId);
         }
 
         public ModuleClasspath(
                 String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries,
                 Map<String, String> systemProperties) {
-            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, "");
+            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, "", Launch.NONE, moduleId);
+        }
+
+        public ModuleClasspath(
+                String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries,
+                Map<String, String> systemProperties, String maxHeap) {
+            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap, Launch.NONE, moduleId);
+        }
+
+        /** The Gradle path of the test task, for example {@code :feature:foo:testDebugUnitTest}. */
+        public String taskPath() {
+            return (":".equals(moduleId) ? "" : moduleId) + ":" + taskName;
+        }
+
+        /** The directory the task's test JVM runs in: Gradle's default is the project directory. */
+        public Path workingDir() {
+            return launch.workingDir() != null ? launch.workingDir() : moduleDir;
+        }
+
+        ModuleClasspath withKey(String newKey) {
+            return new ModuleClasspath(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap, launch, newKey);
         }
     }
 
@@ -117,6 +211,11 @@ public final class AxiomRunner {
         }
     }
 
+    /**
+     * @param notes things that are not failures but must not go unseen: a requested name that
+     *     no longer exists and was covered by running its class, a class that only passed when
+     *     run alone
+     */
     public record RunSummary(
             int totalRequested,
             int passed,
@@ -124,20 +223,18 @@ public final class AxiomRunner {
             long setupMs,
             long execMs,
             long totalMs,
-            List<String> failures) {}
+            List<String> failures,
+            List<String> notes) {
+        public RunSummary(
+                int totalRequested, int passed, int failed, long setupMs, long execMs, long totalMs, List<String> failures) {
+            this(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, List.of());
+        }
+    }
 
     /** Parses either {@code fqcn#method} or a JUnit Platform unique ID ({@code [engine:...]}). */
     public static TestSpec parseTestSpec(String rawId, long estimatedUs) {
-        if (rawId == null || rawId.isBlank()) return null;
-        if (rawId.startsWith("[engine:")) {
-            Matcher m = UNIQUE_ID_CLASS.matcher(rawId);
-            if (!m.find()) return null;
-            String cls = m.group(1);
-            return new TestSpec(cls, "", rawId, estimatedUs);
-        }
-        int hash = rawId.indexOf('#');
-        if (hash <= 0 || hash >= rawId.length() - 1) return null;
-        return new TestSpec(rawId.substring(0, hash), rawId.substring(hash + 1), null, estimatedUs);
+        TestExecution.Requested r = TestExecution.parse(rawId);
+        return r == null ? null : new TestSpec(r.className(), r.methodName(), r.uniqueId(), estimatedUs);
     }
 
     /**
@@ -214,6 +311,85 @@ public final class AxiomRunner {
         if (availableBytes <= 0L) return 0L;
         return Math.min(availableBytes / 2L,
                 Math.max(MIN_MEMORY_RESERVE_BYTES, availableBytes * MEMORY_RESERVE_PERCENT / 100L));
+    }
+
+    /**
+     * A JVM of the build that is still alive next to the test run.
+     *
+     * @param maxHeapBytes its {@code -Xmx}, or -1 if it has none on its command line
+     * @param rssBytes the memory it holds now, or -1 if that cannot be read (anywhere but Linux)
+     */
+    public record BuildDaemon(long pid, String kind, long maxHeapBytes, long rssBytes) {}
+
+    private static final String[][] BUILD_DAEMON_MAINS = {
+        {"org.gradle.launcher.daemon.bootstrap.GradleDaemon", "Gradle daemon"},
+        {"org.jetbrains.kotlin.daemon.KotlinCompileDaemon", "Kotlin daemon"},
+        {"worker.org.gradle.process.internal.worker.GradleWorkerMain", "Gradle worker"},
+    };
+
+    /** Gradle daemons, Kotlin compile daemons and Gradle worker processes of this user that are running now. */
+    public static List<BuildDaemon> findBuildDaemons() {
+        List<BuildDaemon> out = new ArrayList<>();
+        long self = ProcessHandle.current().pid();
+        try {
+            ProcessHandle.allProcesses().forEach(ph -> {
+                if (ph.pid() == self) return;
+                String[] args = ph.info().arguments().orElse(null);
+                BuildDaemon d = args == null ? null : describeBuildDaemon(ph.pid(), args, Path.of("/proc"));
+                if (d != null) out.add(d);
+            });
+        } catch (RuntimeException e) {
+            // Listing processes is a courtesy: without it the default reserve applies
+        }
+        return out;
+    }
+
+    /** The daemon a JVM command line belongs to, or null if it is something else. */
+    public static BuildDaemon describeBuildDaemon(long pid, String[] args, Path procRoot) {
+        String kind = null;
+        long maxHeap = -1L;
+        for (String a : args) {
+            if (a.startsWith("-Xmx")) maxHeap = parseMemorySize(a.substring(4));
+            for (String[] main : BUILD_DAEMON_MAINS) {
+                if (a.equals(main[0])) kind = main[1];
+            }
+        }
+        if (kind == null) return null;
+        long rss = -1L;
+        for (String line : readLines(procRoot.resolve(Long.toString(pid)).resolve("status"))) {
+            if (line.startsWith("VmRSS:")) {
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 2) rss = parseLongOr(parts[1], -1L) * 1024L;
+            }
+        }
+        return new BuildDaemon(pid, kind, maxHeap, rss);
+    }
+
+    /**
+     * How much the daemons can still grow: for each, its max heap (plus a quarter for what a
+     * JVM uses outside the heap) minus what it holds now. A daemon whose numbers are unknown
+     * counts as 0.
+     */
+    public static long daemonGrowthBytes(List<BuildDaemon> daemons) {
+        long growth = 0L;
+        for (BuildDaemon d : daemons) {
+            if (d.maxHeapBytes() <= 0L || d.rssBytes() < 0L) continue;
+            growth += Math.max(0L, d.maxHeapBytes() + d.maxHeapBytes() / 4L - d.rssBytes());
+        }
+        return growth;
+    }
+
+    /**
+     * The reserve when build daemons are alive: the default plus what they can still grow by,
+     * though never more than doubled and never more than half of what is available. An idle
+     * daemon does not grow, so its full headroom would starve the run for nothing; a busy one
+     * is caught while the tests run, when workers are paused as memory gets short.
+     */
+    public static long reserveWithDaemons(long availableBytes, long daemonGrowthBytes) {
+        long base = defaultMemoryReserve(availableBytes);
+        if (availableBytes <= 0L) return base;
+        long extra = Math.min(Math.max(0L, daemonGrowthBytes), base);
+        return Math.min(availableBytes / 2L, base + extra);
     }
 
     public static WorkerSizing sizeWorkers(int cpus, long availableBytes, Integer explicitThreads, String explicitHeap) {
@@ -471,11 +647,22 @@ public final class AxiomRunner {
         }
     }
 
+    /**
+     * Reads the manifest written by {@code axiom-export.init.gradle.kts}: one row per Gradle
+     * test task, {@code module \t task \t moduleDir \t classpath [\t systemProperties
+     * [\t maxHeap [\t launch]]]}. Rows of older export scripts (fewer columns) still load.
+     *
+     * <p>Rows are keyed by project path. A project with several test tasks (Android product
+     * flavors, or {@code test} next to {@code testDebugUnitTest}) keeps every one of them,
+     * each keyed by its task path.
+     */
     public static Map<String, ModuleClasspath> readManifest(Path manifestFile) throws IOException {
-        Map<String, ModuleClasspath> map = new LinkedHashMap<>();
+        // The export task appends, so a manifest that was not deleted first repeats its rows: the last one is current
+        Map<String, ModuleClasspath> rowsByTask = new LinkedHashMap<>();
         for (String line : Files.readAllLines(manifestFile, StandardCharsets.UTF_8)) {
             if (line.isBlank() || line.startsWith("#")) continue;
-            String[] parts = line.split("\t", 6);
+            // Columns beyond the seventh belong to a newer export and are ignored
+            String[] parts = line.split("\t", -1);
             if (parts.length < 3) continue;
             String mod = parts[0];
             String task = parts[1];
@@ -497,11 +684,37 @@ public final class AxiomRunner {
                 }
             }
             String maxHeap = parts.length >= 6 ? parts[5].trim() : "";
-            if (!raw.isEmpty()) {
-                map.put(mod, new ModuleClasspath(mod, task, modDir, urls, raw, sysProps, maxHeap));
-            }
+            Launch launch = parts.length >= 7 ? Launch.decode(parts[6]) : Launch.NONE;
+            if (raw.isEmpty()) continue;
+            // The same project path in two builds of a composite is two rows; the same row twice is an appended export
+            rowsByTask.put(mod + "\t" + task + "\t" + modDir, new ModuleClasspath(mod, task, modDir, urls, raw, sysProps, maxHeap, launch, mod));
+        }
+        Map<String, Integer> tasksPerProject = new HashMap<>();
+        Map<String, Set<String>> dirsPerPath = new HashMap<>();
+        for (ModuleClasspath row : rowsByTask.values()) {
+            tasksPerProject.merge(row.moduleId() + "\t" + row.moduleDir(), 1, Integer::sum);
+            dirsPerPath.computeIfAbsent(row.moduleId(), k -> new HashSet<>()).add(String.valueOf(row.moduleDir()));
+        }
+        Map<String, ModuleClasspath> map = new LinkedHashMap<>();
+        for (ModuleClasspath row : rowsByTask.values()) {
+            String key = tasksPerProject.get(row.moduleId() + "\t" + row.moduleDir()) > 1 ? row.taskPath() : row.moduleId();
+            // Builds of a composite can each have a project ":impl": the directory tells them apart
+            if (dirsPerPath.get(row.moduleId()).size() > 1) key = key + KEY_DIR_SEPARATOR + row.moduleDir();
+            map.put(key, row.withKey(key));
         }
         return map;
+    }
+
+    /** Not allowed in a Gradle project name, so it cannot be part of a project or task path. */
+    private static final char KEY_DIR_SEPARATOR = '|';
+
+    /**
+     * The project path or task path a row key stands for inside its own Gradle build, which is
+     * what {@code axiom-filter.init.gradle.kts} compares with.
+     */
+    public static String gradlePathOfKey(String key) {
+        int at = key.indexOf(KEY_DIR_SEPARATOR);
+        return at < 0 ? key : key.substring(0, at);
     }
 
     public static Map<String, String> decodeSystemProperties(String base64) {
@@ -528,31 +741,78 @@ public final class AxiomRunner {
         return Base64.getEncoder().encodeToString(sb.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    /** Where a test class lives: the module whose test classpath has it, and its class file. */
+    /**
+     * Where a test class lives: the manifest row (Gradle test task) that runs it, and its class file.
+     *
+     * @param moduleId the row's key: the project path, or the task path when the project has several test tasks
+     */
     public record ClassLocation(String moduleId, Path classFile) {}
 
-    /** Top-level test classes of every module in the manifest, by fully qualified name. */
+    /**
+     * Top-level test classes of every row in the manifest, by fully qualified name. A class
+     * that several rows have is listed under the first of them; {@link #indexTestClassRows}
+     * has them all.
+     */
     public static Map<String, ClassLocation> indexTestClasses(Map<String, ModuleClasspath> classpaths) {
-        ConcurrentHashMap<String, ClassLocation> map = new ConcurrentHashMap<>();
-        classpaths.values().parallelStream().forEach(mcp -> {
-            for (String entry : mcp.rawEntries()) {
-                File dir = new File(entry);
-                if (!dir.isDirectory()) continue;
-                if (!entry.contains("Test") && !entry.contains("/test/") && !entry.endsWith("/test")) continue;
-                Path root = dir.toPath();
-                try (var stream = Files.walk(root)) {
-                    stream.filter(p -> p.toString().endsWith(".class")).forEach(p -> {
-                        String rel = root.relativize(p).toString();
-                        String fqcn = rel.substring(0, rel.length() - 6).replace(File.separatorChar, '.');
-                        if (!fqcn.contains("$")) {
-                            map.putIfAbsent(fqcn, new ClassLocation(mcp.moduleId(), p));
-                        }
-                    });
-                } catch (IOException ignored) {
+        Map<String, ClassLocation> first = new HashMap<>();
+        indexTestClassRows(classpaths).forEach((cls, rows) -> first.put(cls, rows.get(0)));
+        return first;
+    }
+
+    /**
+     * Every row that has each top-level test class, in manifest order.
+     *
+     * <p>A row's test classes are the ones in the directories Gradle scans for that task
+     * ({@code testClassesDirs}, from the manifest). A manifest without them falls back to the
+     * classpath directories that look like test output. The same class name in several rows is
+     * normal (the same test in two product flavors, a copied test class), and each row's class
+     * can have different tests, so all of them are kept: which one a recorded id came from is
+     * not known, and running it wherever it exists never skips it.
+     */
+    public static Map<String, List<ClassLocation>> indexTestClassRows(Map<String, ModuleClasspath> classpaths) {
+        List<ModuleClasspath> rows = new ArrayList<>(classpaths.values());
+        // Each row is scanned on its own and the results are merged in manifest order, so the
+        // outcome does not depend on which scan finishes first
+        List<Map<String, Path>> perRow = rows.parallelStream().map(AxiomRunner::testClassesOf).toList();
+        Map<String, List<ClassLocation>> index = new HashMap<>();
+        for (int i = 0; i < rows.size(); i++) {
+            String key = rows.get(i).key();
+            perRow.get(i).forEach((cls, file) ->
+                    index.computeIfAbsent(cls, k -> new ArrayList<>(1)).add(new ClassLocation(key, file)));
+        }
+        return index;
+    }
+
+    private static Map<String, Path> testClassesOf(ModuleClasspath row) {
+        List<Path> roots = new ArrayList<>();
+        for (Path dir : row.launch().testClassesDirs()) {
+            if (Files.isDirectory(dir)) roots.add(dir);
+        }
+        if (roots.isEmpty()) {
+            for (String entry : row.rawEntries()) {
+                // build/classes/java/test, .../testFreeDebugUnitTest, tmp/kotlin-classes/debugUnitTest
+                String lower = entry.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+                if (!entry.contains("Test") && !lower.substring(lower.lastIndexOf('/') + 1).contains("test")
+                        && !lower.contains("/test/")) {
+                    continue;
                 }
+                Path dir = Path.of(entry);
+                if (Files.isDirectory(dir)) roots.add(dir);
             }
-        });
-        return map;
+        }
+        Map<String, Path> classes = new HashMap<>();
+        for (Path root : roots) {
+            try (var stream = Files.walk(root)) {
+                stream.filter(p -> p.toString().endsWith(".class")).forEach(p -> {
+                    String rel = root.relativize(p).toString();
+                    String fqcn = rel.substring(0, rel.length() - 6).replace(File.separatorChar, '.');
+                    if (!fqcn.contains("$")) classes.putIfAbsent(fqcn, p);
+                });
+            } catch (IOException | RuntimeException ignored) {
+                // an unreadable directory has no tests to offer
+            }
+        }
+        return classes;
     }
 
     /** The location of {@code className}; a nested class is found next to its outer class. */
@@ -563,7 +823,23 @@ public final class AxiomRunner {
         if (dollar <= 0) return null;
         // Nested test classes (JUnit 4 Enclosed, Jupiter @Nested) live with their outer class
         ClassLocation outer = index.get(className.substring(0, dollar));
-        if (outer == null) return null;
+        return outer == null ? null : nestedIn(outer, className);
+    }
+
+    /** Every row that has {@code className}; empty if none does. */
+    public static List<ClassLocation> locateAll(Map<String, List<ClassLocation>> index, String className) {
+        List<ClassLocation> direct = index.get(className);
+        if (direct != null) return direct;
+        int dollar = className.indexOf('$');
+        if (dollar <= 0) return List.of();
+        List<ClassLocation> outers = index.get(className.substring(0, dollar));
+        if (outers == null) return List.of();
+        List<ClassLocation> nested = new ArrayList<>(outers.size());
+        for (ClassLocation outer : outers) nested.add(nestedIn(outer, className));
+        return nested;
+    }
+
+    private static ClassLocation nestedIn(ClassLocation outer, String className) {
         String simple = className.substring(className.lastIndexOf('.') + 1);
         return new ClassLocation(outer.moduleId(), outer.classFile().resolveSibling(simple + ".class"));
     }
@@ -616,8 +892,14 @@ public final class AxiomRunner {
         }
     }
 
+    /**
+     * A pool that stays alive between requests ({@code axiom daemon}). It keeps small requests
+     * inside this JVM, which is what makes it fast, also when the manifest says how Gradle
+     * launches the task: a test that needs its module's working directory or JVM arguments
+     * belongs in {@code axiom run}.
+     */
     public static WarmPool createWarmPool(Path manifestFile, Path goldenFile, int threads) throws IOException {
-        return new WarmPool(manifestFile, goldenFile, threads);
+        return new WarmPool(manifestFile, goldenFile, threads, true);
     }
 
     public static RunSummary run(
@@ -626,7 +908,7 @@ public final class AxiomRunner {
             Path goldenFile,
             int threads) throws Exception {
         long t0 = System.nanoTime();
-        try (WarmPool pool = createWarmPool(manifestFile, goldenFile, threads)) {
+        try (WarmPool pool = new WarmPool(manifestFile, goldenFile, threads, false)) {
             long tSetup = System.nanoTime();
             RunSummary inner = pool.execute(testIds);
             long tEnd = System.nanoTime();
@@ -637,24 +919,56 @@ public final class AxiomRunner {
                     (tSetup - t0) / 1_000_000L,
                     inner.execMs(),
                     (tEnd - t0) / 1_000_000L,
-                    inner.failures());
+                    inner.failures(),
+                    inner.notes());
         }
     }
 
-    /** A unit of work for one forked worker: tests of one module, whole classes only. */
-    record ModuleChunk(String moduleId, List<TestSpec> specs, long totalUs, int attempt) {}
+    /**
+     * A unit of work for one forked worker: tests of one manifest row, whole classes only.
+     *
+     * @param attempt how often a worker JVM has died on these tests
+     * @param isolated a class that failed after other classes had run in the same JVM and is
+     *     now run again alone in a fresh one
+     */
+    record ModuleChunk(String moduleId, List<TestSpec> specs, long totalUs, int attempt, boolean isolated) {
+        ModuleChunk(String moduleId, List<TestSpec> specs, long totalUs, int attempt) {
+            this(moduleId, specs, totalUs, attempt, false);
+        }
+
+        List<String> testIds() {
+            List<String> ids = new ArrayList<>(specs.size());
+            for (TestSpec s : specs) ids.add(s.id());
+            return ids;
+        }
+
+        Set<String> classNames() {
+            Set<String> names = new LinkedHashSet<>();
+            for (TestSpec s : specs) names.add(s.className());
+            return names;
+        }
+    }
+
+    static List<ModuleChunk> planChunks(Map<String, List<TestSpec>> byModule, int workers) {
+        return planChunks(byModule, workers, module -> FORK_CHUNK_MAX_CLASSES);
+    }
 
     /**
      * Cuts each module's tests into chunks of whole classes, balanced by estimated run time.
      *
      * <p>A chunk is closed once it reaches the target time (total time / workers /
-     * {@value #CHUNKS_PER_WORKER}, at least {@value #MIN_CHUNK_US} us) or
-     * {@value #FORK_CHUNK_MAX_CLASSES} classes. Slow classes therefore get a chunk each and can
-     * run on different workers, while fast classes are batched. Cutting by class count alone puts
-     * a module's 20 slowest classes into one chunk, and that one chunk then sets the wall time of
-     * the whole run.
+     * {@value #CHUNKS_PER_WORKER}, at least {@value #MIN_CHUNK_US} us) or the module's class
+     * cap ({@value #FORK_CHUNK_MAX_CLASSES}, or the Gradle task's {@code forkEvery} if that is
+     * smaller). Slow classes therefore get a chunk each and can run on different workers, while
+     * fast classes are batched. Cutting by class count alone puts a module's 20 slowest classes
+     * into one chunk, and that one chunk then sets the wall time of the whole run.
+     *
+     * <p>Within a chunk the classes run in the order of Gradle's scan of a test classes
+     * directory ({@link #GRADLE_SCAN_ORDER}); tests that lean on a neighbour having run first
+     * keep that neighbour more often than with any other order.
      */
-    static List<ModuleChunk> planChunks(Map<String, List<TestSpec>> byModule, int workers) {
+    static List<ModuleChunk> planChunks(
+            Map<String, List<TestSpec>> byModule, int workers, java.util.function.ToIntFunction<String> classCap) {
         long totalUs = 0L;
         for (List<TestSpec> specs : byModule.values()) {
             for (TestSpec s : specs) totalUs += s.estimatedUs();
@@ -663,6 +977,7 @@ public final class AxiomRunner {
 
         List<ModuleChunk> chunks = new ArrayList<>();
         for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
+            int cap = Math.max(1, Math.min(FORK_CHUNK_MAX_CLASSES, classCap.applyAsInt(e.getKey())));
             Map<String, List<TestSpec>> byClass = new LinkedHashMap<>();
             Map<String, Long> classUs = new HashMap<>();
             for (TestSpec s : e.getValue()) {
@@ -672,25 +987,50 @@ public final class AxiomRunner {
             List<String> classes = new ArrayList<>(byClass.keySet());
             classes.sort((x, y) -> Long.compare(classUs.get(y), classUs.get(x)));
 
-            List<TestSpec> current = new ArrayList<>();
+            List<String> current = new ArrayList<>();
             long currentUs = 0L;
-            int currentClasses = 0;
             for (String cls : classes) {
-                current.addAll(byClass.get(cls));
+                current.add(cls);
                 currentUs += classUs.get(cls);
-                currentClasses++;
-                if (currentUs >= targetUs || currentClasses >= FORK_CHUNK_MAX_CLASSES) {
-                    chunks.add(new ModuleChunk(e.getKey(), current, currentUs, 0));
+                if (currentUs >= targetUs || current.size() >= cap) {
+                    chunks.add(chunkOf(e.getKey(), current, byClass, currentUs));
                     current = new ArrayList<>();
                     currentUs = 0L;
-                    currentClasses = 0;
                 }
             }
             if (!current.isEmpty()) {
-                chunks.add(new ModuleChunk(e.getKey(), current, currentUs, 0));
+                chunks.add(chunkOf(e.getKey(), current, byClass, currentUs));
             }
         }
         return chunks;
+    }
+
+    /**
+     * The order in which Gradle's reproducible directory walk hands a task's test classes to
+     * its workers: in each package the class files first, sorted by file name, then the
+     * sub-packages, sorted and depth first. ({@code p.NestTest$Inner} comes before
+     * {@code p.NestTest} because {@code $} sorts before the dot of {@code .class}.)
+     */
+    public static final Comparator<String> GRADLE_SCAN_ORDER = (a, b) -> {
+        String[] x = a.split("\\.");
+        String[] y = b.split("\\.");
+        for (int i = 0; i < Math.min(x.length, y.length); i++) {
+            boolean xFile = i == x.length - 1;
+            boolean yFile = i == y.length - 1;
+            if (xFile != yFile) return xFile ? -1 : 1;
+            int c = xFile ? (x[i] + ".class").compareTo(y[i] + ".class") : x[i].compareTo(y[i]);
+            if (c != 0) return c;
+        }
+        return Integer.compare(x.length, y.length);
+    };
+
+    private static ModuleChunk chunkOf(
+            String module, List<String> classes, Map<String, List<TestSpec>> byClass, long totalUs) {
+        List<String> ordered = new ArrayList<>(classes);
+        ordered.sort(GRADLE_SCAN_ORDER);
+        List<TestSpec> specs = new ArrayList<>();
+        for (String cls : ordered) specs.addAll(byClass.get(cls));
+        return new ModuleChunk(module, specs, totalUs, 0);
     }
 
     /** One retry chunk per class of a chunk whose worker died. */
@@ -780,15 +1120,19 @@ public final class AxiomRunner {
         private final Map<String, ModuleClasspath> classpaths;
         private final Map<String, Long> durations = new HashMap<>();
         private final List<String> allGoldenTests = new ArrayList<>();
-        private final Map<String, ClassLocation> classIndex;
+        private final Map<String, List<ClassLocation>> classIndex;
         private final int threads;
+        /** Serves many requests (the daemon): start-up time counts for more than launch fidelity. */
+        private final boolean warm;
         private final ExecutorService executor;
+        private final WorkerLauncher launcher = new WorkerLauncher();
         private final List<URLClassLoader> allLoaders = Collections.synchronizedList(new ArrayList<>());
         private volatile ThreadLocal<LinkedHashMap<String, URLClassLoader>> workerLoaders =
                 ThreadLocal.withInitial(WarmPool::newLruLoaderMap);
 
-        WarmPool(Path manifestFile, Path goldenFile, int threads) throws IOException {
+        WarmPool(Path manifestFile, Path goldenFile, int threads, boolean warm) throws IOException {
             this.manifestFile = manifestFile;
+            this.warm = warm;
             this.classpaths = readManifest(manifestFile);
             if (goldenFile != null && Files.isRegularFile(goldenFile)) {
                 AxiomMain.GoldenStore golden = AxiomMain.readGolden(goldenFile);
@@ -797,7 +1141,7 @@ public final class AxiomRunner {
                     allGoldenTests.add(r.testId());
                 }
             }
-            this.classIndex = indexTestClasses(classpaths);
+            this.classIndex = indexTestClassRows(classpaths);
             this.threads = Math.max(1, threads);
             this.executor = Executors.newFixedThreadPool(this.threads);
         }
@@ -832,16 +1176,20 @@ public final class AxiomRunner {
 
             Map<String, List<TestSpec>> byModule = new TreeMap<>();
             int matchedCount = 0;
+            int inSeveralRows = 0;
             List<String> unmatched = new ArrayList<>();
             for (String rawId : testIds) {
                 TestSpec spec = parseTestSpec(rawId, durations.getOrDefault(rawId, 1_000L));
-                ClassLocation loc = spec == null ? null : locate(classIndex, spec.className());
-                String mod = loc == null ? null : loc.moduleId();
-                if (mod == null) {
+                List<ClassLocation> rows = spec == null ? List.of() : locateAll(classIndex, spec.className());
+                if (rows.isEmpty()) {
                     unmatched.add(rawId);
                     continue;
                 }
-                byModule.computeIfAbsent(mod, k -> new ArrayList<>()).add(spec);
+                // The id does not say which test task recorded it, so it runs in every one that has the class
+                for (ClassLocation row : rows) {
+                    byModule.computeIfAbsent(row.moduleId(), k -> new ArrayList<>()).add(spec);
+                }
+                if (rows.size() > 1) inSeveralRows++;
                 matchedCount++;
             }
             if (!unmatched.isEmpty() && matchedCount > 0) {
@@ -850,6 +1198,12 @@ public final class AxiomRunner {
                 System.err.printf(
                         "[axiom-runner] WARNING: %d of %d requested tests are on no module classpath and were NOT run, e.g. %s%n",
                         unmatched.size(), testIds.size(), unmatched.subList(0, Math.min(3, unmatched.size())));
+            }
+            if (inSeveralRows > 0) {
+                System.err.printf(
+                        "[axiom-runner] %d requested tests are in a class that several test tasks have (product flavors, or the same"
+                                + " class name in two modules): they run in each of those tasks%n",
+                        inSeveralRows);
             }
 
             // Fail closed: never silently exit 0 when tests were requested but 0 matched any classpath!
@@ -863,6 +1217,7 @@ public final class AxiomRunner {
 
             int totalClasses = 0;
             boolean hasSysProps = false;
+            boolean launchedLikeGradle = false;
             for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
                 Set<String> clsSet = new LinkedHashSet<>();
                 for (TestSpec s : e.getValue()) clsSet.add(s.className());
@@ -871,15 +1226,23 @@ public final class AxiomRunner {
                 if (mcp != null && !mcp.systemProperties().isEmpty()) {
                     hasSysProps = true;
                 }
+                // With launch details in the manifest the tests can run exactly as under Gradle
+                // (working directory, JVM arguments, application class path), which only a forked
+                // worker gives them
+                if (mcp != null && mcp.launch() != Launch.NONE) {
+                    launchedLikeGradle = true;
+                }
             }
 
             boolean forceInProcess = Boolean.getBoolean("axiom.runner.inprocess");
             boolean forceForked = Boolean.getBoolean("axiom.runner.forked");
             boolean useForkedPool = !forceInProcess
-                    && (forceForked || byModule.size() > 2 || totalClasses > 25 || (hasSysProps && threads > 1));
+                    && (forceForked || (launchedLikeGradle && !warm) || byModule.size() > 2 || totalClasses > 25
+                            || (hasSysProps && threads > 1));
 
             if (useForkedPool) {
-                return executeWithForkedWorkers(byModule, testIds.size(), tStart);
+                return new ForkedRun(classpaths, classIndex, threads, executor, launcher)
+                        .run(byModule, testIds.size(), tStart);
             }
             return executeInProcess(byModule, testIds.size(), tStart);
         }
@@ -905,8 +1268,8 @@ public final class AxiomRunner {
 
             AtomicInteger passedCount = new AtomicInteger();
             AtomicInteger failedCount = new AtomicInteger();
-            AtomicInteger cwdRetries = new AtomicInteger();
             List<String> failures = Collections.synchronizedList(new ArrayList<>());
+            List<String> notes = Collections.synchronizedList(new ArrayList<>());
             ClassLoader parent = ClassLoader.getPlatformClassLoader();
             ThreadLocal<LinkedHashMap<String, URLClassLoader>> localLoaders = this.workerLoaders;
 
@@ -920,7 +1283,11 @@ public final class AxiomRunner {
                         allLoaders.add(created);
                         return created;
                     });
-                    executeClassBatchInProcess(cl, mcp, batch.className(), batch.specs(), passedCount, failedCount, failures);
+                    TestExecution.ClassResult r = executeClassBatchInProcess(cl, mcp, batch.className(), batch.specs());
+                    passedCount.addAndGet(r.passed());
+                    failedCount.addAndGet(r.failed());
+                    failures.addAll(r.failures());
+                    notes.addAll(r.notes());
                     return null;
                 });
             }
@@ -931,419 +1298,8 @@ public final class AxiomRunner {
             }
 
             long execMs = (System.nanoTime() - tStart) / 1_000_000L;
-            return new RunSummary(totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs, failures);
-        }
-
-        /**
-         * Parallel forked worker JVM execution. Tests are cut into time-balanced chunks
-         * ({@link #planChunks}) and handed out by a {@link ChunkScheduler} that keeps each worker
-         * on the module it already has loaded. A worker JVM is replaced after
-         * {@value #WORKER_RECYCLE_AFTER_MODULES} modules (never in the middle of one).
-         *
-         * <p><b>Worker deaths.</b> A worker JVM that dies (out of memory, {@code System.exit},
-         * native crash) is not a test result. The classes of its chunk are retried one per chunk
-         * on fresh workers; a class that then kills its worker alone is a heavy class.
-         *
-         * <p><b>Heavy classes.</b> A class that needs more heap than a normal worker has runs
-         * alone on a worker with the heavy heap: classes that use ArchUnit from the start, and
-         * classes that killed a normal worker on their own. Only a class that also kills that
-         * worker is reported as failed. The memory for the heavy heap is not set aside. Every worker JVM holds permits for its heap while it is alive; a
-         * heavy class asks for its larger amount and, at their next chunk boundary, as many
-         * normal workers as needed stop and wait until it is done.
-         */
-        private RunSummary executeWithForkedWorkers(
-                Map<String, List<TestSpec>> byModule, int totalRequested, long tStart) throws Exception {
-            MemoryPlan mem = MemoryPlan.of(
-                    this.threads, workerHeap(), heavyWorkerHeap(), Long.getLong("axiom.worker.budget.bytes", -1L));
-
-            // Classes known to need the large heap never go to a normal worker
-            Map<String, List<TestSpec>> normal = new TreeMap<>();
-            java.util.concurrent.ConcurrentLinkedDeque<ModuleChunk> heavyQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
-            for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
-                ModuleClasspath mcp = classpaths.get(e.getKey());
-                boolean largerHeapExists = mcp != null
-                        && parseMemorySize(mem.heavyHeapFor(mcp.maxHeap())) > mem.heapBytes();
-                Map<String, List<TestSpec>> heavyByClass = new LinkedHashMap<>();
-                Map<String, Boolean> isHeavy = new HashMap<>();
-                List<TestSpec> rest = new ArrayList<>();
-                for (TestSpec spec : e.getValue()) {
-                    boolean heavy = largerHeapExists && isHeavy.computeIfAbsent(spec.className(), cls -> {
-                        ClassLocation loc = locate(classIndex, cls);
-                        return loc != null && needsLargeHeap(loc.classFile());
-                    });
-                    if (heavy) heavyByClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
-                    else rest.add(spec);
-                }
-                if (!rest.isEmpty()) normal.put(e.getKey(), rest);
-                for (List<TestSpec> specs : heavyByClass.values()) {
-                    long us = 0L;
-                    for (TestSpec spec : specs) us += spec.estimatedUs();
-                    heavyQueue.add(new ModuleChunk(e.getKey(), specs, us, 0));
-                    System.err.printf("[axiom-runner] %s uses ArchUnit: it runs on its own worker with -Xmx%s%n",
-                            specs.get(0).className(), mem.heavyHeapFor(mcp.maxHeap()));
-                }
-            }
-
-            List<ModuleChunk> chunks = planChunks(normal, this.threads);
-            ForkedRun run = new ForkedRun(new ChunkScheduler(chunks), heavyQueue, mem, tStart);
-            int workerCount = Math.min(this.threads, Math.max(1, chunks.size() + heavyQueue.size()));
-            List<Callable<Void>> workers = new ArrayList<>(workerCount);
-            for (int w = 0; w < workerCount; w++) {
-                workers.add(() -> {
-                    run.workerLoop();
-                    return null;
-                });
-            }
-            List<Future<Void>> futures = executor.invokeAll(workers);
-            for (Future<Void> f : futures) {
-                f.get();
-            }
-
-            long execMs = (System.nanoTime() - tStart) / 1_000_000L;
-            return new RunSummary(totalRequested, run.passedCount.get(), run.failedCount.get(), 0L, execMs, execMs, run.failures);
-        }
-
-        /** A live worker JVM and the pipes to it. */
-        private static final class WorkerProcess {
-            final Process proc;
-            final BufferedWriter to;
-            final BufferedReader from;
-            final String heap;
-
-            WorkerProcess(String javaBin, String agentCp, String heap) throws IOException {
-                this.proc = startWorkerProcess(javaBin, agentCp, heap);
-                this.to = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
-                this.from = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
-                this.heap = heap;
-            }
-
-            void stop() {
-                stopWorker(proc, to);
-            }
-        }
-
-        /** State shared by the worker threads of one forked run. */
-        private final class ForkedRun {
-            final ChunkScheduler scheduler;
-            final java.util.concurrent.ConcurrentLinkedDeque<ModuleChunk> heavyQueue;
-            final MemoryPlan mem;
-            final long tStart;
-            /** Fair, so a heavy class that is waiting for memory is served before workers that restart. */
-            final java.util.concurrent.Semaphore memory;
-            /** Normal workers that should stop at their next chunk boundary to make room for a heavy class. */
-            final AtomicInteger yieldTickets = new AtomicInteger();
-            final AtomicInteger passedCount = new AtomicInteger();
-            final AtomicInteger failedCount = new AtomicInteger();
-            final AtomicInteger cwdRetries = new AtomicInteger();
-            final List<String> failures = Collections.synchronizedList(new ArrayList<>());
-            final String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-            final String agentCp = System.getProperty("java.class.path");
-
-            ForkedRun(
-                    ChunkScheduler scheduler,
-                    java.util.concurrent.ConcurrentLinkedDeque<ModuleChunk> heavyQueue,
-                    MemoryPlan mem,
-                    long tStart) {
-                this.scheduler = scheduler;
-                this.heavyQueue = heavyQueue;
-                this.mem = mem;
-                this.tStart = tStart;
-                this.memory = new java.util.concurrent.Semaphore(mem.totalMb(), true);
-            }
-
-            /**
-             * One worker thread. It never waits for memory while holding any: it gives its own
-             * worker's permits back before it asks for the heavy amount, so the threads cannot
-             * block each other. A thread that puts chunks on the heavy queue keeps looping, so
-             * queued work always has a thread that will take it.
-             */
-            void workerLoop() throws Exception {
-                WorkerProcess worker = null;
-                String loadedModule = null;
-                int modulesLoaded = 0;
-                try {
-                    while (true) {
-                        ModuleChunk heavy = heavyQueue.pollFirst();
-                        boolean yield = heavy == null && worker != null && takeYieldTicket();
-                        if (heavy != null || yield) {
-                            if (worker != null) {
-                                worker.stop();
-                                worker = null;
-                                memory.release(mem.normalMb());
-                            }
-                            scheduler.leave(loadedModule);
-                            loadedModule = null;
-                            modulesLoaded = 0;
-                        }
-                        if (heavy != null) {
-                            runHeavy(heavy);
-                            continue;
-                        }
-
-                        if (worker == null) {
-                            memory.acquire(mem.normalMb());
-                        }
-                        ModuleChunk chunk;
-                        try {
-                            chunk = scheduler.next(loadedModule);
-                        } catch (RuntimeException | Error e) {
-                            if (worker == null) memory.release(mem.normalMb());
-                            throw e;
-                        }
-                        ModuleClasspath mcp = chunk == null ? null : classpaths.get(chunk.moduleId());
-                        if (chunk == null || mcp == null) {
-                            if (worker == null) memory.release(mem.normalMb());
-                            if (chunk == null) {
-                                if (heavyQueue.isEmpty()) break;
-                                // Normal work is done but a heavy class is queued: take it next round
-                                if (worker != null) {
-                                    worker.stop();
-                                    worker = null;
-                                    memory.release(mem.normalMb());
-                                }
-                                loadedModule = null;
-                            }
-                            continue;
-                        }
-
-                        boolean switchingModule = !chunk.moduleId().equals(loadedModule);
-                        if (worker == null || !worker.proc.isAlive()
-                                || (switchingModule && modulesLoaded >= WORKER_RECYCLE_AFTER_MODULES)) {
-                            if (worker != null) worker.stop();
-                            worker = null; // the permits stay with this thread while the JVM is replaced
-                            try {
-                                worker = new WorkerProcess(javaBin, agentCp, workerHeap());
-                            } catch (IOException | RuntimeException e) {
-                                memory.release(mem.normalMb());
-                                throw e;
-                            }
-                            modulesLoaded = 0;
-                            switchingModule = true;
-                        }
-                        if (switchingModule) modulesLoaded++;
-                        loadedModule = chunk.moduleId();
-
-                        String reply = sendChunk(worker, chunk, mcp);
-                        if (reply == null) {
-                            String why = describeExit(worker.proc, worker.heap);
-                            worker.stop();
-                            worker = null;
-                            memory.release(mem.normalMb());
-                            scheduler.leave(loadedModule);
-                            loadedModule = null;
-                            modulesLoaded = 0;
-                            normalWorkerDied(chunk, mcp, why);
-                            continue;
-                        }
-                        recordReply(reply, chunk, mcp);
-                    }
-                } finally {
-                    if (worker != null) {
-                        worker.stop();
-                        memory.release(mem.normalMb());
-                    }
-                }
-            }
-
-            private boolean takeYieldTicket() {
-                return yieldTickets.getAndUpdate(t -> t > 0 ? t - 1 : 0) > 0;
-            }
-
-            /** Runs one class alone on a worker with the heavy heap; the caller holds no permits. */
-            private void runHeavy(ModuleChunk chunk) throws Exception {
-                ModuleClasspath mcp = classpaths.get(chunk.moduleId());
-                if (mcp == null) return;
-                String heap = mem.heavyHeapFor(mcp.maxHeap());
-                int permits = mem.permitsFor(heap);
-                int missing = permits - memory.availablePermits();
-                if (missing > 0) {
-                    yieldTickets.addAndGet((missing + mem.normalMb() - 1) / mem.normalMb());
-                }
-                memory.acquire(permits);
-                yieldTickets.set(0);
-                String reply;
-                String why = null;
-                try {
-                    WorkerProcess worker = new WorkerProcess(javaBin, agentCp, heap);
-                    try {
-                        reply = sendChunk(worker, chunk, mcp);
-                        if (reply == null) why = describeExit(worker.proc, heap);
-                    } finally {
-                        worker.stop();
-                    }
-                } finally {
-                    memory.release(permits);
-                }
-                if (reply == null) {
-                    failedCount.addAndGet(chunk.specs().size());
-                    failures.add(chunk.moduleId() + " -> forked worker terminated unexpectedly on "
-                            + chunk.specs().get(0).className() + " (" + chunk.specs().size()
-                            + " tests), run alone with -Xmx" + heap + ": " + why
-                            + ". If the class needs more memory, raise --heavy-heap");
-                } else {
-                    recordReply(reply, chunk, mcp);
-                }
-            }
-
-            /**
-             * A normal worker died. A chunk of several classes is retried one class per chunk, so
-             * the classes that merely shared the chunk pass on an ordinary worker. A class that
-             * was alone when the worker died goes to the heavy queue.
-             */
-            private void normalWorkerDied(ModuleChunk chunk, ModuleClasspath mcp, String why) {
-                List<ModuleChunk> perClass = splitByClass(chunk);
-                if (chunk.attempt() == 0 && perClass.size() > 1) {
-                    System.err.printf(
-                            "[axiom-runner] Worker JVM died on %s (%d tests; %s); retrying each class on a fresh worker%n",
-                            chunk.moduleId(), chunk.specs().size(), why);
-                    scheduler.requeue(perClass);
-                    return;
-                }
-                System.err.printf(
-                        "[axiom-runner] Worker JVM died on %s (%s); retrying it on its own worker with -Xmx%s%n",
-                        chunk.specs().get(0).className(), why, mem.heavyHeapFor(mcp.maxHeap()));
-                for (int i = perClass.size() - 1; i >= 0; i--) heavyQueue.addFirst(perClass.get(i));
-            }
-
-            /** Sends one chunk and waits for the reply line; null if the worker died first. */
-            private String sendChunk(WorkerProcess worker, ModuleChunk chunk, ModuleClasspath mcp) {
-                String modDirB64 = AxiomWorkerMain.b64(mcp.moduleDir() != null ? mcp.moduleDir().toString() : "");
-                String propsB64 = encodeSystemProperties(mcp.systemProperties());
-                String cpB64 = AxiomWorkerMain.b64(String.join(File.pathSeparator, mcp.rawEntries()));
-                StringBuilder testsPayload = new StringBuilder();
-                for (TestSpec s : chunk.specs()) {
-                    if (testsPayload.length() > 0) testsPayload.append('\n');
-                    testsPayload.append(s.id());
-                }
-                String testsB64 = AxiomWorkerMain.b64(testsPayload.toString());
-
-                long chunkStart = System.nanoTime();
-                String reply = null;
-                try {
-                    worker.to.write("RUN_CHUNK\t" + chunk.moduleId() + "\t" + modDirB64 + "\t"
-                            + propsB64 + "\t" + cpB64 + "\t" + testsB64 + "\n");
-                    worker.to.flush();
-                    String line;
-                    while ((line = worker.from.readLine()) != null) {
-                        if (line.startsWith(AxiomWorkerMain.PROTO_PREFIX)) {
-                            reply = line;
-                            break;
-                        }
-                    }
-                } catch (IOException workerGone) {
-                    // Broken pipe: same as a worker that exited without replying
-                }
-                if (TRACE && reply != null) {
-                    System.err.printf("[axiom-trace] t=%6d ms | chunk %6d ms | %-28s | %4d tests | est %6d ms | -Xmx%s%n",
-                            (System.nanoTime() - tStart) / 1_000_000L,
-                            (System.nanoTime() - chunkStart) / 1_000_000L,
-                            chunk.moduleId(), chunk.specs().size(), chunk.totalUs() / 1_000L, worker.heap);
-                }
-                return reply;
-            }
-
-            private void recordReply(String reply, ModuleChunk chunk, ModuleClasspath mcp) {
-                String[] rp = reply.split("\t", 4);
-                int chunkPassed = Integer.parseInt(rp[1]);
-                int chunkFailed = Integer.parseInt(rp[2]);
-                List<String> chunkFailures = new ArrayList<>();
-                if (rp.length >= 4 && !rp[3].isBlank()) {
-                    for (String f : AxiomWorkerMain.unb64(rp[3]).split("\n")) {
-                        if (!f.isBlank()) chunkFailures.add(f);
-                    }
-                }
-                // Bounded OS-CWD retry (max 10 total, 15s timeout) ONLY for clear relative-path
-                // filesystem errors (never triggers on DI/Robolectric/MockK failures).
-                if (!chunkFailures.isEmpty() && mcp.moduleDir() != null && Files.isDirectory(mcp.moduleDir())) {
-                    List<String> remaining = new ArrayList<>();
-                    for (String f : chunkFailures) {
-                        String lower = f.toLowerCase();
-                        int sep = f.indexOf(" -> ");
-                        String failedId = sep > 0 ? f.substring(0, sep) : null;
-                        if (failedId != null
-                                && (lower.contains("src/") || lower.contains("nosuchfile") || lower.contains("filenotfound") || lower.contains("has no "))
-                                && cwdRetries.incrementAndGet() <= 10
-                                && retryTestInModuleDir(javaBin, agentCp, mcp, failedId)) {
-                            chunkPassed++;
-                            chunkFailed = Math.max(0, chunkFailed - 1);
-                        } else {
-                            remaining.add(f);
-                        }
-                    }
-                    chunkFailures = remaining;
-                }
-                passedCount.addAndGet(chunkPassed);
-                failedCount.addAndGet(chunkFailed);
-                failures.addAll(chunkFailures);
-            }
-        }
-
-        private static boolean retryTestInModuleDir(
-                String javaBin, String agentCp, ModuleClasspath mcp, String testId) {
-            Process proc = null;
-            try {
-                ProcessBuilder pb = new ProcessBuilder(
-                        javaBin, "-Xmx1g", "-cp", agentCp, "dev.axiom.runner.AxiomWorkerMain");
-                pb.directory(mcp.moduleDir().toFile());
-                pb.redirectError(ProcessBuilder.Redirect.DISCARD);
-                proc = pb.start();
-                try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
-                     BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                    w.write("RUN_CHUNK\t" + mcp.moduleId() + "\t"
-                            + AxiomWorkerMain.b64(mcp.moduleDir().toString()) + "\t"
-                            + encodeSystemProperties(mcp.systemProperties()) + "\t"
-                            + AxiomWorkerMain.b64(String.join(File.pathSeparator, mcp.rawEntries())) + "\t"
-                            + AxiomWorkerMain.b64(testId) + "\nQUIT\n");
-                    w.flush();
-                    String line;
-                    boolean ok = false;
-                    while ((line = r.readLine()) != null) {
-                        if (line.startsWith(AxiomWorkerMain.PROTO_PREFIX)) {
-                            String[] rp = line.split("\t", 4);
-                            ok = Integer.parseInt(rp[1]) > 0 && Integer.parseInt(rp[2]) == 0;
-                            break;
-                        }
-                    }
-                    if (!proc.waitFor(15, TimeUnit.SECONDS)) {
-                        proc.destroyForcibly();
-                        return false;
-                    }
-                    return ok;
-                }
-            } catch (Throwable ignored) {
-                if (proc != null) proc.destroyForcibly();
-                return false;
-            }
-        }
-
-        private static Process startWorkerProcess(String javaBin, String agentCp, String heap) throws IOException {
-            ProcessBuilder pb = new ProcessBuilder(
-                    javaBin,
-                    "-Xmx" + heap,
-                    "-XX:ReservedCodeCacheSize=512m",
-                    "-XX:+UseCodeCacheFlushing",
-                    // Die at once on OOM so the coordinator reports the chunk and starts a fresh
-                    // worker, instead of a JVM that spins in GC until the CI runner goes down
-                    "-XX:+ExitOnOutOfMemoryError",
-                    "-cp", agentCp,
-                    "dev.axiom.runner.AxiomWorkerMain");
-            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
-            return pb.start();
-        }
-
-        private static void stopWorker(Process proc, BufferedWriter toWorker) {
-            if (proc == null) return;
-            try {
-                if (toWorker != null) {
-                    toWorker.write("QUIT\n");
-                    toWorker.flush();
-                }
-                if (!proc.waitFor(3, TimeUnit.SECONDS)) {
-                    proc.destroyForcibly();
-                }
-            } catch (Throwable ignored) {
-                proc.destroyForcibly();
-            }
+            return new RunSummary(
+                    totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs, failures, notes);
         }
 
         private void closeAllLoaders() {
@@ -1359,282 +1315,46 @@ public final class AxiomRunner {
         public void close() {
             executor.shutdownNow();
             closeAllLoaders();
+            launcher.close();
         }
     }
 
-    private static void executeClassBatchInProcess(
-            URLClassLoader cl,
-            ModuleClasspath mcp,
-            String className,
-            List<TestSpec> specs,
-            AtomicInteger passedCount,
-            AtomicInteger failedCount,
-            List<String> failures) {
+    /**
+     * Runs one class inside this JVM. This is the fast path for a handful of pure-JVM tests and
+     * for the daemon; it cannot give tests their module's working directory or JVM arguments,
+     * so rows whose manifest has launch details always run forked instead.
+     */
+    private static TestExecution.ClassResult executeClassBatchInProcess(
+            URLClassLoader cl, ModuleClasspath mcp, String className, List<TestSpec> specs) {
+        List<TestExecution.Requested> requested = new ArrayList<>(specs.size());
+        for (TestSpec s : specs) {
+            requested.add(new TestExecution.Requested(s.className(), s.methodName(), s.uniqueId()));
+        }
         ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
         Thread.currentThread().setContextClassLoader(cl);
         try {
-            Class<?> testClass = cl.loadClass(className);
-            boolean needsSysPropLock = !mcp.systemProperties().isEmpty() || isRobolectricClass(testClass);
+            boolean needsSysPropLock = !mcp.systemProperties().isEmpty();
+            if (!needsSysPropLock) {
+                try {
+                    needsSysPropLock = TestExecution.isRobolectricClass(cl.loadClass(className));
+                } catch (Throwable ignored) {
+                    // runClass reports a class that cannot be loaded
+                }
+            }
             if (needsSysPropLock) {
                 synchronized (SYSPROP_LOCK) {
                     Map<String, String> previous = applySystemProperties(mcp.systemProperties());
                     try {
-                        executeLoadedClass(cl, className, specs, passedCount, failedCount, failures);
+                        return TestExecution.runClass(cl, className, requested);
                     } finally {
                         restoreSystemProperties(previous);
                     }
                 }
-            } else {
-                executeLoadedClass(cl, className, specs, passedCount, failedCount, failures);
             }
-        } catch (Throwable t) {
-            failedCount.addAndGet(specs.size());
-            failures.add(className + " -> " + t);
+            return TestExecution.runClass(cl, className, requested);
         } finally {
             Thread.currentThread().setContextClassLoader(prevTccl);
         }
-    }
-
-    /**
-     * Dispatches a single loaded test class using the appropriate engine:
-     * <ol>
-     *   <li>JUnit Platform {@code LauncherFactory} for {@code [engine:...]} unique IDs,
-     *       ArchUnit ({@code @AnalyzeClasses} / {@code @ArchTest} fields), and JUnit 5 suites.</li>
-     *   <li>JUnit 4 {@code JUnitCore} for {@code @org.junit.Test} and {@code @RunWith(...)}
-     *       (including Robolectric 4.x and {@code AndroidJUnit4}).</li>
-     *   <li>Direct JUnit 5 reflection fallback if {@code junit-platform-launcher} is absent.</li>
-     * </ol>
-     */
-    static void executeLoadedClass(
-            URLClassLoader cl,
-            String className,
-            List<TestSpec> specs,
-            AtomicInteger passedCount,
-            AtomicInteger failedCount,
-            List<String> failures) {
-        try {
-            Class<?> testClass = cl.loadClass(className);
-            boolean hasUniqueIds = specs.stream().anyMatch(s -> s.uniqueId() != null);
-            boolean isArchUnit = isArchUnitClass(testClass, specs);
-            boolean hasJunit4 = hasClass(cl, "org.junit.runner.JUnitCore")
-                    && (hasJunit4Tests(testClass) || isRobolectricClass(testClass));
-            boolean hasJunitPlatform = hasClass(cl, "org.junit.platform.launcher.core.LauncherFactory");
-
-            if (hasJunitPlatform && (hasUniqueIds || isArchUnit || !hasJunit4)) {
-                executeViaJUnitPlatform(cl, testClass, specs, isArchUnit, passedCount, failedCount, failures);
-                return;
-            }
-
-            if (hasJunit4) {
-                executeViaJUnit4(cl, testClass, specs, passedCount, failedCount, failures);
-            } else {
-                executeJUnit5Direct(testClass, specs, passedCount, failedCount, failures);
-            }
-        } catch (Throwable t) {
-            failedCount.addAndGet(specs.size());
-            failures.add(className + " -> " + t);
-        }
-    }
-
-    /**
-     * Runs the requested tests of one JUnit 4 class in a single pass (one runner, one filter,
-     * one run) through {@link dev.axiom.runner.junit4.Junit4ClassRun}. Tests are matched by
-     * {@code Description.getMethodName()}, the value the witness recorder writes, so names with
-     * spaces, commas or parameter text match exactly.
-     */
-    private static void executeViaJUnit4(
-            URLClassLoader cl,
-            Class<?> testClass,
-            List<TestSpec> specs,
-            AtomicInteger passedCount,
-            AtomicInteger failedCount,
-            List<String> failures) throws Exception {
-        String[] names = new String[specs.size()];
-        for (int i = 0; i < names.length; i++) names[i] = specs.get(i).methodName();
-        String[] results;
-        try {
-            results = (String[]) junit4ClassRun(cl).invoke(null, testClass, names);
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            throw e.getCause() instanceof Exception cause ? cause : e;
-        }
-        for (int i = 0; i < results.length; i++) {
-            if (results[i] == null) {
-                passedCount.incrementAndGet();
-            } else {
-                failedCount.incrementAndGet();
-                failures.add(specs.get(i).id() + " -> " + results[i]);
-            }
-        }
-    }
-
-    private static final String JUNIT4_HELPER_PACKAGE = "dev.axiom.runner.junit4.";
-    /** Last (module loader, helper method) pair used by this thread; a worker has one live module loader. */
-    private static final ThreadLocal<Object[]> JUNIT4_HELPER = new ThreadLocal<>();
-
-    private static Method junit4ClassRun(ClassLoader moduleLoader) throws Exception {
-        Object[] cached = JUNIT4_HELPER.get();
-        if (cached != null && cached[0] == moduleLoader) {
-            return (Method) cached[1];
-        }
-        // Child of the module loader, so the helper links against the module's own JUnit 4
-        ClassLoader helperLoader = new ClassLoader(moduleLoader) {
-            @Override
-            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-                if (!name.startsWith(JUNIT4_HELPER_PACKAGE)) {
-                    return super.loadClass(name, resolve);
-                }
-                synchronized (getClassLoadingLock(name)) {
-                    Class<?> c = findLoadedClass(name);
-                    if (c == null) {
-                        String resource = "/" + name.replace('.', '/') + ".class";
-                        try (var in = AxiomRunner.class.getResourceAsStream(resource)) {
-                            if (in == null) throw new ClassNotFoundException(name);
-                            byte[] bytes = in.readAllBytes();
-                            c = defineClass(name, bytes, 0, bytes.length);
-                        } catch (IOException e) {
-                            throw new ClassNotFoundException(name, e);
-                        }
-                    }
-                    if (resolve) resolveClass(c);
-                    return c;
-                }
-            }
-        };
-        Method run = helperLoader.loadClass(JUNIT4_HELPER_PACKAGE + "Junit4ClassRun")
-                .getMethod("run", Class.class, String[].class);
-        JUNIT4_HELPER.set(new Object[] {moduleLoader, run});
-        return run;
-    }
-
-    /** Executes JUnit 5, ArchUnit (@ArchTest fields), and [engine:...] unique IDs via JUnit Platform Launcher. */
-    private static void executeViaJUnitPlatform(
-            URLClassLoader cl,
-            Class<?> testClass,
-            List<TestSpec> specs,
-            boolean isArchUnit,
-            AtomicInteger passedCount,
-            AtomicInteger failedCount,
-            List<String> failures) throws Exception {
-        // Every reflective call below goes through a PUBLIC type. The objects the launcher hands
-        // back (SessionPerRequestLauncher, MutableTestExecutionSummary, its Failure) are
-        // package-private classes, so looking methods up on getClass() fails with
-        // IllegalAccessException even though the methods themselves are public.
-        Class<?> launcherFactoryCls = cl.loadClass("org.junit.platform.launcher.core.LauncherFactory");
-        Class<?> launcherIface = cl.loadClass("org.junit.platform.launcher.Launcher");
-        Class<?> reqBuilderCls = cl.loadClass("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder");
-        Class<?> selectorsCls = cl.loadClass("org.junit.platform.engine.discovery.DiscoverySelectors");
-        Class<?> selectorIface = cl.loadClass("org.junit.platform.engine.DiscoverySelector");
-        Class<?> summaryListenerCls = cl.loadClass("org.junit.platform.launcher.listeners.SummaryGeneratingListener");
-        Class<?> summaryIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary");
-        Class<?> failureIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary$Failure");
-        Class<?> testIdentifierCls = cl.loadClass("org.junit.platform.launcher.TestIdentifier");
-        Class<?> execListenerIface = cl.loadClass("org.junit.platform.launcher.TestExecutionListener");
-        Class<?> discoveryReqIface = cl.loadClass("org.junit.platform.launcher.LauncherDiscoveryRequest");
-
-        List<Object> selectors = new ArrayList<>();
-        if (isArchUnit) {
-            // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
-            Method selectClass = selectorsCls.getMethod("selectClass", Class.class);
-            selectors.add(selectClass.invoke(null, testClass));
-        } else {
-            Method selectUniqueId = selectorsCls.getMethod("selectUniqueId", String.class);
-            Method selectByName = selectorsCls.getMethod("selectMethod", Class.class, String.class);
-            Method selectByMethod = selectorsCls.getMethod("selectMethod", Class.class, Method.class);
-            for (TestSpec spec : specs) {
-                if (spec.uniqueId() != null) {
-                    selectors.add(selectUniqueId.invoke(null, spec.uniqueId()));
-                    continue;
-                }
-                // Recorded ids carry the method name only (MethodSource.getMethodName()), so select
-                // the reflected Method: a by-name selector only finds methods without parameters.
-                List<Method> named = methodsNamed(testClass, spec.methodName());
-                if (named.isEmpty()) {
-                    int bracket = spec.methodName().indexOf('[');
-                    if (bracket > 0) named = methodsNamed(testClass, spec.methodName().substring(0, bracket));
-                }
-                if (named.isEmpty()) {
-                    selectors.add(selectByName.invoke(null, testClass, spec.methodName()));
-                } else {
-                    for (Method m : named) selectors.add(selectByMethod.invoke(null, testClass, m));
-                }
-            }
-        }
-
-        Object builder = reqBuilderCls.getMethod("request").invoke(null);
-        Object selArray = java.lang.reflect.Array.newInstance(selectorIface, selectors.size());
-        for (int i = 0; i < selectors.size(); i++) {
-            java.lang.reflect.Array.set(selArray, i, selectors.get(i));
-        }
-        reqBuilderCls.getMethod("selectors", selArray.getClass()).invoke(builder, selArray);
-        Object request = reqBuilderCls.getMethod("build").invoke(builder);
-
-        Object launcher = launcherFactoryCls.getMethod("create").invoke(null);
-        Object listener = summaryListenerCls.getDeclaredConstructor().newInstance();
-        Object listenerArray = java.lang.reflect.Array.newInstance(execListenerIface, 1);
-        java.lang.reflect.Array.set(listenerArray, 0, listener);
-        launcherIface.getMethod("execute", discoveryReqIface, listenerArray.getClass())
-                .invoke(launcher, request, listenerArray);
-
-        Object summary = summaryListenerCls.getMethod("getSummary").invoke(listener);
-        long found = (long) summaryIface.getMethod("getTestsFoundCount").invoke(summary);
-        long succeeded = (long) summaryIface.getMethod("getTestsSucceededCount").invoke(summary);
-        long failed = (long) summaryIface.getMethod("getTestsFailedCount").invoke(summary);
-        // A container that fails (@BeforeAll, class init, engine error) fails no *test*, so count
-        // it explicitly; otherwise the run would report 0 failed and exit 0.
-        long containersFailed = (long) summaryIface.getMethod("getContainersFailedCount").invoke(summary);
-        passedCount.addAndGet((int) succeeded);
-        failedCount.addAndGet((int) (failed + containersFailed));
-        List<?> failList = (List<?>) summaryIface.getMethod("getFailures").invoke(summary);
-        Method getTestIdentifier = failureIface.getMethod("getTestIdentifier");
-        Method getException = failureIface.getMethod("getException");
-        Method getDisplayName = testIdentifierCls.getMethod("getDisplayName");
-        for (Object f : failList) {
-            String display = String.valueOf(getDisplayName.invoke(getTestIdentifier.invoke(f)));
-            failures.add(testClass.getName() + "#" + display + " -> " + getException.invoke(f));
-        }
-        if (found == 0L && containersFailed == 0L) {
-            // Fail closed: the requested tests were not discovered at all
-            failedCount.addAndGet(specs.size());
-            failures.add(testClass.getName() + " -> JUnit Platform discovered 0 tests for "
-                    + specs.size() + " requested id(s), first: " + specs.get(0).id());
-        }
-    }
-
-    private static List<Method> methodsNamed(Class<?> testClass, String name) {
-        List<Method> out = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (Class<?> c = testClass; c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Method m : c.getDeclaredMethods()) {
-                if (m.getName().equals(name) && !m.isSynthetic() && !m.isBridge()
-                        && seen.add(Arrays.toString(m.getParameterTypes()))) {
-                    out.add(m);
-                }
-            }
-        }
-        return out;
-    }
-
-    private static boolean isArchUnitClass(Class<?> testClass, List<TestSpec> specs) {
-        for (var ann : testClass.getAnnotations()) {
-            String n = ann.annotationType().getName();
-            if (n.contains("archunit")) return true;
-        }
-        for (Field f : testClass.getDeclaredFields()) {
-            for (var ann : f.getAnnotations()) {
-                if (ann.annotationType().getName().contains("ArchTest")) return true;
-            }
-        }
-        // Also check if any requested spec name matches a declared field rather than a method
-        for (TestSpec s : specs) {
-            if (!s.methodName().isEmpty()) {
-                try {
-                    testClass.getDeclaredField(s.methodName());
-                    return true;
-                } catch (NoSuchFieldException ignored) {
-                }
-            }
-        }
-        return false;
     }
 
     private static Map<String, String> applySystemProperties(Map<String, String> props) {
@@ -1652,79 +1372,6 @@ public final class AxiomRunner {
                 System.clearProperty(e.getKey());
             } else {
                 System.setProperty(e.getKey(), e.getValue());
-            }
-        }
-    }
-
-    static boolean isRobolectricClass(Class<?> testClass) {
-        for (var ann : testClass.getAnnotations()) {
-            if ("org.junit.runner.RunWith".equals(ann.annotationType().getName())) {
-                try {
-                    Object runnerCls = ann.annotationType().getMethod("value").invoke(ann);
-                    if (runnerCls instanceof Class<?> rc) {
-                        String n = rc.getName();
-                        if (n.contains("Robolectric") || n.contains("AndroidJUnit4")) {
-                            return true;
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasClass(ClassLoader cl, String name) {
-        try {
-            cl.loadClass(name);
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    private static boolean hasJunit4Tests(Class<?> testClass) {
-        for (Method m : testClass.getMethods()) {
-            for (var ann : m.getAnnotations()) {
-                if ("org.junit.Test".equals(ann.annotationType().getName())) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static void executeJUnit5Direct(
-            Class<?> testClass,
-            List<TestSpec> specs,
-            AtomicInteger passedCount,
-            AtomicInteger failedCount,
-            List<String> failures) {
-        List<Method> beforeEach = new ArrayList<>();
-        List<Method> afterEach = new ArrayList<>();
-        for (Method m : testClass.getDeclaredMethods()) {
-            for (var ann : m.getAnnotations()) {
-                String n = ann.annotationType().getName();
-                if ("org.junit.jupiter.api.BeforeEach".equals(n)) { m.setAccessible(true); beforeEach.add(m); }
-                if ("org.junit.jupiter.api.AfterEach".equals(n)) { m.setAccessible(true); afterEach.add(m); }
-            }
-        }
-        for (TestSpec spec : specs) {
-            try {
-                Object inst = testClass.getDeclaredConstructor().newInstance();
-                for (Method b : beforeEach) b.invoke(inst);
-                try {
-                    Method tm = testClass.getDeclaredMethod(spec.methodName());
-                    tm.setAccessible(true);
-                    tm.invoke(inst);
-                } finally {
-                    for (Method a : afterEach) a.invoke(inst);
-                }
-                passedCount.incrementAndGet();
-            } catch (Throwable t) {
-                failedCount.incrementAndGet();
-                Throwable cause = t.getCause() != null ? t.getCause() : t;
-                failures.add(spec.id() + " -> " + cause);
             }
         }
     }

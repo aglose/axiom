@@ -52,6 +52,9 @@ public final class AxiomDaemon {
                 StringBuilder out = new StringBuilder();
                 out.append(String.format("[axiom-daemon] %d tests (%d passed, %d failed) | exec=%d ms | rpc=%d ms%n",
                         summary.passed() + summary.failed(), summary.passed(), summary.failed(), summary.execMs(), totalMs));
+                for (String n : summary.notes()) {
+                    out.append("  NOTE: ").append(n).append('\n');
+                }
                 for (String f : summary.failures()) {
                     out.append("  FAIL: ").append(f).append('\n');
                 }

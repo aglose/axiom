@@ -1,13 +1,19 @@
 package dev.axiom.store;
 
 import dev.axiom.cli.AxiomMain;
+import dev.axiom.hash.AscendingMaps;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.UTFDataFormatException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -65,10 +71,7 @@ public final class AxiomBinaryStore {
             this.testSealed = testSealed;
             this.testDurationUs = testDurationUs;
             this.invertedIndex = invertedIndex;
-            this.atomKeyToId = new HashMap<>(atomKeys.length * 2);
-            for (int i = 0; i < atomKeys.length; i++) {
-                this.atomKeyToId.put(atomKeys[i], i);
-            }
+            this.atomKeyToId = new LazyAtomIds(atomKeys);
         }
 
         /** Sub-millisecond BitSet union selection over changed canonical atom keys. */
@@ -95,14 +98,32 @@ public final class AxiomBinaryStore {
         }
 
         public AxiomMain.GoldenStore toGoldenStore() {
-            Map<String, String> atoms = new TreeMap<>();
-            for (int i = 0; i < atomKeys.length; i++) {
-                if (!atomHashes[i].isEmpty()) {
-                    atoms.put(atomKeys[i], atomHashes[i]);
+            Map<String, String> atoms;
+            if (AscendingMaps.isStrictlyAscending(atomKeys, atomKeys.length)) {
+                // What writeBinary writes. The same map as below, built without a million comparisons.
+                int[] hashed = new int[atomKeys.length];
+                int n = 0;
+                for (int i = 0; i < atomKeys.length; i++) {
+                    if (!atomHashes[i].isEmpty()) hashed[n++] = i;
+                }
+                atoms = AscendingMaps.treeMap(n, i -> atomKeys[hashed[i]], i -> atomHashes[hashed[i]]);
+            } else {
+                atoms = new TreeMap<>();
+                for (int i = 0; i < atomKeys.length; i++) {
+                    if (!atomHashes[i].isEmpty()) {
+                        atoms.put(atomKeys[i], atomHashes[i]);
+                    }
+                }
+            }
+            int[] atomsPerTest = new int[testIds.length];
+            for (int[] postings : invertedIndex) {
+                for (int t : postings) {
+                    // a posting to a test that does not exist fails below, where it always did
+                    if (t >= 0 && t < atomsPerTest.length) atomsPerTest[t]++;
                 }
             }
             List<List<String>> testAtoms = new ArrayList<>(testIds.length);
-            for (int t = 0; t < testIds.length; t++) testAtoms.add(new ArrayList<>());
+            for (int t = 0; t < testIds.length; t++) testAtoms.add(new ArrayList<>(atomsPerTest[t]));
             for (int a = 0; a < invertedIndex.length; a++) {
                 String key = atomKeys[a];
                 for (int t : invertedIndex[a]) {
@@ -115,6 +136,47 @@ public final class AxiomBinaryStore {
                         testIds[t], testPassed[t], testSealed[t], testDurationUs[t], testAtoms.get(t)));
             }
             return new AxiomMain.GoldenStore(atoms, tests);
+        }
+    }
+
+    /** {@code atomKey -> atomId}, built when first asked for: selecting against a store does not need it. */
+    private static final class LazyAtomIds extends AbstractMap<String, Integer> {
+        private final String[] atomKeys;
+        private Map<String, Integer> ids;
+
+        LazyAtomIds(String[] atomKeys) {
+            this.atomKeys = atomKeys;
+        }
+
+        private synchronized Map<String, Integer> ids() {
+            if (ids == null) {
+                Map<String, Integer> map = new HashMap<>(atomKeys.length * 2);
+                for (int i = 0; i < atomKeys.length; i++) {
+                    map.put(atomKeys[i], i);
+                }
+                ids = map;
+            }
+            return ids;
+        }
+
+        @Override
+        public Integer get(Object key) {
+            return ids().get(key);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return ids().containsKey(key);
+        }
+
+        @Override
+        public int size() {
+            return ids().size();
+        }
+
+        @Override
+        public Set<Map.Entry<String, Integer>> entrySet() {
+            return java.util.Collections.unmodifiableMap(ids()).entrySet();
         }
     }
 
@@ -188,8 +250,19 @@ public final class AxiomBinaryStore {
 
     /** Reads a compact binary {@code .axb} store directly into an {@link IndexedStore}. */
     public static IndexedStore readBinary(Path inFile) throws IOException {
-        try (DataInputStream dis = new DataInputStream(
-                new BufferedInputStream(new GZIPInputStream(Files.newInputStream(inFile), 65536)))) {
+        IndexedStore store = read(inFile);
+        store.atomKeyToId.size(); // ready for queries when this returns, as it always was
+        return store;
+    }
+
+    /** The {@link AxiomMain.GoldenStore} of a {@code .axb} file: {@code readBinary(inFile).toGoldenStore()} without the query index. */
+    public static AxiomMain.GoldenStore readGoldenStore(Path inFile) throws IOException {
+        return read(inFile).toGoldenStore();
+    }
+
+    private static IndexedStore read(Path inFile) throws IOException {
+        try (InputStream gzip = new GZIPInputStream(Files.newInputStream(inFile), 65536)) {
+            StoreInput dis = new StoreInput(gzip);
             int magic = dis.readInt();
             if (magic != MAGIC_STORE) {
                 throw new IOException("Invalid AXB magic header: 0x" + Integer.toHexString(magic));
@@ -380,6 +453,138 @@ public final class AxiomBinaryStore {
             val >>>= 7;
         }
         dos.writeByte(val);
+    }
+
+    /**
+     * Reads what {@link DataInputStream} reads ({@code readInt}, {@code readUnsignedByte},
+     * {@code readUTF}), from one large buffer and without a lock per byte: a store has millions
+     * of strings and variable-length integers.
+     */
+    private static final class StoreInput {
+        private final InputStream in;
+        private final byte[] buf = new byte[1 << 18]; // longer than the longest string (2 + 65535 bytes)
+        private int pos;
+        private int limit;
+        private char[] chars = new char[256];
+
+        StoreInput(InputStream in) {
+            this.in = in;
+        }
+
+        /** Makes {@code n} bytes available at {@code pos}, or fails as {@code DataInputStream.readFully} does. */
+        private void require(int n) throws IOException {
+            if (limit - pos >= n) return;
+            System.arraycopy(buf, pos, buf, 0, limit - pos);
+            limit -= pos;
+            pos = 0;
+            while (limit < n) {
+                int read = in.read(buf, limit, buf.length - limit);
+                if (read < 0) throw new EOFException();
+                limit += read;
+            }
+        }
+
+        int readUnsignedByte() throws IOException {
+            if (pos == limit) require(1);
+            return buf[pos++] & 0xFF;
+        }
+
+        int readInt() throws IOException {
+            require(4);
+            byte[] b = buf;
+            int p = pos;
+            pos = p + 4;
+            return ((b[p] & 0xFF) << 24) | ((b[p + 1] & 0xFF) << 16) | ((b[p + 2] & 0xFF) << 8) | (b[p + 3] & 0xFF);
+        }
+
+        String readUTF() throws IOException {
+            require(2);
+            int utflen = ((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF);
+            pos += 2;
+            require(utflen);
+            int start = pos;
+            int end = start + utflen;
+            pos = end;
+            byte[] b = buf;
+            int i = start;
+            while (i < end && b[i] >= 0) i++;
+            if (i == end) {
+                // Nothing but ASCII, as in every atom key and hash: one char per byte
+                return new String(b, start, utflen, StandardCharsets.ISO_8859_1);
+            }
+            return decodeModifiedUtf8(b, start, utflen);
+        }
+
+        /** The decoding loop of {@code DataInputStream.readUTF}, with its failures. */
+        private String decodeModifiedUtf8(byte[] bytearr, int start, int utflen) throws UTFDataFormatException {
+            if (chars.length < utflen) chars = new char[utflen * 2];
+            char[] chararr = chars;
+            int count = 0;
+            int n = 0;
+            while (count < utflen) {
+                int c = bytearr[start + count] & 0xff;
+                int char2;
+                int char3;
+                switch (c >> 4) {
+                    case 0, 1, 2, 3, 4, 5, 6, 7 -> {
+                        // 0xxxxxxx
+                        count++;
+                        chararr[n++] = (char) c;
+                    }
+                    case 12, 13 -> {
+                        // 110x xxxx   10xx xxxx
+                        count += 2;
+                        if (count > utflen) {
+                            throw new UTFDataFormatException("malformed input: partial character at end");
+                        }
+                        char2 = bytearr[start + count - 1];
+                        if ((char2 & 0xC0) != 0x80) {
+                            throw new UTFDataFormatException("malformed input around byte " + count);
+                        }
+                        chararr[n++] = (char) (((c & 0x1F) << 6) | (char2 & 0x3F));
+                    }
+                    case 14 -> {
+                        // 1110 xxxx  10xx xxxx  10xx xxxx
+                        count += 3;
+                        if (count > utflen) {
+                            throw new UTFDataFormatException("malformed input: partial character at end");
+                        }
+                        char2 = bytearr[start + count - 2];
+                        char3 = bytearr[start + count - 1];
+                        if (((char2 & 0xC0) != 0x80) || ((char3 & 0xC0) != 0x80)) {
+                            throw new UTFDataFormatException("malformed input around byte " + (count - 1));
+                        }
+                        chararr[n++] = (char) (((c & 0x0F) << 12) | ((char2 & 0x3F) << 6) | (char3 & 0x3F));
+                    }
+                    default ->
+                        // 10xx xxxx,  1111 xxxx
+                        throw new UTFDataFormatException("malformed input around byte " + count);
+                }
+            }
+            return new String(chararr, 0, n);
+        }
+    }
+
+    private static int readVarInt(StoreInput dis) throws IOException {
+        int shift = 0;
+        int result = 0;
+        while (true) {
+            int b = dis.readUnsignedByte();
+            result |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return result;
+            shift += 7;
+        }
+    }
+
+    private static long readVarLong(StoreInput dis) throws IOException {
+        int shift = 0;
+        long result = 0;
+        while (true) {
+            int b = dis.readUnsignedByte();
+            result |= (long) (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return result;
+            shift += 7;
+        }
     }
 
     private static int readVarInt(DataInputStream dis) throws IOException {

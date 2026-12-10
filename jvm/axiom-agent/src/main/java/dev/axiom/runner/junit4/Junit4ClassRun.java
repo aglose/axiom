@@ -11,6 +11,7 @@ import org.junit.runner.Description;
 import org.junit.runner.Request;
 import org.junit.runner.Runner;
 import org.junit.runner.manipulation.Filter;
+import org.junit.runner.manipulation.Filterable;
 import org.junit.runner.manipulation.NoTestsRemainException;
 import org.junit.runner.notification.Failure;
 import org.junit.runner.notification.RunListener;
@@ -43,14 +44,31 @@ public final class Junit4ClassRun {
      *   <li><b>By method, when the name is gone.</b> A requested name that the runner does not
      *       list (a parameter row that was edited, or a name with a hash code or timestamp in
      *       it) is replaced by every test that shares its method name, and the request fails if
-     *       any of them fails. Only if nothing shares the method name is it "not found".</li>
+     *       any of them fails.</li>
+     *   <li><b>By class, when the method is gone too.</b> A name that nothing in the class
+     *       shares a method with was renamed or removed after the ids were recorded, or comes
+     *       from a runner whose names cannot be predicted. The rest of the class is then run
+     *       as well, which covers whatever the name stands for now, and the request fails only
+     *       if one of those tests fails. A note says so. Only a class with no tests at all is
+     *       "not found".</li>
      * </ol>
      *
      * @param methodNames requested tests, exactly as {@code Description.getMethodName()} names them
-     * @return one entry per requested name: {@code null} if it passed (or was skipped by
-     *     {@code @Ignore} / an assumption), otherwise the failure text
+     * @return two arrays: one entry per requested name ({@code null} if it passed or was skipped
+     *     by {@code @Ignore} / an assumption, otherwise the failure text), then the notes
      */
+    public static String[][] runDetailed(Class<?> testClass, String[] methodNames) {
+        List<String> notes = new ArrayList<>();
+        String[] results = run(testClass, methodNames, notes);
+        return new String[][] {results, notes.toArray(new String[0])};
+    }
+
+    /** {@link #runDetailed} without the notes. */
     public static String[] run(Class<?> testClass, String[] methodNames) {
+        return run(testClass, methodNames, new ArrayList<>());
+    }
+
+    private static String[] run(Class<?> testClass, String[] methodNames, List<String> notes) {
         final Set<String> wanted = new HashSet<>();
         // Names the filter lets through. Tests that run without having been requested are
         // simply not reported.
@@ -88,6 +106,10 @@ public final class Junit4ClassRun {
         final Map<String, String> stoodInFailed = Collections.synchronizedMap(new HashMap<>());
         final List<String> classLevelFailures = Collections.synchronizedList(new ArrayList<>());
         final boolean[] classSkipped = {false};
+        // Tests the first pass let through, as the runner described them before the run
+        final Set<Description> acceptedByFilter = Collections.synchronizedSet(new HashSet<>());
+        // First failure of a test nobody asked for by name; it only counts for names that are gone (4.)
+        final String[] firstUnrequestedFailure = {null};
 
         boolean anyMatch = true;
         try {
@@ -96,8 +118,10 @@ public final class Junit4ClassRun {
                 public boolean shouldRun(Description d) {
                     if (d.isTest()) {
                         String name = d.getMethodName();
-                        return accept.contains(name)
+                        boolean run = accept.contains(name)
                                 || (name != null && renamedMethods.contains(bareMethodName(name)));
+                        if (run) acceptedByFilter.add(d);
+                        return run;
                     }
                     for (Description child : d.getChildren()) {
                         if (shouldRun(child)) return true;
@@ -150,6 +174,9 @@ public final class Junit4ClassRun {
                         classLevelFailures.add(String.valueOf(f));
                     } else {
                         stoodInFailed.putIfAbsent(bareMethodName(name), String.valueOf(f));
+                        synchronized (firstUnrequestedFailure) {
+                            if (firstUnrequestedFailure[0] == null) firstUnrequestedFailure[0] = String.valueOf(f);
+                        }
                     }
                 }
             });
@@ -161,6 +188,8 @@ public final class Junit4ClassRun {
         }
 
         String[] out = new String[methodNames.length];
+        // Requested names that nothing ran for, not even another test of the same method
+        List<Integer> gone = new ArrayList<>();
         for (int i = 0; i < methodNames.length; i++) {
             String n = methodNames[i];
             String failure = failed.get(n);
@@ -173,13 +202,108 @@ public final class Junit4ClassRun {
                 if (stoodInFailed.containsKey(method)) {
                     out[i] = stoodInFailed.get(method);
                 } else if (!stoodIn.contains(method)) {
-                    // Fail closed: a requested test that never started did not pass
-                    out[i] = "No tests found matching " + n + " in " + testClass.getName()
-                            + sample(ancestorsOfTest.keySet());
+                    gone.add(i);
                 }
             }
         }
+        if (gone.isEmpty()) return out;
+
+        // 4. The name is gone and so is its method: let the rest of the class stand in for it.
+        boolean ranInFirstPass = !seen.isEmpty() || classSkipped[0];
+        RestOfClass rest;
+        if (anyMatch && !(runner instanceof Filterable)) {
+            // The runner ignored the filter, so the first pass already was the whole class
+            rest = new RestOfClass(seen.size(), firstUnrequestedFailure[0]);
+        } else {
+            rest = runRestOfClass(testClass, acceptedByFilter);
+        }
+        String verdict;
+        if (rest.failure != null) {
+            verdict = "the requested name is not in " + testClass.getName()
+                    + " any more; its other tests were run instead and one failed: " + rest.failure;
+        } else if (!ranInFirstPass && rest.started == 0) {
+            // Fail closed: a class that runs no test at all proves nothing
+            verdict = "No tests found matching %s in " + testClass.getName() + sample(ancestorsOfTest.keySet());
+        } else {
+            verdict = null;
+        }
+        List<String> goneNames = new ArrayList<>();
+        for (int i : gone) {
+            goneNames.add(methodNames[i]);
+            out[i] = verdict == null ? null : verdict.replace("%s", methodNames[i]);
+        }
+        if (verdict == null) {
+            int shown = Math.min(3, goneNames.size());
+            notes.add(testClass.getName() + ": " + goneNames.size()
+                    + " requested test name(s) are not in the class any more " + goneNames.subList(0, shown)
+                    + (goneNames.size() > shown ? " ..." : "") + "; its other " + rest.started
+                    + " test(s) were run instead");
+        }
         return out;
+    }
+
+    /** How many tests of the second pass started, and the first failure among them. */
+    private static final class RestOfClass {
+        final int started;
+        final String failure;
+
+        RestOfClass(int started, String failure) {
+            this.started = started;
+            this.failure = failure;
+        }
+    }
+
+    /** Runs every test of the class that the first pass did not let through. */
+    private static RestOfClass runRestOfClass(Class<?> testClass, final Set<Description> alreadyRun) {
+        final int[] started = {0};
+        final String[] failure = {null};
+        try {
+            Runner runner = Request.aClass(testClass).getRunner();
+            new Filter() {
+                @Override
+                public boolean shouldRun(Description d) {
+                    if (d.isTest()) return !alreadyRun.contains(d);
+                    for (Description child : d.getChildren()) {
+                        if (shouldRun(child)) return true;
+                    }
+                    return false;
+                }
+
+                @Override
+                public String describe() {
+                    return "axiom: rest of the class";
+                }
+            }.apply(runner);
+            RunNotifier notifier = new RunNotifier();
+            notifier.addListener(new RunListener() {
+                @Override
+                public void testStarted(Description d) {
+                    synchronized (started) {
+                        started[0]++;
+                    }
+                }
+
+                @Override
+                public void testIgnored(Description d) {
+                    synchronized (started) {
+                        started[0]++;
+                    }
+                }
+
+                @Override
+                public void testFailure(Failure f) {
+                    synchronized (failure) {
+                        if (failure[0] == null) failure[0] = String.valueOf(f);
+                    }
+                }
+            });
+            runner.run(notifier);
+        } catch (NoTestsRemainException e) {
+            // The first pass already ran everything the class has
+        } catch (Throwable t) {
+            if (failure[0] == null) failure[0] = String.valueOf(t);
+        }
+        return new RestOfClass(started[0], failure[0]);
     }
 
     /** Every test under {@code d}, mapped to the display and method names of its ancestors. */
