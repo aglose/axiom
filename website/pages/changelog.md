@@ -4,6 +4,19 @@ title: Changelog
 
 # Changelog
 
+## v0.3.1
+
+### Runner false failures, memory-aware workers, and exact lookups for the unsealed floor
+- **Fixed `IllegalAccessException` on JUnit Platform:** the runner calls `Launcher` and `TestExecutionSummary` through their public interfaces instead of `SessionPerRequestLauncher`. Methods are selected by reflection, so parameterized tests work. Container failures now count, and a run that discovers no tests fails closed.
+- **Exact test names everywhere:** test ids are no longer trimmed or split on commas inside names. This applies to `axiom run`, the forked workers, the daemon's `/run`, and `axiom-filter.init.gradle.kts`, which in v0.3.0 could drop a failing test whose name ends in a space. Parameterized names are wildcarded in the Gradle filter.
+- **No more JUnit 4 `No tests found matching`:** each class runs in a single filter pass, and JUnitParams rows and stale ids get their own result instead of `initializationError`.
+- **Workers sized by memory:** worker count and `-Xmx` come from the cgroup v1/v2 limit or `/proc/meminfo`. The heap drops from 2g to 1g before the worker count is reduced. New flags: `--worker-heap` and `--trace`. Workers run with `-XX:+ExitOnOutOfMemoryError`.
+- **Faster, crash-tolerant scheduling:** chunks are balanced by time and stay on one module. A chunk whose worker died is retried once per class, and a class that kills its worker twice is reported by name. HomeSafe (3,679 tests) drops from 22 s to 9.8 s.
+- **Exact lookups replace blanket taints:** `Class.forName`, `getResource*`/`getSystemResource*` and file reads are recorded per test and resolved at snapshot time into class-shape, `FILE:` or `RES:` atoms, so the test reruns only when what it looked up changes. This includes Kotlin `File.readText`, which v0.3.0 did not track at all. `ServiceLoader` and `System.getenv` still unseal. Re-record goldens to benefit.
+- **Unsealed-floor report:** `axiom snapshot` prints the unsealed tests, their reasons and the top call sites; `--unsealed-out` writes them to a TSV. `axiom select --gradle-filter-out` reports how many test tasks run only for always-run tests.
+
+---
+
 ## v0.3.0
 
 ### Scalable Forked Worker Runner, JUnit Platform / ArchUnit Support, & CC-Compliant Gradle Filtering
