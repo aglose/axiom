@@ -47,6 +47,7 @@ public final class AxiomProbes {
     private static final Set<String> classFixtureDynamicAtoms = ConcurrentHashMap.newKeySet();
     private static final Set<String> activeTaints = ConcurrentHashMap.newKeySet();
     private static final Set<String> activeStaticWrites = ConcurrentHashMap.newKeySet();
+    private static final Set<String> activeLookups = ConcurrentHashMap.newKeySet();
     private static volatile Path outputFile = null;
     private static final Object IO_LOCK = new Object();
 
@@ -133,6 +134,151 @@ public final class AxiomProbes {
         }
     }
 
+    // ---- Exact lookups -------------------------------------------------------------------
+    //
+    // A test that loads a class by name, opens a classpath resource or reads a file used to be
+    // tainted outright: it ran on every PR for ever. The calls below record WHAT was looked up
+    // instead. `axiom snapshot` turns each lookup into an atom that is re-hashed at select time
+    // (H:<class>, RES:<resource name>, FILE:<repo path>), and only keeps the test unsealed when a
+    // lookup cannot be tracked (see dev.axiom.hash.DynamicAtoms). Anything these probes cannot
+    // capture falls back to recordTaint, so the default stays "never skip".
+    //
+    // One lookup is `kind|target|urls|site`, each field percent-encoded by encodeField.
+
+    /** {@code Class.forName(name)}: the test depends on that class existing with its current shape. */
+    public static void recordClassLookup(String name, String site) {
+        if (!testRunning) return;
+        if (name == null || name.isEmpty()) {
+            activeTaints.add("REFLECTION_CLASS_FOR_NAME:" + site);
+            return;
+        }
+        addLookup("CLASS", name, "", site);
+    }
+
+    /**
+     * {@code Class/ClassLoader.getResource*(name)}; {@code receiver} is the {@code Class} or
+     * {@code ClassLoader} the call was made on, or null for {@code ClassLoader.getSystemResource*}.
+     * A resource that is not found stays a taint: there is no file whose appearance could be watched.
+     */
+    public static void recordResourceLookup(Object receiver, String name, boolean all, String site) {
+        if (!testRunning) return;
+        try {
+            if (name == null) {
+                activeTaints.add("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                return;
+            }
+            String absolute = name;
+            StringBuilder urls = new StringBuilder();
+            if (receiver instanceof Class<?>) {
+                Class<?> c = (Class<?>) receiver;
+                if (name.startsWith("/")) {
+                    absolute = name.substring(1);
+                } else {
+                    String cn = c.getName();
+                    int dot = cn.lastIndexOf('.');
+                    absolute = dot < 0 ? name : cn.substring(0, dot).replace('.', '/') + "/" + name;
+                }
+                java.net.URL u = c.getResource(name);
+                if (u != null) urls.append(u);
+            } else {
+                ClassLoader loader = receiver instanceof ClassLoader
+                        ? (ClassLoader) receiver : ClassLoader.getSystemClassLoader();
+                if (all) {
+                    java.util.Enumeration<java.net.URL> found = loader.getResources(name);
+                    while (found.hasMoreElements()) {
+                        if (urls.length() > 0) urls.append(' ');
+                        urls.append(found.nextElement());
+                    }
+                } else {
+                    java.net.URL u = loader.getResource(name);
+                    if (u != null) urls.append(u);
+                }
+            }
+            if (urls.length() == 0) {
+                activeTaints.add("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                return;
+            }
+            addLookup("RES", absolute, urls.toString(), site);
+        } catch (Throwable t) {
+            activeTaints.add("CLASSPATH_RESOURCE_LOOKUP:" + site);
+        }
+    }
+
+    /**
+     * A file read; {@code pathLike} is the {@code String}, {@code File} or {@code Path} handed to
+     * the read call. Files under {@code java.io.tmpdir} are scratch files the test (or its
+     * fixtures) wrote and are not a dependency.
+     */
+    public static void recordFileRead(Object pathLike, String site) {
+        if (!testRunning) return;
+        try {
+            java.io.File file;
+            if (pathLike instanceof String) {
+                file = new java.io.File((String) pathLike);
+            } else if (pathLike instanceof java.io.File) {
+                file = (java.io.File) pathLike;
+            } else if (pathLike instanceof Path && ((Path) pathLike).getFileSystem() == java.nio.file.FileSystems.getDefault()) {
+                file = ((Path) pathLike).toFile();
+            } else {
+                // FileDescriptor, a zip/in-memory file system, null: not something to hash later
+                activeTaints.add("FILESYSTEM_READ:" + site);
+                return;
+            }
+            Path abs = file.toPath().toAbsolutePath().normalize();
+            String tmp = System.getProperty("java.io.tmpdir");
+            if (tmp != null && !tmp.isEmpty() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize())) {
+                return;
+            }
+            addLookup("FILE", abs.toString(), "", site);
+        } catch (Throwable t) {
+            activeTaints.add("FILESYSTEM_READ:" + site);
+        }
+    }
+
+    private static void addLookup(String kind, String target, String urls, String site) {
+        activeLookups.add(kind + "|" + encodeField(target) + "|" + encodeField(urls) + "|" + encodeField(site));
+    }
+
+    /**
+     * Percent-encodes the characters that separate fields in witness lines and golden stores
+     * ({@code | , " \}, control characters) and {@code %} itself, so names and paths survive.
+     */
+    public static String encodeField(String s) {
+        StringBuilder out = null;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean special = c < 0x20 || c == '%' || c == '|' || c == ',' || c == '"' || c == '\\';
+            if (special && out == null) {
+                out = new StringBuilder(s.length() + 8).append(s, 0, i);
+            }
+            if (out != null) {
+                if (special) {
+                    out.append('%').append(Character.forDigit((c >> 4) & 0xF, 16)).append(Character.forDigit(c & 0xF, 16));
+                } else {
+                    out.append(c);
+                }
+            }
+        }
+        return out == null ? s : out.toString();
+    }
+
+    /** Inverse of {@link #encodeField}. */
+    public static String decodeField(String s) {
+        if (s.indexOf('%') < 0) return s;
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < s.length()
+                    && Character.digit(s.charAt(i + 1), 16) >= 0 && Character.digit(s.charAt(i + 2), 16) >= 0) {
+                out.append((char) (Character.digit(s.charAt(i + 1), 16) * 16 + Character.digit(s.charAt(i + 2), 16)));
+                i += 2;
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString();
+    }
+
     /** Records a write to a non-final static field ({@code PUTSTATIC}) for hermeticity leak detection. */
     public static void recordStaticWrite(String fieldKey) {
         if (testRunning) {
@@ -172,6 +318,7 @@ public final class AxiomProbes {
         activeDynamicAtoms.clear();
         activeTaints.clear();
         activeStaticWrites.clear();
+        activeLookups.clear();
         testRunning = true;
     }
 
@@ -202,8 +349,11 @@ public final class AxiomProbes {
         List<String> staticWrites = new ArrayList<>(activeStaticWrites);
         Collections.sort(staticWrites);
 
+        List<String> lookups = new ArrayList<>(activeLookups);
+        Collections.sort(lookups);
+
         String resolvedId = testId != null ? testId : String.valueOf(currentTestId);
-        writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites, atoms);
+        writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites, lookups, atoms);
         currentTestId = null;
         return atoms;
     }
@@ -214,6 +364,7 @@ public final class AxiomProbes {
             long durationUs,
             List<String> taints,
             List<String> staticWrites,
+            List<String> lookups,
             List<String> atoms) {
         Path out = outputFile;
         if (out == null) {
@@ -233,6 +384,12 @@ public final class AxiomProbes {
         for (int i = 0; i < staticWrites.size(); i++) {
             if (i > 0) sb.append(',');
             sb.append('"').append(escapeJson(staticWrites.get(i))).append('"');
+        }
+        // "sealed" still means "no taints"; lookups are settled by `axiom snapshot`
+        sb.append("],\"lookups\":[");
+        for (int i = 0; i < lookups.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append('"').append(lookups.get(i)).append('"');
         }
         sb.append("],\"atoms\":[");
         for (int i = 0; i < atoms.size(); i++) {

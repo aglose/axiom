@@ -11,7 +11,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,10 +44,9 @@ public final class AxiomDaemon {
             if (reload) {
                 pool.invalidateClassLoaders();
             }
-            List<String> testIds = testsParam.isBlank()
-                    ? List.of()
-                    : Arrays.stream(testsParam.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
             try {
+                // Same forms as `axiom run --tests`, including @file (the daemon is localhost-only)
+                List<String> testIds = testsParam.isBlank() ? List.of() : AxiomRunner.parseTestsArg(testsParam);
                 AxiomRunner.RunSummary summary = pool.execute(testIds);
                 long totalMs = (System.nanoTime() - t0) / 1_000_000L;
                 StringBuilder out = new StringBuilder();

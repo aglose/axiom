@@ -208,60 +208,80 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     @Override
                     public void visitMethodInsn(
                             int opcode, String owner, String mName, String mDesc, boolean isInterface) {
-                        // Soundness Trap #4: Intercept dynamic reflection & ServiceLoader escapes
+                        // Soundness Trap #4: dynamic reflection, classpath resources and file reads.
+                        // Where the looked-up name or path is on the operand stack in a shape we can
+                        // copy, record it as an exact lookup; everything else stays a blanket taint.
+                        String site = className + "#" + name;
+                        boolean isLoaderOwner = "java/lang/ClassLoader".equals(owner) || "java/lang/Class".equals(owner);
                         if ("java/lang/Class".equals(owner) && "forName".equals(mName)) {
-                            mv.visitLdcInsn("REFLECTION_CLASS_FOR_NAME:" + className + "#" + name);
-                            mv.visitMethodInsn(
-                                    Opcodes.INVOKESTATIC,
-                                    PROBES_OWNER,
-                                    "recordTaint",
-                                    "(Ljava/lang/String;)V",
-                                    false);
+                            if ("(Ljava/lang/String;)Ljava/lang/Class;".equals(mDesc)) {
+                                mv.visitInsn(Opcodes.DUP);
+                                lookupCall("recordClassLookup", "(Ljava/lang/String;Ljava/lang/String;)V", site);
+                            } else {
+                                taint("REFLECTION_CLASS_FOR_NAME:" + site);
+                            }
                         } else if ("java/util/ServiceLoader".equals(owner) && "load".equals(mName)) {
-                            mv.visitLdcInsn("REFLECTION_SERVICE_LOADER:" + className + "#" + name);
-                            mv.visitMethodInsn(
-                                    Opcodes.INVOKESTATIC,
-                                    PROBES_OWNER,
-                                    "recordTaint",
-                                    "(Ljava/lang/String;)V",
-                                    false);
-                        } else if (("java/lang/ClassLoader".equals(owner) || "java/lang/Class".equals(owner))
+                            taint("REFLECTION_SERVICE_LOADER:" + site);
+                        } else if (isLoaderOwner
                                 && ("getResource".equals(mName)
                                         || "getResources".equals(mName)
                                         || "getResourceAsStream".equals(mName))) {
-                            mv.visitLdcInsn("CLASSPATH_RESOURCE_LOOKUP:" + className + "#" + name);
-                            mv.visitMethodInsn(
-                                    Opcodes.INVOKESTATIC,
-                                    PROBES_OWNER,
-                                    "recordTaint",
-                                    "(Ljava/lang/String;)V",
-                                    false);
+                            if (opcode == Opcodes.INVOKEVIRTUAL && mDesc.startsWith("(Ljava/lang/String;)")) {
+                                mv.visitInsn(Opcodes.DUP2); // receiver, name
+                                mv.visitInsn("getResources".equals(mName) ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+                                lookupCall("recordResourceLookup",
+                                        "(Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;)V", site);
+                            } else {
+                                taint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                            }
+                        } else if ("java/lang/ClassLoader".equals(owner)
+                                && opcode == Opcodes.INVOKESTATIC
+                                && ("getSystemResource".equals(mName)
+                                        || "getSystemResources".equals(mName)
+                                        || "getSystemResourceAsStream".equals(mName))
+                                && mDesc.startsWith("(Ljava/lang/String;)")) {
+                            mv.visitInsn(Opcodes.DUP); // name, name
+                            mv.visitInsn(Opcodes.ACONST_NULL);
+                            mv.visitInsn(Opcodes.SWAP); // name, null (system loader), name
+                            mv.visitInsn("getSystemResources".equals(mName) ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+                            lookupCall("recordResourceLookup",
+                                    "(Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;)V", site);
                         } else if ("java/lang/System".equals(owner) && "getenv".equals(mName)) {
-                            mv.visitLdcInsn("ENV_VAR_LOOKUP:" + className + "#" + name);
-                            mv.visitMethodInsn(
-                                    Opcodes.INVOKESTATIC,
-                                    PROBES_OWNER,
-                                    "recordTaint",
-                                    "(Ljava/lang/String;)V",
-                                    false);
-                        } else if (("java/nio/file/Files".equals(owner)
-                                        && ("readString".equals(mName)
-                                                || "readAllBytes".equals(mName)
-                                                || "readAllLines".equals(mName)
-                                                || "newInputStream".equals(mName)
-                                                || "newBufferedReader".equals(mName)
-                                                || "lines".equals(mName)))
-                                || (("java/io/FileInputStream".equals(owner) || "java/io/FileReader".equals(owner))
-                                        && "<init>".equals(mName))) {
-                            mv.visitLdcInsn("FILESYSTEM_READ:" + className + "#" + name);
-                            mv.visitMethodInsn(
-                                    Opcodes.INVOKESTATIC,
-                                    PROBES_OWNER,
-                                    "recordTaint",
-                                    "(Ljava/lang/String;)V",
-                                    false);
+                            taint("ENV_VAR_LOOKUP:" + site);
+                        } else if (isFileReadCall(owner, mName)) {
+                            // The file is always the first argument; copy it from under the rest
+                            int extraArgs = referenceOrIntArgCount(mDesc) - 1;
+                            if (extraArgs == 0) {
+                                mv.visitInsn(Opcodes.DUP);
+                                lookupCall("recordFileRead", "(Ljava/lang/Object;Ljava/lang/String;)V", site);
+                            } else if (extraArgs == 1) {
+                                mv.visitInsn(Opcodes.DUP2);
+                                mv.visitInsn(Opcodes.POP);
+                                lookupCall("recordFileRead", "(Ljava/lang/Object;Ljava/lang/String;)V", site);
+                            } else if (extraArgs == 3) {
+                                // Kotlin `readText$default(file, charset, mask, marker)`
+                                mv.visitInsn(Opcodes.DUP2_X2); // m k f c m k
+                                mv.visitInsn(Opcodes.POP2);    // m k f c
+                                mv.visitInsn(Opcodes.DUP2_X2); // f c m k f c
+                                mv.visitInsn(Opcodes.POP);     // f c m k f
+                                lookupCall("recordFileRead", "(Ljava/lang/Object;Ljava/lang/String;)V", site);
+                            } else {
+                                taint("FILESYSTEM_READ:" + site);
+                            }
                         }
                         super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface);
+                    }
+
+                    private void taint(String reason) {
+                        mv.visitLdcInsn(reason);
+                        mv.visitMethodInsn(
+                                Opcodes.INVOKESTATIC, PROBES_OWNER, "recordTaint", "(Ljava/lang/String;)V", false);
+                    }
+
+                    /** Calls a lookup probe whose last parameter is the call site; its other arguments are already on the stack. */
+                    private void lookupCall(String probe, String probeDesc, String site) {
+                        mv.visitLdcInsn(site);
+                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, probe, probeDesc, false);
                     }
                 };
             }
@@ -269,6 +289,43 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
         cr.accept(cv, 0);
         return cw.toByteArray();
+    }
+
+    /** JDK and Kotlin stdlib calls that open a file for reading, with the file as first argument. */
+    private static boolean isFileReadCall(String owner, String mName) {
+        if ("java/nio/file/Files".equals(owner)) {
+            return "readString".equals(mName)
+                    || "readAllBytes".equals(mName)
+                    || "readAllLines".equals(mName)
+                    || "newInputStream".equals(mName)
+                    || "newBufferedReader".equals(mName)
+                    || "lines".equals(mName);
+        }
+        if ("java/io/FileInputStream".equals(owner) || "java/io/FileReader".equals(owner)) {
+            return "<init>".equals(mName);
+        }
+        // `File.readText()` & co. are not inline: the FileInputStream is opened inside kotlin-stdlib,
+        // which is never instrumented, so the read has to be caught at the caller
+        if ("kotlin/io/FilesKt".equals(owner)) {
+            return "readText".equals(mName) || "readText$default".equals(mName)
+                    || "readBytes".equals(mName)
+                    || "readLines".equals(mName) || "readLines$default".equals(mName);
+        }
+        return false;
+    }
+
+    /**
+     * Number of arguments in {@code desc} if every one of them takes a single stack slot
+     * (references and ints), else -1. Only such calls can have their first argument copied
+     * with the DUP family.
+     */
+    static int referenceOrIntArgCount(String desc) {
+        int count = 0;
+        for (org.objectweb.asm.Type t : org.objectweb.asm.Type.getArgumentTypes(desc)) {
+            if (t.getSize() != 1) return -1;
+            count++;
+        }
+        return count;
     }
 
     /**

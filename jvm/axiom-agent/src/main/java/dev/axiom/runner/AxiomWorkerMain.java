@@ -93,9 +93,9 @@ public final class AxiomWorkerMain {
                 // Group requested tests in this chunk by className (preserving order)
                 Map<String, List<AxiomRunner.TestSpec>> byClass = new LinkedHashMap<>();
                 for (String rawId : testsRaw.split("\n")) {
-                    String trimmed = rawId.trim();
-                    if (trimmed.isEmpty()) continue;
-                    AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(trimmed, 1_000L);
+                    // Never trim: a Kotlin backtick test name may legitimately end in a space
+                    if (rawId.isBlank()) continue;
+                    AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(rawId, 1_000L);
                     if (spec != null) {
                         byClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
                     }

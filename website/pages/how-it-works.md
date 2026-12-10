@@ -38,15 +38,24 @@ Axiom injects a **5.3 KB zero-dependency bootstrap bridge** (`axiom-boot.jar`) i
 | `ENV:robolectric` | All `AndroidManifest.xml`, `res/raw/*`, `assets/*`, and `composeResources/files/*` digests | Manifest and binary/JSON asset changes for Robolectric tests |
 | `TDECL:<fqcn>#<method>` | Concrete `@Test` declarations (JUnit 4/5, parameterized, `kotlin.test`) | Newly added or renamed tests in a PR (`NEW_TEST`) |
 
-### Conservative Taint Sealing (`[UNSEALED]`)
+### Exact lookups, and taints for what cannot be tracked (`[UNSEALED]`)
 
-Any test that invokes dynamic or external-state APIs in application/test bytecode is marked `sealed=false` and **never skipped**:
+Some code reaches things by name at run time instead of calling them. Where Axiom can capture the name, the test gets an exact dependency and is skipped until that thing changes:
 
-- `Class.forName` (`REFLECTION_CLASS_FOR_NAME`)
-- `ServiceLoader.load` (`REFLECTION_SERVICE_LOADER`)
-- `Class.getResource*` / `ClassLoader.getResource*` (`CLASSPATH_RESOURCE_LOOKUP`)
-- `System.getenv` (`ENV_VAR_LOOKUP`)
-- `Files.read*` / `newInputStream` / `newBufferedReader` / `FileInputStream` / `FileReader` (`FILESYSTEM_READ`)
+| Call in application, test or library bytecode | Recorded as | Re-evaluated at `select` |
+|---|---|---|
+| `Class.forName(name)` | `H:<class>` | The class is added, removed or changes shape. Classes outside the repository are trusted like any library code. |
+| `Class/ClassLoader.getResource*(name)`, `getSystemResource*` | `RES:<resource name>` | Any source file in the repository whose path ends with that name changes, appears or disappears (so a file that would shadow the resource counts too). |
+| `Files.read*` / `newInputStream` / `newBufferedReader` / `lines`, `FileInputStream`, `FileReader`, Kotlin `File.readText` / `readBytes` / `readLines` | `FILE:<repo path>` | The file's content changes, or it appears or disappears. |
+
+`axiom snapshot` settles each lookup against the repository. A lookup that cannot be watched keeps its test `sealed=false`, and such a test is **never skipped**:
+
+- a file outside the repository, or under a `build` directory (`FILE_OUTSIDE_REPO`, `FILE_IN_BUILD_DIR`);
+- a classpath resource that exists only as build output, with no byte-identical source file: generated, or rewritten by resource filtering (`RESOURCE_HAS_NO_SOURCE_FILE`);
+- a resource that was not found, or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
+- `ServiceLoader.load` (`REFLECTION_SERVICE_LOADER`) and `System.getenv` (`ENV_VAR_LOOKUP`), always.
+
+Files under `java.io.tmpdir` are scratch files the test wrote itself and are not recorded. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
 
 Any previously failed test (`PREVIOUSLY_FAILED`) or zero-atom test (`EMPTY_WITNESS`) is likewise never skipped.
 
