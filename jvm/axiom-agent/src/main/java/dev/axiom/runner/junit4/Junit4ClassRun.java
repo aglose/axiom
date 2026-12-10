@@ -31,15 +31,29 @@ public final class Junit4ClassRun {
     private Junit4ClassRun() {}
 
     /**
+     * How a requested name finds its test:
+     * <ol>
+     *   <li><b>Exactly</b>, by {@code Description.getMethodName()}.</li>
+     *   <li><b>Through its parent.</b> Some runners offer the filter a different description
+     *       than the one they later run: JUnitParams offers the Java method ({@code adds}) and
+     *       only then expands it to {@code adds(1, 2, 3) [0]}, or to whatever
+     *       {@code @TestCaseName} says, which need not contain the method name at all. The
+     *       runner's own description tree lists the expanded names under their method, so every
+     *       ancestor of a requested test is let through too.</li>
+     *   <li><b>By method, when the name is gone.</b> A requested name that the runner does not
+     *       list (a parameter row that was edited, or a name with a hash code or timestamp in
+     *       it) is replaced by every test that shares its method name, and the request fails if
+     *       any of them fails. Only if nothing shares the method name is it "not found".</li>
+     * </ol>
+     *
      * @param methodNames requested tests, exactly as {@code Description.getMethodName()} names them
      * @return one entry per requested name: {@code null} if it passed (or was skipped by
      *     {@code @Ignore} / an assumption), otherwise the failure text
      */
     public static String[] run(Class<?> testClass, String[] methodNames) {
         final Set<String> wanted = new HashSet<>();
-        // Names the filter lets through. JUnitParams offers `adds` to the filter and only later
-        // expands it to `adds(1, 2, 3) [0]`, so the bare method name must pass too. Tests that
-        // run without having been requested are simply not reported.
+        // Names the filter lets through. Tests that run without having been requested are
+        // simply not reported.
         final Set<String> accept = new HashSet<>();
         for (String n : methodNames) {
             wanted.add(n);
@@ -47,19 +61,43 @@ public final class Junit4ClassRun {
             accept.add(bareMethodName(n));
         }
 
+        Runner runner = Request.aClass(testClass).getRunner();
+
+        // What the runner says it will run: each test name with the names of its ancestors
+        final Map<String, Set<String>> ancestorsOfTest = new HashMap<>();
+        try {
+            collectTests(runner.getDescription(), new ArrayList<>(), ancestorsOfTest);
+        } catch (Throwable ignored) {
+            // A runner that cannot describe itself is matched by exact and bare names only
+        }
+        // Requested names the runner does not list, by method name: matched per method (3.)
+        final Set<String> renamedMethods = new HashSet<>();
+        for (String n : methodNames) {
+            Set<String> ancestors = ancestorsOfTest.get(n);
+            if (ancestors != null) {
+                accept.addAll(ancestors);
+            } else if (!ancestorsOfTest.isEmpty()) {
+                renamedMethods.add(bareMethodName(n));
+            }
+        }
+
         final Map<String, String> failed = Collections.synchronizedMap(new HashMap<>());
         final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+        // Tests that ran in place of a requested name that no longer exists, by method name
+        final Set<String> stoodIn = Collections.synchronizedSet(new HashSet<>());
+        final Map<String, String> stoodInFailed = Collections.synchronizedMap(new HashMap<>());
         final List<String> classLevelFailures = Collections.synchronizedList(new ArrayList<>());
         final boolean[] classSkipped = {false};
 
-        Runner runner = Request.aClass(testClass).getRunner();
         boolean anyMatch = true;
         try {
             new Filter() {
                 @Override
                 public boolean shouldRun(Description d) {
                     if (d.isTest()) {
-                        return accept.contains(d.getMethodName());
+                        String name = d.getMethodName();
+                        return accept.contains(name)
+                                || (name != null && renamedMethods.contains(bareMethodName(name)));
                     }
                     for (Description child : d.getChildren()) {
                         if (shouldRun(child)) return true;
@@ -79,21 +117,26 @@ public final class Junit4ClassRun {
         if (anyMatch) {
             RunNotifier notifier = new RunNotifier();
             notifier.addListener(new RunListener() {
+                private void started(String name) {
+                    seen.add(name);
+                    if (!wanted.contains(name)) stoodIn.add(bareMethodName(name));
+                }
+
                 @Override
                 public void testStarted(Description d) {
-                    if (d.getMethodName() != null) seen.add(d.getMethodName());
+                    if (d.getMethodName() != null) started(d.getMethodName());
                 }
 
                 @Override
                 public void testIgnored(Description d) {
-                    if (d.getMethodName() != null) seen.add(d.getMethodName());
+                    if (d.getMethodName() != null) started(d.getMethodName());
                     else classSkipped[0] = true;
                 }
 
                 @Override
                 public void testAssumptionFailure(Failure f) {
                     String name = f.getDescription().getMethodName();
-                    if (name != null) seen.add(name);
+                    if (name != null) started(name);
                     else classSkipped[0] = true;
                 }
 
@@ -105,6 +148,8 @@ public final class Junit4ClassRun {
                     } else if (name == null || "initializationError".equals(name)) {
                         // @BeforeClass / @AfterClass / @ClassRule, or the runner could not be built
                         classLevelFailures.add(String.valueOf(f));
+                    } else {
+                        stoodInFailed.putIfAbsent(bareMethodName(name), String.valueOf(f));
                     }
                 }
             });
@@ -124,11 +169,43 @@ public final class Junit4ClassRun {
             } else if (!classLevelFailures.isEmpty()) {
                 out[i] = classLevelFailures.get(0);
             } else if (!seen.contains(n) && !classSkipped[0]) {
-                // Fail closed: a requested test that never started did not pass
-                out[i] = "No tests found matching " + n + " in " + testClass.getName();
+                String method = bareMethodName(n);
+                if (stoodInFailed.containsKey(method)) {
+                    out[i] = stoodInFailed.get(method);
+                } else if (!stoodIn.contains(method)) {
+                    // Fail closed: a requested test that never started did not pass
+                    out[i] = "No tests found matching " + n + " in " + testClass.getName()
+                            + sample(ancestorsOfTest.keySet());
+                }
             }
         }
         return out;
+    }
+
+    /** Every test under {@code d}, mapped to the display and method names of its ancestors. */
+    private static void collectTests(Description d, List<String> ancestors, Map<String, Set<String>> out) {
+        if (d.isTest()) {
+            if (d.getMethodName() != null) {
+                out.computeIfAbsent(d.getMethodName(), k -> new HashSet<>()).addAll(ancestors);
+            }
+            return;
+        }
+        ancestors.add(d.getDisplayName());
+        if (d.getMethodName() != null) ancestors.add(d.getMethodName());
+        for (Description child : d.getChildren()) {
+            collectTests(child, ancestors, out);
+        }
+        if (d.getMethodName() != null) ancestors.remove(ancestors.size() - 1);
+        ancestors.remove(ancestors.size() - 1);
+    }
+
+    /** A few of the names the class does have, so a mismatch can be diagnosed from the log. */
+    private static String sample(Set<String> names) {
+        if (names.isEmpty()) return "";
+        List<String> sorted = new ArrayList<>(names);
+        Collections.sort(sorted);
+        int shown = Math.min(3, sorted.size());
+        return " (it has " + sorted.size() + " test(s), e.g. " + sorted.subList(0, shown) + ")";
     }
 
     /** {@code adds(1, 2, 3) [0]} / {@code adds[0]} -> {@code adds}. */

@@ -23,7 +23,8 @@ import java.util.TreeMap;
 
 /**
  * Atoms for things a test looked up at run time rather than executed: a file it read
- * ({@code FILE:<repo path>}) and a classpath resource it opened ({@code RES:<resource name>}).
+ * ({@code FILE:<repo path>}), a classpath resource it opened ({@code RES:<resource name>}) and
+ * a service it loaded ({@code SVC:<service class>}).
  *
  * <p>Unlike {@code M:}/{@code H:} atoms these cannot be found by scanning class files; which ones
  * exist is known only from the witnesses. {@link #resolve} decides at {@code axiom snapshot} time
@@ -42,7 +43,20 @@ import java.util.TreeMap;
  *       library code), or its bytes are identical to a source file in the repository whose path
  *       ends with the resource name. A resource that only exists as build output (generated, or
  *       rewritten by resource filtering) has no source to watch, so the test stays unsealed.</li>
+ *   <li><b>{@code SVC}</b> ({@code ServiceLoader.load}): every {@code META-INF/services/<service>}
+ *       file the loader saw is trackable as a resource (above). Seeing none is trackable too.
+ *       The test then depends on two atoms: the {@code RES:} atom of the service file, which
+ *       catches every edit to a hand-written registration, and {@code SVC:<service>}, which
+ *       catches a registration that appears anywhere else, including one written by an
+ *       annotation processor. A registration file that was generated when the test ran (no
+ *       source file to watch) keeps the test unsealed.</li>
  * </ul>
+ *
+ * <p>{@code SVC:<service>} is the set of provider classes that any
+ * {@code META-INF/services/<service>} file in the repository names, in source directories and
+ * build outputs alike, restricted to classes that are compiled in the repository. Being a set, it
+ * does not change when the build copies a file around (processed resources, merged resources),
+ * and library providers that a merge step pulls into a build directory do not count.
  *
  * <p>A {@code RES:} atom hashes <em>every</em> source file in the repository whose path ends with
  * the resource name, not just the one that was read. That also catches a new file that would
@@ -53,12 +67,14 @@ public final class DynamicAtoms {
 
     public static final String FILE_PREFIX = "FILE:";
     public static final String RES_PREFIX = "RES:";
+    public static final String SVC_PREFIX = "SVC:";
+    private static final String SERVICE_DIR = "META-INF/services/";
     private static final String ABSENT = "absent";
 
     private DynamicAtoms() {}
 
     public static boolean isDynamic(String atomKey) {
-        return atomKey.startsWith(FILE_PREFIX) || atomKey.startsWith(RES_PREFIX);
+        return atomKey.startsWith(FILE_PREFIX) || atomKey.startsWith(RES_PREFIX) || atomKey.startsWith(SVC_PREFIX);
     }
 
     /** Outcome of resolving one recorded lookup: the atoms to depend on, or why it cannot be tracked. */
@@ -157,38 +173,72 @@ public final class DynamicAtoms {
             }
             case "RES": {
                 String name = lookup.target();
-                List<String> sources = null;
-                for (String url : lookup.urls().split(" ")) {
-                    if (url.isBlank()) continue;
-                    Path container = containerOf(url);
-                    if (container == null) return Resolution.untracked("RESOURCE_URL_UNSUPPORTED");
-                    if (repoRelative(index.repo(), container) == null) continue; // library jar, JDK: trusted
-                    byte[] served = readUrl(url);
-                    if (served == null) return Resolution.untracked("RESOURCE_UNREADABLE");
-                    if (sources == null) sources = index.sourcesNamed(name);
-                    boolean hasSource = false;
-                    for (String rel : sources) {
-                        try {
-                            if (Arrays.equals(served, Files.readAllBytes(index.repo().resolve(rel)))) {
-                                hasSource = true;
-                                break;
-                            }
-                        } catch (IOException ignored) {
-                        }
-                    }
-                    if (!hasSource) return Resolution.untracked("RESOURCE_HAS_NO_SOURCE_FILE");
-                }
+                String reason = untrackedResourceReason(name, lookup.urls(), index, "RESOURCE_HAS_NO_SOURCE_FILE");
+                if (reason != null) return Resolution.untracked(reason);
                 return Resolution.tracked(RES_PREFIX + AxiomProbes.encodeField(name));
+            }
+            case "SVC": {
+                String name = SERVICE_DIR + lookup.target();
+                String reason = untrackedResourceReason(name, lookup.urls(), index, "SERVICE_FILE_GENERATED");
+                if (reason != null) return Resolution.untracked(reason);
+                return Resolution.tracked(
+                        RES_PREFIX + AxiomProbes.encodeField(name),
+                        SVC_PREFIX + AxiomProbes.encodeField(lookup.target()));
             }
             default:
                 return Resolution.untracked("UNKNOWN_LOOKUP_" + lookup.kind());
         }
     }
 
-    /** Current value of each given {@code FILE:} / {@code RES:} atom, hashed from the working tree. */
-    public static Map<String, String> compute(Path repoRoot, Collection<String> atomKeys) {
+    /**
+     * Null if every place {@code name} was served from can be watched: a library outside the
+     * repository (trusted like library code), or a copy of a source file in the repository.
+     * Otherwise the reason it cannot, {@code noSourceReason} when it only exists as build output.
+     */
+    private static String untrackedResourceReason(String name, String urls, RepoIndex index, String noSourceReason) {
+        List<String> sources = null;
+        for (String url : urls.split(" ")) {
+            if (url.isBlank()) continue;
+            Path container = containerOf(url);
+            if (container == null) return "RESOURCE_URL_UNSUPPORTED";
+            String rel = repoRelative(index.repo(), container);
+            if (rel == null || isDependencyCache(rel)) continue; // library jar, JDK: trusted
+            byte[] served = readUrl(url);
+            if (served == null) return "RESOURCE_UNREADABLE";
+            if (sources == null) sources = index.sourcesNamed(name);
+            boolean hasSource = false;
+            for (String source : sources) {
+                try {
+                    if (Arrays.equals(served, Files.readAllBytes(index.repo().resolve(source)))) {
+                        hasSource = true;
+                        break;
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+            if (!hasSource) return noSourceReason;
+        }
+        return null;
+    }
+
+    /** A Gradle user home kept inside the workspace (common on CI): downloaded libraries, not project files. */
+    private static boolean isDependencyCache(String rel) {
+        for (String segment : rel.split("/")) {
+            if (segment.equals(".gradle")) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Current value of each given {@code FILE:} / {@code RES:} / {@code SVC:} atom, from the
+     * working tree. {@code stats} is the hash of the same tree: it supplies the service files
+     * found on that walk and tells which classes are compiled in the repository.
+     */
+    public static Map<String, String> compute(
+            Path repoRoot, Collection<String> atomKeys, AxiomCanonicalHasher.HashStats stats) {
         Map<String, String> out = new TreeMap<>();
         RepoIndex index = new RepoIndex(repoRoot);
+        Map<String, List<Path>> serviceFilesByName = null;
         for (String key : atomKeys) {
             if (key.startsWith(FILE_PREFIX)) {
                 out.put(key, hashFile(index.repo().resolve(AxiomProbes.decodeField(key.substring(FILE_PREFIX.length())))));
@@ -203,7 +253,39 @@ public final class DynamicAtoms {
                     digest.append(rel).append('=').append(hashFile(index.repo().resolve(rel))).append('\n');
                 }
                 out.put(key, sha256Hex16(digest.toString().getBytes(StandardCharsets.UTF_8)));
+            } else if (key.startsWith(SVC_PREFIX)) {
+                if (serviceFilesByName == null) {
+                    serviceFilesByName = new HashMap<>();
+                    for (Path f : stats.serviceFiles()) {
+                        serviceFilesByName.computeIfAbsent(f.getFileName().toString(), k -> new ArrayList<>()).add(f);
+                    }
+                }
+                String service = AxiomProbes.decodeField(key.substring(SVC_PREFIX.length()));
+                java.util.TreeSet<String> providers = new java.util.TreeSet<>();
+                for (Path f : serviceFilesByName.getOrDefault(service, List.of())) {
+                    for (String provider : providersIn(f)) {
+                        if (stats.atoms().containsKey("H:" + provider.replace('.', '/'))) providers.add(provider);
+                    }
+                }
+                out.put(key, providers.isEmpty()
+                        ? ABSENT
+                        : sha256Hex16(String.join("\n", providers).getBytes(StandardCharsets.UTF_8)));
             }
+        }
+        return out;
+    }
+
+    /** Provider class names in a {@code META-INF/services} file: one per line, {@code #} starts a comment. */
+    private static List<String> providersIn(Path serviceFile) {
+        List<String> out = new ArrayList<>();
+        try {
+            for (String line : Files.readAllLines(serviceFile, StandardCharsets.UTF_8)) {
+                int hash = line.indexOf('#');
+                String name = (hash < 0 ? line : line.substring(0, hash)).trim();
+                if (!name.isEmpty()) out.add(name);
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // unreadable or not text: names no providers
         }
         return out;
     }

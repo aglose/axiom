@@ -136,11 +136,12 @@ public final class AxiomProbes {
 
     // ---- Exact lookups -------------------------------------------------------------------
     //
-    // A test that loads a class by name, opens a classpath resource or reads a file used to be
-    // tainted outright: it ran on every PR for ever. The calls below record WHAT was looked up
-    // instead. `axiom snapshot` turns each lookup into an atom that is re-hashed at select time
-    // (H:<class>, RES:<resource name>, FILE:<repo path>), and only keeps the test unsealed when a
-    // lookup cannot be tracked (see dev.axiom.hash.DynamicAtoms). Anything these probes cannot
+    // A test that loads a class by name, opens a classpath resource, reads a file or loads a
+    // service used to be tainted outright: it ran on every PR for ever. The calls below record
+    // WHAT was looked up instead. `axiom snapshot` turns each lookup into an atom that is
+    // re-hashed at select time (H:<class>, RES:<resource name>, FILE:<repo path>, SVC:<service>),
+    // and only keeps the test unsealed when a lookup cannot be tracked (see
+    // dev.axiom.hash.DynamicAtoms). Anything these probes cannot
     // capture falls back to recordTaint, so the default stays "never skip".
     //
     // One lookup is `kind|target|urls|site`, each field percent-encoded by encodeField.
@@ -232,6 +233,44 @@ public final class AxiomProbes {
             addLookup("FILE", abs.toString(), "", site);
         } catch (Throwable t) {
             activeTaints.add("FILESYSTEM_READ:" + site);
+        }
+    }
+
+    /** {@code ServiceLoader.load(service)}: providers come from the thread's context class loader. */
+    public static void recordServiceLookup(Class<?> service, String site) {
+        if (!testRunning) return;
+        ClassLoader context = null;
+        try {
+            context = Thread.currentThread().getContextClassLoader();
+        } catch (Throwable ignored) {
+            // falls back to the system class loader, as ServiceLoader does
+        }
+        recordServiceLookup(service, context, site);
+    }
+
+    /**
+     * {@code ServiceLoader.load(service, loader)}: the test depends on every
+     * {@code META-INF/services/<service>} file that loader can see. Which ones those are is
+     * recorded; finding none is recorded too (a provider may be registered later). The provider
+     * classes themselves leave their own {@code M:}/{@code H:} atoms when they are instantiated.
+     */
+    public static void recordServiceLookup(Class<?> service, ClassLoader loader, String site) {
+        if (!testRunning) return;
+        try {
+            if (service == null) {
+                activeTaints.add("REFLECTION_SERVICE_LOADER:" + site);
+                return;
+            }
+            ClassLoader cl = loader != null ? loader : ClassLoader.getSystemClassLoader();
+            java.util.Enumeration<java.net.URL> found = cl.getResources("META-INF/services/" + service.getName());
+            // A child-first loader (Robolectric's sandbox) reports the same file twice
+            java.util.LinkedHashSet<String> urls = new java.util.LinkedHashSet<>();
+            while (found.hasMoreElements()) {
+                urls.add(found.nextElement().toString());
+            }
+            addLookup("SVC", service.getName(), String.join(" ", urls), site);
+        } catch (Throwable t) {
+            activeTaints.add("REFLECTION_SERVICE_LOADER:" + site);
         }
     }
 

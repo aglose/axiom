@@ -51,7 +51,7 @@ Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom
 5. **Single XML string key edit** → invalidates only readers of `R:compose:<key>` / `R:android:<type>:<key>`.
 6. **Comment, whitespace, and line-number-only edits** → selects **0** tests.
 7. **Static field mutation (`PUTSTATIC`)** → records cross-test hermeticity leaks.
-8. **Dynamic reflection** → `Class.forName(name)` records `H:<class>` for the named class; `ServiceLoader` taints `[UNSEALED]`, never skipped.
+8. **Dynamic reflection** → `Class.forName(name)` records `H:<class>` for the named class; `ServiceLoader.load` records the service's registration files (`RES:`) and registered repository classes (`SVC:`), and stays `[UNSEALED]`, never skipped, when a registration file was generated.
 9. **Cached `<clinit>` across tests in the same JVM** → `GETSTATIC` records `H:<owner>` (which folds `<clinit>`), so a second test in the same worker JVM still re-runs when `<clinit>` changes.
 10. **Newly added or renamed `@Test` methods** → automatically discovered via `TDECL:` (`NEW_TEST`).
 11. **Classpath resources and file reads** → recorded as `RES:<name>` / `FILE:<repo path>` and re-hashed from source at `select`; a lookup that cannot be tracked (outside the repository, build output only, not found) and `System.getenv` taint `[UNSEALED]`, never skipped.

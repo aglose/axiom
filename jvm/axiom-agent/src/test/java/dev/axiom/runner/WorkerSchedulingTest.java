@@ -92,4 +92,24 @@ class WorkerSchedulingTest {
         assertEquals(1, first.attempt());
         assertNull(scheduler.next(":m"));
     }
+
+    @Test
+    void memoryPermitsCoverHeapPlusOverheadAndTheHeavyHeapFollowsTheGradleTask() {
+        long gib = 1024L * 1024L * 1024L;
+        AxiomRunner.MemoryPlan plan = AxiomRunner.MemoryPlan.of(10, "1g", "4g", 15 * gib);
+        assertEquals(1536, plan.normalMb(), "1g heap + 512m outside the heap");
+        assertEquals(15 * 1024, plan.totalMb());
+        assertEquals(4608, plan.permitsFor("4g"));
+
+        assertEquals("4g", plan.heavyHeapFor(""), "no heap in the manifest: the default");
+        assertEquals("4g", plan.heavyHeapFor("2g"), "a smaller Gradle heap does not shrink it");
+        assertEquals("6144m", plan.heavyHeapFor("6g"), "the module's Gradle test task asks for more");
+        assertEquals((15 * 1024 - 512) + "m", plan.heavyHeapFor("64g"), "never more than the budget holds");
+
+        // --threads and --worker-heap past the budget are honoured, and one heavy worker always fits
+        assertEquals(15 * 2560, AxiomRunner.MemoryPlan.of(15, "2g", "4g", 10 * gib).totalMb());
+        assertEquals(4608, AxiomRunner.MemoryPlan.of(1, "1g", "4g", -1L).totalMb());
+        // A heavy heap below the worker heap is not a heavy heap
+        assertEquals("2g", AxiomRunner.MemoryPlan.of(4, "2g", "1g", -1L).heavyHeap());
+    }
 }

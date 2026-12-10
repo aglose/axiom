@@ -71,16 +71,32 @@ public final class AxiomCanonicalHasher {
         return atoms;
     }
 
-    public record HashStats(int classFileCount, int xmlResourceCount, int manifestAndAssetCount, Map<String, String> atoms) {}
+    /**
+     * @param serviceFiles every {@code META-INF/services/*} file in the repository, sources and
+     *     build outputs alike (see {@code DynamicAtoms}, {@code SVC:} atoms)
+     */
+    public record HashStats(
+            int classFileCount,
+            int xmlResourceCount,
+            int manifestAndAssetCount,
+            Map<String, String> atoms,
+            List<Path> serviceFiles) {}
 
     public static HashStats hashRepositoryWithStats(Path repoRoot, String targetFilter) throws IOException {
         int[] counts = new int[3];
-        Map<String, String> atoms = hashRepositoryInternal(repoRoot, targetFilter, counts);
-        return new HashStats(counts[0], counts[1], counts[2], atoms);
+        List<Path> serviceFiles = new ArrayList<>();
+        Map<String, String> atoms = hashRepositoryInternal(repoRoot, targetFilter, counts, serviceFiles);
+        Collections.sort(serviceFiles);
+        return new HashStats(counts[0], counts[1], counts[2], atoms, serviceFiles);
     }
 
     private static Map<String, String> hashRepositoryInternal(
             Path repoRoot, String targetFilter, int[] outCounts) throws IOException {
+        return hashRepositoryInternal(repoRoot, targetFilter, outCounts, null);
+    }
+
+    private static Map<String, String> hashRepositoryInternal(
+            Path repoRoot, String targetFilter, int[] outCounts, List<Path> outServiceFiles) throws IOException {
         List<Path> classFiles = new ArrayList<>();
         List<Path> xmlResourceFiles = new ArrayList<>();
         List<Path> manifestFiles = new ArrayList<>();
@@ -100,6 +116,9 @@ public final class AxiomCanonicalHasher {
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
                 String pathStr = file.toString().replace('\\', '/');
+                if (outServiceFiles != null && pathStr.contains("/META-INF/services/")) {
+                    outServiceFiles.add(file);
+                }
                 if (pathStr.endsWith(".class") && pathStr.contains("/build/")) {
                     if (!pathStr.contains("/transforms/")
                             && !pathStr.contains("/intermediates/dex")
