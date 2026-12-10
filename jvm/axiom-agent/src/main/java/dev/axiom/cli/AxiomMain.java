@@ -3,6 +3,7 @@ package dev.axiom.cli;
 import dev.axiom.apksim.ApksimBridge;
 import dev.axiom.hash.AxiomCanonicalHasher;
 import dev.axiom.hash.BytecodeSymbolGraph;
+import dev.axiom.hash.DynamicAtoms;
 import dev.axiom.merge.MergeQueueVerifier;
 import dev.axiom.replay.CommitReplayOracle;
 import dev.axiom.runner.AxiomDaemon;
@@ -54,7 +55,8 @@ public final class AxiomMain {
                     Path.of(require(flags, "repo")),
                     Path.of(require(flags, "witness-dir")),
                     Path.of(require(flags, "out")),
-                    target);
+                    target,
+                    flags.containsKey("unsealed-out") ? Path.of(flags.get("unsealed-out")) : null);
             case "select" -> runSelect(
                     Path.of(require(flags, "repo")),
                     Path.of(require(flags, "golden")),
@@ -82,11 +84,14 @@ public final class AxiomMain {
                 if (flags.containsKey("forked")) {
                     System.setProperty("axiom.runner.forked", "true");
                 }
+                if (flags.containsKey("trace")) {
+                    System.setProperty("axiom.runner.trace", "true");
+                }
                 AxiomRunner.RunSummary summary = runDirect(
                         Path.of(require(flags, "manifest")),
                         flags.getOrDefault("tests", "ALL"),
                         flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
-                        Integer.parseInt(flags.getOrDefault("threads", String.valueOf(Runtime.getRuntime().availableProcessors()))));
+                        resolveThreads(flags));
                 if (summary.failed() > 0) {
                     System.exit(1);
                 }
@@ -95,7 +100,7 @@ public final class AxiomMain {
                     Integer.parseInt(flags.getOrDefault("port", "47831")),
                     Path.of(require(flags, "manifest")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
-                    Integer.parseInt(flags.getOrDefault("threads", String.valueOf(Runtime.getRuntime().availableProcessors()))));
+                    resolveThreads(flags));
             case "daemon-run" -> {
                 int code = AxiomDaemon.sendRunRequest(
                         Integer.parseInt(flags.getOrDefault("port", "47831")),
@@ -160,10 +165,18 @@ public final class AxiomMain {
     }
 
     public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target) throws IOException {
+        runSnapshot(repo, witnessDir, outFile, target, null);
+    }
+
+    public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut)
+            throws IOException {
         long t0 = System.nanoTime();
         AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
         Map<String, String> atoms = stats.atoms();
-        Map<String, WitnessRecord> witnesses = readWitnessDir(witnessDir);
+        WitnessSet witnessSet = readWitnesses(witnessDir, repo);
+        Map<String, WitnessRecord> witnesses = witnessSet.records();
+        // Files and resources that tests read: hashed now, re-hashed from the working tree by `select`
+        atoms.putAll(DynamicAtoms.compute(repo, witnessSet.dynamicAtoms()));
 
         if (outFile.getParent() != null) {
             Files.createDirectories(outFile.getParent());
@@ -187,12 +200,58 @@ public final class AxiomMain {
                     + (target != null ? " (target=" + target + ")" : "")
                     + ". Ensure --repo points to the workspace root (including sibling composites) and modules are compiled.");
         }
+        printUnsealedReport(witnessSet);
+        if (unsealedOut != null) {
+            if (unsealedOut.getParent() != null) Files.createDirectories(unsealedOut.getParent());
+            StringBuilder sb = new StringBuilder("# test id\twhy it is unsealed: KIND @ call site; ...\n");
+            for (Map.Entry<String, List<String>> e : witnessSet.unsealedTests().entrySet()) {
+                sb.append(e.getKey()).append('\t').append(String.join("; ", e.getValue())).append('\n');
+            }
+            Files.writeString(unsealedOut, sb.toString(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** The unsealed floor, broken down so it can be acted on: these tests run on every PR. */
+    private static void printUnsealedReport(WitnessSet ws) {
+        int total = ws.records().size();
+        int unsealed = ws.unsealedTests().size();
+        System.out.printf("[axiom] Unsealed tests (run on every PR): %d of %d | tests with exactly tracked lookups: %d (%d file/resource atoms)%n",
+                unsealed, total, ws.testsWithTrackedLookups(), ws.dynamicAtoms().size());
+        if (unsealed == 0) return;
+        Map<String, Integer> byKind = new TreeMap<>();
+        Map<String, Integer> bySite = new TreeMap<>();
+        for (List<String> reasons : ws.unsealedTests().values()) {
+            Set<String> kinds = new TreeSet<>();
+            for (String r : reasons) {
+                int at = r.indexOf(" @ ");
+                kinds.add(at < 0 ? r : r.substring(0, at));
+                bySite.merge(r, 1, Integer::sum);
+            }
+            for (String k : kinds) byKind.merge(k, 1, Integer::sum);
+        }
+        System.out.println("  tests per reason (a test can have several):");
+        byKind.entrySet().stream()
+                .sorted((x, y) -> y.getValue() - x.getValue())
+                .forEach(e -> System.out.printf("    %6d  %s%n", e.getValue(), e.getKey()));
+        System.out.println("  call sites that unseal the most tests:");
+        bySite.entrySet().stream()
+                .sorted((x, y) -> y.getValue() - x.getValue())
+                .limit(10)
+                .forEach(e -> System.out.printf("    %6d  %s%n", e.getValue(), e.getKey()));
     }
 
     public static SelectionResult computeSelection(Path repo, Path goldenFile, String target) throws IOException {
         GoldenStore golden = readGolden(goldenFile);
         AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
         Map<String, String> currentAtoms = stats.atoms();
+        // FILE:/RES: atoms exist only because a test read that file; re-hash exactly those
+        List<String> dynamicKeys = new ArrayList<>();
+        for (String key : golden.atoms.keySet()) {
+            if (DynamicAtoms.isDynamic(key)) dynamicKeys.add(key);
+        }
+        if (!dynamicKeys.isEmpty()) {
+            currentAtoms.putAll(DynamicAtoms.compute(repo, dynamicKeys));
+        }
 
         int missingFromCurrent = 0;
         Set<String> changedAtoms = new TreeSet<>();
@@ -299,16 +358,34 @@ public final class AxiomMain {
                     ? AxiomRunner.indexClassesToModules(AxiomRunner.readManifest(manifestFile))
                     : Map.of();
             StringBuilder sb = new StringBuilder();
+            // Per module: does any selected test there exist because of the change itself?
+            Map<String, Boolean> moduleHasImpactedTest = new TreeMap<>();
+            int floorTests = 0;
             for (String tid : res.toRun) {
                 AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
                 String mod = spec != null ? clsToMod.get(spec.className()) : null;
+                if (mod == null && spec != null && spec.className().indexOf('$') > 0) {
+                    mod = clsToMod.get(spec.className().substring(0, spec.className().indexOf('$')));
+                }
+                boolean floorOnly = ALWAYS_RUN_REASONS.containsAll(res.reasons.getOrDefault(tid, List.of()));
+                if (floorOnly) floorTests++;
                 if (mod != null) {
                     sb.append(mod).append('\t').append(tid).append('\n');
+                    moduleHasImpactedTest.merge(mod, !floorOnly, Boolean::logicalOr);
                 } else {
                     sb.append(tid).append('\n');
                 }
             }
             Files.writeString(gradleFilterOut, sb.toString(), StandardCharsets.UTF_8);
+            if (!moduleHasImpactedTest.isEmpty()) {
+                // Every module in the filter file costs one Gradle test task (JVM fork, classpath,
+                // Robolectric start-up) however few tests it runs, so say how many the floor adds.
+                long floorOnlyModules = moduleHasImpactedTest.values().stream().filter(v -> !v).count();
+                System.out.printf(
+                        "[axiom] Gradle filter: %d test task(s) will run; %d of them only for the %d always-run test(s)"
+                                + " (unsealed, previously failed or no witness). `axiom snapshot` lists what unseals tests.%n",
+                        moduleHasImpactedTest.size(), floorOnlyModules, floorTests);
+            }
         }
 
         double skipPct = res.totalTests == 0 ? 0.0 : (100.0 * res.toSkip.size() / res.totalTests);
@@ -385,16 +462,23 @@ public final class AxiomMain {
                 ms, g.inlineCallers().size(), g.constVals().size(), g.defaultBridges().size(), g.reverseClassRefs().size());
     }
 
+    /**
+     * Sizes the forked worker pool from {@code --threads} / {@code --worker-heap} (each optional)
+     * and the memory available right now, applies the chosen heap, and returns the worker count.
+     */
+    private static int resolveThreads(Map<String, String> flags) {
+        Integer threads = flags.containsKey("threads") ? Integer.valueOf(flags.get("threads")) : null;
+        String heap = flags.containsKey("worker-heap") ? flags.get("worker-heap") : System.getProperty("axiom.worker.xmx");
+        AxiomRunner.WorkerSizing sizing = AxiomRunner.sizeWorkers(
+                Runtime.getRuntime().availableProcessors(), AxiomRunner.availableMemoryBytes(), threads, heap);
+        System.setProperty("axiom.worker.xmx", sizing.heap());
+        System.out.printf("[axiom-runner] Up to %d workers x -Xmx%s (%d CPUs; %s)%n",
+                sizing.workers(), sizing.heap(), Runtime.getRuntime().availableProcessors(), sizing.reason());
+        return sizing.workers();
+    }
+
     private static AxiomRunner.RunSummary runDirect(Path manifest, String testsArg, Path goldenFile, int threads) throws Exception {
-        List<String> testIds;
-        if (testsArg.startsWith("@")) {
-            testIds = Files.readAllLines(Path.of(testsArg.substring(1)), StandardCharsets.UTF_8).stream()
-                    .map(String::trim).filter(s -> !s.isEmpty()).toList();
-        } else if ("ALL".equalsIgnoreCase(testsArg)) {
-            testIds = List.of("ALL");
-        } else {
-            testIds = java.util.Arrays.stream(testsArg.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
-        }
+        List<String> testIds = AxiomRunner.parseTestsArg(testsArg);
         AxiomRunner.RunSummary s = AxiomRunner.run(manifest, testIds, goldenFile, threads);
         System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed) | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
                 s.passed() + s.failed(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), threads);
@@ -631,47 +715,117 @@ public final class AxiomMain {
         return new GoldenStore(atoms, tests);
     }
 
+    /**
+     * Witnesses of a run, with lookups left unresolved: a test that looked anything up is
+     * reported unsealed. Enough for callers that only need pass/fail.
+     */
     static Map<String, WitnessRecord> readWitnessDir(Path witnessDir) throws IOException {
-        Map<String, WitnessRecord> records = new TreeMap<>();
-        if (!Files.exists(witnessDir)) return records;
-        List<Path> files = new ArrayList<>();
-        if (Files.isRegularFile(witnessDir)) {
-            files.add(witnessDir);
-        } else {
-            try (var stream = Files.walk(witnessDir)) {
-                stream.filter(p -> p.toString().endsWith(".jsonl")).forEach(files::add);
+        return readWitnesses(witnessDir, null).records();
+    }
+
+    /**
+     * @param records witnesses by test id
+     * @param unsealedTests for each unsealed test, why: {@code KIND @ call site} entries
+     * @param dynamicAtoms the {@code FILE:} / {@code RES:} atoms the records refer to
+     * @param testsWithTrackedLookups tests that are sealed although they looked something up
+     */
+    public record WitnessSet(
+            Map<String, WitnessRecord> records,
+            Map<String, List<String>> unsealedTests,
+            Set<String> dynamicAtoms,
+            int testsWithTrackedLookups) {}
+
+    private static final class RawWitness {
+        boolean passed = true;
+        long durationUs;
+        final TreeSet<String> atoms = new TreeSet<>();
+        final TreeSet<String> taints = new TreeSet<>();
+        final TreeSet<String> lookups = new TreeSet<>();
+    }
+
+    /**
+     * Reads every witness under {@code witnessDir} and settles each recorded lookup against
+     * {@code repo}: a trackable lookup becomes an atom, an untrackable one keeps the test
+     * unsealed. With {@code repo == null} nothing can be settled and every lookup unseals.
+     */
+    public static WitnessSet readWitnesses(Path witnessDir, Path repo) throws IOException {
+        Map<String, RawWitness> raws = new TreeMap<>();
+        if (Files.exists(witnessDir)) {
+            List<Path> files = new ArrayList<>();
+            if (Files.isRegularFile(witnessDir)) {
+                files.add(witnessDir);
+            } else {
+                try (var stream = Files.walk(witnessDir)) {
+                    stream.filter(p -> p.toString().endsWith(".jsonl")).forEach(files::add);
+                }
             }
-        }
-        Collections.sort(files);
-        for (Path f : files) {
-            for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
-                if (line.isBlank()) continue;
-                WitnessRecord rec = parseJsonLine(line);
-                if (rec != null) {
-                    records.merge(rec.testId, rec, (a, b) -> {
-                        TreeSet<String> union = new TreeSet<>(a.atoms);
-                        union.addAll(b.atoms);
-                        return new WitnessRecord(
-                                a.testId,
-                                a.passed && b.passed,
-                                a.sealed && b.sealed,
-                                Math.max(a.durationUs, b.durationUs),
-                                new ArrayList<>(union));
-                    });
+            Collections.sort(files);
+            for (Path f : files) {
+                try (BufferedReader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (line.isBlank()) continue;
+                        String testId = extractJsonString(line, "\"test\":\"");
+                        if (testId == null) continue;
+                        RawWitness raw = raws.computeIfAbsent(testId, k -> new RawWitness());
+                        raw.passed &= line.contains("\"passed\":true");
+                        raw.durationUs = Math.max(raw.durationUs, extractJsonLong(line, "\"duration_us\":"));
+                        raw.atoms.addAll(extractJsonStringArray(line, "\"atoms\":["));
+                        raw.taints.addAll(extractJsonStringArray(line, "\"taints\":["));
+                        raw.lookups.addAll(extractJsonStringArray(line, "\"lookups\":["));
+                        if (!line.contains("\"sealed\":true") && !line.contains("\"taints\":[\"")) {
+                            raw.taints.add("UNSEALED_BY_RECORDER"); // witness from an agent that gives no reason
+                        }
+                    }
                 }
             }
         }
-        return records;
-    }
 
-    static WitnessRecord parseJsonLine(String line) {
-        String testId = extractJsonString(line, "\"test\":\"");
-        if (testId == null) return null;
-        boolean passed = line.contains("\"passed\":true");
-        boolean sealed = line.contains("\"sealed\":true");
-        long duration = extractJsonLong(line, "\"duration_us\":");
-        List<String> atoms = extractJsonStringArray(line, "\"atoms\":[");
-        return new WitnessRecord(testId, passed, sealed, duration, atoms);
+        DynamicAtoms.RepoIndex index = repo != null ? new DynamicAtoms.RepoIndex(repo) : null;
+        Map<String, DynamicAtoms.Resolution> resolved = new HashMap<>();
+        Map<String, WitnessRecord> records = new TreeMap<>();
+        Map<String, List<String>> unsealedTests = new TreeMap<>();
+        Set<String> dynamicAtoms = new TreeSet<>();
+        int testsWithTrackedLookups = 0;
+
+        for (Map.Entry<String, RawWitness> e : raws.entrySet()) {
+            RawWitness raw = e.getValue();
+            List<String> reasons = new ArrayList<>();
+            for (String taint : raw.taints) {
+                int colon = taint.indexOf(':');
+                reasons.add(colon < 0 ? taint : taint.substring(0, colon) + " @ " + taint.substring(colon + 1));
+            }
+            for (String rawLookup : raw.lookups) {
+                DynamicAtoms.Lookup lookup = DynamicAtoms.Lookup.parse(rawLookup);
+                if (lookup == null) {
+                    reasons.add("MALFORMED_LOOKUP");
+                    continue;
+                }
+                if (index == null) {
+                    reasons.add("LOOKUP_NOT_RESOLVED @ " + lookup.site());
+                    continue;
+                }
+                // The same file is read by many tests: settle each (kind, target, urls) once
+                String cacheKey = lookup.kind() + "|" + lookup.target() + "|" + lookup.urls();
+                DynamicAtoms.Resolution res = resolved.computeIfAbsent(cacheKey, k -> DynamicAtoms.resolve(lookup, index));
+                if (res.unsealedReason() != null) {
+                    reasons.add(res.unsealedReason() + " @ " + lookup.site());
+                } else {
+                    raw.atoms.addAll(res.atoms());
+                    for (String atom : res.atoms()) {
+                        if (DynamicAtoms.isDynamic(atom)) dynamicAtoms.add(atom);
+                    }
+                }
+            }
+            boolean sealed = reasons.isEmpty();
+            if (!sealed) {
+                unsealedTests.put(e.getKey(), reasons);
+            } else if (!raw.lookups.isEmpty()) {
+                testsWithTrackedLookups++;
+            }
+            records.put(e.getKey(), new WitnessRecord(e.getKey(), raw.passed, sealed, raw.durationUs, new ArrayList<>(raw.atoms)));
+        }
+        return new WitnessSet(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups);
     }
 
     private static String extractJsonString(String s, String marker) {
@@ -755,10 +909,13 @@ public final class AxiomMain {
 
     private static void printUsage() {
         System.err.println("Usage: axiom <snapshot|select|verify> [flags]");
-        System.err.println("  snapshot --repo <dir> --witness-dir <dir> --out <golden.axg>");
+        System.err.println("  snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--unsealed-out <file.tsv>]");
         System.err.println("  select   --repo <dir> --golden <golden.axg> [--verbose]");
         System.err.println("  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir>");
     }
+
+    /** Selection reasons that do not come from the change under test: these tests run on every PR. */
+    private static final Set<String> ALWAYS_RUN_REASONS = Set.of("UNSEALED", "PREVIOUSLY_FAILED", "EMPTY_WITNESS");
 
     public record WitnessRecord(String testId, boolean passed, boolean sealed, long durationUs, List<String> atoms) {}
     public record GoldenStore(Map<String, String> atoms, Map<String, WitnessRecord> tests) {}

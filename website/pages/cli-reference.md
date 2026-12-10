@@ -34,7 +34,7 @@ axiom replay --repo <dir> [--golden <golden.axb>] [--commits 50]
 Hashes all compiled `.class` files, XML resource keys, manifests, raw assets, and `@Test` declarations, and combines them with captured `.jsonl` witnesses into a `.axg` Golden Witness Store.
 
 ```bash
-axiom snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--target android|desktop]
+axiom snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--target android|desktop] [--unsealed-out <file.tsv>]
 ```
 
 ### `axiom pack`
@@ -84,8 +84,16 @@ axiom run \
   --tests <ALL|@selected.txt|Class#method,...> \
   [--golden <golden.axb>] \
   [--threads 8] \
-  [--forked | --in-process]
+  [--worker-heap 2g] \
+  [--forked | --in-process] \
+  [--trace]
 ```
+
+- **Test ids are matched exactly.** Kotlin backtick names may contain commas or end in a space, so prefer `--tests @selected.txt` (one id per line, never trimmed). In a comma-separated list, a comma only separates ids where a new `Class#` or `[engine:` id starts.
+- **Workers.** Axiom starts one forked worker per CPU and sizes them from the memory that is free when the run starts (on Linux it reads the cgroup limit and what other processes, such as Gradle daemons, already hold). All workers together may use 90% of that; each is budgeted its heap plus 512 MB. When memory is short the heap gives way first, from `2g` down to `1g`, and only then the worker count. `--threads N` and `--worker-heap SIZE` are used as given; the first line of output shows what was chosen and why.
+- **Scheduling.** Work is cut into chunks of whole classes balanced by recorded run time (pass `--golden` so durations are known), so a slow class gets a worker to itself instead of queueing behind others. A worker keeps the module it has loaded for as long as that module has work. The wall time of a full run is bounded below by the slowest single test class.
+- **Crashes.** If a worker JVM dies (out of memory, `System.exit`, native crash), its chunk is retried once on a fresh worker, one class at a time; only a class that kills its worker twice is reported as failed.
+- **`--trace`** prints one line per finished chunk (when, how long, which module) to show where the time goes.
 
 ### `axiom daemon` & `axiom daemon-run`
 Starts a persistent localhost worker pool for sub-100 ms local edit-test loops.

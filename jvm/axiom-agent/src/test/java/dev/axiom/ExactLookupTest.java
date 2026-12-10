@@ -1,0 +1,397 @@
+package dev.axiom;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.axiom.agent.AxiomClassTransformer;
+import dev.axiom.boot.AxiomProbes;
+import dev.axiom.cli.AxiomMain;
+import dev.axiom.hash.DynamicAtoms;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.List;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
+/**
+ * Tests that read a file, open a classpath resource or load a class by name depend on exactly
+ * that file, resource or class, instead of being unsealed (and run on every PR) for good.
+ */
+class ExactLookupTest {
+
+    private static final String TEST_ID = "com.demo.FixtureTest#reads";
+
+    /** A fake repository outside java.io.tmpdir: reads under tmpdir are scratch files and are ignored. */
+    private Path repo;
+
+    @BeforeEach
+    void createRepo() throws Exception {
+        repo = Files.createDirectories(Path.of("build", "exact-lookup-repos").toAbsolutePath())
+                .resolve("repo-" + System.nanoTime());
+        Files.createDirectories(repo.resolve("app/src/test/resources/fixtures"));
+        Files.createDirectories(repo.resolve("app/build/resources/test/fixtures"));
+    }
+
+    @AfterEach
+    void deleteRepo() throws Exception {
+        try (var walk = Files.walk(repo)) {
+            walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
+        }
+    }
+
+    // ---- recording: the instrumented call sites ---------------------------------------------
+
+    @Test
+    void everyInstrumentedCallShapeRecordsItsLookupAndStillWorks() throws Exception {
+        Path fixture = write("app/src/test/resources/fixtures/a.json", "{}");
+        String json = runInstrumented(readerClass("com/demo/Reader"), "com.demo.Reader", fixture.toString());
+
+        String file = "FILE|" + AxiomProbes.encodeField(fixture.toString()) + "||com/demo/Reader#";
+        for (String method : List.of(
+                "filesReadString", "filesReadStringCharset", "fileInputStreamString", "fileReaderFileCharset", "kotlinDefaultShape")) {
+            assertTrue(json.contains(file + method + "\""), method + " must record the file it read: " + json);
+        }
+        assertTrue(json.contains("CLASS|java.util.ArrayList||com/demo/Reader#forName\""), json);
+        // Class.getResource resolves relative to the class's package; ClassLoader does not
+        assertTrue(json.contains("RES|java/lang/Object.class|"), json);
+        assertTrue(json.contains("RES|java/lang/String.class|"), json);
+        assertTrue(json.contains("\"sealed\":true"), "none of these is a taint any more: " + json);
+    }
+
+    // ---- snapshot + select ------------------------------------------------------------------
+
+    @Test
+    void aFixtureFileReadByATestSelectsThatTestOnlyWhenTheFileChanges() throws Exception {
+        Path fixture = write("app/src/test/resources/fixtures/a.json", "{\"v\":1}");
+        Path golden = snapshot(witness(lookup("FILE", fixture.toString(), "")));
+        assertTrue(Files.readString(golden).contains("A\tFILE:app/src/test/resources/fixtures/a.json\t"));
+
+        assertTrue(select(golden).toSkip().contains(TEST_ID), "untouched fixture: the test is skipped, not on the floor");
+
+        Files.writeString(fixture, "{\"v\":2}");
+        AxiomMain.SelectionResult sel = select(golden);
+        assertTrue(sel.toRun().contains(TEST_ID));
+        assertEquals(List.of("FILE:app/src/test/resources/fixtures/a.json"), sel.reasons().get(TEST_ID));
+
+        Files.delete(fixture);
+        assertTrue(select(golden).toRun().contains(TEST_ID), "a deleted fixture selects the test too");
+    }
+
+    @Test
+    void aFileThatDidNotExistSelectsTheTestOnceItAppears() throws Exception {
+        Path missing = repo.resolve("app/config/optional.properties");
+        Path golden = snapshot(witness(lookup("FILE", missing.toString(), "")));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+        write("app/config/optional.properties", "x=1");
+        assertTrue(select(golden).toRun().contains(TEST_ID));
+    }
+
+    @Test
+    void aClasspathResourceIsTrackedThroughItsSourceFileNotTheBuildCopy() throws Exception {
+        Path source = write("app/src/test/resources/fixtures/a.json", "{\"v\":1}");
+        Path built = write("app/build/resources/test/fixtures/a.json", "{\"v\":1}");
+        Path golden = snapshot(witness(lookup("RES", "fixtures/a.json", built.toUri().toString())));
+        assertTrue(Files.readString(golden).contains("A\tRES:fixtures/a.json\t"));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+
+        // A PR edits the source; the stale build copy is irrelevant (and absent on a fresh checkout)
+        Files.writeString(source, "{\"v\":2}");
+        assertTrue(select(golden).toRun().contains(TEST_ID));
+
+        // A new file that would shadow the resource (another source set) also selects the test
+        Files.writeString(source, "{\"v\":1}");
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+        write("app/src/debug/resources/fixtures/a.json", "{\"v\":9}");
+        assertTrue(select(golden).toRun().contains(TEST_ID));
+    }
+
+    @Test
+    void aResourceFromALibraryJarOutsideTheRepositoryIsTrustedLikeLibraryCode() throws Exception {
+        Path jar = Files.createTempFile("lib", ".jar"); // java.io.tmpdir is outside the fake repo
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry("tz/data.bin"));
+            out.write(new byte[] {1, 2, 3});
+            out.closeEntry();
+        }
+        Path golden = snapshot(witness(lookup("RES", "tz/data.bin", "jar:" + jar.toUri() + "!/tz/data.bin")));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+        Files.delete(jar);
+    }
+
+    @Test
+    void lookupsThatCannotBeTrackedKeepTheTestUnsealedAndSayWhy() throws Exception {
+        // 1. Build output with no identical source file (generated, or rewritten by resource filtering)
+        Path generated = write("app/build/resources/test/fixtures/generated.json", "{}");
+        assertUnsealed(lookup("RES", "fixtures/generated.json", generated.toUri().toString()), "RESOURCE_HAS_NO_SOURCE_FILE");
+        write("app/src/test/resources/fixtures/generated.json", "{\"different\":true}");
+        assertUnsealed(lookup("RES", "fixtures/generated.json", generated.toUri().toString()), "RESOURCE_HAS_NO_SOURCE_FILE");
+
+        // 2. A file in a build directory, and one outside the repository
+        assertUnsealed(lookup("FILE", generated.toString(), ""), "FILE_IN_BUILD_DIR");
+        assertUnsealed(lookup("FILE", "/etc/hosts", ""), "FILE_OUTSIDE_REPO");
+    }
+
+    @Test
+    void aHardTaintIsNeverLiftedByALookupOnTheSameTest() throws Exception {
+        Path fixture = write("app/src/test/resources/fixtures/a.json", "{}");
+        String line = "{\"test\":\"" + TEST_ID + "\",\"passed\":true,\"duration_us\":5,\"sealed\":false,"
+                + "\"taints\":[\"ENV_VAR_LOOKUP:com/demo/Env#read\"],\"static_writes\":[],"
+                + "\"lookups\":[\"" + lookup("FILE", fixture.toString(), "") + "\"],\"atoms\":[\"M:com/demo/Env#read()V\"]}\n";
+        AxiomMain.WitnessSet ws = AxiomMain.readWitnesses(writeWitness(line), repo);
+        assertFalse(ws.records().get(TEST_ID).sealed());
+        assertEquals(List.of("ENV_VAR_LOOKUP @ com/demo/Env#read"), ws.unsealedTests().get(TEST_ID));
+        assertTrue(select(snapshot(line)).toRun().contains(TEST_ID));
+    }
+
+    @Test
+    void aLoadedByNameClassSelectsTheTestWhenThatClassChangesShape() throws Exception {
+        Path classes = Files.createDirectories(repo.resolve("app/build/classes/kotlin/main/com/demo"));
+        Files.write(classes.resolve("Plugin.class"), pluginClass(false));
+        Path golden = snapshot(witness(lookup("CLASS", "com.demo.Plugin", "")));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+
+        Files.write(classes.resolve("Plugin.class"), pluginClass(true)); // a method was added
+        AxiomMain.SelectionResult sel = select(golden);
+        assertTrue(sel.toRun().contains(TEST_ID));
+        assertEquals(List.of("H:com/demo/Plugin"), sel.reasons().get(TEST_ID));
+    }
+
+    @Test
+    void namesWithSeparatorCharactersSurviveTheGoldenStore() throws Exception {
+        Path odd = write("app/src/test/resources/fixtures/a, b|c 100%.json", "{}");
+        Path golden = snapshot(witness(lookup("FILE", odd.toString(), "")));
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+        Files.writeString(odd, "{\"changed\":true}");
+        assertTrue(select(golden).toRun().contains(TEST_ID));
+        assertEquals("a, b|c 100%.json", AxiomProbes.decodeField(AxiomProbes.encodeField("a, b|c 100%.json")));
+    }
+
+    @Test
+    void witnessesReadWithoutARepositoryTreatEveryLookupAsUnsealed() throws Exception {
+        Path fixture = write("app/src/test/resources/fixtures/a.json", "{}");
+        AxiomMain.WitnessSet ws = AxiomMain.readWitnesses(writeWitness(witness(lookup("FILE", fixture.toString(), ""))), null);
+        assertFalse(ws.records().get(TEST_ID).sealed(), "no repository to settle the lookup against: stay safe");
+        assertNull(DynamicAtoms.Lookup.parse("garbage"));
+    }
+
+    // ---- helpers ----------------------------------------------------------------------------
+
+    private void assertUnsealed(String lookup, String reason) throws Exception {
+        AxiomMain.WitnessSet ws = AxiomMain.readWitnesses(writeWitness(witness(lookup)), repo);
+        assertFalse(ws.records().get(TEST_ID).sealed(), reason);
+        assertEquals(List.of(reason + " @ com/demo/Fixtures#load"), ws.unsealedTests().get(TEST_ID));
+    }
+
+    private Path write(String rel, String content) throws Exception {
+        Path p = repo.resolve(rel);
+        Files.createDirectories(p.getParent());
+        Files.writeString(p, content, StandardCharsets.UTF_8);
+        return p;
+    }
+
+    private static String lookup(String kind, String target, String urls) {
+        return kind + "|" + AxiomProbes.encodeField(target) + "|" + AxiomProbes.encodeField(urls) + "|com/demo/Fixtures#load";
+    }
+
+    private static String witness(String lookup) {
+        return "{\"test\":\"" + TEST_ID + "\",\"passed\":true,\"duration_us\":5,\"sealed\":true,\"taints\":[],"
+                + "\"static_writes\":[],\"lookups\":[\"" + lookup + "\"],\"atoms\":[\"M:com/demo/Fixtures#load()V\"]}\n";
+    }
+
+    private Path writeWitness(String line) throws Exception {
+        Path dir = Files.createDirectories(repo.resolveSibling(repo.getFileName() + "-witnesses"));
+        Path f = dir.resolve("w-" + System.nanoTime() + ".jsonl");
+        Files.writeString(f, line, StandardCharsets.UTF_8);
+        f.toFile().deleteOnExit();
+        dir.toFile().deleteOnExit();
+        return f;
+    }
+
+    private Path snapshot(String witnessLine) throws Exception {
+        Path golden = repo.resolveSibling(repo.getFileName() + "-golden.axg");
+        golden.toFile().deleteOnExit();
+        AxiomMain.runSnapshot(repo, writeWitness(witnessLine), golden, null);
+        return golden;
+    }
+
+    private AxiomMain.SelectionResult select(Path golden) throws Exception {
+        return AxiomMain.computeSelection(repo, golden, null);
+    }
+
+    /** Runs {@code readAll(String path)} of an instrumented class inside a witness window; returns the witness line. */
+    private String runInstrumented(byte[] raw, String className, String arg) throws Exception {
+        AxiomClassTransformer transformer = new AxiomClassTransformer(List.of("com/demo/"), false);
+        byte[] inst = transformer.transform(null, className.replace('.', '/'), null, null, raw);
+        Class<?> cls = new ClassLoader(AxiomProbes.class.getClassLoader()) {
+            Class<?> define(String name, byte[] b) {
+                return defineClass(name, b, 0, b.length);
+            }
+        }.define(className, inst);
+        Path out = repo.resolveSibling(repo.getFileName() + "-rec.jsonl");
+        out.toFile().deleteOnExit();
+        AxiomProbes.configureOutput(out);
+        AxiomProbes.beginTest(TEST_ID);
+        try {
+            cls.getMethod("readAll", String.class).invoke(null, arg);
+        } finally {
+            AxiomProbes.endTest(TEST_ID, true, 10L);
+        }
+        return Files.readString(out, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * {@code readAll(String path)} calls one static method per instrumented call shape. Each is
+     * its own method so the recorded call site names the shape. The JVM verifier checks the
+     * stack juggling the transformer inserts when the class is defined.
+     */
+    private static byte[] readerClass(String name) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        String[] throwsEx = {"java/lang/Exception"};
+        String sig = "(Ljava/lang/String;)V";
+
+        MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "filesReadString", sig, null, throwsEx);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitInsn(Opcodes.ICONST_0);
+        m.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/String");
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, "java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", true);
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, "java/nio/file/Files", "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;", false);
+        m.visitInsn(Opcodes.POP);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "filesReadStringCharset", sig, null, throwsEx);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitInsn(Opcodes.ICONST_0);
+        m.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/String");
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, "java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", true);
+        m.visitFieldInsn(Opcodes.GETSTATIC, "java/nio/charset/StandardCharsets", "UTF_8", "Ljava/nio/charset/Charset;");
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, "java/nio/file/Files", "readString", "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;", false);
+        m.visitInsn(Opcodes.POP);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "fileInputStreamString", sig, null, throwsEx);
+        m.visitCode();
+        m.visitTypeInsn(Opcodes.NEW, "java/io/FileInputStream");
+        m.visitInsn(Opcodes.DUP);
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/io/FileInputStream", "<init>", "(Ljava/lang/String;)V", false);
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/io/FileInputStream", "close", "()V", false);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "fileReaderFileCharset", sig, null, throwsEx);
+        m.visitCode();
+        m.visitTypeInsn(Opcodes.NEW, "java/io/FileReader");
+        m.visitInsn(Opcodes.DUP);
+        m.visitTypeInsn(Opcodes.NEW, "java/io/File");
+        m.visitInsn(Opcodes.DUP);
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/io/File", "<init>", "(Ljava/lang/String;)V", false);
+        m.visitFieldInsn(Opcodes.GETSTATIC, "java/nio/charset/StandardCharsets", "UTF_8", "Ljava/nio/charset/Charset;");
+        m.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/io/FileReader", "<init>", "(Ljava/io/File;Ljava/nio/charset/Charset;)V", false);
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/io/FileReader", "close", "()V", false);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        // Same argument shape as Kotlin's `FilesKt.readText$default(File, Charset, int, Object)`, the
+        // deepest stack copy the transformer performs. kotlin-stdlib is not on this classpath, so the
+        // callee is a local stand-in owned by kotlin/io/FilesKt only in name: see kotlinDefaultShape.
+        m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "kotlinDefaultShape", sig, null, throwsEx);
+        m.visitCode();
+        m.visitTypeInsn(Opcodes.NEW, "java/io/File");
+        m.visitInsn(Opcodes.DUP);
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/io/File", "<init>", "(Ljava/lang/String;)V", false);
+        m.visitInsn(Opcodes.ACONST_NULL);
+        m.visitInsn(Opcodes.ICONST_1);
+        m.visitInsn(Opcodes.ACONST_NULL);
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, "kotlin/io/FilesKt", "readText$default",
+                "(Ljava/io/File;Ljava/nio/charset/Charset;ILjava/lang/Object;)Ljava/lang/String;", false);
+        m.visitInsn(Opcodes.POP);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "forName", sig, null, throwsEx);
+        m.visitCode();
+        m.visitLdcInsn("java.util.ArrayList");
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;", false);
+        m.visitInsn(Opcodes.POP);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "resources", sig, null, throwsEx);
+        m.visitCode();
+        m.visitLdcInsn(org.objectweb.asm.Type.getObjectType("java/lang/Object"));
+        m.visitLdcInsn("Object.class"); // relative to java/lang
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Class", "getResource", "(Ljava/lang/String;)Ljava/net/URL;", false);
+        m.visitInsn(Opcodes.POP);
+        m.visitLdcInsn("java/lang/String.class");
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/ClassLoader", "getSystemResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", false);
+        m.visitInsn(Opcodes.POP);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "readAll", sig, null, throwsEx);
+        m.visitCode();
+        for (String callee : List.of(
+                "filesReadString", "filesReadStringCharset", "fileInputStreamString", "fileReaderFileCharset", "forName", "resources")) {
+            m.visitVarInsn(Opcodes.ALOAD, 0);
+            m.visitMethodInsn(Opcodes.INVOKESTATIC, name, callee, sig, false);
+        }
+        // kotlin/io/FilesKt does not exist here: the probe runs first, then the call fails to link
+        org.objectweb.asm.Label start = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label end = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label handler = new org.objectweb.asm.Label();
+        m.visitTryCatchBlock(start, end, handler, "java/lang/NoClassDefFoundError");
+        m.visitLabel(start);
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitMethodInsn(Opcodes.INVOKESTATIC, name, "kotlinDefaultShape", sig, false);
+        m.visitLabel(end);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitLabel(handler);
+        m.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] {"java/lang/NoClassDefFoundError"});
+        m.visitInsn(Opcodes.POP);
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] pluginClass(boolean withExtraMethod) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/demo/Plugin", null, "java/lang/Object", null);
+        for (String method : withExtraMethod ? List.of("run", "extra") : List.of("run")) {
+            MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC, method, "()V", null, null);
+            m.visitCode();
+            m.visitInsn(Opcodes.RETURN);
+            m.visitMaxs(0, 0);
+            m.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+}

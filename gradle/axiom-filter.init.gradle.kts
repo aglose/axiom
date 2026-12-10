@@ -22,14 +22,16 @@ gradle.lifecycle.beforeProject {
     val file = java.io.File(selectedPath)
     if (!file.isFile) return@beforeProject
 
-    val rawLines = file.readLines(Charsets.UTF_8).map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+    // Lines are never trimmed: a Kotlin backtick test name may end in a space, and a trimmed
+    // pattern matches nothing, which (with failOnNoMatchingTests=false) silently drops the test.
+    val rawLines = file.readLines(Charsets.UTF_8).filter { it.isNotBlank() && !it.startsWith("#") }
     val isModuleScoped = rawLines.any { it.contains("\t") }
     val modPath = project.path
 
     val selectedIds: List<String> = if (isModuleScoped) {
         rawLines.mapNotNull { line ->
             val tab = line.indexOf('\t')
-            if (tab > 0 && line.substring(0, tab) == modPath) line.substring(tab + 1).trim() else null
+            if (tab > 0 && line.substring(0, tab) == modPath) line.substring(tab + 1) else null
         }
     } else {
         rawLines
@@ -48,9 +50,12 @@ gradle.lifecycle.beforeProject {
             if (hash > 0 && hash < id.length - 1) {
                 val cls = id.substring(0, hash)
                 val mtd = id.substring(hash + 1)
-                // Strip parameterized suffix (e.g. `myTest[0]` -> `myTest*`)
-                val bracket = mtd.indexOf('[')
-                val cleanMtd = if (bracket > 0) mtd.substring(0, bracket) + "*" else mtd
+                // Parameterized names: keep the method name and wildcard the rest, so the pattern
+                // never contains parameter text (`myTest[0]` -> `myTest*`, JUnitParams
+                // `adds(1.5, 2) [0]` -> `adds*`). A '.' in parameter text would otherwise be read by
+                // Gradle as a package separator and the test would silently not match.
+                val cut = mtd.indexOfFirst { it == '[' || it == '(' }
+                val cleanMtd = if (cut > 0) mtd.substring(0, cut) + "*" else mtd
                 patterns.add("$cls.$cleanMtd")
             } else {
                 patterns.add(id)

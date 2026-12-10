@@ -161,18 +161,19 @@ class AxiomSoundnessSuiteTest {
         AxiomProbes.endTest("com.demo.ReflectiveTest#runs", true, 100L);
 
         String json = Files.readString(outFile, StandardCharsets.UTF_8);
-        assertTrue(json.contains("\"sealed\":false"), "Class.forName must taint test as unsealed");
-        assertTrue(json.contains("REFLECTION_CLASS_FOR_NAME"), "Taint reason must be recorded");
+        // Class.forName(name) is recorded as an exact lookup of that class, not a blanket taint
+        assertTrue(json.contains("\"lookups\":[\"CLASS|java.lang.String||com/demo/ReflectiveBad#runBoth\"]"), json);
         assertTrue(json.contains("com/demo/ReflectiveBad#globalCounter"), "PUTSTATIC write must be recorded");
 
-        // Verify AxiomMain NEVER skips an unsealed test even with 0 changed atoms
+        // The snapshot turns the lookup into a dependency on the class's H: atom. java.lang.String
+        // is not repository code, so nothing can change under it and the test is skipped on a no-op.
         Path repo = temp.resolve("repo");
         Files.createDirectories(repo);
         Path golden = temp.resolve("golden.axg");
         AxiomMain.runSnapshot(repo, outFile, golden, "android");
+        assertTrue(Files.readString(golden).contains("H:java/lang/String"), "the looked-up class is a witness atom");
         AxiomMain.SelectionResult sel = AxiomMain.computeSelection(repo, golden, "android");
-        assertTrue(sel.toRun().contains("com.demo.ReflectiveTest#runs"));
-        assertFalse(sel.toSkip().contains("com.demo.ReflectiveTest#runs"));
+        assertTrue(sel.toSkip().contains("com.demo.ReflectiveTest#runs"));
     }
 
     @Test
@@ -283,9 +284,19 @@ class AxiomSoundnessSuiteTest {
 
         String json = Files.readString(outFile, StandardCharsets.UTF_8);
         assertTrue(json.contains("\"sealed\":false"));
-        assertTrue(json.contains("CLASSPATH_RESOURCE_LOOKUP"));
+        assertTrue(json.contains("CLASSPATH_RESOURCE_LOOKUP"), "a resource that is not found has nothing to track: taint");
         assertTrue(json.contains("ENV_VAR_LOOKUP"));
-        assertTrue(json.contains("FILESYSTEM_READ"));
+        assertFalse(json.contains("FILESYSTEM_READ"), "a scratch file under java.io.tmpdir is not a dependency");
+        assertFalse(json.contains("\"lookups\":[\""), "and is not recorded as a lookup either");
+
+        // AxiomMain NEVER skips a tainted test, even with 0 changed atoms
+        Path repo = temp.resolve("repo");
+        Files.createDirectories(repo);
+        Path golden = temp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, outFile, golden, "android");
+        AxiomMain.SelectionResult sel = AxiomMain.computeSelection(repo, golden, "android");
+        assertTrue(sel.toRun().contains("com.demo.IoTest#readsExternal"));
+        assertEquals(List.of("UNSEALED"), sel.reasons().get("com.demo.IoTest#readsExternal"));
     }
 
     @Test

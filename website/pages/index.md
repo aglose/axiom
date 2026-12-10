@@ -79,7 +79,7 @@ axiom replay --repo . --commits 50
 
 -   **Conservative taint sealing**
 
-    Tests calling `Class.forName`, `ServiceLoader`, `Class/ClassLoader.getResource*`, `System.getenv`, or filesystem reads are automatically marked `[UNSEALED]` and never skipped.
+    A test that reads a file, opens a classpath resource or loads a class by name depends on exactly that file, resource or class. Lookups that cannot be tracked (`ServiceLoader`, `System.getenv`, files outside the repository, generated resources) mark the test `[UNSEALED]`, and it is never skipped.
 
     [Soundness proof →](soundness.md)
 

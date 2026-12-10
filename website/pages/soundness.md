@@ -51,10 +51,10 @@ Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom
 5. **Single XML string key edit** → invalidates only readers of `R:compose:<key>` / `R:android:<type>:<key>`.
 6. **Comment, whitespace, and line-number-only edits** → selects **0** tests.
 7. **Static field mutation (`PUTSTATIC`)** → records cross-test hermeticity leaks.
-8. **Dynamic reflection (`Class.forName` / `ServiceLoader`)** → taints `[UNSEALED]`, never skipped.
+8. **Dynamic reflection** → `Class.forName(name)` records `H:<class>` for the named class; `ServiceLoader` taints `[UNSEALED]`, never skipped.
 9. **Cached `<clinit>` across tests in the same JVM** → `GETSTATIC` records `H:<owner>` (which folds `<clinit>`), so a second test in the same worker JVM still re-runs when `<clinit>` changes.
 10. **Newly added or renamed `@Test` methods** → automatically discovered via `TDECL:` (`NEW_TEST`).
-11. **`Class.getResourceAsStream`, `System.getenv`, & `Files.readString`** → taints `[UNSEALED]`, never skipped.
+11. **Classpath resources and file reads** → recorded as `RES:<name>` / `FILE:<repo path>` and re-hashed from source at `select`; a lookup that cannot be tracked (outside the repository, build output only, not found) and `System.getenv` taint `[UNSEALED]`, never skipped.
 12. **Binary/JSON asset edits (`assets/`, `res/raw/`)** → invalidates `ENV:robolectric` without touching pure JVM tests.
 
 ## 3. Honest Limitations & Recommended Rollout
