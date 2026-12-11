@@ -42,30 +42,48 @@ public final class AxiomMain {
     private AxiomMain() {}
 
     public static void main(String[] args) throws Exception {
+        int code = runCli(args);
+        if (code != 0) {
+            System.exit(code);
+        }
+    }
+
+    /**
+     * Runs one command and returns its exit code: 0, 1 for test failures (or a usage error), 2
+     * for verify violations, {@value BuildStatus#EXIT_BUILD_NOT_SOUND} when {@code --build-status}
+     * refuses the build. {@link #main} exits with it; tests call this instead. An exception is
+     * left to the caller (from {@code main} it ends the JVM with exit code 1 and a stack trace).
+     */
+    public static int runCli(String... args) throws Exception {
         if (args.length == 0) {
             printUsage();
-            System.exit(1);
+            return 1;
         }
         String cmd = args[0];
         Map<String, String> flags = parseFlags(args, 1);
 
         String target = flags.get("target");
         switch (cmd) {
+            case "help", "--help", "-h" -> printUsage();
             case "snapshot" -> runSnapshot(
                     Path.of(require(flags, "repo")),
                     Path.of(require(flags, "witness-dir")),
                     Path.of(require(flags, "out")),
                     target,
                     flags.containsKey("unsealed-out") ? Path.of(flags.get("unsealed-out")) : null);
-            case "select" -> runSelect(
-                    Path.of(require(flags, "repo")),
-                    Path.of(require(flags, "golden")),
-                    target,
-                    flags.containsKey("verbose"),
-                    flags.containsKey("out") ? Path.of(flags.get("out")) : null,
-                    flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null,
-                    flags.containsKey("gradle-filter-out") ? Path.of(flags.get("gradle-filter-out")) : null,
-                    flags.containsKey("gradle-tasks-out") ? Path.of(flags.get("gradle-tasks-out")) : null);
+            case "select" -> {
+                return runSelect(
+                        Path.of(require(flags, "repo")),
+                        Path.of(require(flags, "golden")),
+                        target,
+                        flags.containsKey("verbose"),
+                        flags.containsKey("out") ? Path.of(flags.get("out")) : null,
+                        flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null,
+                        flags.containsKey("gradle-filter-out") ? Path.of(flags.get("gradle-filter-out")) : null,
+                        flags.containsKey("gradle-tasks-out") ? Path.of(flags.get("gradle-tasks-out")) : null,
+                        flags.containsKey("heavy-out") ? Path.of(flags.get("heavy-out")) : null,
+                        flags.containsKey("build-status") ? Path.of(flags.get("build-status")) : null);
+            }
             case "stage1" -> runStage1(
                     Path.of(require(flags, "repo")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
@@ -76,45 +94,19 @@ public final class AxiomMain {
                     Path.of(require(flags, "repo")),
                     target);
             case "run" -> {
-                // --retry-cwd is accepted and ignored: every worker now runs in its module's working directory
-                if (flags.containsKey("isolated-retries")) {
-                    System.setProperty("axiom.runner.isolated.retries", flags.get("isolated-retries"));
-                }
-                if (flags.containsKey("worker-jvm-args")) {
-                    System.setProperty("axiom.worker.jvmargs", flags.get("worker-jvm-args"));
-                }
-                // A test needs its module's working directory, class path and JVM arguments to behave
-                // as it does under Gradle, and only a forked worker has them. The fraction of a second
-                // that a JVM start costs is not worth a false failure, so forking is the default
-                // (--forked is still accepted).
-                if (flags.containsKey("in-process")) {
-                    System.setProperty("axiom.runner.inprocess", "true");
-                } else {
-                    System.setProperty("axiom.runner.forked", "true");
-                }
-                if (flags.containsKey("trace")) {
-                    System.setProperty("axiom.runner.trace", "true");
-                }
-                AxiomRunner.RunSummary summary = runDirect(
-                        Path.of(require(flags, "manifest")),
-                        flags.getOrDefault("tests", "ALL"),
-                        flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
-                        resolveThreads(flags));
-                if (summary.failed() > 0) {
-                    System.exit(1);
-                }
+                return runRun(flags);
             }
             case "daemon" -> AxiomDaemon.startServer(
                     Integer.parseInt(flags.getOrDefault("port", "47831")),
                     Path.of(require(flags, "manifest")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
-                    resolveThreads(flags));
+                    resolveThreads(flags, memoryBudget(flags.get("memory-budget"), System.getenv("AXIOM_MEMORY_BUDGET"))));
             case "daemon-run" -> {
                 int code = AxiomDaemon.sendRunRequest(
                         Integer.parseInt(flags.getOrDefault("port", "47831")),
                         flags.getOrDefault("tests", "ALL"),
                         "true".equalsIgnoreCase(flags.getOrDefault("reload", "false")));
-                if (code != 0) System.exit(code);
+                return code;
             }
             case "pack" -> runPack(
                     Path.of(require(flags, "golden")),
@@ -160,16 +152,220 @@ public final class AxiomMain {
                         Path.of(require(flags, "golden")),
                         Path.of(require(flags, "actual-witness-dir")),
                         target);
-                if (violations > 0) {
-                    System.exit(2);
-                }
+                return violations > 0 ? 2 : 0;
             }
             default -> {
                 System.err.println("Unknown command: " + cmd);
                 printUsage();
-                System.exit(1);
+                return 1;
             }
         }
+        return 0;
+    }
+
+    /**
+     * {@code axiom run}. The build status is checked first and the flags are validated before
+     * anything is changed: a run that is refused or misconfigured stops no daemon and starts
+     * no worker.
+     */
+    private static int runRun(Map<String, String> flags) throws Exception {
+        Path manifest = Path.of(require(flags, "manifest"));
+        AxiomRunner.Lane lane = AxiomRunner.Lane.parse(flags.get("lane"));
+        long budget = memoryBudget(flags.get("memory-budget"), System.getenv("AXIOM_MEMORY_BUDGET"));
+        if (flags.containsKey("build-status")) {
+            if (!buildStatusAllows(Path.of(flags.get("build-status")))) {
+                return BuildStatus.EXIT_BUILD_NOT_SOUND;
+            }
+        }
+        // --retry-cwd is accepted and ignored: every worker now runs in its module's working directory
+        if (flags.containsKey("isolated-retries")) {
+            System.setProperty("axiom.runner.isolated.retries", flags.get("isolated-retries"));
+        }
+        if (flags.containsKey("worker-jvm-args")) {
+            System.setProperty("axiom.worker.jvmargs", flags.get("worker-jvm-args"));
+        }
+        if (flags.containsKey("memory-log-seconds")) {
+            System.setProperty("axiom.runner.memory.log.seconds", flags.get("memory-log-seconds"));
+        }
+        // A test needs its module's working directory, class path and JVM arguments to behave
+        // as it does under Gradle, and only a forked worker has them. The fraction of a second
+        // that a JVM start costs is not worth a false failure, so forking is the default
+        // (--forked is still accepted).
+        if (flags.containsKey("in-process")) {
+            System.setProperty("axiom.runner.inprocess", "true");
+        } else {
+            System.setProperty("axiom.runner.forked", "true");
+        }
+        if (flags.containsKey("trace")) {
+            System.setProperty("axiom.runner.trace", "true");
+        }
+        System.setProperty(AxiomRunner.LANE_PROPERTY, lane.label());
+        if (flags.containsKey("stop-build-daemons")) {
+            // A typo in a flag or a missing file must not cost anyone their daemons: check them all first
+            validateSizingFlags(flags);
+            validateRunInputs(flags);
+            stopBuildDaemons();
+        }
+        AxiomRunner.RunSummary summary = runDirect(
+                manifest,
+                flags.getOrDefault("tests", "ALL"),
+                flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                resolveThreads(flags, budget));
+        return summary.failed() > 0 ? 1 : 0;
+    }
+
+    /** Checks the stamp of the compile build ({@code --build-status}) and prints the verdict. */
+    private static boolean buildStatusAllows(Path statusFile) {
+        BuildStatus.Decision d = BuildStatus.decide(statusFile, System.currentTimeMillis());
+        if (d.proceed()) {
+            System.out.println(d.message());
+        } else {
+            System.err.println(d.message());
+        }
+        return d.proceed();
+    }
+
+    /**
+     * The {@code --memory-budget} (or {@code AXIOM_MEMORY_BUDGET}) in bytes, the flag first;
+     * -1 if neither is set.
+     *
+     * @throws IllegalArgumentException if the value is not a positive size
+     */
+    public static long memoryBudget(String flagValue, String envValue) {
+        boolean fromFlag = flagValue != null;
+        String text = fromFlag ? flagValue : envValue;
+        if (text == null || (!fromFlag && text.isBlank())) return -1L;
+        long bytes = AxiomRunner.parseMemorySize(text);
+        if (bytes <= 0L) {
+            throw new IllegalArgumentException(
+                    (fromFlag ? "--memory-budget" : "AXIOM_MEMORY_BUDGET") + " expects a size such as 24g or 512m, got: " + text);
+        }
+        return bytes;
+    }
+
+    /**
+     * The memory the worker sizing may plan with: what is available, but never more than the
+     * budget. With the available memory unknown, the budget is all there is to go by.
+     */
+    public static long budgetedAvailable(long availableBytes, long budgetBytes) {
+        if (budgetBytes <= 0L) return availableBytes;
+        return availableBytes <= 0L ? budgetBytes : Math.min(availableBytes, budgetBytes);
+    }
+
+    /**
+     * {@code --stop-build-daemons}: the Gradle and Kotlin daemons and Gradle workers that are
+     * still alive from the build hold memory the workers can use. Stops them, except the ones
+     * this process runs under, and says how much memory that gave back.
+     */
+    private static void stopBuildDaemons() {
+        double gib = 1024.0 * 1024.0 * 1024.0;
+        long before = AxiomRunner.availableMemoryBytes();
+        long t0 = System.nanoTime();
+        AxiomRunner.DaemonStopResult r = AxiomRunner.stopBuildDaemons(DAEMON_STOP_GRACE_MS);
+        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        long after = AxiomRunner.availableMemoryBytes();
+        if (r.stopped().isEmpty() && r.alive().isEmpty()) {
+            System.out.println("[axiom-runner] --stop-build-daemons: no Gradle daemon, Kotlin daemon or Gradle worker to stop");
+        } else {
+            System.out.printf("[axiom-runner] --stop-build-daemons: stopped %s in %d ms; available memory %.1f GiB -> %.1f GiB%n",
+                    describeDaemons(r.stopped()), ms, before / gib, after / gib);
+        }
+        if (!r.killed().isEmpty()) {
+            System.out.printf("[axiom-runner] %d of them did not exit within %d s of SIGTERM and were killed: %s%n",
+                    r.killed().size(), DAEMON_STOP_GRACE_MS / 1000L, describeDaemons(r.killed()));
+        }
+        if (!r.alive().isEmpty()) {
+            System.err.printf("[axiom-runner] WARNING: could not stop %s; they keep their memory%n", describeDaemons(r.alive()));
+        }
+        if (!r.spared().isEmpty()) {
+            System.out.printf("[axiom-runner] Left running, because this run is part of their build: %s%n",
+                    describeDaemons(r.spared()));
+        }
+        if (!r.otherJobs().isEmpty()) {
+            System.out.printf("[axiom-runner] Left running, because they belong to another user or another job's cgroup: %s%n",
+                    describeDaemons(r.otherJobs()));
+        }
+    }
+
+    private static final long DAEMON_STOP_GRACE_MS = 15_000L;
+
+    /**
+     * Prints a run's notes: what each heavy class cost goes to {@code out}, next to the summary
+     * (it is the per-PR critical path), and every other note to {@code err}.
+     */
+    public static void printNotes(List<String> notes, java.io.PrintStream out, java.io.PrintStream err) {
+        for (String n : notes) {
+            if (n.startsWith(AxiomRunner.HEAVY_CLASS_NOTE)) out.println("[axiom-runner] " + n);
+            else err.println("  NOTE: " + n);
+        }
+    }
+
+    /**
+     * Fails on a malformed worker-sizing flag ({@code --threads}, {@code --max-workers} or
+     * {@code AXIOM_MAX_WORKERS}, {@code --worker-heap}, {@code --heavy-heap},
+     * {@code --memory-reserve}) the way {@link #resolveThreads} would, but before anything is changed.
+     */
+    public static void validateSizingFlags(Map<String, String> flags) {
+        if (flags.containsKey("threads")) parseThreads(flags.get("threads"));
+        String maxWorkers = flags.containsKey("max-workers") ? flags.get("max-workers") : System.getenv("AXIOM_MAX_WORKERS");
+        if (maxWorkers != null && !maxWorkers.isBlank()) {
+            try {
+                Integer.parseInt(maxWorkers.trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("--max-workers (or AXIOM_MAX_WORKERS) expects a number, got: " + maxWorkers);
+            }
+        }
+        for (String flag : new String[] {"worker-heap", "heavy-heap", "memory-reserve"}) {
+            long size = flags.containsKey(flag) ? AxiomRunner.parseMemorySize(flags.get(flag)) : 0L;
+            // A reserve of 0 is a choice; a heap of 0 is a worker that cannot start
+            if (size < 0L || (size == 0L && flags.containsKey(flag) && !flag.equals("memory-reserve"))) {
+                throw new IllegalArgumentException("--" + flag + " expects a size such as 4g or 512m, got: " + flags.get(flag));
+            }
+        }
+    }
+
+    /** {@code --threads}: a positive number, surrounding blanks allowed. */
+    static int parseThreads(String text) {
+        try {
+            int n = Integer.parseInt(text.trim());
+            if (n > 0) return n;
+        } catch (NumberFormatException | NullPointerException e) {
+            // reported below
+        }
+        throw new IllegalArgumentException("--threads expects a positive number, got: " + text);
+    }
+
+    /**
+     * Fails on run inputs that do not exist, before anything is changed: the manifest, a
+     * {@code --tests @file}, and the golden store that {@code --tests ALL} (the default) runs.
+     */
+    public static void validateRunInputs(Map<String, String> flags) {
+        Path manifest = Path.of(require(flags, "manifest"));
+        if (!Files.isRegularFile(manifest)) {
+            throw new IllegalArgumentException("--manifest " + manifest + " does not exist");
+        }
+        String tests = flags.getOrDefault("tests", "ALL").trim();
+        if (tests.startsWith("@") && !Files.isRegularFile(Path.of(tests.substring(1)))) {
+            throw new IllegalArgumentException("--tests " + tests + ": the file does not exist");
+        }
+        if ("ALL".equalsIgnoreCase(tests) && (!flags.containsKey("golden") || !Files.isRegularFile(Path.of(flags.get("golden"))))) {
+            throw new IllegalArgumentException("--tests ALL runs every test of the golden store, and "
+                    + (flags.containsKey("golden") ? "--golden " + flags.get("golden") + " does not exist" : "no --golden was given")
+                    + ". Pass --golden <golden.axg|.axb>, or name the tests with --tests @file / id,id.");
+        }
+    }
+
+    /** "2 Gradle daemon(s), 1 Kotlin daemon(s) (pids 12, 34, 56)". */
+    private static String describeDaemons(List<AxiomRunner.BuildDaemon> daemons) {
+        Map<String, Integer> byKind = new TreeMap<>();
+        List<String> pids = new ArrayList<>();
+        for (AxiomRunner.BuildDaemon d : daemons) {
+            byKind.merge(d.kind(), 1, Integer::sum);
+            pids.add(Long.toString(d.pid()));
+        }
+        List<String> parts = new ArrayList<>();
+        byKind.forEach((kind, n) -> parts.add(n + " " + kind + "(s)"));
+        return String.join(", ", parts) + " (pid " + AxiomRunner.sampleOf(pids, 20) + ")";
     }
 
     public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target) throws IOException {
@@ -330,7 +526,33 @@ public final class AxiomMain {
         return new SelectionResult(changedAtoms, toRun, toSkip, reasons, golden.tests.size());
     }
 
-    private static void runSelect(
+    /**
+     * The selected tests that are in heavy classes ({@link AxiomRunner#inHeavyClass}): what
+     * {@code axiom run --lane heavy} runs of the selection.
+     *
+     * @param tests those test ids, in selection order
+     * @param classes the heavy classes they are in, sorted
+     */
+    public record HeavySelection(List<String> tests, Set<String> classes) {}
+
+    public static HeavySelection heavySelection(
+            java.util.Collection<String> selected, Map<String, List<AxiomRunner.ClassLocation>> index) {
+        List<String> tests = new ArrayList<>();
+        Set<String> classes = new TreeSet<>();
+        Map<String, Boolean> heavyClass = new HashMap<>();
+        for (String tid : selected) {
+            AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
+            if (spec == null) continue;
+            if (heavyClass.computeIfAbsent(spec.className(), cls -> AxiomRunner.inHeavyClass(index, cls))) {
+                tests.add(tid);
+                classes.add(spec.className());
+            }
+        }
+        return new HeavySelection(tests, classes);
+    }
+
+    /** {@code axiom select}; returns the exit code (0, or {@value BuildStatus#EXIT_BUILD_NOT_SOUND} for a refused build). */
+    private static int runSelect(
             Path repo,
             Path goldenFile,
             String target,
@@ -338,11 +560,26 @@ public final class AxiomMain {
             Path outFile,
             Path manifestFile,
             Path gradleFilterOut,
-            Path gradleTasksOut)
+            Path gradleTasksOut,
+            Path heavyOut,
+            Path buildStatus)
             throws IOException {
+        boolean haveManifest = manifestFile != null && Files.isRegularFile(manifestFile);
+        if (heavyOut != null && !haveManifest) {
+            // An empty --heavy-out would tell CI there is no heavy job to start, and the heavy tests would never run
+            throw new IllegalArgumentException("--heavy-out needs --manifest <classpaths.tsv> (an existing file): which classes"
+                    + " are heavy is read from the test classes the manifest lists"
+                    + (manifestFile != null ? "; " + manifestFile + " does not exist" : ""));
+        }
+        Map<String, AxiomRunner.ModuleClasspath> rows = haveManifest ? AxiomRunner.readManifest(manifestFile) : Map.of();
+        if (buildStatus != null && !buildStatusAllows(buildStatus)) {
+            return BuildStatus.EXIT_BUILD_NOT_SOUND;
+        }
         long t0 = System.nanoTime();
         SelectionResult res = computeSelection(repo, goldenFile, target);
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        Map<String, List<AxiomRunner.ClassLocation>> index =
+                haveManifest || gradleFilterOut != null || gradleTasksOut != null ? AxiomRunner.indexTestClassRows(rows) : Map.of();
 
         if (outFile != null) {
             if (outFile.getParent() != null) {
@@ -354,10 +591,7 @@ public final class AxiomMain {
                     StandardCharsets.UTF_8);
         }
         if (gradleFilterOut != null || gradleTasksOut != null) {
-            Map<String, AxiomRunner.ModuleClasspath> rows = manifestFile != null && Files.isRegularFile(manifestFile)
-                    ? AxiomRunner.readManifest(manifestFile)
-                    : Map.of();
-            GradleFilter filter = buildGradleFilterForRows(res, AxiomRunner.indexTestClassRows(rows));
+            GradleFilter filter = buildGradleFilterForRows(res, index);
             if (gradleFilterOut != null) {
                 if (gradleFilterOut.getParent() != null) {
                     Files.createDirectories(gradleFilterOut.getParent());
@@ -423,6 +657,26 @@ public final class AxiomMain {
                 System.out.println("  -> RUN " + test + "  [" + sample + "]");
             }
         }
+
+        if (haveManifest) {
+            HeavySelection heavy = heavySelection(res.toRun, index);
+            if (heavy.tests().isEmpty()) {
+                System.out.println("[axiom] No selected test is in a heavy class (ArchUnit): `axiom run --lane heavy` has nothing to run.");
+            } else {
+                System.out.printf(
+                        "[axiom] %d selected test(s) are in %d heavy class(es) (ArchUnit): %s. `axiom run --lane fast` runs"
+                                + " the rest; run `--lane heavy` in a parallel job.%n",
+                        heavy.tests().size(), heavy.classes().size(), AxiomRunner.sampleOf(heavy.classes(), 10));
+            }
+            if (heavyOut != null) {
+                if (heavyOut.getParent() != null) Files.createDirectories(heavyOut.getParent());
+                Files.writeString(
+                        heavyOut,
+                        heavy.tests().isEmpty() ? "" : String.join("\n", heavy.tests()) + "\n",
+                        StandardCharsets.UTF_8);
+            }
+        }
+        return 0;
     }
 
     /**
@@ -598,13 +852,23 @@ public final class AxiomMain {
     /**
      * Sizes the forked worker pool from {@code --threads} / {@code --max-workers} /
      * {@code --worker-heap} / {@code --heavy-heap} / {@code --memory-reserve} (each optional)
-     * and the memory available right now, applies the result, and returns the worker count.
+     * and the memory available right now, never more than {@code budgetBytes}
+     * ({@code --memory-budget}, -1 for none), applies the result, and returns the worker count.
      */
-    private static int resolveThreads(Map<String, String> flags) {
-        Integer threads = flags.containsKey("threads") ? Integer.valueOf(flags.get("threads")) : null;
+    private static int resolveThreads(Map<String, String> flags, long budgetBytes) {
+        Integer threads = flags.containsKey("threads") ? parseThreads(flags.get("threads")) : null;
         String heap = flags.containsKey("worker-heap") ? flags.get("worker-heap") : System.getProperty("axiom.worker.xmx");
         String heavy = flags.containsKey("heavy-heap") ? flags.get("heavy-heap") : System.getProperty("axiom.worker.heavy.xmx");
-        long available = AxiomRunner.availableMemoryBytes();
+        long measured = AxiomRunner.availableMemoryBytes();
+        long available = budgetedAvailable(measured, budgetBytes);
+        String budgetNote = "";
+        if (budgetBytes > 0L) {
+            double gib = 1024.0 * 1024.0 * 1024.0;
+            String against = measured <= 0L ? " (available memory unknown)"
+                    : measured > budgetBytes ? String.format(java.util.Locale.ROOT, " caps %.1f GiB available", measured / gib)
+                    : " (not binding: less is available)";
+            budgetNote = String.format(java.util.Locale.ROOT, "; --memory-budget %.1f GiB%s", budgetBytes / gib, against);
+        }
         long reserve = -1L;
         if (flags.containsKey("memory-reserve")) {
             reserve = AxiomRunner.parseMemorySize(flags.get("memory-reserve"));
@@ -642,9 +906,9 @@ public final class AxiomMain {
             System.setProperty("axiom.worker.budget.bytes", Long.toString(sizing.budgetBytes()));
             System.setProperty("axiom.worker.reserve.bytes", Long.toString(Math.max(0L, available - sizing.budgetBytes())));
         }
-        System.out.printf("[axiom-runner] Up to %d workers x -Xmx%s (%d CPUs%s; %s; classes that need more get -Xmx%s)%n",
+        System.out.printf("[axiom-runner] Up to %d workers x -Xmx%s (%d CPUs%s; %s%s; classes that need more get -Xmx%s)%n",
                 sizing.workers(), sizing.heap(), cpus, cap < cpus ? ", capped at " + cap + " workers" : "",
-                sizing.reason(), sizing.heavyHeap());
+                sizing.reason(), budgetNote, sizing.heavyHeap());
         return sizing.workers();
     }
 
@@ -653,10 +917,18 @@ public final class AxiomMain {
         AxiomRunner.RunSummary s;
         long lowestBytes;
         long startBytes;
+        // OOM counters before and after: a run whose workers (or the whole job) die for memory says so
+        AxiomRunner.CgroupMemory cgroupAtStart = AxiomRunner.cgroupMemory();
         try (AxiomRunner.MemoryWatch watch = new AxiomRunner.MemoryWatch()) {
             s = AxiomRunner.run(manifest, testIds, goldenFile, threads);
             lowestBytes = watch.lowestBytes();
             startBytes = watch.startBytes();
+        } finally {
+            String cgroupLine = AxiomRunner.describeCgroupMemory(cgroupAtStart, AxiomRunner.cgroupMemory());
+            if (cgroupLine != null) {
+                if (cgroupLine.startsWith("WARNING")) System.err.println("[axiom-runner] " + cgroupLine);
+                else System.out.println("[axiom-runner] " + cgroupLine);
+            }
         }
         System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed) | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
                 s.passed() + s.failed(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), threads);
@@ -666,9 +938,7 @@ public final class AxiomMain {
             System.out.printf("[axiom-runner] Memory: %.1f GiB available at the start, never less than %.1f GiB during the run%n",
                     startBytes / gib, lowestBytes / gib);
         }
-        for (String n : s.notes()) {
-            System.err.println("  NOTE: " + n);
-        }
+        printNotes(s.notes(), System.out, System.err);
         for (String f : s.failures()) {
             System.err.println("  FAIL: " + f);
         }
@@ -1135,10 +1405,53 @@ public final class AxiomMain {
     }
 
     private static void printUsage() {
-        System.err.println("Usage: axiom <snapshot|select|verify> [flags]");
-        System.err.println("  snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--unsealed-out <file.tsv>]");
-        System.err.println("  select   --repo <dir> --golden <golden.axg> [--verbose]");
-        System.err.println("  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir>");
+        String[] usage = {
+            "Usage: axiom <command> [flags]   (a flag whose value starts with -- is written --flag=value)",
+            "",
+            "  snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--target android] [--unsealed-out <file.tsv>]",
+            "",
+            "  select   --repo <dir> --golden <golden.axg|.axb> [flags]",
+            "      --target android            hash only the class output of that platform (as for snapshot)",
+            "      --out <file>                the selected test ids, one per line",
+            "      --verbose                   list every selected test with why it was selected",
+            "      --manifest <classpaths.tsv> the test tasks (from axiom-export); also reports the selected tests",
+            "                                  in heavy (ArchUnit) classes",
+            "      --gradle-filter-out <file>  the selection for axiom-filter.init.gradle.kts (needs --manifest)",
+            "      --gradle-tasks-out <file>   the test tasks that have a selected test (needs --manifest)",
+            "      --heavy-out <file>          the selected tests in heavy classes, one per line, may be empty",
+            "                                  (needs --manifest)",
+            "      --build-status <file>       refuse (exit 3) unless the compile build succeeded (any failed",
+            "                                  task refuses: write the stamp from a compile-only invocation)",
+            "",
+            "  run      --manifest <classpaths.tsv> [flags]",
+            "      --tests <ALL|@file|id,id>   what to run (default ALL: every test of --golden)",
+            "      --golden <golden.axg>       test durations for balancing, and the list behind ALL",
+            "      --lane <all|fast|heavy>     all (default); heavy: only tests of heavy (ArchUnit) classes;",
+            "                                  fast: everything else. Two jobs with fast and heavy run what all runs",
+            "      --build-status <file>       refuse (exit 3) unless the compile build succeeded",
+            "      --stop-build-daemons        stop the Gradle/Kotlin daemons and Gradle workers that are alive",
+            "                                  (never one this run is part of) before sizing the workers",
+            "      --threads <n>               exactly n workers",
+            "      --max-workers <n>           at most n workers (also AXIOM_MAX_WORKERS); memory may give fewer",
+            "      --worker-heap <size>        -Xmx of each worker (default 2g, reduced to 1g when memory is short)",
+            "      --heavy-heap <size>         -Xmx of the worker for heavy classes (default 4g)",
+            "      --memory-reserve <size>     memory to leave free (default 15% of what is available, at least 2g)",
+            "      --memory-budget <size>      plan with at most this much memory (also AXIOM_MEMORY_BUDGET)",
+            "      --isolated-retries <n>      how many classes that failed after others may be retried alone",
+            "      --memory-log-seconds <s>    how often to log free memory during the run on Linux (default 30, 0 off)",
+            "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
+            "      --in-process                run inside this JVM instead of forked workers (--forked is the default)",
+            "      --trace                     log every worker start, chunk and exit",
+            "",
+            "  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir> [--target android]",
+            "",
+            "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest, apksim-select,",
+            "        merge-check.",
+            "",
+            "  Exit codes: 0 ok; 1 test failures or a usage error; 2 verify found a soundness violation;",
+            "              3 --build-status refused the build.",
+        };
+        for (String line : usage) System.err.println(line);
     }
 
     /** Selection reasons that do not come from the change under test: these tests run on every PR. */

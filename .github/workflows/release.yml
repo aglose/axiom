@@ -43,13 +43,170 @@ jobs:
           cargo build --release --target ${{ matrix.rust_target }} --manifest-path crates/axiom-cli/Cargo.toml
       - name: Package release tarball
         run: |
+          set -euo pipefail
           mkdir -p dist/bin dist/libexec dist/gradle
           cp crates/axiom-cli/target/${{ matrix.rust_target }}/release/axiom dist/bin/
           cp jvm/axiom-boot/build/libs/axiom-boot.jar dist/libexec/
           cp jvm/axiom-agent/build/libs/axiom-agent-all.jar dist/libexec/
           cp jvm/axiom-dsl/build/libs/axiom-dsl-*.jar dist/libexec/
+          # Every init script, axiom-build-status.init.gradle.kts included.
           cp gradle/*.init.gradle.kts dist/gradle/
+          # The bundle must find each of its init scripts the way an installed one does.
+          for what in shadow-init export-init graph-init filter-init build-status-init; do
+            script="$(env -u AXIOM_HOME dist/bin/axiom path "$what")"
+            test -f "$script" || { echo "::error::axiom path $what -> $script does not exist"; exit 1; }
+            echo "axiom path $what -> $script"
+          done
           tar -czf "axiom-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C dist .
       - uses: softprops/action-gh-release@v2
         with:
           files: axiom-*.tar.gz
+      - name: Keep the tarball for the formula job
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.target }}
+          path: axiom-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Regenerates Formula/axiom.rb for the tag (version, both urls, both sha256) and commits it to
+  # main, the way it used to be done by hand ("Update Formula/axiom.rb to vX.Y.Z"). If the push is
+  # refused (branch protection), the formula is printed and attached to the release instead, so it
+  # is not lost. With a HOMEBREW_TAP_TOKEN secret the same formula also goes to aglose/homebrew-tap.
+  # Prerelease tags (v1.2.3-rc1) are skipped: Homebrew should only see final releases.
+  update-formula:
+    name: Update Homebrew formula
+    needs: build-release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Fetch the release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tarball-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/tarballs
+      - name: Regenerate Formula/axiom.rb
+        id: formula
+        env:
+          TARBALLS: ${{ runner.temp }}/tarballs
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          VERSION="${TAG#v}"
+          # A maintenance tag of an older line (v0.3.5 after v0.4.0) must not move brew users back
+          CURRENT="$(sed -n 's/^  version "\(.*\)"$/\1/p' Formula/axiom.rb 2>/dev/null | head -n1 || true)"
+          if [ -n "$CURRENT" ] && [ "$(printf '%s\n%s\n' "$CURRENT" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            echo "::notice::Formula/axiom.rb is at $CURRENT, newer than $VERSION: leaving it (and the tap) alone"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          MAC="axiom-${TAG}-aarch64-apple-darwin.tar.gz"
+          LINUX="axiom-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          for f in "$MAC" "$LINUX"; do
+            test -f "$TARBALLS/$f" || { echo "::error::missing release tarball $f"; ls -l "$TARBALLS"; exit 1; }
+          done
+          MAC_SHA="$(sha256sum "$TARBALLS/$MAC" | cut -d' ' -f1)"
+          LINUX_SHA="$(sha256sum "$TARBALLS/$LINUX" | cut -d' ' -f1)"
+          mkdir -p Formula
+          cat > Formula/axiom.rb <<EOF
+          class Axiom < Formula
+            desc "100% sound deterministic test selection & fast execution for Kotlin/Java/Android Gradle monorepos"
+            homepage "https://github.com/aglose/axiom"
+            license "Apache-2.0"
+            version "${VERSION}"
+
+            on_macos do
+              url "${BASE}/${MAC}"
+              sha256 "${MAC_SHA}"
+            end
+
+            on_linux do
+              url "${BASE}/${LINUX}"
+              sha256 "${LINUX_SHA}"
+            end
+
+            def install
+              bin.install "bin/axiom"
+              libexec.install Dir["libexec/*.jar"]
+              pkgshare.install Dir["gradle/*.init.gradle.kts"]
+            end
+
+            test do
+              assert_match "axiom ${VERSION}", shell_output("#{bin}/axiom --version")
+            end
+          end
+          EOF
+          ruby -c Formula/axiom.rb
+          cat Formula/axiom.rb
+          cp Formula/axiom.rb "$RUNNER_TEMP/axiom.rb"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Commit the formula to main
+        if: steps.formula.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.formula.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/axiom.rb
+          if git diff --cached --quiet; then
+            echo "Formula/axiom.rb is already up to date for $TAG."
+            exit 0
+          fi
+          git commit -m "Update Formula/axiom.rb to $TAG"
+          pushed=false
+          for _ in 1 2 3; do
+            if git push origin HEAD:main; then
+              pushed=true
+              break
+            fi
+            # main may have moved since the checkout: replay the commit on top and try again.
+            git pull --rebase origin main || { git rebase --abort || true; break; }
+          done
+          if [ "$pushed" != true ]; then
+            echo "::warning::Could not push Formula/axiom.rb to main (branch protection?). It is attached to release $TAG as axiom.rb; commit it by hand:"
+            cat "$RUNNER_TEMP/axiom.rb"
+            gh release upload "$TAG" "$RUNNER_TEMP/axiom.rb" --clobber -R "$GITHUB_REPOSITORY"
+          fi
+      - name: Push the formula to aglose/homebrew-tap
+        if: steps.formula.outputs.skip != 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ steps.formula.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; not updating aglose/homebrew-tap."
+            exit 0
+          fi
+          TAP_DIR="$RUNNER_TEMP/homebrew-tap"
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/aglose/homebrew-tap.git" "$TAP_DIR"
+          # The tap may be ahead of main (an earlier release that could not push to main): check it too
+          NEW="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$RUNNER_TEMP/axiom.rb" | head -n1)"
+          TAP_VERSION="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$TAP_DIR/Formula/axiom.rb" 2>/dev/null | head -n1 || true)"
+          if [ -n "$TAP_VERSION" ] && [ "$(printf '%s\n%s\n' "$TAP_VERSION" "$NEW" | sort -V | tail -n1)" != "$NEW" ]; then
+            echo "::notice::aglose/homebrew-tap is at $TAP_VERSION, newer than $NEW: leaving it alone"
+            exit 0
+          fi
+          mkdir -p "$TAP_DIR/Formula"
+          cp "$RUNNER_TEMP/axiom.rb" "$TAP_DIR/Formula/axiom.rb"
+          cd "$TAP_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/axiom.rb
+          if git diff --cached --quiet; then
+            echo "aglose/homebrew-tap already has the formula for $TAG."
+            exit 0
+          fi
+          git commit -m "Update Formula/axiom.rb to $TAG"
+          git push origin HEAD

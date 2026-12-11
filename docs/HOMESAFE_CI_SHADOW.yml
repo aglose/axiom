@@ -3,6 +3,12 @@
 #   - Does NOT gate `ci-green` while collecting soundness metrics.
 #   - Records per-PR witness selection and fails ONLY if a skipped test fails (P0 Soundness Violation).
 #   - On pushes to `main`, refreshes the compact 3.98 MB `.axb` Golden Witness Store in Actions Cache.
+#
+# This job runs the whole suite under Gradle and only observes the selection, so a failed compile
+# cannot make it skip anything. A job that GATES a PR on `axiom select` + `axiom run` is different:
+# it must compile with axiom-build-status.init.gradle.kts and pass --build-status to select/run so
+# a failed compile is never mistaken for "nothing changed". Use the v0.3.4 PR pilot job shape from
+# README.md ("PR pilot job"), e.g. `aglose/axiom@v0.3.4` with `mode: pr`, for that.
 
 jobs:
   axiom-shadow:

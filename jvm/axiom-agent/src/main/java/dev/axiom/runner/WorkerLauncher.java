@@ -143,31 +143,47 @@ final class WorkerLauncher implements AutoCloseable {
      *   <li>the Gradle task's own arguments from the manifest (assertions, {@code --add-opens},
      *       encoding and locale, anything the build sets), minus heap sizes and agents; without
      *       them, what Gradle adds by default: {@code -ea};</li>
-     *   <li>what the runner decides: heap, die at once when out of memory, a small start-up
-     *       footprint;</li>
+     *   <li>what the runner decides: heap, die at once when out of memory, and for a normal
+     *       worker a small start-up footprint and the serial collector;</li>
      *   <li>the task's system properties, then {@code --worker-jvm-args}, which therefore win.</li>
      * </ol>
+     *
+     * <p>A {@link Kind#HEAVY heavy} worker runs one class that holds a model of a whole
+     * classpath in its heap (ArchUnit). It gets the JVM's own defaults for the collector and
+     * the initial heap, as the Gradle test JVM has them, unless the build or
+     * {@code --worker-jvm-args} picks a collector. The serial collector is the right choice
+     * for many small single-threaded workers, but with a live set of several GiB close to the
+     * max heap its single-threaded full collections take most of the run: an ArchUnit import
+     * and check of 81,000 classes took 71 s (46 s of it in GC) with
+     * {@code -Xmx4g -Xms64m -XX:+UseSerialGC} and 25 to 36 s (3 to 4 s in GC) with
+     * {@code -Xmx4g} alone (G1).
      */
-    List<String> jvmArgs(AxiomRunner.ModuleClasspath row, String heap, int workerId) {
+    List<String> jvmArgs(AxiomRunner.ModuleClasspath row, String heap, int workerId, Kind kind) {
         List<String> args = new ArrayList<>();
         // A flag of another JDK version in the build's arguments must not stop the worker from starting
         args.add("-XX:+IgnoreUnrecognizedVMOptions");
         AxiomRunner.Launch launch = row.launch();
+        // --worker-jvm-args come last and win. A collector is the exception the JVM does not
+        // settle by order: two of them stop it from starting ("Multiple garbage collectors
+        // selected"), so one picked there replaces the build's.
+        boolean ownGc = hasGcFlag(extraJvmArgs);
         if (launch.jvmArgs().isEmpty()) {
             args.add("-ea");
         } else {
             for (String a : launch.jvmArgs()) {
-                if (!isDropped(a)) args.add(a);
+                if (!isDropped(a) && !(ownGc && isGcFlag(a))) args.add(a);
             }
         }
         args.add("-Xmx" + heap);
-        // Start small and grow: most modules need a fraction of the max heap, and what a JVM
-        // never touches is memory the next worker can have
-        args.add("-Xms" + initialHeap(heap));
-        // SerialGC avoids G1's per-worker GC thread pools and remembered-set RSS overhead across
-        // many single-threaded workers; skipped if the build or --worker-jvm-args picks a GC.
-        if (!hasGcFlag(launch.jvmArgs()) && !hasGcFlag(extraJvmArgs)) {
-            args.add("-XX:+UseSerialGC");
+        if (kind == Kind.NORMAL) {
+            // Start small and grow: most modules need a fraction of the max heap, and what a JVM
+            // never touches is memory the next worker can have
+            args.add("-Xms" + initialHeap(heap));
+            // SerialGC avoids G1's per-worker GC thread pools and remembered-set RSS overhead across
+            // many single-threaded workers; skipped if the build or --worker-jvm-args picks a GC.
+            if (!hasGcFlag(launch.jvmArgs()) && !hasGcFlag(extraJvmArgs)) {
+                args.add("-XX:+UseSerialGC");
+            }
         }
         // Die at once on OOM so the coordinator retries the class with more heap, instead of a
         // JVM that spins in GC until the CI runner goes down
@@ -204,9 +220,19 @@ final class WorkerLauncher implements AutoCloseable {
 
     private static boolean hasGcFlag(List<String> args) {
         for (String a : args) {
-            if (a.startsWith("-XX:+Use") && a.endsWith("GC")) return true;
+            if (isGcFlag(a)) return true;
         }
         return false;
+    }
+
+    /** Flags that pick the collector; {@code -XX:+UseAdaptiveSizePolicyWithSystemGC} and the like only tune one. */
+    private static final java.util.Set<String> GC_FLAGS = java.util.Set.of(
+            "-XX:+UseSerialGC", "-XX:+UseParallelGC", "-XX:+UseParallelOldGC", "-XX:+UseG1GC", "-XX:+UseZGC",
+            "-XX:+UseShenandoahGC", "-XX:+UseEpsilonGC", "-XX:+UseConcMarkSweepGC");
+
+    /** {@code -XX:+UseG1GC}, {@code -XX:+UseSerialGC} and the like: picks the collector. */
+    static boolean isGcFlag(String arg) {
+        return GC_FLAGS.contains(arg);
     }
 
     private static String initialHeap(String maxHeap) {
@@ -287,10 +313,18 @@ final class WorkerLauncher implements AutoCloseable {
         return sb.toString();
     }
 
+    /** What a worker JVM is started for; it decides the collector and the initial heap. */
+    enum Kind {
+        /** One of many workers that run chunks of a task's classes. */
+        NORMAL,
+        /** One class alone with the heavy heap (ArchUnit, or a class that killed a normal worker). */
+        HEAVY
+    }
+
     /** Starts a worker for {@code row} with the given max heap. */
-    Worker start(AxiomRunner.ModuleClasspath row, String heap) throws IOException {
+    Worker start(AxiomRunner.ModuleClasspath row, String heap, Kind kind) throws IOException {
         int id = workerIds.incrementAndGet();
-        List<String> args = new ArrayList<>(jvmArgs(row, heap, id));
+        List<String> args = new ArrayList<>(jvmArgs(row, heap, id, kind));
         args.add("-cp");
         args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + workerClasses());
         args.add("dev.axiom.runner.AxiomWorkerMain");
@@ -315,7 +349,7 @@ final class WorkerLauncher implements AutoCloseable {
             System.err.printf("[axiom-trace] start worker %d for %s: %s @%s (cwd %s)%n",
                     id, row.key(), java, argFile, pb.directory() == null ? "inherited" : pb.directory());
         }
-        return new Worker(id, row.key(), heap, pb.start(), argFile);
+        return new Worker(id, row.key(), heap, kind, pb.start(), argFile);
     }
 
     /** A live worker JVM and the pipes to it. */
@@ -323,6 +357,7 @@ final class WorkerLauncher implements AutoCloseable {
         final int id;
         final String rowKey;
         final String heap;
+        final Kind kind;
         final Process proc;
         private final Path argFile;
         private final BufferedWriter to;
@@ -336,10 +371,11 @@ final class WorkerLauncher implements AutoCloseable {
         /** When the chunk it is running was sent, or 0 while idle. */
         volatile long chunkStartNanos;
 
-        Worker(int id, String rowKey, String heap, Process proc, Path argFile) {
+        Worker(int id, String rowKey, String heap, Kind kind, Process proc, Path argFile) {
             this.id = id;
             this.rowKey = rowKey;
             this.heap = heap;
+            this.kind = kind;
             this.proc = proc;
             this.argFile = argFile;
             this.to = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
@@ -389,11 +425,15 @@ final class WorkerLauncher implements AutoCloseable {
             return proc.isAlive();
         }
 
-        /** Sends one chunk and waits for the reply; null if the worker died first. */
+        /**
+         * Sends one chunk and waits for the reply; null if the worker died first. A heavy
+         * worker is also asked to follow its peak heap, which costs a little on every GC.
+         */
         String run(List<String> testIds) {
             chunkStartNanos = System.nanoTime();
             try {
-                to.write("RUN_CHUNK\t" + AxiomWorkerMain.b64(String.join("\n", testIds)) + "\n");
+                to.write("RUN_CHUNK\t" + AxiomWorkerMain.b64(String.join("\n", testIds))
+                        + (kind == Kind.HEAVY ? "\t" + AxiomWorkerMain.WANT_PEAK_HEAP : "") + "\n");
                 to.flush();
                 String line;
                 while ((line = from.readLine()) != null) {
