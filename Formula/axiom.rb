@@ -2,16 +2,16 @@ class Axiom < Formula
   desc "100% sound deterministic test selection & fast execution for Kotlin/Java/Android Gradle monorepos"
   homepage "https://github.com/aglose/axiom"
   license "Apache-2.0"
-  version "0.3.4"
+  version "0.3.5"
 
   on_macos do
-    url "https://github.com/aglose/axiom/releases/download/v0.3.4/axiom-v0.3.4-aarch64-apple-darwin.tar.gz"
-    sha256 "3d0d56e69a5b3bfa42de1a20bb18342961479ac96c283e82eb8ebfc0d2791ec1"
+    url "https://github.com/aglose/axiom/releases/download/v0.3.5/axiom-v0.3.5-aarch64-apple-darwin.tar.gz"
+    sha256 "2d425cf6b3422ee20f54a84cb66e7fb39a0d22bb4a26c80d9c88f87292e34de8"
   end
 
   on_linux do
-    url "https://github.com/aglose/axiom/releases/download/v0.3.4/axiom-v0.3.4-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "079568de94c7411a050abc34234a007e37420239c5bf6929a01bbeaec8c6cf34"
+    url "https://github.com/aglose/axiom/releases/download/v0.3.5/axiom-v0.3.5-x86_64-unknown-linux-gnu.tar.gz"
+    sha256 "33b365e6cc7e91e713adc1c887367e589d4ea8a07d1492734a722356ff427f11"
   end
 
   def install
@@ -21,6 +21,6 @@ class Axiom < Formula
   end
 
   test do
-    assert_match "axiom 0.3.4", shell_output("#{bin}/axiom --version")
+    assert_match "axiom 0.3.5", shell_output("#{bin}/axiom --version")
   end
 end
