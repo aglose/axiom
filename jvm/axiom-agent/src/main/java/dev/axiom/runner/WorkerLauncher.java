@@ -364,6 +364,7 @@ final class WorkerLauncher implements AutoCloseable {
         private final BufferedReader from;
         private final byte[] lastOutput = new byte[LAST_OUTPUT_BYTES];
         private long outputBytes;
+        private final Thread drain;
         /** Chunks this JVM has finished: a class that fails in a JVM that ran others first may be a victim of them. */
         int chunksDone;
         /** Set before the coordinator kills the worker itself (memory pressure): its chunk is not a crash. */
@@ -381,7 +382,7 @@ final class WorkerLauncher implements AutoCloseable {
             this.to = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
             this.from = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
             // Test output is not kept, but its tail says why a JVM died or never started
-            Thread drain = new Thread(this::drainStderr, "axiom-worker-" + id + "-stderr");
+            drain = new Thread(this::drainStderr, "axiom-worker-" + id + "-stderr");
             drain.setDaemon(true);
             drain.start();
         }
@@ -402,8 +403,17 @@ final class WorkerLauncher implements AutoCloseable {
             }
         }
 
-        /** The last lines the worker wrote, for the message about a JVM that died. */
+        /**
+         * The last lines the worker wrote, for the message about a JVM that died. Its stdout can
+         * close before the stderr pump has read the JVM's last words (Linux shows this for a JVM
+         * that fails to start), so a worker that has exited gets a moment to finish the pump.
+         */
         String lastOutput(int maxLines) {
+            try {
+                if (proc.waitFor(2, TimeUnit.SECONDS)) drain.join(2_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             byte[] copy;
             synchronized (lastOutput) {
                 int len = (int) Math.min(outputBytes, LAST_OUTPUT_BYTES);
