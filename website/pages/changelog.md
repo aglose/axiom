@@ -4,6 +4,20 @@ title: Changelog
 
 # Changelog
 
+## v0.3.4
+
+### ArchUnit off the critical path, fail-closed build status, PR pilot job, and memory diagnostics
+- **Faster heavy (ArchUnit) worker:** heavy workers run the JVM's default collector with no small `-Xms`, as a Gradle test JVM does, instead of SerialGC with `-Xms64m`. Importing 81k classes on a 4g heap took 71 s before and 25–36 s after, with GC time down from 46 s to 3–4 s (measured on macOS; not yet confirmed on Linux runners). ArchUnit classes always run on the heavy worker, whose heap grows up to 8g into the memory the normal workers leave. Each heavy class reports wall time, GC time and peak heap.
+- **Lanes:** `run --lane all|fast|heavy` runs normal and ArchUnit tests as separate jobs; `select --manifest` names the heavy classes and `--heavy-out` writes their tests to a file.
+- **Fail closed on a broken build:** the new `axiom-build-status.init.gradle.kts` (configuration-cache safe, checked on Gradle 8.14.2 and 9.9.3) writes a build stamp. `select` and `run` take `--build-status` and refuse with exit 3 when the stamp is missing or any task failed. `run --tests ALL` with no usable golden store now fails instead of running nothing and exiting 0. `axiom path build-status-init` prints the script's path.
+- **PR pilot job:** `action.yml` has a `pr` mode (compile with the stamp, select, run, failing closed); its default version is v0.3.4.
+- **Memory:** `run --stop-build-daemons` stops only the same user's build daemons in the same cgroup, never a build axiom runs inside. A memory line every 30 s (`--memory-log-seconds`), cgroup OOM kills and peak memory at the end, and a hard cap with `--memory-budget`. The coordinator now reads only the test table of the golden store: on a 3,679-test suite its RSS drops from 477 MB to 110 MB with `.axg` and from 170 MB to 114 MB with `.axb`, and setup is about 130 ms faster.
+- **Daemon loader leak fixed:** a class loader evicted from a daemon thread's cache stayed referenced, so the daemon kept every module it had run.
+- **Clearer failures:** every FAIL line says how it failed (alone, in a shared JVM and again alone, not retried, worker died), the isolated-retry budget scales with the run, and a worker JVM that cannot start is reported as "did not run", not as a crash.
+- **Release plumbing:** `release.yml` regenerates `Formula/axiom.rb` on each tag and never moves it to an older version.
+
+---
+
 ## v0.3.3
 
 ### Gradle-faithful per-module workers, faster `select`/`snapshot`, and Gradle filter CC reuse
