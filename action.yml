@@ -1,16 +1,16 @@
 name: 'Axiom Sound Test Selection'
-description: 'Install Axiom and run deterministic Shadow Mode verification, PR selection, Golden Witness Store updates, or Merge-Queue proof checks.'
+description: 'Install Axiom and run a fail-closed PR test job, deterministic Shadow Mode verification, PR selection, Golden Witness Store updates, or Merge-Queue proof checks.'
 branding:
   icon: 'shield'
   color: 'blue'
 
 inputs:
   version:
-    description: 'Axiom release tag (e.g. v0.2.0 or v0.1.1)'
+    description: 'Axiom release tag (e.g. v0.3.4). Mode pr needs v0.3.4 or newer.'
     required: false
-    default: 'v0.2.0'
+    default: 'v0.3.4'
   mode:
-    description: 'Execution mode: install | shadow | select | update-golden | merge-check'
+    description: 'Execution mode: install | pr | shadow | select | update-golden | merge-check'
     required: false
     default: 'install'
   repo:
@@ -41,6 +41,50 @@ inputs:
     description: 'Optional comma-separated main-branch drifted atoms (for merge-check mode)'
     required: false
     default: ''
+  gradle-command:
+    description: 'Command that runs Gradle in the repo directory (pr mode)'
+    required: false
+    default: './gradlew'
+  compile-tasks:
+    description: 'Required in pr mode: space- or newline-separated Gradle tasks that compile the main and test classes of every module axiom selects from (for example :app:compileDebugUnitTestKotlin :lib:compileTestKotlin)'
+    required: false
+    default: ''
+  gradle-args:
+    description: 'Extra arguments for the Gradle invocation in pr mode (for example --configuration-cache). --continue does not help: any failed task makes axiom refuse the build'
+    required: false
+    default: ''
+  manifest:
+    description: 'Classpath manifest TSV written by the export init script. pr mode: defaults to .axiom/classpaths.tsv. select mode: passed to axiom select when set.'
+    required: false
+    default: ''
+  export-manifest:
+    description: 'pr mode: true to (re)write the manifest with the export init script in the same Gradle invocation as compile-tasks; false to use an existing manifest'
+    required: false
+    default: 'true'
+  export-tasks:
+    description: 'pr mode: Gradle tasks that write the manifest when export-manifest is true. The bare task name runs in every project of the root build; add project paths (:included:module:axiomExportClasspath) for modules of included builds.'
+    required: false
+    default: 'axiomExportClasspath'
+  build-status:
+    description: 'Build status stamp written by the build-status init script. pr mode: defaults to .axiom/build-status.txt. select mode: passed to axiom select when set (exit code 3 when the build failed or the stamp is missing).'
+    required: false
+    default: ''
+  heavy-out:
+    description: 'Optional file for axiom select --heavy-out (pr and select modes)'
+    required: false
+    default: ''
+  lane:
+    description: 'pr mode: which selected classes axiom run executes: all | fast | heavy'
+    required: false
+    default: 'all'
+  stop-build-daemons:
+    description: 'pr mode: true to pass --stop-build-daemons to axiom run, so the build daemons the compile step left running give their memory to the test workers. Only daemons of the same user in the same cgroup are stopped (on macOS, which has no cgroups, every daemon of the user); set false on a host where several runners share one user and one cgroup, or one user on macOS'
+    required: false
+    default: 'true'
+  run-args:
+    description: 'pr mode: extra arguments for axiom run (for example --memory-budget 40g --max-workers 12)'
+    required: false
+    default: ''
 
 outputs:
   axiom-bin:
@@ -58,9 +102,18 @@ outputs:
   filter-init:
     description: 'Path to axiom-filter.init.gradle.kts'
     value: ${{ steps.install.outputs.filter-init }}
+  build-status-init:
+    description: 'Path to axiom-build-status.init.gradle.kts (empty for releases before v0.3.4)'
+    value: ${{ steps.install.outputs.build-status-init }}
   selected-count:
-    description: 'Number of tests selected to run (in select mode)'
+    description: 'Number of tests selected to run (select and pr modes)'
     value: ${{ steps.run.outputs.selected-count }}
+  build-status:
+    description: 'Path of the build status stamp (pr mode)'
+    value: ${{ steps.run.outputs.build-status }}
+  manifest:
+    description: 'Path of the classpath manifest (pr mode)'
+    value: ${{ steps.run.outputs.manifest }}
 
 runs:
   using: 'composite'
@@ -68,11 +121,12 @@ runs:
     - name: Install Axiom CLI bundle
       id: install
       shell: bash
+      env:
+        AXIOM_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        VER="${{ inputs.version }}"
+        VER="$AXIOM_VERSION"
         OS="$(uname -s)"
-        ARCH="$(uname -m)"
         if [ "$OS" = "Darwin" ]; then
           TRIPLE="aarch64-apple-darwin"
         else
@@ -86,69 +140,210 @@ runs:
         fi
         echo "$INSTALL_DIR/bin" >> "$GITHUB_PATH"
         echo "AXIOM_HOME=$INSTALL_DIR" >> "$GITHUB_ENV"
-        echo "axiom-bin=$INSTALL_DIR/bin/axiom" >> "$GITHUB_OUTPUT"
-        echo "shadow-init=$($INSTALL_DIR/bin/axiom path shadow-init)" >> "$GITHUB_OUTPUT"
-        echo "export-init=$($INSTALL_DIR/bin/axiom path export-init)" >> "$GITHUB_OUTPUT"
-        echo "graph-init=$($INSTALL_DIR/bin/axiom path graph-init)" >> "$GITHUB_OUTPUT"
-        echo "filter-init=$($INSTALL_DIR/bin/axiom path filter-init)" >> "$GITHUB_OUTPUT"
+        export AXIOM_HOME="$INSTALL_DIR"
+        AXIOM="$INSTALL_DIR/bin/axiom"
+        {
+          echo "axiom-bin=$AXIOM"
+          echo "shadow-init=$("$AXIOM" path shadow-init)"
+          echo "export-init=$("$AXIOM" path export-init)"
+          echo "graph-init=$("$AXIOM" path graph-init)"
+          echo "filter-init=$("$AXIOM" path filter-init)"
+          # Releases before v0.3.4 do not know this name; pr mode reports that itself.
+          echo "build-status-init=$("$AXIOM" path build-status-init 2>/dev/null || true)"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Execute Axiom mode
       id: run
       shell: bash
+      env:
+        IN_MODE: ${{ inputs.mode }}
+        IN_REPO: ${{ inputs.repo }}
+        IN_GOLDEN: ${{ inputs.golden }}
+        IN_WITNESS_DIR: ${{ inputs.witness-dir }}
+        IN_TARGET: ${{ inputs.target }}
+        IN_OUT: ${{ inputs.out }}
+        IN_ATTESTATIONS: ${{ inputs.attestations }}
+        IN_MAIN_DRIFT: ${{ inputs.main-drift }}
+        IN_GRADLE_COMMAND: ${{ inputs.gradle-command }}
+        IN_COMPILE_TASKS: ${{ inputs.compile-tasks }}
+        IN_GRADLE_ARGS: ${{ inputs.gradle-args }}
+        IN_MANIFEST: ${{ inputs.manifest }}
+        IN_EXPORT_MANIFEST: ${{ inputs.export-manifest }}
+        IN_EXPORT_TASKS: ${{ inputs.export-tasks }}
+        IN_BUILD_STATUS: ${{ inputs.build-status }}
+        IN_HEAVY_OUT: ${{ inputs.heavy-out }}
+        IN_LANE: ${{ inputs.lane }}
+        IN_STOP_BUILD_DAEMONS: ${{ inputs.stop-build-daemons }}
+        IN_RUN_ARGS: ${{ inputs.run-args }}
+        BUILD_STATUS_INIT: ${{ steps.install.outputs.build-status-init }}
+        EXPORT_INIT: ${{ steps.install.outputs.export-init }}
       run: |
         set -euo pipefail
-        MODE="${{ inputs.mode }}"
+
+        # Splits a space/newline separated input into the array WORDS, without glob expansion.
+        split_words() {
+          set -f
+          # shellcheck disable=SC2206 # word splitting is the point here
+          WORDS=($1)
+          set +f
+        }
+        # Absolute form of a path relative to the step's working directory.
+        abs_path() {
+          case "$1" in
+            /*) printf '%s\n' "$1" ;;
+            *) printf '%s\n' "$PWD/$1" ;;
+          esac
+        }
+        # Number of non-blank lines of a file (0 when it does not exist).
+        count_lines() {
+          if [ -f "$1" ]; then grep -c '[^[:space:]]' "$1" || true; else echo 0; fi
+        }
+
         TARGET_ARGS=()
-        if [ -n "${{ inputs.target }}" ]; then
-          TARGET_ARGS+=(--target "${{ inputs.target }}")
+        if [ -n "$IN_TARGET" ]; then
+          TARGET_ARGS+=(--target "$IN_TARGET")
         fi
 
-        case "$MODE" in
+        case "$IN_MODE" in
           install)
             axiom --version
             ;;
           shadow)
-            if [ ! -f "${{ inputs.golden }}" ]; then
-              echo "[axiom-action] No baseline golden store at ${{ inputs.golden }}; skipping shadow verify."
+            if [ ! -f "$IN_GOLDEN" ]; then
+              echo "[axiom-action] No baseline golden store at $IN_GOLDEN; skipping shadow verify."
               exit 0
             fi
             axiom verify \
-              --repo "${{ inputs.repo }}" \
-              --golden "${{ inputs.golden }}" \
-              --actual-witness-dir "${{ inputs.witness-dir }}" \
-              "${TARGET_ARGS[@]}"
+              --repo "$IN_REPO" \
+              --golden "$IN_GOLDEN" \
+              --actual-witness-dir "$IN_WITNESS_DIR" \
+              ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
             ;;
           select)
-            axiom select \
-              --repo "${{ inputs.repo }}" \
-              --golden "${{ inputs.golden }}" \
-              --out "${{ inputs.out }}" \
-              "${TARGET_ARGS[@]}"
-            CNT=$(wc -l < "${{ inputs.out }}" | tr -d ' ')
-            echo "selected-count=$CNT" >> "$GITHUB_OUTPUT"
+            SELECT=(axiom select --repo "$IN_REPO" --golden "$IN_GOLDEN" --out "$IN_OUT")
+            if [ -n "$IN_MANIFEST" ]; then SELECT+=(--manifest "$IN_MANIFEST"); fi
+            if [ -n "$IN_BUILD_STATUS" ]; then SELECT+=(--build-status "$IN_BUILD_STATUS"); fi
+            if [ -n "$IN_HEAVY_OUT" ]; then SELECT+=(--heavy-out "$IN_HEAVY_OUT"); fi
+            SELECT+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
+            "${SELECT[@]}"
+            echo "selected-count=$(count_lines "$IN_OUT")" >> "$GITHUB_OUTPUT"
+            ;;
+          pr)
+            # 1. Compile with the build-status init script (and export the manifest in the same
+            #    invocation). 2. Stop if Gradle failed: a failed compile leaves stale classes, and
+            #    selecting on them would skip tests that must run. 3. axiom select. 4. axiom run.
+            if [ -z "$BUILD_STATUS_INIT" ] || [ ! -f "$BUILD_STATUS_INIT" ]; then
+              echo "::error::mode pr needs axiom v0.3.4 or newer (no build-status init script in this install)." >&2
+              exit 1
+            fi
+            split_words "$IN_COMPILE_TASKS"
+            COMPILE_TASKS=(${WORDS[@]+"${WORDS[@]}"})
+            if [ "${#COMPILE_TASKS[@]}" -eq 0 ]; then
+              echo "::error::mode pr needs compile-tasks: the Gradle tasks that compile the main and test classes axiom selects from." >&2
+              exit 1
+            fi
+            case "$IN_LANE" in
+              all | fast | heavy) ;;
+              *) echo "::error::lane must be all, fast or heavy, got '$IN_LANE'." >&2; exit 1 ;;
+            esac
+            if [ ! -f "$IN_GOLDEN" ]; then
+              echo "::error::No golden store at $IN_GOLDEN. Restore it (for example from the nightly job's cache) before the pr step." >&2
+              exit 1
+            fi
+
+            STATUS="$(abs_path "${IN_BUILD_STATUS:-.axiom/build-status.txt}")"
+            MANIFEST="$(abs_path "${IN_MANIFEST:-.axiom/classpaths.tsv}")"
+            OUT="$(abs_path "$IN_OUT")"
+            GOLDEN="$(abs_path "$IN_GOLDEN")"
+            REPO="$(abs_path "$IN_REPO")"
+            mkdir -p "$(dirname "$STATUS")" "$(dirname "$MANIFEST")" "$(dirname "$OUT")"
+            {
+              echo "build-status=$STATUS"
+              echo "manifest=$MANIFEST"
+            } >> "$GITHUB_OUTPUT"
+
+            # A stamp from an earlier build must never vouch for this one: Gradle writes no stamp
+            # when it crashes or fails before the init script is applied.
+            rm -f "$STATUS"
+            split_words "$IN_GRADLE_COMMAND"
+            GRADLE=(${WORDS[@]+"${WORDS[@]}"})
+            GRADLE+=(-I "$BUILD_STATUS_INIT" "-Daxiom.buildStatus=$STATUS")
+            split_words "$IN_GRADLE_ARGS"
+            GRADLE+=(${WORDS[@]+"${WORDS[@]}"})
+            GRADLE+=("${COMPILE_TASKS[@]}")
+            if [ "$IN_EXPORT_MANIFEST" = "true" ]; then
+              # The export task appends rows, so start from an empty manifest.
+              rm -f "$MANIFEST"
+              GRADLE+=(-I "$EXPORT_INIT" "-Daxiom.manifest=$MANIFEST")
+              split_words "$IN_EXPORT_TASKS"
+              GRADLE+=(${WORDS[@]+"${WORDS[@]}"})
+            elif [ ! -f "$MANIFEST" ]; then
+              echo "::error::export-manifest is false but there is no manifest at $MANIFEST." >&2
+              exit 1
+            fi
+
+            echo "[axiom-action] (cd $REPO && ${GRADLE[*]})"
+            set +e
+            (cd "$REPO" && "${GRADLE[@]}")
+            GRADLE_RC=$?
+            set -e
+            echo "[axiom-action] Build status stamp ($STATUS):"
+            if [ -f "$STATUS" ]; then sed 's/^/  /' "$STATUS"; else echo "  (none written)"; fi
+            if [ "$GRADLE_RC" -ne 0 ]; then
+              echo "::error::Gradle failed (exit $GRADLE_RC). Not selecting or running tests: the classes may be stale." >&2
+              exit "$GRADLE_RC"
+            fi
+
+            SELECT=(axiom select --repo "$REPO" --golden "$GOLDEN" --manifest "$MANIFEST" --build-status "$STATUS" --out "$OUT")
+            if [ -n "$IN_HEAVY_OUT" ]; then SELECT+=(--heavy-out "$(abs_path "$IN_HEAVY_OUT")"); fi
+            SELECT+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
+            set +e
+            "${SELECT[@]}"
+            SELECT_RC=$?
+            set -e
+            if [ "$SELECT_RC" -ne 0 ]; then
+              echo "::error::axiom select failed (exit $SELECT_RC; 3 means the build status was refused)." >&2
+              exit "$SELECT_RC"
+            fi
+            COUNT="$(count_lines "$OUT")"
+            echo "selected-count=$COUNT" >> "$GITHUB_OUTPUT"
+            if [ "$COUNT" -eq 0 ]; then
+              echo "[axiom-action] No test is affected by this change; nothing to run."
+              exit 0
+            fi
+
+            RUN=(axiom run --manifest "$MANIFEST" --golden "$GOLDEN" --tests "@$OUT" --build-status "$STATUS" --lane "$IN_LANE")
+            if [ "$IN_STOP_BUILD_DAEMONS" = "true" ]; then RUN+=(--stop-build-daemons); fi
+            split_words "$IN_RUN_ARGS"
+            RUN+=(${WORDS[@]+"${WORDS[@]}"})
+            set +e
+            "${RUN[@]}"
+            RUN_RC=$?
+            set -e
+            if [ "$RUN_RC" -ne 0 ]; then
+              echo "::error::axiom run failed (exit $RUN_RC; 1 means test failures, 3 means the build status was refused)." >&2
+            fi
+            exit "$RUN_RC"
             ;;
           update-golden)
             TMP_AXG="$(mktemp -t axiom-golden.XXXXXX.axg)"
             axiom snapshot \
-              --repo "${{ inputs.repo }}" \
-              --witness-dir "${{ inputs.witness-dir }}" \
+              --repo "$IN_REPO" \
+              --witness-dir "$IN_WITNESS_DIR" \
               --out "$TMP_AXG" \
-              "${TARGET_ARGS[@]}"
-            axiom pack --golden "$TMP_AXG" --out "${{ inputs.golden }}"
+              ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
+            axiom pack --golden "$TMP_AXG" --out "$IN_GOLDEN"
             rm -f "$TMP_AXG"
             ;;
           merge-check)
-            DRIFT_ARGS=()
-            if [ -n "${{ inputs.main-drift }}" ]; then
-              DRIFT_ARGS+=(--main-drift "${{ inputs.main-drift }}")
+            MERGE=(axiom merge-check --golden "$IN_GOLDEN" --attestations "$IN_ATTESTATIONS")
+            if [ -n "$IN_MAIN_DRIFT" ]; then
+              MERGE+=(--main-drift "$IN_MAIN_DRIFT")
             fi
-            axiom merge-check \
-              --golden "${{ inputs.golden }}" \
-              --attestations "${{ inputs.attestations }}" \
-              "${DRIFT_ARGS[@]}"
+            "${MERGE[@]}"
             ;;
           *)
-            echo "Unknown axiom action mode: $MODE" >&2
+            echo "Unknown axiom action mode: $IN_MODE" >&2
             exit 1
             ;;
         esac

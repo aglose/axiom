@@ -60,6 +60,8 @@ public final class AxiomRunner {
     private static final String DEFAULT_WORKER_HEAP = "2g";
     /** Smallest heap the automatic sizing will give a worker before it starts fewer workers instead. */
     private static final String MIN_AUTO_WORKER_HEAP = "1g";
+    /** Start of the run-summary note that reports what one heavy class cost (wall, GC, peak heap). */
+    public static final String HEAVY_CLASS_NOTE = "heavy class ";
     /** Heap of the one-class worker that runs classes a normal worker is too small for. */
     private static final String DEFAULT_HEAVY_HEAP = "4g";
     /** Share of the available memory that is left alone, and the least that is left alone. */
@@ -71,6 +73,21 @@ public final class AxiomRunner {
     private static final byte[] ARCHUNIT_MARKER = "com/tngtech/archunit/".getBytes(StandardCharsets.US_ASCII);
     /** Metaspace, code cache, thread stacks and native memory budgeted per worker on top of its heap. */
     private static final long WORKER_NON_HEAP_BYTES = GIB / 2L;
+
+    /**
+     * Memory a heavy worker uses outside its heap. Heavy workers run the JVM's default collector
+     * (G1 on a CI machine) rather than SerialGC, and G1's marking bitmaps, card table and
+     * remembered sets grow with the heap, as do the GC threads' stacks: an eighth of the heap,
+     * at least what a normal worker is given.
+     */
+    static long heavyNonHeapBytes(long heapBytes) {
+        return Math.max(WORKER_NON_HEAP_BYTES, heapBytes / 8L);
+    }
+
+    /** The largest heavy heap whose worker fits in {@code totalBytes}, outside memory included. */
+    static long largestHeavyHeapIn(long totalBytes) {
+        return Math.min(totalBytes - WORKER_NON_HEAP_BYTES, totalBytes / 9L * 8L);
+    }
 
     private AxiomRunner() {}
 
@@ -327,7 +344,11 @@ public final class AxiomRunner {
         {"worker.org.gradle.process.internal.worker.GradleWorkerMain", "Gradle worker"},
     };
 
-    /** Gradle daemons, Kotlin compile daemons and Gradle worker processes of this user that are running now. */
+    /**
+     * Gradle daemons, Kotlin compile daemons and Gradle worker processes that are running now,
+     * of any user and any job on the machine: the memory reserve accounts for all of them.
+     * {@link #stopBuildDaemons} stops only those of this job ({@link #sameJob}).
+     */
     public static List<BuildDaemon> findBuildDaemons() {
         List<BuildDaemon> out = new ArrayList<>();
         long self = ProcessHandle.current().pid();
@@ -392,6 +413,261 @@ public final class AxiomRunner {
         return Math.min(availableBytes / 2L, base + extra);
     }
 
+    /**
+     * Which build daemons {@code axiom run --stop-build-daemons} stops and which it leaves alone.
+     *
+     * @param spared daemons this process runs under (axiom started from a Gradle {@code Exec}
+     *     task has a Gradle daemon or a Gradle client JVM among its ancestors), the Gradle workers
+     *     of such a build, and, inside such a build, every Kotlin daemon (the build may be using it)
+     * @param otherJobs daemons of another user or another job: on a self-hosted machine that
+     *     runs several CI runners, those are other builds' daemons
+     */
+    public record DaemonStopPlan(List<BuildDaemon> stop, List<BuildDaemon> spared, List<BuildDaemon> otherJobs) {
+        public DaemonStopPlan(List<BuildDaemon> stop, List<BuildDaemon> spared) {
+            this(stop, spared, List.of());
+        }
+    }
+
+    /** Main classes of a Gradle client JVM, which runs the build itself under {@code --no-daemon}. */
+    private static final String[] GRADLE_CLIENT_MAINS = {
+        "org.gradle.wrapper.GradleWrapperMain", "org.gradle.launcher.GradleMain", "org.gradle.launcher.Main",
+    };
+
+    /**
+     * Decides which of the {@code found} daemons may be stopped. Never this process, never one
+     * of its ancestors, and never a process whose parent is a build daemon among those
+     * ancestors. Pure: {@code parentOf} gives a process's parent pid, or null if it has none or
+     * it cannot be seen.
+     */
+    public static DaemonStopPlan planDaemonStop(
+            List<BuildDaemon> found, long selfPid, java.util.function.LongFunction<Long> parentOf) {
+        return planDaemonStop(found, selfPid, parentOf, pid -> false, pid -> true);
+    }
+
+    /**
+     * {@link #planDaemonStop(List, long, java.util.function.LongFunction)}, also sparing what
+     * belongs to a Gradle client JVM among the ancestors ({@code isGradleClient}: a build run with
+     * {@code --no-daemon}) and leaving alone every daemon {@code sameJob} says is another job's.
+     * When this process runs inside a Gradle build, Kotlin daemons are spared as well: they are
+     * shared and their parent says nothing about which build is using them.
+     */
+    public static DaemonStopPlan planDaemonStop(
+            List<BuildDaemon> found, long selfPid, java.util.function.LongFunction<Long> parentOf,
+            java.util.function.LongPredicate isGradleClient, java.util.function.LongPredicate sameJob) {
+        Set<Long> ancestors = new HashSet<>();
+        ancestors.add(selfPid);
+        Long p = parentOf.apply(selfPid);
+        // The chain ends at init; the bound guards against a cycle from pid reuse
+        for (int depth = 0; p != null && depth < 4096 && ancestors.add(p); depth++) {
+            p = parentOf.apply(p);
+        }
+        Set<Long> ancestorBuilds = new HashSet<>();
+        for (BuildDaemon d : found) {
+            if (ancestors.contains(d.pid())) ancestorBuilds.add(d.pid());
+        }
+        for (long a : ancestors) {
+            if (a != selfPid && isGradleClient.test(a)) ancestorBuilds.add(a);
+        }
+        boolean insideABuild = !ancestorBuilds.isEmpty();
+        List<BuildDaemon> stop = new ArrayList<>();
+        List<BuildDaemon> spared = new ArrayList<>();
+        List<BuildDaemon> otherJobs = new ArrayList<>();
+        for (BuildDaemon d : found) {
+            Long parent = ancestors.contains(d.pid()) ? null : parentOf.apply(d.pid());
+            if (ancestors.contains(d.pid()) || (parent != null && ancestorBuilds.contains(parent))
+                    || (insideABuild && "Kotlin daemon".equals(d.kind()))) {
+                spared.add(d);
+            } else if (!sameJob.test(d.pid())) {
+                otherJobs.add(d);
+            } else {
+                stop.add(d);
+            }
+        }
+        return new DaemonStopPlan(List.copyOf(stop), List.copyOf(spared), List.copyOf(otherJobs));
+    }
+
+    /** The parent pid of a live process, or null. */
+    private static Long parentPid(long pid) {
+        try {
+            return ProcessHandle.of(pid).flatMap(ProcessHandle::parent).map(ProcessHandle::pid).orElse(null);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * What stopping daemons did.
+     *
+     * @param stopped daemons that are gone, whether they ended on SIGTERM or had to be killed
+     * @param killed the part of {@code stopped} that did not end within the grace period and
+     *     was killed (SIGKILL)
+     * @param alive daemons that are still running after all that
+     */
+    public record DaemonStopResult(
+            List<BuildDaemon> stopped, List<BuildDaemon> killed, List<BuildDaemon> alive, List<BuildDaemon> spared,
+            List<BuildDaemon> otherJobs) {
+        public DaemonStopResult(
+                List<BuildDaemon> stopped, List<BuildDaemon> killed, List<BuildDaemon> alive, List<BuildDaemon> spared) {
+            this(stopped, killed, alive, spared, List.of());
+        }
+    }
+
+    /**
+     * Stops the Gradle daemons, Kotlin compile daemons and Gradle worker processes that are
+     * running now ({@link #findBuildDaemons}), except those {@link #planDaemonStop} spares.
+     */
+    public static DaemonStopResult stopBuildDaemons(long graceMillis) {
+        long self = ProcessHandle.current().pid();
+        String selfUser = ProcessHandle.current().info().user().orElse(null);
+        Path proc = Path.of("/proc");
+        boolean linux = Files.isDirectory(proc);
+        String selfCgroup = linux ? cgroupOf(proc, self) : null;
+        // On Linux a cgroup that cannot be read leaves nothing provably this job's
+        boolean canTell = !linux || selfCgroup != null;
+        DaemonStopPlan plan = planDaemonStop(findBuildDaemons(), self, AxiomRunner::parentPid,
+                AxiomRunner::isGradleClient,
+                pid -> canTell && sameJob(selfUser, userOf(pid), selfCgroup, linux ? cgroupOf(proc, pid) : null));
+        DaemonStopResult r = stopProcesses(plan.stop(), graceMillis);
+        return new DaemonStopResult(r.stopped(), r.killed(), r.alive(), plan.spared(), plan.otherJobs());
+    }
+
+    /**
+     * Whether a daemon belongs to the job this process is part of: the same user and, where
+     * cgroups can be read (Linux), the same cgroup. A CI runner puts a job's processes in its
+     * own cgroup (a systemd unit, a container), so a daemon in another cgroup is another
+     * runner's. Anything that cannot be told is not this job's: stopping another build's
+     * daemon fails that build.
+     *
+     * @param selfCgroup the contents of {@code /proc/self/cgroup}, or null where there is none (not Linux)
+     * @param otherCgroup the daemon's, or null if it cannot be read
+     */
+    public static boolean sameJob(String selfUser, String otherUser, String selfCgroup, String otherCgroup) {
+        if (selfUser == null || !selfUser.equals(otherUser)) return false;
+        if (selfCgroup == null) return true;
+        return selfCgroup.equals(otherCgroup);
+    }
+
+    private static String userOf(long pid) {
+        try {
+            return ProcessHandle.of(pid).flatMap(ph -> ph.info().user()).orElse(null);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The contents of {@code /proc/<pid>/cgroup}, or null if it cannot be read. */
+    static String cgroupOf(Path procRoot, long pid) {
+        try {
+            return Files.readString(procRoot.resolve(Long.toString(pid)).resolve("cgroup"), StandardCharsets.UTF_8).strip();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static boolean isGradleClient(long pid) {
+        try {
+            String[] args = ProcessHandle.of(pid).flatMap(ph -> ph.info().arguments()).orElse(null);
+            if (args == null) return false;
+            for (String a : args) {
+                for (String main : GRADLE_CLIENT_MAINS) {
+                    if (a.equals(main)) return true;
+                }
+            }
+            return false;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether a process has ended. A daemon that was stopped but whose parent does not reap it
+     * (an orphan under a PID 1 that is not an init, as in many containers) stays a zombie, which
+     * {@link ProcessHandle#isAlive} counts as alive; its memory is already free.
+     */
+    static boolean hasEnded(ProcessHandle ph, Path procRoot) {
+        if (!ph.isAlive()) return true;
+        return isZombie(procRoot, ph.pid());
+    }
+
+    /** {@code Z} (zombie) or {@code X} (dead) in {@code /proc/<pid>/stat}. */
+    public static boolean isZombie(Path procRoot, long pid) {
+        String stat;
+        try {
+            stat = Files.readString(procRoot.resolve(Long.toString(pid)).resolve("stat"), StandardCharsets.UTF_8);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+        // "pid (comm) S ...": the command may hold spaces and parentheses, the state follows the last ')'
+        int close = stat.lastIndexOf(')');
+        if (close < 0 || close + 2 >= stat.length()) return false;
+        char state = stat.charAt(close + 2);
+        return state == 'Z' || state == 'X';
+    }
+
+    /**
+     * Asks each process to end (SIGTERM: a Gradle daemon then shuts down cleanly), waits up to
+     * {@code graceMillis} for all of them, and kills what is left (SIGKILL).
+     */
+    public static DaemonStopResult stopProcesses(List<BuildDaemon> daemons, long graceMillis) {
+        Map<BuildDaemon, ProcessHandle> handles = new LinkedHashMap<>();
+        List<BuildDaemon> stopped = new ArrayList<>();
+        for (BuildDaemon d : daemons) {
+            ProcessHandle ph = ProcessHandle.of(d.pid()).orElse(null);
+            if (ph == null || hasEnded(ph, PROC)) {
+                stopped.add(d);
+                continue;
+            }
+            try {
+                ph.destroy();
+            } catch (RuntimeException e) {
+                // not ours to stop (another user): it is reported as still alive below
+            }
+            handles.put(d, ph);
+        }
+        waitForExit(handles.values(), graceMillis);
+        List<BuildDaemon> killed = new ArrayList<>();
+        for (Map.Entry<BuildDaemon, ProcessHandle> e : handles.entrySet()) {
+            if (hasEnded(e.getValue(), PROC)) continue;
+            try {
+                e.getValue().destroyForcibly();
+                killed.add(e.getKey());
+            } catch (RuntimeException ignored) {
+                // reported as still alive below
+            }
+        }
+        if (!killed.isEmpty()) waitForExit(handles.values(), 5_000L);
+        List<BuildDaemon> alive = new ArrayList<>();
+        for (Map.Entry<BuildDaemon, ProcessHandle> e : handles.entrySet()) {
+            if (hasEnded(e.getValue(), PROC)) stopped.add(e.getKey());
+            else alive.add(e.getKey());
+        }
+        killed.removeAll(alive);
+        return new DaemonStopResult(List.copyOf(stopped), List.copyOf(killed), List.copyOf(alive), List.of());
+    }
+
+    private static final Path PROC = Path.of("/proc");
+
+    /** Polls until every process has ended ({@link #hasEnded}: zombies count) or the time is up. */
+    private static void waitForExit(java.util.Collection<ProcessHandle> handles, long millis) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        while (true) {
+            boolean allEnded = true;
+            for (ProcessHandle ph : handles) {
+                if (!hasEnded(ph, PROC)) {
+                    allEnded = false;
+                    break;
+                }
+            }
+            if (allEnded || System.nanoTime() >= deadline) return;
+            try {
+                Thread.sleep(100L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
     public static WorkerSizing sizeWorkers(int cpus, long availableBytes, Integer explicitThreads, String explicitHeap) {
         return sizeWorkers(cpus, availableBytes, explicitThreads, explicitHeap, -1L, null);
     }
@@ -415,7 +691,10 @@ public final class AxiomRunner {
      *
      * <p>The heavy heap ({@value #DEFAULT_HEAVY_HEAP} unless given) is not added to the budget:
      * a class that needs it waits until enough normal workers have stopped, so it is only capped
-     * to what the budget can hold at all.
+     * to what the budget can hold at all. When it was not given, the run may raise it once it
+     * knows how many normal workers it needs ({@link MemoryPlan#withHeavyRoom}); this method
+     * records that in the system property {@value MemoryPlan#HEAVY_AUTO_PROPERTY}, next to
+     * the properties the caller sets from the result.
      *
      * @param availableBytes memory available to new processes, or {@code <= 0} if unknown
      * @param reserveBytes memory to leave alone, or {@code < 0} for the default
@@ -427,6 +706,8 @@ public final class AxiomRunner {
         int workers = Math.max(1, explicitThreads != null ? explicitThreads : cpus);
         String heap = explicitHeap != null ? explicitHeap : DEFAULT_WORKER_HEAP;
         String heavy = explicitHeavyHeap != null ? explicitHeavyHeap : DEFAULT_HEAVY_HEAP;
+        // A heavy heap that was asked for is used as given; the default may grow with the room a run leaves
+        System.setProperty(MemoryPlan.HEAVY_AUTO_PROPERTY, Boolean.toString(explicitHeavyHeap == null));
         long heapBytes = parseMemorySize(heap);
         if (availableBytes <= 0L || heapBytes <= 0L) {
             return new WorkerSizing(workers, heap, "available memory unknown", heavy, -1L);
@@ -477,6 +758,14 @@ public final class AxiomRunner {
      */
     record MemoryPlan(long heapBytes, String heavyHeap, long heavyBytes, int normalMb, int totalMb) {
 
+        /**
+         * {@code true} when the heavy heap is the default and may grow with the room a run
+         * leaves ({@link #withHeavyRoom}); {@code false} or absent when it was asked for.
+         */
+        static final String HEAVY_AUTO_PROPERTY = "axiom.worker.heavy.auto";
+        /** The most a default heavy heap grows to: past it, more heap mostly means longer full collections. */
+        static final String MAX_AUTO_HEAVY_HEAP = "8g";
+
         static MemoryPlan of(int workers, String heap, String heavyHeap, long budgetBytes) {
             long heapBytes = parseMemorySize(heap);
             if (heapBytes <= 0L) heapBytes = parseMemorySize(DEFAULT_WORKER_HEAP);
@@ -487,7 +776,7 @@ public final class AxiomRunner {
             }
             int normalMb = (int) ((heapBytes + WORKER_NON_HEAP_BYTES) / MIB);
             // Explicit --threads/--worker-heap are honoured even past the budget
-            long totalMb = Math.max((long) workers * normalMb, (heavyBytes + WORKER_NON_HEAP_BYTES) / MIB);
+            long totalMb = Math.max((long) workers * normalMb, (heavyBytes + heavyNonHeapBytes(heavyBytes) + MIB - 1L) / MIB);
             if (budgetBytes > 0L) totalMb = Math.max(totalMb, budgetBytes / MIB);
             return new MemoryPlan(heapBytes, heavyHeap, heavyBytes, normalMb, (int) Math.min(Integer.MAX_VALUE, totalMb));
         }
@@ -495,13 +784,47 @@ public final class AxiomRunner {
         /** Heap for a heavy class of a module whose Gradle test task asks for {@code moduleMaxHeap}. */
         String heavyHeapFor(String moduleMaxHeap) {
             long wanted = Math.max(heavyBytes, parseMemorySize(moduleMaxHeap));
-            long cap = (long) totalMb * MIB - WORKER_NON_HEAP_BYTES;
-            if (wanted > cap) wanted = cap;
+            long cap = largestHeavyHeapIn((long) totalMb * MIB);
+            if (wanted > cap) wanted = cap / MIB * MIB;
             return wanted == heavyBytes ? heavyHeap : (wanted / MIB) + "m";
         }
 
         int permitsFor(String heap) {
             return (int) Math.min(totalMb, (parseMemorySize(heap) + WORKER_NON_HEAP_BYTES) / MIB);
+        }
+
+        /** Permits a heavy worker with this heap holds: its heap and its larger outside memory ({@link #heavyNonHeapBytes}). */
+        int heavyPermitsFor(String heap) {
+            long bytes = parseMemorySize(heap);
+            return (int) Math.min(totalMb, (bytes + heavyNonHeapBytes(bytes)) / MIB);
+        }
+
+        /**
+         * This plan with a larger heavy heap when the run leaves room for one. A selection of
+         * one ArchUnit class and a few chunks of other tests needs a few normal workers, and
+         * the rest of the budget would sit unused while the ArchUnit class runs close to its
+         * limit. What is left of the budget after {@code normalWorkers} normal workers is shared
+         * by the heavy classes that can run at once, and each gets that much heap (down to a
+         * multiple of 64 MiB, at most {@value #MAX_AUTO_HEAVY_HEAP}) if it is more than it has.
+         * The heavy heap never shrinks, and with the budget unknown nothing changes.
+         *
+         * <p>The permits stay what they were: a heavy worker still holds permits for its whole
+         * heap, and since the heap fits next to the normal workers, none of them has to stop
+         * to make room for it unless memory got short in the meantime.
+         *
+         * @param normalWorkers normal workers that can be alive while the heavy classes run
+         * @param heavyClasses heavy classes that can run at the same time
+         * @param budgetBytes memory all workers together may use, or {@code <= 0} if unknown
+         */
+        MemoryPlan withHeavyRoom(int normalWorkers, int heavyClasses, long budgetBytes) {
+            if (budgetBytes <= 0L || heavyClasses <= 0) return this;
+            long roomMb = Math.min(budgetBytes / MIB, totalMb) - (long) Math.max(0, normalWorkers) * normalMb;
+            long perClassBytes = roomMb / heavyClasses * MIB;
+            if (perClassBytes <= WORKER_NON_HEAP_BYTES) return this;
+            long heapMb = Math.min(parseMemorySize(MAX_AUTO_HEAVY_HEAP), largestHeavyHeapIn(perClassBytes)) / MIB / 64L * 64L;
+            if (heapMb * MIB <= heavyBytes) return this;
+            String heap = heapMb % 1024L == 0L ? (heapMb / 1024L) + "g" : heapMb + "m";
+            return new MemoryPlan(heapBytes, heap, heapMb * MIB, normalMb, totalMb);
         }
     }
 
@@ -619,6 +942,133 @@ public final class AxiomRunner {
             }
         }
         return Math.max(1L, limit - Math.max(0L, usage - fileCache));
+    }
+
+    /**
+     * Out-of-memory counters and peak usage of the cgroup this process runs in, read at the
+     * start and at the end of {@code axiom run}: a CI runner that is lost without logs most
+     * often was out of memory, and these counters say whether that happened.
+     *
+     * @param version {@code v2}, {@code v1}, or {@code none} when only the system-wide counter
+     *     could be read
+     * @param limitBytes the memory limit of that cgroup, or -1 if it has none
+     * @param peakBytes the most memory the cgroup has held since it was created ({@code
+     *     memory.peak}, Linux 5.19+; v1 {@code memory.max_usage_in_bytes}), or -1
+     * @param oomEvents times the cgroup hit its limit and the OOM killer was invoked (v2 only), or -1
+     * @param oomKills processes of the cgroup the OOM killer ended, or -1
+     * @param systemOomKills processes the OOM killer ended on the whole machine ({@code
+     *     /proc/vmstat}), or -1
+     */
+    public record CgroupMemory(
+            String version, long limitBytes, long peakBytes, long oomEvents, long oomKills, long systemOomKills) {}
+
+    /** {@link #readCgroupMemory} for this machine; null anywhere but Linux. */
+    public static CgroupMemory cgroupMemory() {
+        if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("linux")) return null;
+        return readCgroupMemory(Path.of("/proc"), Path.of("/sys/fs/cgroup"));
+    }
+
+    /**
+     * Reads the OOM counters and peak of this process's memory cgroup under the given roots;
+     * null if nothing can be read. The cgroup is the nearest one, from this process's own up
+     * to the root, that has a memory limit (where an OOM kill would be counted); without any
+     * limit, the nearest that has the counters at all.
+     */
+    public static CgroupMemory readCgroupMemory(Path procRoot, Path cgroupRoot) {
+        long systemKills = -1L;
+        for (String line : readLines(procRoot.resolve("vmstat"))) {
+            if (line.startsWith("oom_kill ")) systemKills = parseLongOr(line.substring(9), -1L);
+        }
+        for (String line : readLines(procRoot.resolve("self/cgroup"))) {
+            String[] parts = line.split(":", 3);
+            if (parts.length < 3) continue;
+            boolean v2 = parts[1].isEmpty();
+            boolean v1Memory = Arrays.asList(parts[1].split(",")).contains("memory");
+            if (!v2 && !v1Memory) continue;
+            Path root = v2 ? cgroupRoot : cgroupRoot.resolve("memory");
+            Path dir = root.resolve(parts[2].replaceFirst("^/+", "")).normalize();
+            if (!dir.startsWith(root)) dir = root;
+            String counters = v2 ? "memory.events" : "memory.oom_control";
+            Path withCounters = null;
+            Path withLimit = null;
+            for (Path d = dir; d != null && d.startsWith(root); d = d.getParent()) {
+                if (Files.isRegularFile(d.resolve(counters))) {
+                    if (withCounters == null) withCounters = d;
+                    if (cgroupLimit(d, v2) > 0L) {
+                        withLimit = d;
+                        break;
+                    }
+                }
+                if (d.equals(root)) break;
+            }
+            Path chosen = withLimit != null ? withLimit : withCounters;
+            // In a hybrid layout the v2 hierarchy has no memory controller: try the next line
+            if (chosen == null) continue;
+            long oom = -1L;
+            long oomKill = -1L;
+            for (String c : readLines(chosen.resolve(counters))) {
+                String[] kv = c.trim().split("\\s+");
+                if (kv.length != 2) continue;
+                if (kv[0].equals("oom_kill")) oomKill = parseLongOr(kv[1], -1L);
+                if (v2 && kv[0].equals("oom")) oom = parseLongOr(kv[1], -1L);
+            }
+            long peak = parseLongOr(firstLine(chosen.resolve(v2 ? "memory.peak" : "memory.max_usage_in_bytes")), -1L);
+            return new CgroupMemory(v2 ? "v2" : "v1", cgroupLimit(chosen, v2), peak, oom, oomKill, systemKills);
+        }
+        return systemKills >= 0L ? new CgroupMemory("none", -1L, -1L, -1L, -1L, systemKills) : null;
+    }
+
+    /** The memory limit of one cgroup directory, or -1 for none ({@code max}, or v1's near-2^63). */
+    private static long cgroupLimit(Path dir, boolean v2) {
+        long limit = parseLongOr(firstLine(dir.resolve(v2 ? "memory.max" : "memory.limit_in_bytes")), -1L);
+        return limit <= 0L || limit > (1L << 60) ? -1L : limit;
+    }
+
+    /**
+     * The line {@code axiom run} prints at its end about the memory cgroup, or null if there is
+     * nothing to say (not Linux). It starts with {@code WARNING} when processes were OOM-killed
+     * during the run.
+     */
+    public static String describeCgroupMemory(CgroupMemory start, CgroupMemory end) {
+        if (end == null) return null;
+        long kills = delta(start == null ? -1L : start.oomKills(), end.oomKills());
+        long events = delta(start == null ? -1L : start.oomEvents(), end.oomEvents());
+        long systemKills = delta(start == null ? -1L : start.systemOomKills(), end.systemOomKills());
+        StringBuilder sb = new StringBuilder();
+        sb.append("cgroup ").append(end.version()).append(": ");
+        sb.append(kills < 0L ? "OOM kills unknown" : kills + " OOM kill(s) during the run");
+        if (events > 0L) sb.append(" (limit reached ").append(events).append(" time(s))");
+        if (systemKills > 0L) {
+            sb.append(", ").append(systemKills).append(" system-wide");
+            // In a container /proc/vmstat counts the whole host: other jobs' kills show up there
+            if (kills >= 0L && "v2".equals(end.version())) sb.append(" (other cgroups count there too)");
+        }
+        if (end.peakBytes() > 0L) {
+            sb.append(String.format(java.util.Locale.ROOT, ", peak %.1f GiB", end.peakBytes() / (double) GIB));
+            if (start != null && start.peakBytes() > 0L && start.peakBytes() < end.peakBytes()) {
+                sb.append(String.format(java.util.Locale.ROOT, " (%.1f GiB before the run)", start.peakBytes() / (double) GIB));
+            }
+        } else {
+            sb.append(", peak unknown");
+        }
+        sb.append(end.limitBytes() > 0L
+                ? String.format(java.util.Locale.ROOT, ", limit %.1f GiB", end.limitBytes() / (double) GIB)
+                : ", no limit");
+        // The job's own cgroup counter, when it can be read, is what says this run lost processes.
+        // Only on v2 does it count the whole subtree; a v1 counter (of an ancestor with the limit)
+        // misses kills in the cgroups below it, so the system-wide count still warns there.
+        boolean hierarchical = "v2".equals(end.version());
+        if (kills > 0L || (systemKills > 0L && (kills < 0L || !hierarchical))) {
+            return "WARNING: processes were killed for lack of memory during this run (" + sb
+                    + "). A worker that died with exit code 137 was one of them; lower --max-workers or set --memory-budget.";
+        }
+        return "Memory " + sb;
+    }
+
+    /** How much a counter grew, or -1 if it cannot be told. */
+    private static long delta(long before, long after) {
+        if (after < 0L) return -1L;
+        return before < 0L ? -1L : Math.max(0L, after - before);
     }
 
     private static long minPositive(long a, long b) {
@@ -902,13 +1352,109 @@ public final class AxiomRunner {
         return new WarmPool(manifestFile, goldenFile, threads, true);
     }
 
+    /**
+     * Which tests of a run one CI job takes ({@code axiom run --lane}). A heavy class (one that
+     * {@link #needsLargeHeap} says needs the large heap: it uses ArchUnit) can take minutes on
+     * its own worker and then sets the wall time of the whole job; with lanes, one job runs the
+     * fast lane and a parallel job runs the heavy lane, and together they run exactly what
+     * {@code all} runs.
+     */
+    public enum Lane {
+        ALL, FAST, HEAVY;
+
+        /** {@code all}, {@code fast} or {@code heavy}, in any case; blank means {@code all}. */
+        public static Lane parse(String text) {
+            if (text == null || text.isBlank()) return ALL;
+            for (Lane l : values()) {
+                if (l.label().equalsIgnoreCase(text.trim())) return l;
+            }
+            throw new IllegalArgumentException("--lane expects all, fast or heavy, got: " + text);
+        }
+
+        public String label() {
+            return name().toLowerCase(java.util.Locale.ROOT);
+        }
+    }
+
+    /** The system property {@code axiom run --lane} sets; {@link #run} reads it. */
+    public static final String LANE_PROPERTY = "axiom.runner.lane";
+
+    /** The lane {@link #run} takes: {@link #LANE_PROPERTY}, {@code all} if unset. */
+    public static Lane requestedLane() {
+        return Lane.parse(System.getProperty(LANE_PROPERTY, "all"));
+    }
+
+    /**
+     * Whether a class is a heavy class in any row that has it. {@code axiom select} uses this for
+     * its heavy report and {@code --heavy-out}; it matches what {@code --lane heavy} runs.
+     */
+    public static boolean inHeavyClass(Map<String, List<ClassLocation>> index, String className) {
+        for (ClassLocation loc : locateAll(index, className)) {
+            if (needsLargeHeap(loc.classFile())) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The tests of a run split into the two lanes. A class is heavy or not in each row on its
+     * own (that row's class file is what is read), exactly as the forked run decides which
+     * classes go to the heavy worker.
+     *
+     * @param fastTests tests of the fast lane, counted once per row they run in
+     * @param heavyClasses names of the heavy classes, sorted
+     */
+    record LaneSplit(
+            Map<String, List<TestSpec>> fast, Map<String, List<TestSpec>> heavy,
+            int fastTests, int heavyTests, Set<String> heavyClasses) {}
+
+    static LaneSplit splitByLane(Map<String, List<TestSpec>> byModule, Map<String, List<ClassLocation>> classIndex) {
+        Map<String, List<TestSpec>> fast = new TreeMap<>();
+        Map<String, List<TestSpec>> heavy = new TreeMap<>();
+        Set<String> heavyClasses = new java.util.TreeSet<>();
+        Map<String, Boolean> heavyInRow = new HashMap<>();
+        int fastTests = 0;
+        int heavyTests = 0;
+        for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
+            String row = e.getKey();
+            for (TestSpec spec : e.getValue()) {
+                boolean isHeavy = heavyInRow.computeIfAbsent(row + "\t" + spec.className(), k -> {
+                    for (ClassLocation loc : locateAll(classIndex, spec.className())) {
+                        if (loc.moduleId().equals(row)) return needsLargeHeap(loc.classFile());
+                    }
+                    return false;
+                });
+                if (isHeavy) {
+                    heavy.computeIfAbsent(row, k -> new ArrayList<>()).add(spec);
+                    heavyClasses.add(spec.className());
+                    heavyTests++;
+                } else {
+                    fast.computeIfAbsent(row, k -> new ArrayList<>()).add(spec);
+                    fastTests++;
+                }
+            }
+        }
+        return new LaneSplit(fast, heavy, fastTests, heavyTests, heavyClasses);
+    }
+
+    /** Up to {@code max} names, then how many more there are. */
+    public static String sampleOf(java.util.Collection<String> names, int max) {
+        List<String> list = new ArrayList<>(names);
+        if (list.size() <= max) return String.join(", ", list);
+        return String.join(", ", list.subList(0, max)) + " (+" + (list.size() - max) + " more)";
+    }
+
+    /**
+     * Runs the requested tests of the lane {@link #requestedLane} names. A request that matches
+     * no class at all fails before the lane is applied; a lane that is empty afterwards is not
+     * an error, it just has nothing to do.
+     */
     public static RunSummary run(
             Path manifestFile,
             List<String> testIds,
             Path goldenFile,
             int threads) throws Exception {
         long t0 = System.nanoTime();
-        try (WarmPool pool = new WarmPool(manifestFile, goldenFile, threads, false)) {
+        try (WarmPool pool = new WarmPool(manifestFile, goldenFile, threads, false, requestedLane())) {
             long tSetup = System.nanoTime();
             RunSummary inner = pool.execute(testIds);
             long tEnd = System.nanoTime();
@@ -1124,21 +1670,29 @@ public final class AxiomRunner {
         private final int threads;
         /** Serves many requests (the daemon): start-up time counts for more than launch fidelity. */
         private final boolean warm;
+        /** Which of the requested tests this pool runs ({@code axiom run --lane}); the daemon runs them all. */
+        private final Lane lane;
         private final ExecutorService executor;
         private final WorkerLauncher launcher = new WorkerLauncher();
         private final List<URLClassLoader> allLoaders = Collections.synchronizedList(new ArrayList<>());
         private volatile ThreadLocal<LinkedHashMap<String, URLClassLoader>> workerLoaders =
-                ThreadLocal.withInitial(WarmPool::newLruLoaderMap);
+                ThreadLocal.withInitial(this::newLruLoaderMap);
 
         WarmPool(Path manifestFile, Path goldenFile, int threads, boolean warm) throws IOException {
+            this(manifestFile, goldenFile, threads, warm, Lane.ALL);
+        }
+
+        WarmPool(Path manifestFile, Path goldenFile, int threads, boolean warm, Lane lane) throws IOException {
             this.manifestFile = manifestFile;
             this.warm = warm;
+            this.lane = lane == null ? Lane.ALL : lane;
             this.classpaths = readManifest(manifestFile);
             if (goldenFile != null && Files.isRegularFile(goldenFile)) {
-                AxiomMain.GoldenStore golden = AxiomMain.readGolden(goldenFile);
-                for (AxiomMain.WitnessRecord r : golden.tests().values()) {
-                    durations.put(r.testId(), r.durationUs());
-                    allGoldenTests.add(r.testId());
+                // Only ids and durations. The atoms and witnesses of the store are of no use here,
+                // and loading them costs this JVM hundreds of MB that it keeps while the workers run.
+                for (Map.Entry<String, Long> e : AxiomMain.readTestDurations(goldenFile).entrySet()) {
+                    durations.put(e.getKey(), e.getValue());
+                    allGoldenTests.add(e.getKey());
                 }
             }
             this.classIndex = indexTestClassRows(classpaths);
@@ -1146,12 +1700,22 @@ public final class AxiomRunner {
             this.executor = Executors.newFixedThreadPool(this.threads);
         }
 
-        private static LinkedHashMap<String, URLClassLoader> newLruLoaderMap() {
+        /**
+         * The loaders one thread keeps, most recently used last. A loader that is pushed out is
+         * closed and let go of everywhere: as long as anything still refers to it, every class it
+         * defined and all their static state stay in memory, and a daemon that is asked for one
+         * module after another would keep them all.
+         */
+        private LinkedHashMap<String, URLClassLoader> newLruLoaderMap() {
             return new LinkedHashMap<>(4, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, URLClassLoader> eldest) {
                     if (size() > MAX_LIVE_LOADERS_PER_THREAD) {
-                        try { eldest.getValue().close(); } catch (IOException ignored) {}
+                        URLClassLoader gone = eldest.getValue();
+                        try { gone.close(); } catch (IOException ignored) {}
+                        allLoaders.remove(gone);
+                        // This thread is the only one that ran tests through it
+                        TestExecution.forget(gone);
                         return true;
                     }
                     return false;
@@ -1161,13 +1725,19 @@ public final class AxiomRunner {
 
         public void invalidateClassLoaders() {
             closeAllLoaders();
-            this.workerLoaders = ThreadLocal.withInitial(WarmPool::newLruLoaderMap);
+            this.workerLoaders = ThreadLocal.withInitial(this::newLruLoaderMap);
         }
 
         public RunSummary execute(List<String> requestedIds) throws Exception {
             long tStart = System.nanoTime();
             List<String> testIds = requestedIds;
             if (testIds.size() == 1 && "ALL".equalsIgnoreCase(testIds.get(0))) {
+                if (allGoldenTests.isEmpty()) {
+                    // A golden store that a cache restore missed would otherwise run nothing and pass
+                    throw new IllegalArgumentException("--tests ALL runs every test of the golden store (--golden), and there is"
+                            + " none: no --golden was given, the file does not exist, or it holds no test. Pass --golden"
+                            + " <golden.axg|.axb>, or name the tests with --tests @file / id,id.");
+                }
                 testIds = allGoldenTests;
             }
             if (testIds.isEmpty()) {
@@ -1213,6 +1783,42 @@ public final class AxiomRunner {
                                 + " requested tests matched any module classpath in " + manifestFile
                                 + " (indexed " + classIndex.size() + " classes across " + classpaths.size()
                                 + " modules). Verify that axiom-export produced non-empty classpaths.");
+            }
+
+            // The lane is applied only now: the check above is about the whole request, and a
+            // lane that holds none of it is a job with nothing to do, not a broken manifest
+            if (lane != Lane.ALL) {
+                LaneSplit split = splitByLane(byModule, classIndex);
+                boolean heavyLane = lane == Lane.HEAVY;
+                Map<String, List<TestSpec>> mine = heavyLane ? split.heavy() : split.fast();
+                if (mine.isEmpty()) {
+                    if (heavyLane) {
+                        System.err.printf(
+                                "[axiom-runner] lane heavy: none of the %d requested tests is in a heavy class; nothing to run%n",
+                                testIds.size());
+                    } else {
+                        System.err.printf(
+                                "[axiom-runner] lane fast: all of the %d requested tests are in heavy classes (%s), which"
+                                        + " --lane heavy runs; nothing to run%n",
+                                testIds.size(), sampleOf(split.heavyClasses(), 10));
+                    }
+                    long ms = (System.nanoTime() - tStart) / 1_000_000L;
+                    return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of());
+                }
+                if (heavyLane) {
+                    System.err.printf(
+                            "[axiom-runner] lane heavy: running %d test(s) of %d heavy class(es) (ArchUnit): %s;"
+                                    + " the fast lane holds the other %d test(s)%n",
+                            split.heavyTests(), split.heavyClasses().size(), sampleOf(split.heavyClasses(), 10),
+                            split.fastTests());
+                } else {
+                    System.err.printf(
+                            "[axiom-runner] lane fast: running %d test(s); the heavy lane holds the other %d test(s)"
+                                    + " in %d heavy class(es)%s%n",
+                            split.fastTests(), split.heavyTests(), split.heavyClasses().size(),
+                            split.heavyClasses().isEmpty() ? "" : ": " + sampleOf(split.heavyClasses(), 10));
+                }
+                byModule = new TreeMap<>(mine);
             }
 
             int totalClasses = 0;

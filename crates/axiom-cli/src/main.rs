@@ -5,6 +5,18 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
+/// Version printed by `axiom --version`; the Homebrew formula's test checks it.
+const VERSION: &str = "0.3.4";
+
+/// Init scripts `axiom path <name>` can locate, with the file each one names.
+const INIT_SCRIPTS: [(&str, &str); 5] = [
+    ("shadow-init", "axiom-shadow.init.gradle.kts"),
+    ("export-init", "axiom-export.init.gradle.kts"),
+    ("graph-init", "axiom-graph.init.gradle.kts"),
+    ("filter-init", "axiom-filter.init.gradle.kts"),
+    ("build-status-init", "axiom-build-status.init.gradle.kts"),
+];
+
 /// Zero-dependency native Rust CLI for Axiom (`brew install aglose/tap/axiom`).
 ///
 /// Implements:
@@ -20,7 +32,7 @@ fn main() {
     }
 
     match args[1].as_str() {
-        "--version" | "-V" => println!("axiom 0.3.3"),
+        "--version" | "-V" => println!("axiom {VERSION}"),
         "path" => {
             let what = args.get(2).map(|s| s.as_str()).unwrap_or("home");
             print_installed_path(what);
@@ -34,8 +46,14 @@ fn main() {
             run_hash_class(&class_path);
         }
         "select" => {
-            if flag_value(&args, "--repo").is_some() {
+            // `--repo <dir>` or `--repo=<dir>`, both of which the JVM select reads
+            if flag_value(&args, "--repo").is_some() || args.iter().any(|a| a.starts_with("--repo=")) {
                 delegate_to_jvm(&args[1..]);
+            } else if let Some(flag) = jvm_only_select_flag(&args) {
+                // The native comparison of two .axg files has no build status, manifest or
+                // output file: ignoring such a flag would, for --build-status, select on a failed build
+                eprintln!("[axiom] {flag} needs the full select: pass --repo <dir> (and --golden), not --current");
+                process::exit(1);
             } else {
                 let golden = require_flag(&args, "--golden");
                 let current = require_flag(&args, "--current");
@@ -51,6 +69,16 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+/// A flag that only the JVM `select --repo ...` understands, if `args` has one.
+fn jvm_only_select_flag(args: &[String]) -> Option<&'static str> {
+    const JVM_ONLY: [&str; 7] = [
+        "--build-status", "--manifest", "--heavy-out", "--out", "--gradle-filter-out", "--gradle-tasks-out", "--target",
+    ];
+    JVM_ONLY.iter().copied().find(|flag| {
+        args.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+    })
 }
 
 fn delegate_to_jvm(sub_args: &[String]) {
@@ -97,28 +125,28 @@ fn print_installed_path(what: &str) {
     let target = match what {
         "home" => home,
         "agent-jar" => find_agent_jar().unwrap_or_else(|| home.join("libexec/axiom-agent-all.jar")),
-        "shadow-init" => {
-            let pkg = home.join("share/axiom/axiom-shadow.init.gradle.kts");
-            if pkg.is_file() { pkg } else { home.join("gradle/axiom-shadow.init.gradle.kts") }
-        }
-        "export-init" => {
-            let pkg = home.join("share/axiom/axiom-export.init.gradle.kts");
-            if pkg.is_file() { pkg } else { home.join("gradle/axiom-export.init.gradle.kts") }
-        }
-        "graph-init" => {
-            let pkg = home.join("share/axiom/axiom-graph.init.gradle.kts");
-            if pkg.is_file() { pkg } else { home.join("gradle/axiom-graph.init.gradle.kts") }
-        }
-        "filter-init" => {
-            let pkg = home.join("share/axiom/axiom-filter.init.gradle.kts");
-            if pkg.is_file() { pkg } else { home.join("gradle/axiom-filter.init.gradle.kts") }
-        }
-        other => {
-            eprintln!("Unknown path target '{other}'. Expected: home | shadow-init | export-init | graph-init | filter-init | agent-jar");
-            process::exit(1);
-        }
+        other => match init_script_file(other) {
+            Some(file) => init_script_path(&home, file),
+            None => {
+                let names: Vec<&str> = INIT_SCRIPTS.iter().map(|(name, _)| *name).collect();
+                eprintln!("Unknown path target '{other}'. Expected: home | {} | agent-jar", names.join(" | "));
+                process::exit(1);
+            }
+        },
     };
     println!("{}", target.display());
+}
+
+/// File name of the init script `axiom path <what>` refers to, if `what` names one.
+fn init_script_file(what: &str) -> Option<&'static str> {
+    INIT_SCRIPTS.iter().find(|(name, _)| *name == what).map(|(_, file)| *file)
+}
+
+/// Where an init script is: `share/axiom/` in a Homebrew install (`pkgshare`), `gradle/` in a
+/// release tarball or a source checkout.
+fn init_script_path(home: &Path, file: &str) -> PathBuf {
+    let pkg = home.join("share/axiom").join(file);
+    if pkg.is_file() { pkg } else { home.join("gradle").join(file) }
 }
 
 fn find_agent_jar() -> Option<PathBuf> {
@@ -512,17 +540,58 @@ fn require_flag(args: &[String], key: &str) -> PathBuf {
 }
 
 fn print_usage() {
-    println!("axiom 0.1.0 — 100% sound deterministic test selection & fast execution for Gradle monorepos");
-    println!("  axiom path       <home|shadow-init|export-init|agent-jar>");
-    println!("  axiom composites --repo <dir>");
-    println!("  axiom hash-class --file <Foo.class>");
-    println!("  axiom select     --golden <golden.axg> --current <current.axg>");
-    println!("  axiom <snapshot|stage1|pack|run|daemon|merge-check|replay|graph|verify> [flags]");
+    println!("axiom {VERSION} — 100% sound deterministic test selection & fast execution for Gradle monorepos");
+    println!("  axiom path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|agent-jar>");
+    println!("  axiom composites  --repo <dir>");
+    println!("  axiom hash-class  --file <Foo.class>");
+    println!("  axiom select      --golden <golden.axg> --current <current.axg>");
+    println!("  axiom select      --repo <dir> --golden <golden.axb> [--manifest <tsv>] [--build-status <file>] [--out <file>] [--heavy-out <file>]");
+    println!("  axiom run         --manifest <tsv> [--tests ALL|@file|ids] [--build-status <file>] [--lane all|fast|heavy]");
+    println!("                    [--stop-build-daemons] [--memory-budget <size>]");
+    println!("  axiom verify      --repo <dir> --golden <golden.axb> --actual-witness-dir <dir>");
+    println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-check|replay|delta|apply-delta|attest|apksim-select> [flags]");
+    println!("Exit codes: 0 ok | 1 test failures or error | 2 verify found soundness violations | 3 build status refused");
 }
 
 #[cfg(test)]
 mod tests {
+    use super::jvm_only_select_flag;
+
+    #[test]
+    fn native_select_refuses_flags_it_would_ignore() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(None, jvm_only_select_flag(&args(&["axiom", "select", "--golden", "g.axg", "--current", "c.axg"])));
+        assert_eq!(Some("--build-status"),
+            jvm_only_select_flag(&args(&["axiom", "select", "--golden", "g", "--current", "c", "--build-status", "s.txt"])));
+        assert_eq!(Some("--manifest"), jvm_only_select_flag(&args(&["axiom", "select", "--manifest=m.tsv"])));
+    }
+
     use super::*;
+
+    #[test]
+    fn every_packaged_init_script_has_a_path_name() {
+        assert_eq!(init_script_file("build-status-init"), Some("axiom-build-status.init.gradle.kts"));
+        assert_eq!(init_script_file("export-init"), Some("axiom-export.init.gradle.kts"));
+        assert_eq!(init_script_file("nope"), None);
+        // Each name must match a script in gradle/, which release.yml packages as gradle/*.init.gradle.kts.
+        let gradle_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../gradle");
+        for (name, file) in INIT_SCRIPTS {
+            assert!(gradle_dir.join(file).is_file(), "{name}: gradle/{file} does not exist");
+        }
+    }
+
+    #[test]
+    fn init_script_path_prefers_the_homebrew_location() {
+        let home = env::temp_dir().join(format!("axiom-cli-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("gradle")).unwrap();
+        let file = "axiom-build-status.init.gradle.kts";
+        assert_eq!(init_script_path(&home, file), home.join("gradle").join(file));
+        fs::create_dir_all(home.join("share/axiom")).unwrap();
+        fs::write(home.join("share/axiom").join(file), "").unwrap();
+        assert_eq!(init_script_path(&home, file), home.join("share/axiom").join(file));
+        let _ = fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn sha256_matches_standard_vector() {

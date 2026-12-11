@@ -104,7 +104,9 @@ class WorkerSchedulingTest {
         assertEquals("4g", plan.heavyHeapFor(""), "no heap in the manifest: the default");
         assertEquals("4g", plan.heavyHeapFor("2g"), "a smaller Gradle heap does not shrink it");
         assertEquals("6144m", plan.heavyHeapFor("6g"), "the module's Gradle test task asks for more");
-        assertEquals((15 * 1024 - 512) + "m", plan.heavyHeapFor("64g"), "never more than the budget holds");
+        // never more than the budget holds, with a heavy worker's larger outside memory (an eighth of its heap) counted
+        assertEquals("13653m", plan.heavyHeapFor("64g"));
+        assertTrue(plan.heavyPermitsFor(plan.heavyHeapFor("64g")) <= 15 * 1024);
 
         // --threads and --worker-heap past the budget are honoured, and one heavy worker always fits
         assertEquals(15 * 2560, AxiomRunner.MemoryPlan.of(15, "2g", "4g", 10 * gib).totalMb());

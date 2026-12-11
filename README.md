@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.3/axiom-v0.3.3-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.4/axiom-v0.3.4-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -56,6 +56,79 @@ axiom run --manifest /tmp/axiom/classpaths.tsv --tests @/tmp/axiom/selected.txt
 
 See the [Quick start](https://axiom-ci.web.app/quickstart/) and [CI & Merge Queue guide](https://axiom-ci.web.app/ci-and-merge-queue/) for Shadow Mode (`axiom verify`), warm daemon mode (`axiom daemon`), and merge-queue proof reuse (`axiom merge-check`).
 
+## PR pilot job (v0.3.4)
+
+A PR job that gates on Axiom has four steps, and it must **fail closed**: if the compile fails (a real error, or a flaky KSP/kapt task), the class directories still hold the previous build's classes, `axiom select` sees no change in the edited module, and the tests that should run are skipped. The build-status init script records the outcome of the compile, and `select` / `run` refuse to work without a successful one.
+
+```bash
+rm -f .axiom/build-status.txt .axiom/classpaths.tsv      # a stale stamp must never vouch for this build
+./gradlew \
+  -I "$(axiom path build-status-init)" -Daxiom.buildStatus=$PWD/.axiom/build-status.txt \
+  -I "$(axiom path export-init)" -Daxiom.manifest=$PWD/.axiom/classpaths.tsv \
+  :app:compileDebugUnitTestKotlin :core:compileTestKotlin axiomExportClasspath \
+  || exit $?    # stop here if Gradle fails: the stamp records the task graph, not every late failure
+
+axiom select --repo . --golden .axiom/golden.axb --manifest .axiom/classpaths.tsv \
+  --build-status .axiom/build-status.txt --out .axiom/selected.txt
+axiom run --manifest .axiom/classpaths.tsv --tests @.axiom/selected.txt \
+  --build-status .axiom/build-status.txt --lane fast --stop-build-daemons
+```
+
+1. **Compile** the main and test classes with `axiom-build-status.init.gradle.kts`, in the same invocation that exports the manifest. The script writes a small stamp (`axiom-build-status 1`, `outcome=success|failure`, one `failedTask=` line per failed task) when the build finishes, also when Gradle reuses its configuration cache. Delete the stamp before Gradle runs: a crashed or killed Gradle writes none.
+2. **Optionally stop the build daemons** (`axiom run --stop-build-daemons`): on a CI runner the Gradle daemon that just compiled keeps several GiB that the test workers can use instead.
+3. **Select** with `--build-status`: exit code 3 if the stamp is missing, malformed, or says the build failed. Any failed task refuses, a test task included: without `--continue` Gradle compiles nothing after the first failure. So write the stamp from a compile-only invocation.
+4. **Run** by lane. Classes that need the heavy worker (more heap than a normal worker, such as ArchUnit suites) are often the critical path of a PR, so run `--lane fast` in the PR job and `--lane heavy` as a parallel job; `--lane all` (the default) runs both in one job.
+
+Keep a **nightly job** on `main` that runs the full suite under Gradle with the shadow init script, checks it with `axiom verify` against the previous golden store (exit code 2 on a soundness violation), and snapshots and packs the new golden store the PR jobs restore.
+
+With the GitHub Action, `mode: pr` does all four steps:
+
+```yaml
+jobs:
+  axiom-pr:            # fast lane: gates the PR
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: actions/cache/restore@v4          # golden store written by the nightly job
+        with:
+          path: .axiom/golden.axb
+          key: axiom-golden-${{ github.sha }}
+          restore-keys: axiom-golden-
+      - uses: aglose/axiom@v0.3.4
+        with:
+          mode: pr
+          compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
+          lane: fast
+          run-args: --memory-budget 40g
+  axiom-pr-heavy:      # heavy lane (ArchUnit): same steps, in parallel
+    runs-on: ubuntu-24.04
+    steps:
+      # ... checkout, setup-java and cache restore as above ...
+      - uses: aglose/axiom@v0.3.4
+        with:
+          mode: pr
+          compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
+          lane: heavy
+```
+
+`mode: pr` inputs: `gradle-command` (default `./gradlew`), `compile-tasks` (required), `gradle-args`, `manifest` (default `.axiom/classpaths.tsv`), `export-manifest` (default `true`: export in the compile invocation), `export-tasks` (default `axiomExportClasspath`), `build-status` (default `.axiom/build-status.txt`), `lane` (default `all`), `stop-build-daemons` (default `true`), `run-args`, `heavy-out`. It fails the step without selecting anything when Gradle fails (printing the stamp), and passes on the exit code of `axiom select` / `axiom run`.
+
+New flags in v0.3.4:
+
+| Flag | Command | Meaning |
+|---|---|---|
+| `--build-status <file>` | `select`, `run` | Refuse (exit 3) unless the stamp from `axiom-build-status.init.gradle.kts` says the build succeeded |
+| `--lane all\|fast\|heavy` | `run` | Run every selected class, only those for normal workers, or only those for the heavy worker |
+| `--stop-build-daemons` | `run` | Stop this job's Gradle daemons, Kotlin compile daemons and Gradle worker processes first, so their memory goes to test workers. Only processes of the same user in the same cgroup are stopped (on Linux; on macOS, all of the user's, including the IDE's), never a build that axiom runs inside, and inside a Gradle build no Kotlin daemon. Two runners that share one user and one cgroup stop each other's daemons, so don't turn it on there |
+| `--memory-budget <size>` | `run` | Memory (`40g`, `6144m`) all test workers together may use, instead of the measured free memory |
+| `--heavy-out <file>` | `select` (with `--manifest`) | Also write the selected tests that run on the heavy worker, one per line (empty when there are none) |
+| `--memory-log-seconds <s>` | `run` | On Linux, log free memory and live workers this often during the run (default `30`, `0` turns it off) |
+| `--isolated-retries <n>` | `run` | How many classes that failed after others may be rerun alone (default now scales with the run: at least 20, one per 25 classes) |
+
+Exit codes: `0` success, `1` test failures (or a usage error), `2` `axiom verify` found soundness violations, `3` the build status was refused.
+
 ## At a glance
 
 Measured on HomeSafe (3,679 unit tests across 9 KMP/Android modules, JDK 25 Apple Silicon) and 5 additional real-world Android monorepos:
@@ -85,9 +158,9 @@ See [Benchmarks](https://axiom-ci.web.app/benchmarks/) and [Soundness Proof](htt
 - **`jvm/axiom-agent`** — 308 KB shaded ASM bytecode agent, canonical semantic hasher, Stage-1 planner, `.axb`/`.axd` binary store, `AxiomRunner`, `AxiomDaemon`, `CommitReplayOracle`, and `MergeQueueVerifier`.
 - **`jvm/axiom-dsl`** — Opt-in hermetic testing primitives (`@UnitProof`, `AxiomClock`, `AxiomFakes` zero-ByteBuddy interface fakes).
 - **`crates/axiom-cli`** — Zero-dependency native Rust CLI (`axiom`) with built-in JVM `.class` parser, multi-composite discovery, and seamless JVM delegation.
-- **`gradle/`** — Stateless `gradle.lifecycle.beforeProject` init scripts (100% Gradle 9.x Isolated Projects & Configuration Cache compliant).
+- **`gradle/`** — Stateless `gradle.lifecycle.beforeProject` init scripts (100% Gradle 9.x Isolated Projects & Configuration Cache compliant), and `axiom-build-status.init.gradle.kts`, which records whether the compile succeeded (Gradle 8.1+, Configuration Cache compliant).
 - **`website/`** — Documentation site source published at [axiom-ci.web.app](https://axiom-ci.web.app).
-- **`Formula/axiom.rb`** — Homebrew formula synced to `aglose/homebrew-tap`.
+- **`Formula/axiom.rb`** — Homebrew formula, regenerated by the release workflow for every tag and synced to `aglose/homebrew-tap`.
 
 ## Building from source
 

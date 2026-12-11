@@ -52,7 +52,12 @@ import java.util.function.LongSupplier;
  * before it in the same JVM (a leaked static, a Mockito matcher left on the thread). A class
  * that fails in a JVM that had already run other classes is therefore run once more, alone in
  * a fresh JVM, and that second result is the one that counts. A class that passes alone is
- * listed in the notes; a real failure fails twice and is reported once.
+ * listed in the notes; a real failure fails twice and is reported once. How many classes may
+ * be run again alone grows with the run ({@link #isolatedRetryBudget}).
+ *
+ * <p><b>Every failure says how it came about.</b> Its message starts with a tag in brackets
+ * (failed alone, failed in a shared JVM and again alone, failed in a shared JVM and not retried,
+ * worker died, did not run, no result from worker), and the notes count the failures per tag.
  *
  * <p><b>Memory pressure.</b> The plan made before the run cannot know what else will want
  * memory during it (a Gradle daemon that is still alive, worker memory outside the heap). The
@@ -66,7 +71,27 @@ final class ForkedRun {
     private static final long MIB = 1024L * 1024L;
     private static final long GIB = 1024L * MIB;
     private static final boolean TRACE = Boolean.getBoolean("axiom.runner.trace");
-    private static final int DEFAULT_ISOLATED_RETRIES = 20;
+    /** Fewest classes that may be run again alone, however small the run. */
+    private static final int MIN_ISOLATED_RETRIES = 20;
+    /** One class in this many of the run may be run again alone. */
+    private static final int CLASSES_PER_ISOLATED_RETRY = 25;
+    private static final long DEFAULT_MEMORY_LOG_MS = 30_000L;
+    /** What a test is estimated at when the golden has no duration for it ({@code AxiomRunner.WarmPool}). */
+    private static final long UNRECORDED_TEST_US = 1_000L;
+
+    // How a failure came about: the tag at the start of its message
+    static final String FAILED_ALONE = "failed alone";
+    static final String FAILED_AGAIN_ALONE = "failed in a shared JVM and again alone";
+    static final String NOT_RETRIED_BUDGET = "failed in a shared JVM; not retried: isolated-retry budget used up";
+    static final String NOT_RETRIED_OFF = "failed in a shared JVM; not retried: isolated retries are off";
+    static final String WORKER_DIED = "worker died";
+    static final String NO_RESULT = "no result from worker";
+    static final String DID_NOT_RUN_NO_ROW = "did not run: no manifest row";
+    static final String DID_NOT_RUN_NO_JVM = "did not run: worker JVM could not start";
+    /** Prefix of the note that counts failures per tag. */
+    static final String FAILURES_BY_PATH = "failures by path: ";
+    /** Prefix of the note (and stdout line) about each heavy class. */
+    static final String HEAVY_CLASS = AxiomRunner.HEAVY_CLASS_NOTE;
     /** JVM messages that mean the worker never got as far as running a test. */
     private static final String[] LAUNCH_FAILURES = {
         "Could not create the Java Virtual Machine",
@@ -96,8 +121,13 @@ final class ForkedRun {
     private final AtomicInteger governorTickets = new AtomicInteger();
     private final AtomicInteger passedCount = new AtomicInteger();
     private final AtomicInteger failedCount = new AtomicInteger();
-    private final AtomicInteger isolatedRetriesLeft =
-            new AtomicInteger(Math.max(0, Integer.getInteger("axiom.runner.isolated.retries", DEFAULT_ISOLATED_RETRIES)));
+    /** Classes that may still be run again alone; set when the run knows how many classes it has. */
+    private int isolatedRetries;
+    private final AtomicInteger isolatedRetriesLeft = new AtomicInteger();
+    /** Classes that failed in a shared JVM after the isolated-retry budget was used up. */
+    private final AtomicInteger notRetriedForBudget = new AtomicInteger();
+    private final Map<String, AtomicInteger> failuresByTag = new ConcurrentHashMap<>();
+    private final List<HeavyRun> heavyRuns = Collections.synchronizedList(new ArrayList<>());
     private final List<String> failures = Collections.synchronizedList(new ArrayList<>());
     private final List<String> notes = Collections.synchronizedList(new ArrayList<>());
     private final AtomicInteger namesOfOtherTasks = new AtomicInteger();
@@ -106,6 +136,7 @@ final class ForkedRun {
     /** Rows whose worker JVM cannot be started at all, and why. */
     private final Map<String, String> brokenRows = new ConcurrentHashMap<>();
     private final Set<Worker> liveNormalWorkers = ConcurrentHashMap.newKeySet();
+    private final Set<Worker> liveHeavyWorkers = ConcurrentHashMap.newKeySet();
 
     ForkedRun(
             Map<String, ModuleClasspath> classpaths,
@@ -135,22 +166,30 @@ final class ForkedRun {
 
     RunSummary run(Map<String, List<TestSpec>> byModule, int totalRequested, long tStart) throws Exception {
         this.tStart = tStart;
-        this.mem = MemoryPlan.of(
-                threads, AxiomRunner.workerHeap(), AxiomRunner.heavyWorkerHeap(),
-                Long.getLong("axiom.worker.budget.bytes", -1L));
-        this.memory = new ResizableSemaphore(mem.totalMb());
+        long budgetBytes = Long.getLong("axiom.worker.budget.bytes", -1L);
+        this.mem = MemoryPlan.of(threads, AxiomRunner.workerHeap(), AxiomRunner.heavyWorkerHeap(), budgetBytes);
 
-        // Classes known to need the large heap never go to a normal worker
+        Set<String> distinctClasses = new java.util.HashSet<>();
+        for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
+            for (TestSpec spec : e.getValue()) distinctClasses.add(e.getKey() + "\t" + spec.className());
+        }
+        this.isolatedRetries = isolatedRetryBudget(distinctClasses.size(), System.getProperty("axiom.runner.isolated.retries"));
+        this.isolatedRetriesLeft.set(isolatedRetries);
+
+        // Classes known to need the large heap never go to a normal worker. That holds even when
+        // the heavy heap is no larger than a normal one (--worker-heap at or above --heavy-heap):
+        // the heavy worker also differs in its collector and initial heap (WorkerLauncher.Kind),
+        // its heap may still grow into the room the run leaves, and --lane heavy / select
+        // --heavy-out name exactly these classes.
         Map<String, List<TestSpec>> normal = new TreeMap<>();
         for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
             ModuleClasspath mcp = classpaths.get(e.getKey());
-            boolean largerHeapExists = mcp != null
-                    && AxiomRunner.parseMemorySize(mem.heavyHeapFor(mcp.maxHeap())) > mem.heapBytes();
+            boolean rowKnown = mcp != null;
             Map<String, List<TestSpec>> heavyByClass = new LinkedHashMap<>();
             Map<String, Boolean> isHeavy = new HashMap<>();
             List<TestSpec> rest = new ArrayList<>();
             for (TestSpec spec : e.getValue()) {
-                boolean heavy = largerHeapExists && isHeavy.computeIfAbsent(spec.className(), cls -> {
+                boolean heavy = rowKnown && isHeavy.computeIfAbsent(spec.className(), cls -> {
                     for (ClassLocation loc : AxiomRunner.locateAll(classIndex, cls)) {
                         if (loc.moduleId().equals(e.getKey())) return AxiomRunner.needsLargeHeap(loc.classFile());
                     }
@@ -164,14 +203,23 @@ final class ForkedRun {
                 long us = 0L;
                 for (TestSpec spec : specs) us += spec.estimatedUs();
                 heavyQueue.add(new ModuleChunk(e.getKey(), specs, us, 0));
-                System.err.printf("[axiom-runner] %s uses ArchUnit: it runs on its own worker with -Xmx%s%n",
-                        specs.get(0).className(), mem.heavyHeapFor(mcp.maxHeap()));
             }
         }
 
         List<ModuleChunk> chunks = AxiomRunner.planChunks(normal, threads, this::classCap);
         this.scheduler = new ChunkScheduler(chunks);
         int workerCount = Math.min(threads, Math.max(1, chunks.size() + heavyQueue.size()));
+        if (!heavyQueue.isEmpty() && Boolean.getBoolean(MemoryPlan.HEAVY_AUTO_PROPERTY)) {
+            // The heavy heap was not asked for: give it what the normal workers of this run leave
+            int heavyAtOnce = Math.min(heavyQueue.size(), workerCount);
+            int normalAtOnce = Math.min(workerCount - heavyAtOnce, chunks.size());
+            this.mem = mem.withHeavyRoom(normalAtOnce, heavyAtOnce, budgetBytes);
+        }
+        this.memory = new ResizableSemaphore(mem.totalMb());
+        for (ModuleChunk heavy : heavyQueue) {
+            System.err.printf("[axiom-runner] %s uses ArchUnit: it runs on its own worker with -Xmx%s%n",
+                    heavy.specs().get(0).className(), mem.heavyHeapFor(classpaths.get(heavy.moduleId()).maxHeap()));
+        }
         List<Callable<Void>> workers = new ArrayList<>(workerCount);
         for (int w = 0; w < workerCount; w++) {
             workers.add(() -> {
@@ -193,6 +241,15 @@ final class ForkedRun {
             notes.add(namesOfOtherTasks.get() + " class(es) that several test tasks have (product flavors) were asked for test"
                     + " names that only another of those tasks has; each task ran the names it has");
         }
+        if (notRetriedForBudget.get() > 0) {
+            notes.add(notRetriedForBudget.get() + " class(es) failed in a JVM that had run other classes first and were not"
+                    + " run again alone: the isolated-retry budget of " + isolatedRetries + " was used up. Some of them may"
+                    + " pass alone, as under Gradle; raise the budget with --isolated-retries");
+        }
+        String byPath = failuresByPath();
+        if (!byPath.isEmpty()) notes.add(byPath);
+        // What the per-PR critical path cost and why; `axiom run` prints these next to the summary
+        notes.addAll(heavyReport());
         long execMs = (System.nanoTime() - tStart) / 1_000_000L;
         return new RunSummary(
                 totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs,
@@ -257,7 +314,7 @@ final class ForkedRun {
                     scheduler.leave(loadedRow);
                     loadedRow = null;
                     if (chunk != null) {
-                        failChunk(chunk, "the manifest has no row " + chunk.moduleId());
+                        failChunk(chunk, DID_NOT_RUN_NO_ROW, "the manifest has no row " + chunk.moduleId());
                         continue;
                     }
                     if (heavyQueue.isEmpty()) break;
@@ -275,7 +332,7 @@ final class ForkedRun {
                     memory.release(mem.normalMb());
                     scheduler.leave(loadedRow);
                     loadedRow = null;
-                    failChunk(chunk, broken);
+                    failChunk(chunk, DID_NOT_RUN_NO_JVM, broken);
                     continue;
                 }
 
@@ -286,7 +343,7 @@ final class ForkedRun {
                     if (worker != null) stop(worker);
                     worker = null; // the permits stay with this thread while the JVM is replaced
                     try {
-                        worker = launcher.start(mcp, AxiomRunner.workerHeap());
+                        worker = launcher.start(mcp, AxiomRunner.workerHeap(), WorkerLauncher.Kind.NORMAL);
                     } catch (IOException | RuntimeException e) {
                         memory.release(mem.normalMb());
                         throw e;
@@ -311,7 +368,7 @@ final class ForkedRun {
                     } else if (ranNothingYet && isLaunchFailure(lastOutput)) {
                         String reason = "its worker JVM could not be started (" + why + "): " + lastOutput;
                         brokenRows.put(chunk.moduleId(), reason);
-                        failChunk(chunk, reason);
+                        failChunk(chunk, DID_NOT_RUN_NO_JVM, reason);
                     } else {
                         normalWorkerDied(chunk, mcp, why, lastOutput);
                     }
@@ -351,18 +408,116 @@ final class ForkedRun {
         return false;
     }
 
-    private void failChunk(ModuleChunk chunk, String reason) {
+    private void failChunk(ModuleChunk chunk, String tag, String reason) {
         failedCount.addAndGet(chunk.specs().size());
-        failures.add(chunk.moduleId() + " -> " + chunk.specs().size() + " tests of "
+        addFailure(tag, chunk.moduleId() + " -> " + chunk.specs().size() + " tests of "
                 + String.join(", ", chunk.classNames()) + " did not run: " + reason);
+    }
+
+    /** Adds one failure with the tag that says how it came about, and counts it. */
+    private void addFailure(String tag, String failure) {
+        failures.add(tagged(tag, failure));
+        failuresByTag.computeIfAbsent(tag, t -> new AtomicInteger()).incrementAndGet();
+    }
+
+    /**
+     * A failure line with {@code [tag]} at the start of its message: {@code id -> [tag] message}.
+     * The id stays first, so a line still starts with the test it is about, and the message
+     * is otherwise unchanged. A line without {@code " -> "} gets the tag in front.
+     */
+    static String tagged(String tag, String failure) {
+        int arrow = failure.indexOf(" -> ");
+        if (arrow < 0) return "[" + tag + "] " + failure;
+        return failure.substring(0, arrow + 4) + "[" + tag + "] " + failure.substring(arrow + 4);
+    }
+
+    /** One line that counts the failures per tag, in a fixed order; empty if nothing failed. */
+    private String failuresByPath() {
+        List<String> parts = new ArrayList<>();
+        for (String tag : new TreeMap<>(failuresByTag).keySet()) {
+            parts.add(failuresByTag.get(tag).get() + " [" + tag + "]");
+        }
+        return parts.isEmpty() ? "" : FAILURES_BY_PATH + String.join(", ", parts);
+    }
+
+    /**
+     * How many classes that failed in a JVM that had run others first may be run again alone:
+     * an explicit {@code axiom.runner.isolated.retries} ({@code --isolated-retries}) as given,
+     * otherwise one class in {@value #CLASSES_PER_ISOLATED_RETRY} of the run and never fewer
+     * than {@value #MIN_ISOLATED_RETRIES}. A full suite of thousands of classes in shared JVMs
+     * has more classes that depend on what ran before them than a fixed 20.
+     */
+    static int isolatedRetryBudget(int distinctClasses, String explicit) {
+        if (explicit != null && !explicit.isBlank()) {
+            try {
+                return Math.max(0, Integer.parseInt(explicit.trim()));
+            } catch (NumberFormatException e) {
+                // not a number: the default applies
+            }
+        }
+        return Math.max(MIN_ISOLATED_RETRIES, distinctClasses / CLASSES_PER_ISOLATED_RETRY);
+    }
+
+    /**
+     * What one heavy class cost.
+     *
+     * @param stats what its worker measured, or null if the worker died
+     * @param recordedUs its duration in the golden (recorded at snapshot time), or -1 if unknown
+     */
+    record HeavyRun(String moduleId, String className, String heap, long wallMs, ClassStats stats, long recordedUs) {}
+
+    /** One line per heavy class, in the order they finished. */
+    List<String> heavyReport() {
+        List<String> out = new ArrayList<>();
+        synchronized (heavyRuns) {
+            for (HeavyRun h : heavyRuns) out.add(describe(h));
+        }
+        return out;
+    }
+
+    static String describe(HeavyRun h) {
+        StringBuilder sb = new StringBuilder(HEAVY_CLASS).append(h.className())
+                .append(" (").append(h.moduleId()).append(", -Xmx").append(h.heap()).append("): ");
+        ClassStats s = h.stats();
+        if (s == null) {
+            sb.append(String.format(java.util.Locale.ROOT, "worker died after %.1f s", h.wallMs() / 1000.0));
+        } else {
+            sb.append(String.format(java.util.Locale.ROOT, "%.1f s wall, GC %.1f s", h.wallMs() / 1000.0, s.gcMs() / 1000.0));
+            if (h.wallMs() > 0L) sb.append(String.format(java.util.Locale.ROOT, " (%d%%)", Math.min(100L, s.gcMs() * 100L / h.wallMs())));
+            sb.append(" in ").append(s.gcCount()).append(" collections");
+            if (s.peakHeapBytes() >= 0L) {
+                sb.append(String.format(java.util.Locale.ROOT, ", peak heap %.2f of %.2f GiB",
+                        s.peakHeapBytes() / (double) GIB, s.maxHeapBytes() / (double) GIB));
+            }
+        }
+        if (h.recordedUs() >= 0L) {
+            sb.append(String.format(java.util.Locale.ROOT, "; recorded at snapshot time: %.1f s", h.recordedUs() / 1_000_000.0));
+        } else {
+            sb.append("; no duration recorded at snapshot time");
+        }
+        return sb.toString();
+    }
+
+    /** The golden's duration of a chunk, or -1 if none of its tests has one. */
+    private static long recordedUs(ModuleChunk chunk) {
+        long us = 0L;
+        boolean known = false;
+        for (TestSpec s : chunk.specs()) {
+            us += s.estimatedUs();
+            if (s.estimatedUs() != UNRECORDED_TEST_US) known = true;
+        }
+        return known ? us : -1L;
     }
 
     /** Runs one class alone on a worker with the heavy heap; the caller holds no permits. */
     private void runHeavy(ModuleChunk chunk) throws Exception {
         ModuleClasspath mcp = classpaths.get(chunk.moduleId());
-        if (mcp == null) return;
+        if (mcp == null) {
+            failChunk(chunk, DID_NOT_RUN_NO_ROW, "the manifest has no row " + chunk.moduleId());
+            return;
+        }
         String heap = mem.heavyHeapFor(mcp.maxHeap());
-        int permits = mem.permitsFor(heap);
+        int permits = mem.heavyPermitsFor(heap);
         int missing = permits - memory.availablePermits();
         int addedTickets = 0;
         if (missing > 0) {
@@ -377,8 +532,10 @@ final class ForkedRun {
         String reply;
         String why = null;
         String lastOutput = "";
+        long started = System.nanoTime();
         try {
-            Worker worker = launcher.start(mcp, heap);
+            Worker worker = launcher.start(mcp, heap, WorkerLauncher.Kind.HEAVY);
+            liveHeavyWorkers.add(worker);
             try {
                 reply = send(worker, chunk);
                 if (reply == null) {
@@ -386,15 +543,27 @@ final class ForkedRun {
                     lastOutput = worker.lastOutput(4);
                 }
             } finally {
+                liveHeavyWorkers.remove(worker);
                 worker.stop();
             }
         } finally {
             memory.release(permits);
         }
+        long wallMs = (System.nanoTime() - started) / 1_000_000L;
+        String className = chunk.specs().get(0).className();
+        ClassStats stats = null;
+        if (reply != null) {
+            for (ClassOutcome o : parseReply(reply)) {
+                if (o.className().equals(className)) stats = o.stats();
+            }
+            // A reply without stats (it cannot happen with this worker) still says the class ran
+            if (stats == null) stats = new ClassStats(wallMs, 0L, 0L, -1L, AxiomRunner.parseMemorySize(heap));
+        }
+        heavyRuns.add(new HeavyRun(chunk.moduleId(), className, heap, wallMs, stats, recordedUs(chunk)));
         if (reply == null) {
             failedCount.addAndGet(chunk.specs().size());
-            failures.add(chunk.moduleId() + " -> forked worker terminated unexpectedly on "
-                    + chunk.specs().get(0).className() + " (" + chunk.specs().size()
+            addFailure(WORKER_DIED, chunk.moduleId() + " -> forked worker terminated unexpectedly on "
+                    + className + " (" + chunk.specs().size()
                     + " tests), run alone with -Xmx" + heap + ": " + why
                     + ". If the class needs more memory, raise --heavy-heap"
                     + (lastOutput.isEmpty() ? "" : ". Last output: " + lastOutput));
@@ -438,9 +607,43 @@ final class ForkedRun {
         return reply;
     }
 
-    /** What a worker reported for one class of a chunk. */
-    record ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes) {}
+    /**
+     * What a worker measured while one class ran.
+     *
+     * @param peakHeapBytes the most heap in use, or -1 if it was not measured
+     */
+    record ClassStats(long wallMs, long gcMs, long gcCount, long peakHeapBytes, long maxHeapBytes) {
 
+        /** Parses the stats column of a reply; keys it does not know are skipped, missing ones are -1 (0 for GC). */
+        static ClassStats parse(String column) {
+            Map<String, Long> values = new HashMap<>();
+            for (String pair : column.split(",")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                try {
+                    values.put(pair.substring(0, eq).trim(), Long.parseLong(pair.substring(eq + 1).trim()));
+                } catch (NumberFormatException e) {
+                    // a value of a newer worker this coordinator does not read
+                }
+            }
+            return new ClassStats(
+                    values.getOrDefault("wallMs", -1L), values.getOrDefault("gcMs", 0L), values.getOrDefault("gcCount", 0L),
+                    values.getOrDefault("peakHeap", -1L), values.getOrDefault("maxHeap", -1L));
+        }
+    }
+
+    /**
+     * What a worker reported for one class of a chunk.
+     *
+     * @param stats what the class cost, or null in a reply without the stats column
+     */
+    record ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats) {
+        ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes) {
+            this(className, passed, failed, failures, notes, null);
+        }
+    }
+
+    /** Parses a worker's reply; a reply of a worker without the stats column (or the notes column) is read as well. */
     static List<ClassOutcome> parseReply(String payload) {
         List<ClassOutcome> out = new ArrayList<>();
         for (String line : AxiomWorkerMain.unb64(payload).split("\n")) {
@@ -450,7 +653,8 @@ final class ForkedRun {
             out.add(new ClassOutcome(
                     p[0], Integer.parseInt(p[1]), Integer.parseInt(p[2]),
                     p.length > 3 ? lines(AxiomWorkerMain.unb64(p[3])) : List.of(),
-                    p.length > 4 ? lines(AxiomWorkerMain.unb64(p[4])) : List.of()));
+                    p.length > 4 ? lines(AxiomWorkerMain.unb64(p[4])) : List.of(),
+                    p.length > 5 && !p[5].isBlank() ? ClassStats.parse(p[5]) : null));
         }
         return out;
     }
@@ -479,7 +683,8 @@ final class ForkedRun {
             List<TestSpec> specs = specsByClass.remove(o.className());
             if (specs == null) continue;
             String retryKey = chunk.moduleId() + "\t" + o.className();
-            if (o.failed() > 0 && !alone && !chunk.isolated() && takeTicket(isolatedRetriesLeft)) {
+            boolean shared = !alone && !chunk.isolated();
+            if (o.failed() > 0 && shared && takeTicket(isolatedRetriesLeft)) {
                 firstAttemptFailure.put(retryKey, o.failures().isEmpty() ? "" : o.failures().get(0));
                 long us = 0L;
                 for (TestSpec s : specs) us += s.estimatedUs();
@@ -488,7 +693,18 @@ final class ForkedRun {
             }
             passedCount.addAndGet(o.passed());
             failedCount.addAndGet(o.failed());
-            failures.addAll(o.failures());
+            String tag;
+            if (firstAttemptFailure.containsKey(retryKey)) {
+                tag = FAILED_AGAIN_ALONE;
+            } else if (!shared) {
+                tag = FAILED_ALONE;
+            } else if (isolatedRetries == 0) {
+                tag = NOT_RETRIED_OFF;
+            } else {
+                tag = NOT_RETRIED_BUDGET;
+                if (o.failed() > 0) notRetriedForBudget.incrementAndGet();
+            }
+            for (String failure : o.failures()) addFailure(tag, failure);
             // A class that several test tasks have was recorded once per task, and each task's
             // names were asked of all of them: a name of the free flavor is expected to be
             // missing from the paid one. One line for all of those instead of one per class.
@@ -506,7 +722,8 @@ final class ForkedRun {
         // A class the worker did not report on was not run: that is never a pass
         for (Map.Entry<String, List<TestSpec>> missing : specsByClass.entrySet()) {
             failedCount.addAndGet(missing.getValue().size());
-            failures.add(missing.getKey() + " -> the worker returned no result for " + missing.getValue().size() + " requested test(s)");
+            addFailure(NO_RESULT, missing.getKey() + " -> the worker returned no result for "
+                    + missing.getValue().size() + " requested test(s)");
         }
         if (!runAgainAlone.isEmpty()) {
             scheduler.requeue(runAgainAlone);
@@ -524,6 +741,10 @@ final class ForkedRun {
      * again later. Once memory has stayed above the resume mark for two seconds, a worker's
      * worth of permits is given back. At least one worker (and the heavy class, if any) can
      * always run.
+     *
+     * <p>Every 30 s ({@code axiom.runner.memory.log.seconds}, 0 for never) it writes one line
+     * to stderr with what is available, the worker JVMs that are alive and what it withholds,
+     * so a CI runner that is lost mid-run leaves a trail in the log up to the moment it went.
      */
     static final class Governor extends Thread {
         private final ForkedRun run;
@@ -533,9 +754,11 @@ final class ForkedRun {
         private final long resumeBytes;
         private final int maxWithheldMb;
         private final int workerCount;
+        private final long logIntervalNanos;
         private int withheldMb;
         private int calmSamples;
         private long lastActionNanos;
+        private long lastLogNanos;
         private boolean saidAtMinimum;
         private volatile boolean done;
 
@@ -545,6 +768,8 @@ final class ForkedRun {
             this.run = run;
             this.probe = probe;
             this.workerCount = workerCount;
+            this.logIntervalNanos = memoryLogIntervalMs(System.getProperty("axiom.runner.memory.log.seconds")) * 1_000_000L;
+            this.lastLogNanos = System.nanoTime();
             long reserve = Long.getLong("axiom.worker.reserve.bytes", -1L);
             if (reserve < 0L) reserve = AxiomRunner.defaultMemoryReserve(startBytes);
             long[] marks = marks(startBytes, reserve, (long) run.mem.normalMb() * MIB);
@@ -552,9 +777,9 @@ final class ForkedRun {
             this.criticalBytes = marks[1];
             this.resumeBytes = marks[2];
             // What one worker or the largest heavy class needs is never withheld
-            int keep = Math.max(run.mem.normalMb(), run.mem.permitsFor(run.mem.heavyHeap()));
+            int keep = Math.max(run.mem.normalMb(), run.mem.heavyPermitsFor(run.mem.heavyHeap()));
             for (ModuleClasspath mcp : run.classpaths.values()) {
-                keep = Math.max(keep, run.mem.permitsFor(run.mem.heavyHeapFor(mcp.maxHeap())));
+                keep = Math.max(keep, run.mem.heavyPermitsFor(run.mem.heavyHeapFor(mcp.maxHeap())));
             }
             this.maxWithheldMb = Math.max(0, run.mem.totalMb() - keep);
         }
@@ -597,6 +822,7 @@ final class ForkedRun {
                 while (!done) {
                     Thread.sleep(250L);
                     long available = probe.getAsLong();
+                    logIfDue(available);
                     if (available <= 0L) continue;
                     long sinceAction = System.nanoTime() - lastActionNanos;
                     if (available < criticalBytes) {
@@ -618,6 +844,45 @@ final class ForkedRun {
             } catch (InterruptedException finished) {
                 // the run is over
             }
+        }
+
+        /**
+         * Milliseconds between two memory lines from {@code axiom.runner.memory.log.seconds}:
+         * 30 s when it is not set or not a number, 0 (no lines) for 0 or less. Fractions of a
+         * second are allowed.
+         */
+        static long memoryLogIntervalMs(String seconds) {
+            if (seconds == null || seconds.isBlank()) return DEFAULT_MEMORY_LOG_MS;
+            double s;
+            try {
+                s = Double.parseDouble(seconds.trim());
+            } catch (NumberFormatException e) {
+                return DEFAULT_MEMORY_LOG_MS;
+            }
+            if (Double.isNaN(s)) return DEFAULT_MEMORY_LOG_MS;
+            if (s <= 0.0) return 0L;
+            return Math.max(1L, (long) Math.min(Long.MAX_VALUE / 1_000_000L, Math.round(s * 1000.0)));
+        }
+
+        private void logIfDue(long available) {
+            if (logIntervalNanos <= 0L) return;
+            long now = System.nanoTime();
+            if (now - lastLogNanos < logIntervalNanos) return;
+            lastLogNanos = now;
+            System.err.println(memoryLine(
+                    (now - run.tStart) / 1_000_000_000L, available, run.liveNormalWorkers.size(), run.liveHeavyWorkers.size(),
+                    withheldMb, run.mem.normalMb()));
+        }
+
+        /** The periodic memory line; {@code availableBytes <= 0} when it could not be read. */
+        static String memoryLine(long elapsedSeconds, long availableBytes, int normalWorkers, int heavyWorkers,
+                int withheldMb, int normalMb) {
+            return String.format(java.util.Locale.ROOT,
+                    "[axiom-runner] memory at %d s: %s available, worker JVMs alive: %d normal + %d heavy,"
+                            + " withheld: %d MiB (%d worker(s))",
+                    elapsedSeconds,
+                    availableBytes > 0L ? String.format(java.util.Locale.ROOT, "%.1f GiB", availableBytes / (double) GIB) : "unknown",
+                    normalWorkers, heavyWorkers, withheldMb, normalMb <= 0 ? 0 : withheldMb / normalMb);
         }
 
         private void takeWorkerOut(long available, boolean now) {

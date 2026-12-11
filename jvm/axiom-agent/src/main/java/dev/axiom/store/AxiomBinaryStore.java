@@ -260,6 +260,43 @@ public final class AxiomBinaryStore {
         return read(inFile).toGoldenStore();
     }
 
+    /**
+     * The tests of a store and how long each took, in the order the store has them.
+     *
+     * @param durationsUs microseconds, one per test id
+     */
+    public record TestTable(String[] testIds, long[] durationsUs) {}
+
+    /**
+     * The test table of a {@code .axb} file and nothing else. Atom keys and hashes are stepped
+     * over without becoming strings, and the posting lists, which come last, are not read at
+     * all: a reader that only asks which tests exist and how long they take holds nothing of
+     * the rest, which is nearly all of a store.
+     */
+    public static TestTable readTestTable(Path inFile) throws IOException {
+        try (InputStream gzip = new GZIPInputStream(Files.newInputStream(inFile), 65536)) {
+            StoreInput dis = new StoreInput(gzip);
+            int magic = dis.readInt();
+            if (magic != MAGIC_STORE) {
+                throw new IOException("Invalid AXB magic header: 0x" + Integer.toHexString(magic));
+            }
+            int atomCount = dis.readInt();
+            for (int i = 0; i < atomCount; i++) {
+                dis.skipUTF();
+                dis.skipUTF();
+            }
+            int testCount = dis.readInt();
+            String[] testIds = new String[testCount];
+            long[] durationsUs = new long[testCount];
+            for (int t = 0; t < testCount; t++) {
+                testIds[t] = dis.readUTF();
+                dis.readUnsignedByte(); // passed and sealed
+                durationsUs[t] = readVarLong(dis);
+            }
+            return new TestTable(testIds, durationsUs);
+        }
+    }
+
     private static IndexedStore read(Path inFile) throws IOException {
         try (InputStream gzip = new GZIPInputStream(Files.newInputStream(inFile), 65536)) {
             StoreInput dis = new StoreInput(gzip);
@@ -513,6 +550,15 @@ public final class AxiomBinaryStore {
                 return new String(b, start, utflen, StandardCharsets.ISO_8859_1);
             }
             return decodeModifiedUtf8(b, start, utflen);
+        }
+
+        /** Steps over what {@link #readUTF} would read. */
+        void skipUTF() throws IOException {
+            require(2);
+            int utflen = ((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF);
+            pos += 2;
+            require(utflen);
+            pos += utflen;
         }
 
         /** The decoding loop of {@code DataInputStream.readUTF}, with its failures. */

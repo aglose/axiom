@@ -3,12 +3,20 @@ package dev.axiom.runner;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.management.MemoryType;
+import java.lang.management.MemoryUsage;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A worker JVM of {@link AxiomRunner}. It serves ONE Gradle test task and is started the way
@@ -19,14 +27,23 @@ import java.util.Map;
  *
  * <p>Protocol, one line each way per chunk of work:
  * <pre>
- * coordinator: RUN_CHUNK \t base64(test ids, one per line)
- * worker:      AXIOM_DONE \t base64(one line per class: class \t passed \t failed \t base64(failures) \t base64(notes))
+ * coordinator: RUN_CHUNK \t base64(test ids, one per line) [\t PEAK_HEAP]
+ * worker:      AXIOM_DONE \t base64(one line per class:
+ *                  class \t passed \t failed \t base64(failures) \t base64(notes) \t stats)
  * </pre>
- * Everything the tests print goes to stderr, so the protocol stream stays clean.
+ * {@code stats} is {@code key=value} pairs separated by commas: {@code wallMs}, {@code gcMs}
+ * and {@code gcCount} (what the class cost, collector pauses included), {@code maxHeap} and,
+ * when the coordinator sent {@code PEAK_HEAP}, {@code peakHeap} (the most heap the class had
+ * in use, in bytes). A reader ignores keys it does not know, and a reply without the stats
+ * column (an older worker) is still a valid reply.
+ *
+ * <p>Everything the tests print goes to stderr, so the protocol stream stays clean.
  */
 public final class AxiomWorkerMain {
 
     public static final String PROTO_PREFIX = "AXIOM_DONE\t";
+    /** Third field of a {@code RUN_CHUNK} line: measure the peak heap of each class. */
+    public static final String WANT_PEAK_HEAP = "PEAK_HEAP";
 
     private AxiomWorkerMain() {}
 
@@ -47,7 +64,10 @@ public final class AxiomWorkerMain {
             if (!line.startsWith("RUN_CHUNK\t")) {
                 continue;
             }
-            String testsRaw = unb64(line.substring("RUN_CHUNK\t".length()));
+            String[] fields = line.split("\t", -1);
+            String testsRaw = unb64(fields[1]);
+            // Only heavy workers ask: the listener costs a little on every collection
+            boolean wantPeak = fields.length > 2 && WANT_PEAK_HEAP.equals(fields[2]) && followHeapPeak();
 
             // Group the requested tests by class, in the order they were sent
             Map<String, List<TestExecution.Requested>> byClass = new LinkedHashMap<>();
@@ -64,13 +84,20 @@ public final class AxiomWorkerMain {
             for (Map.Entry<String, List<TestExecution.Requested>> ce : byClass.entrySet()) {
                 Thread.currentThread().setContextClassLoader(loader);
                 Thread.currentThread().setName("Test worker");
+                long[] gcBefore = gcTotals();
+                if (wantPeak) HeapPeak.reset();
+                long start = System.nanoTime();
                 TestExecution.ClassResult r = TestExecution.runClass(loader, ce.getKey(), ce.getValue());
+                long wallMs = (System.nanoTime() - start) / 1_000_000L;
+                long[] gcAfter = gcTotals();
                 if (reply.length() > 0) reply.append('\n');
                 reply.append(ce.getKey()).append('\t')
                         .append(r.passed()).append('\t')
                         .append(r.failed()).append('\t')
                         .append(b64(String.join("\n", flatten(r.failures())))).append('\t')
-                        .append(b64(String.join("\n", flatten(r.notes()))));
+                        .append(b64(String.join("\n", flatten(r.notes())))).append('\t')
+                        .append(stats(wallMs, gcAfter[0] - gcBefore[0], gcAfter[1] - gcBefore[1],
+                                wantPeak ? HeapPeak.peak() : -1L, Runtime.getRuntime().maxMemory()));
             }
             // Leading newline prevents native/JNI output lacking a trailing '\n' from prefixing the reply
             protoOut.println();
@@ -78,6 +105,86 @@ public final class AxiomWorkerMain {
             protoOut.flush();
         }
         exit();
+    }
+
+    /** The stats column of a reply; a negative peak is left out. */
+    static String stats(long wallMs, long gcMs, long gcCount, long peakHeap, long maxHeap) {
+        return "wallMs=" + wallMs + ",gcMs=" + gcMs + ",gcCount=" + gcCount
+                + (peakHeap >= 0L ? ",peakHeap=" + peakHeap : "") + ",maxHeap=" + maxHeap;
+    }
+
+    /** Whether the peak heap can be followed; a JVM without {@code com.sun.management} cannot. */
+    private static boolean followHeapPeak() {
+        try {
+            return HeapPeak.install();
+        } catch (LinkageError e) {
+            return false;
+        }
+    }
+
+    /** Collector time in ms and number of collections since the JVM started, over all collectors. */
+    private static long[] gcTotals() {
+        long ms = 0L;
+        long count = 0L;
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            ms += Math.max(0L, gc.getCollectionTime());
+            count += Math.max(0L, gc.getCollectionCount());
+        }
+        return new long[] {ms, count};
+    }
+
+    /**
+     * The most heap in use while a class ran. The heap only grows between collections, so the
+     * highest point is what was in use just before one of them; each collector reports that
+     * in its notification. Without notifications (a JVM without {@code jdk.management}) the
+     * peak is unknown.
+     */
+    private static final class HeapPeak {
+        private static final AtomicLong PEAK = new AtomicLong();
+        private static volatile boolean installed;
+
+        /** Starts following the peak; false if this JVM cannot report it. */
+        static synchronized boolean install() {
+            if (installed) return true;
+            try {
+                Set<String> heapPools = new HashSet<>();
+                for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+                    if (pool.getType() == MemoryType.HEAP) heapPools.add(pool.getName());
+                }
+                for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+                    if (!(gc instanceof javax.management.NotificationEmitter emitter)) continue;
+                    emitter.addNotificationListener((notification, handback) -> {
+                        if (!com.sun.management.GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION
+                                .equals(notification.getType())) return;
+                        com.sun.management.GarbageCollectionNotificationInfo info =
+                                com.sun.management.GarbageCollectionNotificationInfo.from(
+                                        (javax.management.openmbean.CompositeData) notification.getUserData());
+                        long used = 0L;
+                        for (Map.Entry<String, MemoryUsage> e : info.getGcInfo().getMemoryUsageBeforeGc().entrySet()) {
+                            if (heapPools.contains(e.getKey())) used += e.getValue().getUsed();
+                        }
+                        PEAK.accumulateAndGet(used, Math::max);
+                    }, null, null);
+                }
+                installed = true;
+            } catch (LinkageError | RuntimeException e) {
+                // No GC notifications in this JVM: the peak stays unknown
+            }
+            return installed;
+        }
+
+        static void reset() {
+            PEAK.set(heapUsed());
+        }
+
+        static long peak() {
+            if (!installed) return -1L;
+            return Math.max(PEAK.get(), heapUsed());
+        }
+
+        private static long heapUsed() {
+            return ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
+        }
     }
 
     /**
