@@ -22,6 +22,8 @@ dependencies {
     // Fixture-only: JUnit 4 runners that AxiomRunner must drive exactly as Gradle does
     testImplementation("junit:junit:4.13.2")
     testImplementation("pl.pragmatists:JUnitParams:1.1.1")
+    // Fixture-only: a test that misuses Mockito, for the misuse report (MockitoMisuse)
+    testImplementation("org.mockito:mockito-core:5.12.0")
 }
 
 tasks.test {

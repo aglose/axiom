@@ -4,6 +4,14 @@ title: Changelog
 
 # Changelog
 
+## v0.3.5
+
+### Workers sized after the daemons' memory is back, and Mockito misuse reports that name the test that made them
+- **`--stop-build-daemons` waits for the memory:** a stopped daemon counted as gone as soon as its main thread was a zombie, while its other threads, and with them its heap, were still exiting. Workers were then sized on memory that was not back yet (an adopter saw "17.3 GiB -> 17.4 GiB" on some runs and "26.7 GiB -> 43.1 GiB" on others). A zombie now counts as gone only when it has one thread left. In a Linux container with a 4 GiB JVM under a 7 GiB limit, available memory after the stop went from 3.0–3.2 GiB to 6.98 GiB, for about 90 ms more wait.
+- **`[test misuses Mockito]`:** Mockito reports an unfinished `verify(mock)`, a matcher used outside stubbing or verification, or an unfinished stubbing at the next Mockito call on the thread, so the test that fails is usually the one after the misuse. Such a failure is now labelled with where the misuse is: in this test, in another test of the run ("is in test FooTest#b at FooTest.kt:14, which ran before this one in the same JVM (or this test called it)"), or only the location when that cannot be proven (setup, a helper, an inherited test, any JUnit Platform failure, whose id is a display name). A test is named only for JUnit 4 failures, whose text confirms the test's own name. Kotlin and Java lambdas and nested classes count as the test they are written in. A note lists the lines to fix. The failure still counts: a Gradle run fails the same way unless it retries the failed test alone.
+
+---
+
 ## v0.3.4
 
 ### ArchUnit off the critical path, fail-closed build status, PR pilot job, and memory diagnostics

@@ -311,6 +311,21 @@ class V034CliRegressionTest {
     }
 
     @Test
+    void aZombieWhoseOtherThreadsAreStillExitingHasNotGivenItsMemoryBack(@TempDir Path temp) throws Exception {
+        // The 20th field is num_threads. The main thread of an exiting JVM is Z while the
+        // other threads, and with them the heap, are still there.
+        Path proc = temp.resolve("proc");
+        String upToThreads = " (java) Z 1 7 1 0 -1 4228428 5519 0 0 0 310 119 0 0 20 0 ";
+        String rest = " 0 30177 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
+        write(Files.createDirectories(proc.resolve("45")), "stat", "45" + upToThreads + "6" + rest);
+        write(Files.createDirectories(proc.resolve("46")), "stat", "46" + upToThreads + "1" + rest);
+        write(Files.createDirectories(proc.resolve("47")), "stat", "47 (a b) c)" + upToThreads.substring(7) + "2" + rest);
+        assertFalse(AxiomRunner.isZombie(proc, 45L), "5 more threads are exiting: the memory is still held");
+        assertTrue(AxiomRunner.isZombie(proc, 46L), "only the main thread's entry is left");
+        assertFalse(AxiomRunner.isZombie(proc, 47L), "fields are counted from the last ')'");
+    }
+
+    @Test
     void badSizingFlagsFailBeforeAnyDaemonIsStopped() {
         Map<String, String> flags = new HashMap<>();
         flags.put("max-workers", "twelve");
