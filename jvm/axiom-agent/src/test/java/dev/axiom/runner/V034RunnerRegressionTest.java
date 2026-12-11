@@ -407,17 +407,17 @@ class V034RunnerRegressionTest {
 
     // ---- helpers ---------------------------------------------------------------------------
 
-    private interface RunBody {
+    interface RunBody {
         AxiomRunner.RunSummary run() throws Exception;
     }
 
-    private record Captured(AxiomRunner.RunSummary summary, String out, String err) {}
+    record Captured(AxiomRunner.RunSummary summary, String out, String err) {}
 
-    private static Captured forked(RunBody body) throws Exception {
+    static Captured forked(RunBody body) throws Exception {
         return run(Map.of(), body);
     }
 
-    private static Captured withProperty(String key, String value, RunBody body) throws Exception {
+    static Captured withProperty(String key, String value, RunBody body) throws Exception {
         return run(Map.of(key, value), body);
     }
 
@@ -455,7 +455,7 @@ class V034RunnerRegressionTest {
     }
 
     /** One-row manifest over the given generated classes and this JVM's test classpath, minus Axiom's own classes. */
-    private static Path manifest(Path temp, Map<String, byte[]> classes, AxiomRunner.Launch launch) throws Exception {
+    static Path manifest(Path temp, Map<String, byte[]> classes, AxiomRunner.Launch launch) throws Exception {
         Path classesDir = Files.createDirectories(temp.resolve("classes/test"));
         for (Map.Entry<String, byte[]> e : classes.entrySet()) {
             Path out = classesDir.resolve(e.getKey() + ".class");

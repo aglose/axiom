@@ -580,16 +580,26 @@ public final class AxiomRunner {
     }
 
     /**
-     * Whether a process has ended. A daemon that was stopped but whose parent does not reap it
-     * (an orphan under a PID 1 that is not an init, as in many containers) stays a zombie, which
-     * {@link ProcessHandle#isAlive} counts as alive; its memory is already free.
+     * Whether a process has ended and its memory is free. A daemon that was stopped but whose
+     * parent does not reap it (an orphan under a PID 1 that is not an init, as in many
+     * containers) stays a zombie, which {@link ProcessHandle#isAlive} counts as alive.
      */
     static boolean hasEnded(ProcessHandle ph, Path procRoot) {
         if (!ph.isAlive()) return true;
         return isZombie(procRoot, ph.pid());
     }
 
-    /** {@code Z} (zombie) or {@code X} (dead) in {@code /proc/<pid>/stat}. */
+    /**
+     * {@code Z} (zombie) or {@code X} (dead) in {@code /proc/<pid>/stat}, with no thread left
+     * but the one that holds the entry.
+     *
+     * <p>The state in that file is the main thread's. When a JVM exits it turns {@code Z}
+     * within milliseconds, while the other threads are still exiting, and the memory is only
+     * free once the last of them is gone: measured on a 4 GiB JVM, {@code Z} showed 9 ms after
+     * SIGTERM and the memory came back 90 ms later, and a Gradle daemon with a 19 GiB heap takes
+     * longer. Counting the early {@code Z} as ended had the available memory measured, and the
+     * workers sized, before the daemon's memory was back.
+     */
     public static boolean isZombie(Path procRoot, long pid) {
         String stat;
         try {
@@ -600,9 +610,14 @@ public final class AxiomRunner {
         // "pid (comm) S ...": the command may hold spaces and parentheses, the state follows the last ')'
         int close = stat.lastIndexOf(')');
         if (close < 0 || close + 2 >= stat.length()) return false;
-        char state = stat.charAt(close + 2);
-        return state == 'Z' || state == 'X';
+        String[] fields = stat.substring(close + 2).trim().split(" ");
+        if (!fields[0].equals("Z") && !fields[0].equals("X")) return false;
+        // num_threads is the 20th field of the line, the 18th from the state on
+        return fields.length <= STAT_NUM_THREADS || parseLongOr(fields[STAT_NUM_THREADS], 1L) <= 1L;
     }
+
+    /** Index of {@code num_threads} in {@code /proc/<pid>/stat}, counted from the state field. */
+    private static final int STAT_NUM_THREADS = 17;
 
     /**
      * Asks each process to end (SIGTERM: a Gradle daemon then shuts down cleanly), waits up to
@@ -660,7 +675,8 @@ public final class AxiomRunner {
             }
             if (allEnded || System.nanoTime() >= deadline) return;
             try {
-                Thread.sleep(100L);
+                // One small file per process: a short interval costs nothing and the run starts sooner
+                Thread.sleep(20L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -1729,6 +1745,14 @@ public final class AxiomRunner {
         }
 
         public RunSummary execute(List<String> requestedIds) throws Exception {
+            // A Mockito misuse report names the test that made it, which is often not the one that failed
+            RunSummary s = executeUnlabelled(requestedIds);
+            boolean all = requestedIds.size() == 1 && "ALL".equalsIgnoreCase(requestedIds.get(0));
+            // The tests of the run say which frames are tests and which are setup or helpers
+            return MockitoMisuse.annotate(s, all ? allGoldenTests : requestedIds);
+        }
+
+        private RunSummary executeUnlabelled(List<String> requestedIds) throws Exception {
             long tStart = System.nanoTime();
             List<String> testIds = requestedIds;
             if (testIds.size() == 1 && "ALL".equalsIgnoreCase(testIds.get(0))) {

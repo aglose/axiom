@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.4/axiom-v0.3.4-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.5/axiom-v0.3.5-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -96,7 +96,7 @@ jobs:
           path: .axiom/golden.axb
           key: axiom-golden-${{ github.sha }}
           restore-keys: axiom-golden-
-      - uses: aglose/axiom@v0.3.4
+      - uses: aglose/axiom@v0.3.5
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -106,7 +106,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # ... checkout, setup-java and cache restore as above ...
-      - uses: aglose/axiom@v0.3.4
+      - uses: aglose/axiom@v0.3.5
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin

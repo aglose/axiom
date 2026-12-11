@@ -6,7 +6,7 @@ use std::process::{self, Command};
 use std::time::Instant;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
-const VERSION: &str = "0.3.4";
+const VERSION: &str = "0.3.5";
 
 /// Init scripts `axiom path <name>` can locate, with the file each one names.
 const INIT_SCRIPTS: [(&str, &str); 5] = [
