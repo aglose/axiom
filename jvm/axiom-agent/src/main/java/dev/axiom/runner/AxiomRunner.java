@@ -1676,7 +1676,7 @@ public final class AxiomRunner {
         private final WorkerLauncher launcher = new WorkerLauncher();
         private final List<URLClassLoader> allLoaders = Collections.synchronizedList(new ArrayList<>());
         private volatile ThreadLocal<LinkedHashMap<String, URLClassLoader>> workerLoaders =
-                ThreadLocal.withInitial(WarmPool::newLruLoaderMap);
+                ThreadLocal.withInitial(this::newLruLoaderMap);
 
         WarmPool(Path manifestFile, Path goldenFile, int threads, boolean warm) throws IOException {
             this(manifestFile, goldenFile, threads, warm, Lane.ALL);
@@ -1688,10 +1688,11 @@ public final class AxiomRunner {
             this.lane = lane == null ? Lane.ALL : lane;
             this.classpaths = readManifest(manifestFile);
             if (goldenFile != null && Files.isRegularFile(goldenFile)) {
-                AxiomMain.GoldenStore golden = AxiomMain.readGolden(goldenFile);
-                for (AxiomMain.WitnessRecord r : golden.tests().values()) {
-                    durations.put(r.testId(), r.durationUs());
-                    allGoldenTests.add(r.testId());
+                // Only ids and durations. The atoms and witnesses of the store are of no use here,
+                // and loading them costs this JVM hundreds of MB that it keeps while the workers run.
+                for (Map.Entry<String, Long> e : AxiomMain.readTestDurations(goldenFile).entrySet()) {
+                    durations.put(e.getKey(), e.getValue());
+                    allGoldenTests.add(e.getKey());
                 }
             }
             this.classIndex = indexTestClassRows(classpaths);
@@ -1699,12 +1700,22 @@ public final class AxiomRunner {
             this.executor = Executors.newFixedThreadPool(this.threads);
         }
 
-        private static LinkedHashMap<String, URLClassLoader> newLruLoaderMap() {
+        /**
+         * The loaders one thread keeps, most recently used last. A loader that is pushed out is
+         * closed and let go of everywhere: as long as anything still refers to it, every class it
+         * defined and all their static state stay in memory, and a daemon that is asked for one
+         * module after another would keep them all.
+         */
+        private LinkedHashMap<String, URLClassLoader> newLruLoaderMap() {
             return new LinkedHashMap<>(4, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, URLClassLoader> eldest) {
                     if (size() > MAX_LIVE_LOADERS_PER_THREAD) {
-                        try { eldest.getValue().close(); } catch (IOException ignored) {}
+                        URLClassLoader gone = eldest.getValue();
+                        try { gone.close(); } catch (IOException ignored) {}
+                        allLoaders.remove(gone);
+                        // This thread is the only one that ran tests through it
+                        TestExecution.forget(gone);
                         return true;
                     }
                     return false;
@@ -1714,7 +1725,7 @@ public final class AxiomRunner {
 
         public void invalidateClassLoaders() {
             closeAllLoaders();
-            this.workerLoaders = ThreadLocal.withInitial(WarmPool::newLruLoaderMap);
+            this.workerLoaders = ThreadLocal.withInitial(this::newLruLoaderMap);
         }
 
         public RunSummary execute(List<String> requestedIds) throws Exception {

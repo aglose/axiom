@@ -13,6 +13,8 @@ import dev.axiom.store.AxiomBinaryStore;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1170,6 +1172,67 @@ public final class AxiomMain {
             }
         }
         return new GoldenStore(atoms, tests);
+    }
+
+    /**
+     * The tests of a golden store and how long each took in microseconds, ascending by test
+     * id: the ids and durations of {@code readGolden(goldenFile).tests()}, read without the
+     * atoms and the witnesses. Those are nearly all of a store. The runner only balances its
+     * workers with the durations, and what it loads stays in its heap, or in the heap the JVM
+     * grew to load it, for as long as the tests run.
+     */
+    public static Map<String, Long> readTestDurations(Path goldenFile) throws IOException {
+        Map<String, Long> durations = new TreeMap<>();
+        if (goldenFile.toString().endsWith(".axb")) {
+            AxiomBinaryStore.TestTable table = AxiomBinaryStore.readTestTable(goldenFile);
+            for (int t = 0; t < table.testIds().length; t++) {
+                durations.put(table.testIds()[t], table.durationsUs()[t]);
+            }
+            return durations;
+        }
+        // A test is the line "T \t id \t passed \t sealed \t duration \t atoms". Only the part
+        // before the fifth tab is kept; the atoms, megabytes on one line, are passed over as bytes.
+        byte[] head = new byte[256];
+        int headLen = 0;
+        int tabs = 0;
+        boolean skip = false; // not a test line, or past its fifth tab
+        byte[] buf = new byte[1 << 16];
+        try (InputStream in = Files.newInputStream(goldenFile)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                for (int i = 0; i < n; i++) {
+                    byte b = buf[i];
+                    if (b == '\n' || b == '\r') {
+                        if (tabs == 5) putTestDuration(head, headLen, durations);
+                        headLen = 0;
+                        tabs = 0;
+                        skip = false;
+                        continue;
+                    }
+                    if (skip) continue;
+                    if (b == '\t') {
+                        tabs++;
+                        if (tabs == 5 || (tabs == 1 && !(headLen == 1 && head[0] == 'T'))) {
+                            skip = true;
+                            continue;
+                        }
+                    }
+                    if (headLen == head.length) head = java.util.Arrays.copyOf(head, headLen * 2);
+                    head[headLen++] = b;
+                }
+            }
+        }
+        if (tabs == 5) putTestDuration(head, headLen, durations); // a last line without a line end
+        return durations;
+    }
+
+    /** {@code head} is a test line up to its fifth tab: {@code T \t id \t passed \t sealed \t duration}. */
+    private static void putTestDuration(byte[] head, int headLen, Map<String, Long> durations) throws IOException {
+        // Fails on bytes that are not UTF-8, as reading the store does
+        String line = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(head, 0, headLen)).toString();
+        int idEnd = line.indexOf('\t', 2);
+        int durationStart = line.lastIndexOf('\t') + 1;
+        durations.put(line.substring(2, idEnd), Long.parseLong(line.substring(durationStart)));
     }
 
     /**

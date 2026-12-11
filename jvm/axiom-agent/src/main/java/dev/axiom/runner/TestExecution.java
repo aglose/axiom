@@ -172,6 +172,18 @@ public final class TestExecution {
         return run;
     }
 
+    /**
+     * Drops this thread's JUnit 4 helper if it belongs to {@code moduleLoader}. The helper's
+     * class loader is a child of the module's, so while a thread holds the helper the module's
+     * loader and every class it defined cannot be collected.
+     */
+    static void forget(ClassLoader moduleLoader) {
+        Object[] cached = JUNIT4_HELPER.get();
+        if (cached != null && cached[0] == moduleLoader) {
+            JUNIT4_HELPER.remove();
+        }
+    }
+
     /** Runs Jupiter, ArchUnit ({@code @ArchTest} fields) and {@code [engine:...]} unique ids through the JUnit Platform launcher. */
     private static void viaJUnitPlatform(
             ClassLoader cl, Class<?> testClass, List<Requested> specs, boolean isArchUnit, Tally tally)
