@@ -126,7 +126,7 @@ gradle.lifecycle.beforeProject {
                         try {
                             // The capture init script (-Daxiom.isolation=class) sets forkEvery = 1
                             // while the task's tests run, and keeps the build's value here
-                            val own = System.getProperty("axiom.buildForkEvery.${t.path}")?.toLongOrNull()
+                            val own = System.getProperty("axiom.buildForkEvery.$modDir|${t.name}")?.toLongOrNull()
                             put("forkEvery", (if (own != null && t.forkEvery == 1L) own else t.forkEvery).toString())
                         } catch (_: Throwable) {
                         }

@@ -73,7 +73,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             }
             boolean inRobolectricSandbox = loader != null
                     && loader.getClass().getName().contains("SandboxClassLoader");
-            return instrumentAppClass(className, classfileBuffer, inRobolectricSandbox);
+            return instrumentAppClass(className, classfileBuffer, inRobolectricSandbox, loader);
         } catch (Throwable t) {
             if (debug) {
                 System.err.println("[axiom] Skipping transform of " + className + ": " + t);
@@ -102,8 +102,9 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         return true;
     }
 
-    private byte[] instrumentAppClass(String className, byte[] bytecode, boolean inRobolectricSandbox) {
+    private byte[] instrumentAppClass(String className, byte[] bytecode, boolean inRobolectricSandbox, ClassLoader loader) {
         ClassReader cr = new ClassReader(bytecode);
+        java.util.Set<String> ownStaticFields = staticFieldsOf(cr);
         if ((cr.getAccess() & Opcodes.ACC_INTERFACE) != 0 && (cr.getAccess() & Opcodes.ACC_ABSTRACT) != 0) {
             // Still instrument default methods / companion static methods on interfaces below.
         }
@@ -138,6 +139,11 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 // edited; what a reader depends on is the key, hashed from the XML in every locale.
                 String composeResKey = !isRoboBody && isComposeResClass && descriptor.endsWith("Resource;")
                         ? composeResourceKey(name) : null;
+                if (composeResKey != null && !isComposeAccessor(name) && !isComposeStringResource(descriptor)) {
+                    // A drawable's or font's initializer lists its variants (densities, themes, paths):
+                    // no R:compose atom is hashed for them, so its own M: probe stays the witness
+                    composeResKey = null;
+                }
                 if (composeResKey != null) {
                     String resAtom = "R:compose:" + composeResKey;
                     return new MethodVisitor(Opcodes.ASM9, mv) {
@@ -231,14 +237,22 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             // initializer even if <clinit> already executed in an earlier test in this JVM.
                             // The probe is per field: it counts as a use of the class (H:<owner>), and
                             // tells whose value was read if the field is written outside <clinit>.
-                            mv.visitLdcInsn(AxiomProbes.registerStaticField(owner, fName, true));
+                            // Keyed by the class that declares the field, which `Sub.FIELD` does not name.
+                            String declaring = staticFieldOwner(owner, fName, loader, className, ownStaticFields);
+                            mv.visitLdcInsn(AxiomProbes.registerStaticField(declaring, fName, shouldInstrument(declaring)));
                             mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "hit", "(I)V", false);
                         }
-                        // A static written outside <clinit> is state one test can leave for the next.
-                        // `$`-prefixed fields are compiler and coverage bookkeeping ($jacocoData).
-                        if (opcode == Opcodes.PUTSTATIC && !isStaticInit && !fName.startsWith("$")) {
-                            mv.visitLdcInsn(AxiomProbes.registerStaticField(owner, fName, shouldInstrument(owner)));
-                            mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "staticWrite", "(I)V", false);
+                        // A static written outside <clinit> is state one test can leave for the next, and
+                        // so is one an initializer writes into another class. Writes to the
+                        // initializer's own class are what H:<class> stands for. `$`-prefixed fields
+                        // are compiler and coverage bookkeeping ($jacocoData).
+                        if (opcode == Opcodes.PUTSTATIC && !fName.startsWith("$")) {
+                            String declaring = shouldInstrument(owner)
+                                    ? staticFieldOwner(owner, fName, loader, className, ownStaticFields) : owner;
+                            if (!isStaticInit || !declaring.equals(className)) {
+                                mv.visitLdcInsn(AxiomProbes.registerStaticField(declaring, fName, shouldInstrument(declaring)));
+                                mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "staticWrite", "(I)V", false);
+                            }
                         }
                         super.visitFieldInsn(opcode, owner, fName, fDesc);
                     }
@@ -341,6 +355,70 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
         cr.accept(cv, 0);
         return cw.toByteArray();
+    }
+
+    /** Declaring class of a static field, by owner and name; see {@link #staticFieldOwner}. */
+    private static final java.util.concurrent.ConcurrentHashMap<String, String> FIELD_OWNERS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * The class that declares static field {@code name} as {@code GETSTATIC/PUTSTATIC owner.name}
+     * resolves it (JVMS 5.4.3.2: the class, its superinterfaces, then its superclass), so that
+     * {@code Sub.FIELD} and {@code Base.FIELD} are one field. Read from the class files, without
+     * loading anything; {@code owner} when a class file cannot be read.
+     */
+    static String staticFieldOwner(String owner, String name, ClassLoader loader, String current, java.util.Set<String> currentStatics) {
+        if (owner.equals(current)) {
+            if (currentStatics.contains(name)) return owner;
+        }
+        String key = owner + "#" + name;
+        String cached = FIELD_OWNERS.get(key);
+        if (cached != null) return cached;
+        String found = resolveField(owner, name, loader, 0);
+        String result = found != null ? found : owner;
+        FIELD_OWNERS.put(key, result);
+        return result;
+    }
+
+    private static String resolveField(String cls, String name, ClassLoader loader, int depth) {
+        if (cls == null || depth > 32) return null;
+        ClassReader cr = readClass(cls, loader);
+        if (cr == null) return null;
+        java.util.Set<String> fields = new java.util.HashSet<>();
+        cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public org.objectweb.asm.FieldVisitor visitField(int access, String n, String d, String sig, Object value) {
+                fields.add(n);
+                return null;
+            }
+        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        if (fields.contains(name)) return cls;
+        for (String iface : cr.getInterfaces()) {
+            String r = resolveField(iface, name, loader, depth + 1);
+            if (r != null) return r;
+        }
+        return resolveField(cr.getSuperName(), name, loader, depth + 1);
+    }
+
+    private static ClassReader readClass(String internalName, ClassLoader loader) {
+        String resource = internalName + ".class";
+        try (java.io.InputStream in = loader != null
+                ? loader.getResourceAsStream(resource) : ClassLoader.getSystemResourceAsStream(resource)) {
+            return in == null ? null : new ClassReader(in.readAllBytes());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static java.util.Set<String> staticFieldsOf(ClassReader cr) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public org.objectweb.asm.FieldVisitor visitField(int access, String n, String d, String sig, Object value) {
+                if ((access & Opcodes.ACC_STATIC) != 0) out.add(n);
+                return null;
+            }
+        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        return out;
     }
 
     static boolean isLazyGetValue(int opcode, String owner, String name, String desc) {
@@ -543,17 +621,28 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
      * its lazy) and {@code init_foo_bar} (the same in newer generators) all give {@code foo_bar}.
      */
     static String composeResourceKey(String methodName) {
-        if (methodName.startsWith("get") && methodName.length() > 3) {
-            return toSnakeResourceKey(methodName.substring(3));
-        }
+        // First: the initializer of a key that starts with "get" (get_started_delegate$lambda$0)
         int delegate = methodName.indexOf("_delegate$lambda$");
         if (delegate > 0) {
             return methodName.substring(0, delegate);
+        }
+        if (methodName.startsWith("get") && methodName.length() > 3) {
+            return toSnakeResourceKey(methodName.substring(3));
         }
         if (methodName.startsWith("init_") && methodName.length() > 5) {
             return methodName.substring(5);
         }
         return null;
+    }
+
+    /** The accessor of a key ({@code getFoo_bar}), not the code that builds its resource. */
+    static boolean isComposeAccessor(String methodName) {
+        return methodName.startsWith("get") && methodName.indexOf("_delegate$lambda$") < 0;
+    }
+
+    /** Resources whose value is text, hashed per key from the XML in every locale ({@code R:compose:<key>}). */
+    static boolean isComposeStringResource(String descriptor) {
+        return descriptor.endsWith("StringResource;") || descriptor.endsWith("StringArrayResource;");
     }
 
     static String toSnakeResourceKey(String getterSuffix) {

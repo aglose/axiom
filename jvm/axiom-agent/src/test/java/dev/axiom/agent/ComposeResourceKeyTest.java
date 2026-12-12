@@ -1,7 +1,9 @@
 package dev.axiom.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
@@ -10,9 +12,9 @@ class ComposeResourceKeyTest {
 
     @Test
     void accessorsAndTheInitializersOfTheirLazyValuesNameTheSameKey() {
-        assertEquals("fitness_part_biceps", AxiomClassTransformer.composeResourceKey("getFitness_part_biceps"));
-        assertEquals("fitness_part_biceps", AxiomClassTransformer.composeResourceKey("fitness_part_biceps_delegate$lambda$0"));
-        assertEquals("fitness_part_biceps", AxiomClassTransformer.composeResourceKey("init_fitness_part_biceps"));
+        assertEquals("rate_label", AxiomClassTransformer.composeResourceKey("getRate_label"));
+        assertEquals("rate_label", AxiomClassTransformer.composeResourceKey("rate_label_delegate$lambda$0"));
+        assertEquals("rate_label", AxiomClassTransformer.composeResourceKey("init_rate_label"));
     }
 
     @Test
@@ -20,5 +22,21 @@ class ComposeResourceKeyTest {
         assertNull(AxiomClassTransformer.composeResourceKey("_collectCommonMainString0Resources"));
         assertNull(AxiomClassTransformer.composeResourceKey("<clinit>"));
         assertNull(AxiomClassTransformer.composeResourceKey("get"));
+    }
+
+    @Test
+    void theInitializerOfAKeyThatStartsWithGetIsNotAnAccessor() {
+        assertEquals("get_started", AxiomClassTransformer.composeResourceKey("get_started_delegate$lambda$0"));
+        assertFalse(AxiomClassTransformer.isComposeAccessor("get_started_delegate$lambda$0"));
+        assertTrue(AxiomClassTransformer.isComposeAccessor("getGet_started"));
+    }
+
+    @Test
+    void onlyTextResourcesAreRecordedByKey() {
+        // A drawable's or a font's bytes are not hashed per key: its initializer stays code
+        assertTrue(AxiomClassTransformer.isComposeStringResource("()Lorg/jetbrains/compose/resources/StringResource;"));
+        assertTrue(AxiomClassTransformer.isComposeStringResource("()Lorg/jetbrains/compose/resources/StringArrayResource;"));
+        assertFalse(AxiomClassTransformer.isComposeStringResource("()Lorg/jetbrains/compose/resources/DrawableResource;"));
+        assertFalse(AxiomClassTransformer.isComposeStringResource("()Lorg/jetbrains/compose/resources/FontResource;"));
     }
 }

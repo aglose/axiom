@@ -57,7 +57,8 @@ class CachedStateWitnessTest {
     private static final List<String> FIXTURES = List.of(
             "RateFormula", "RateTable", "LazyTable", "LazyHolder", "Memo", "Scale",
             "RecoveringInit", "SlowInit", "SlowInit$Gate", "Unrelated",
-            "PriceRule", "PriceList", "PriceIndex", "PriceFloor", "PriceReaders", "RateCache");
+            "PriceRule", "PriceList", "PriceIndex", "PriceFloor", "PriceReaders", "RateCache",
+            "SharedRate", "SharedRateReader", "Registry", "RegistryInstaller", "SlowLazy", "SlowLazy$Gate");
 
     @TempDir
     Path temp;
@@ -432,6 +433,111 @@ class CachedStateWitnessTest {
     void aFinishWithoutAStartIsUnsealed() throws Exception {
         AxiomProbes.endTest(PKG + "OddRunnerTest#finishedOnly", true, 1L);
         assertEquals(Set.of("TEST_START_NOT_SEEN"), witnesses().get("OddRunnerTest#finishedOnly").taints);
+    }
+
+    @Test
+    void aStaticReadThroughASubclassInheritsTheWitnessOfItsWriter() throws Exception {
+        // GETSTATIC SharedRateReader.cached resolves to the field SharedRate declares
+        test("SharedTest#fills", () -> call("SharedRate", "fill"));
+        test("SharedTest#readsThroughTheSubclass", () -> call("SharedRateReader", "read"));
+
+        assertTrue(witnesses().get("SharedTest#readsThroughTheSubclass").atoms.contains(RATE));
+        assertEquals(Set.of("SharedTest#fills", "SharedTest#readsThroughTheSubclass"), selectedAfterChangingRate());
+    }
+
+    @Test
+    void aStaticInitializerThatFillsAnotherClassesFieldIsItsWriter() throws Exception {
+        test("InstallerTest#installs", () -> call("RegistryInstaller", "install"));
+        test("RegistryTest#reads", () -> call("Registry", "get"));
+
+        assertTrue(witnesses().get("RegistryTest#reads").atoms.contains(RATE));
+        assertEquals(Set.of("InstallerTest#installs", "RegistryTest#reads"), selectedAfterChangingRate());
+    }
+
+    @Test
+    void aLazyStillComputingWhenItsTestEndedIsFollowedByLaterReaders() throws Exception {
+        Class<?> gate = loader.loadClass(PKG + "SlowLazy$Gate");
+        CountDownLatch entered = (CountDownLatch) gate.getField("ENTERED").get(null);
+        CountDownLatch release = (CountDownLatch) gate.getField("RELEASE").get(null);
+        Object holder = construct("SlowLazy");
+        Thread[] background = new Thread[1];
+        test("SlowLazyTest#startsIt", () -> {
+            background[0] = new Thread(() -> {
+                try {
+                    invoke(holder, "value");
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            background[0].start();
+            entered.await();
+        });
+        release.countDown();
+        background[0].join();
+        test("SlowLazyTest#readsIt", () -> invoke(holder, "value"));
+
+        // What the rest of the initializer ran was recorded for no test: never skipped
+        Witness reader = witnesses().get("SlowLazyTest#readsIt");
+        assertTrue(reader.atoms.contains(RATE), reader.atoms.toString());
+        assertFalse(reader.sealed, reader.taints.toString());
+    }
+
+    @Test
+    void aHitSetJustAfterItsTestEndedGoesToTheTestsThatFollow() throws Exception {
+        test("LateTest#runsRate", () -> call("RateFormula", "rate", 1));
+        test("LateTest#rest", () -> call("Unrelated", "rest"));
+        // A thread of LateTest#rest read the probe array before the test ended and set its hit after
+        setProbe("testBits", RATE);
+        test("LateTest#next", () -> call("Unrelated", "rest"));
+
+        assertFalse(witnesses().get("LateTest#rest").atoms.contains(RATE));
+        assertTrue(witnesses().get("LateTest#next").atoms.contains(RATE));
+    }
+
+    @Test
+    void aHitSetJustAfterItsTestStartedBelongsToThatTest() throws Exception {
+        test("LateTest#runsRate", () -> call("RateFormula", "rate", 1));
+        // A thread read the gap's probe array before the test started and set its hit after
+        test("LateTest#rest", () -> {
+            call("Unrelated", "rest");
+            setProbe("gapBits", RATE);
+        });
+        test("LateTest#next", () -> call("Unrelated", "rest"));
+
+        assertTrue(witnesses().get("LateTest#rest").atoms.contains(RATE));
+        assertFalse(witnesses().get("LateTest#next").atoms.contains(RATE));
+    }
+
+    @Test
+    void aPlanThatMayRunTestsInParallelTaintsEveryWitness() throws Exception {
+        AxiomProbes.beginPlan();
+        AxiomProbes.markConcurrent();
+        test("ParallelClassTest#a", () -> call("Unrelated", "rest"));
+        AxiomProbes.endPlan();
+        assertEquals(Set.of("CONCURRENT_TESTS"), witnesses().get("ParallelClassTest#a").taints);
+    }
+
+    @Test
+    void aParallelPlanLeavesCumulativeWitnessesSealed() throws Exception {
+        // One JVM per class, and a class's fixtures are kept wherever they ran
+        AxiomProbes.setCumulative(true);
+        AxiomProbes.beginPlan();
+        AxiomProbes.markConcurrent();
+        test("ParallelClassTest#a", () -> call("Unrelated", "rest"));
+        AxiomProbes.endPlan();
+        assertTrue(witnesses().get("ParallelClassTest#a").sealed);
+    }
+
+    /** Sets the probe of an atom that already has an id in one of the recorder's probe arrays. */
+    private static void setProbe(String array, String atom) throws Exception {
+        var ids = AxiomProbes.class.getDeclaredField("idToAtom");
+        ids.setAccessible(true);
+        String[] atoms = (String[]) ids.get(null);
+        int id = Arrays.asList(atoms).indexOf(atom);
+        assertTrue(id >= 0, atom + " has no id");
+        var bits = AxiomProbes.class.getDeclaredField(array);
+        bits.setAccessible(true);
+        ((boolean[]) bits.get(null))[id] = true;
     }
 
     // ---- State held anywhere else: -Daxiom.isolation=class -------------------------------------

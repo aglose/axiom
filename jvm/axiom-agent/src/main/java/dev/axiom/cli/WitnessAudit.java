@@ -74,8 +74,15 @@ public final class WitnessAudit {
             return n;
         }
 
+        /**
+         * 2 if a test ran code its witness lacks; 1 if the audit checked less than it was asked
+         * to (no test compared, or a test left no witness to compare: a timeout, an unknown id);
+         * 0 when every test asked for was compared and complete. A test that fails alone is
+         * reported but does not fail the audit: its run took another path.
+         */
         public int exitCode() {
-            return findings.isEmpty() ? 0 : EXIT_INCOMPLETE;
+            if (!findings.isEmpty()) return EXIT_INCOMPLETE;
+            return audited.isEmpty() || !notRun.isEmpty() ? 1 : 0;
         }
     }
 
@@ -225,6 +232,11 @@ public final class WitnessAudit {
         if (!report.notRun().isEmpty()) {
             out.printf("[axiom-audit] %d tests left no witness when run alone (see the logs under --out), first: %s%n",
                     report.notRun().size(), report.notRun().get(0));
+        }
+        if (report.findings().isEmpty() && report.exitCode() != 0) {
+            out.println(report.audited().isEmpty()
+                    ? "[axiom-audit] No test was compared: the audit checked nothing (exit code 1)"
+                    : "[axiom-audit] Not every test asked for was compared (exit code 1)");
         }
     }
 
@@ -417,6 +429,7 @@ public final class WitnessAudit {
         String what;
         if (flags.containsKey("tests")) {
             tests = new ArrayList<>(new java.util.LinkedHashSet<>(dev.axiom.runner.AxiomRunner.parseTestsArg(flags.get("tests"))));
+            if (tests.size() == 1 && "ALL".equalsIgnoreCase(tests.get(0))) tests = new ArrayList<>(candidates);
             what = tests.size() + " named tests";
         } else {
             tests = sample(candidates, sampleSize, seed);

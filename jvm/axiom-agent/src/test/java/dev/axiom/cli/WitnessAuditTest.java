@@ -84,7 +84,11 @@ class WitnessAuditTest {
         assertEquals(List.of("T#needsAnotherTest"), report.failedAlone());
         assertEquals(List.of("T#gone", "T#neverRecorded"), report.notRun());
         assertTrue(report.findings().isEmpty(), "a failing run took another path: its atoms prove nothing");
-        assertEquals(0, report.exitCode());
+        assertEquals(1, report.exitCode(), "two tests asked for were not compared");
+
+        WitnessAudit.Report onlyFailedAlone = WitnessAudit.audit(shared, 2, List.of("T#needsAnotherTest"), ALL_CODE,
+                (i, id) -> new WitnessAudit.Isolated(Set.of(TABLE), false), 1);
+        assertEquals(1, onlyFailedAlone.exitCode(), "nothing was compared");
     }
 
     @Test

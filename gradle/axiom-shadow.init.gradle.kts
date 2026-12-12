@@ -54,7 +54,8 @@ gradle.lifecycle.beforeProject {
             append("boot=").append(bPath)
             append(",out=").append(witnessFilePath)
             if (axiomPackages.isNotBlank()) {
-                append(",packages=").append(axiomPackages)
+                // The agent options are comma-separated: the prefixes go to it separated by ;
+                append(",packages=").append(axiomPackages.split(',', ';', ':').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(";"))
             }
             if (axiomDebug == "true") {
                 append(",debug=true")
@@ -67,7 +68,8 @@ gradle.lifecycle.beforeProject {
             // how the build runs tests for `axiom run`. If something still runs two classes in
             // one JVM, the agent keeps every earlier class in later witnesses: still sound,
             // fewer tests skipped.
-            val buildForkEveryKey = "axiom.buildForkEvery.$path"
+            // Keyed by project directory: a task path repeats across the builds of a composite
+            val buildForkEveryKey = "axiom.buildForkEvery.${project.projectDir.absolutePath}|$name"
             doFirst {
                 val test = this as org.gradle.api.tasks.testing.Test
                 System.setProperty(buildForkEveryKey, test.forkEvery.toString())

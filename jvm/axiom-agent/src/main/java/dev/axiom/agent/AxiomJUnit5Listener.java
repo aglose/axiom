@@ -19,6 +19,19 @@ public final class AxiomJUnit5Listener implements TestExecutionListener {
     public void testPlanExecutionStarted(TestPlan testPlan) {
         // Discovery is over: test code it ran belongs to every test of the plan
         AxiomProbes.beginPlan();
+        if (parallelEnabled(testPlan)) AxiomProbes.markConcurrent();
+    }
+
+    /** Whether JUnit Jupiter may run this plan's tests in parallel (its configuration or a system property). */
+    static boolean parallelEnabled(TestPlan testPlan) {
+        String key = "junit.jupiter.execution.parallel.enabled";
+        if (Boolean.parseBoolean(System.getProperty(key))) return true;
+        try {
+            return testPlan.getConfigurationParameters().getBoolean(key).orElse(false);
+        } catch (Throwable older) {
+            // TestPlan.getConfigurationParameters() is JUnit Platform 1.8+
+            return false;
+        }
     }
 
     @Override

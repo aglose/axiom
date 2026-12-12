@@ -102,6 +102,11 @@ public final class AxiomProbes {
     private static volatile Phase phase;
     private static boolean[] testBits = new boolean[INITIAL_CAPACITY];
     private static boolean[] gapBits = new boolean[INITIAL_CAPACITY];
+    /**
+     * What {@link #endTest} read of {@link #testBits}. A thread that read {@link #sink} before the
+     * test ended can still set a hit after that: the next {@link #beginTest} hands it to the gap.
+     */
+    private static boolean[] scannedBits = new boolean[INITIAL_CAPACITY];
     /** Scratch for {@link Expansion}: all false between two expansions. */
     private static boolean[] marks = new boolean[INITIAL_CAPACITY];
 
@@ -114,6 +119,12 @@ public final class AxiomProbes {
     /** Every witness also holds what ran before it in this JVM (see {@link #setCumulative}). */
     private static volatile boolean cumulative;
     private static boolean warnedSharedJvm;
+    /**
+     * A test plan of this JVM may run classes in parallel. Without cumulative witnesses one class's
+     * fixtures can then run inside another class's test, or be dropped at a class switch, even
+     * where no two tests overlap: every witness is tainted.
+     */
+    private static volatile boolean concurrentPlan;
 
     /** Starts not yet matched by a finish; more than one when a test is reported twice, or tests overlap. */
     private static int openTests;
@@ -255,11 +266,15 @@ public final class AxiomProbes {
 
     private static final class LazyInfo {
         final Closure closure;
-        final int initClock;
+        /**
+         * When its initializer started. A scope that began after that did not see all of it run
+         * (hits go to the innermost capture of any thread), so for that scope it is a dependency.
+         */
+        final int startClock;
 
-        LazyInfo(Closure closure, int initClock) {
+        LazyInfo(Closure closure, int startClock) {
             this.closure = closure;
-            this.initClock = initClock;
+            this.startClock = startClock;
         }
     }
 
@@ -354,6 +369,9 @@ public final class AxiomProbes {
             depth = 0;
             openTests = 0;
             fixtureClass = null;
+            concurrentPlan = false;
+            Arrays.fill(testBits, false);
+            Arrays.fill(scannedBits, false);
             fixture.clear();
             plan.clear();
             LAZIES.clear();
@@ -453,6 +471,7 @@ public final class AxiomProbes {
         boolean test = old == testBits;
         testBits = Arrays.copyOf(testBits, capacity);
         gapBits = Arrays.copyOf(gapBits, capacity);
+        scannedBits = Arrays.copyOf(scannedBits, capacity);
         // A thread that read `sink` just before this may still write to the old array
         if (p.retired == null) p.retired = new ArrayList<>();
         p.retired.add(old);
@@ -593,7 +612,7 @@ public final class AxiomProbes {
         synchronized (LOCK) {
             Scope scope = depth > 0 ? captures[depth - 1] : phase;
             LazyInfo info = LAZIES.get(lazy);
-            if (info != null && info.initClock < scope.startClock) {
+            if (info != null && info.startClock < scope.startClock) {
                 scope.extras().lazyDeps.add(info);
             }
             if (site >= 0 && site < lazySites.length) {
@@ -614,9 +633,10 @@ public final class AxiomProbes {
         Meta m = fieldId >= 0 && fieldId < metas.length ? metas[fieldId] : null;
         if (m == null || m.writer == phase) return;
         synchronized (LOCK) {
+            Thread t = Thread.currentThread();
             for (int i = depth - 1; i >= 0; i--) {
-                // A helper called by the field's own static initializer: part of that initializer
-                if (m.owner >= 0 && captures[i].classId == m.owner) return;
+                // A helper called by the field's own static initializer, on the thread running it
+                if (m.owner >= 0 && captures[i].classId == m.owner && captures[i].thread == t) return;
             }
             Phase p = phase;
             Phase previous = m.writer;
@@ -687,11 +707,15 @@ public final class AxiomProbes {
                 closure.next = m.init;
                 m.init = closure;
             }
-        } else if (!incomplete) {
-            Closure closure = new Closure(ids, c.extrasOrNull(), false, "lazy");
+        } else {
+            // Incomplete: still running on another thread when a test ended, or it threw. One that
+            // threw holds no value and is never read as computed; a reader of one that went on
+            // to finish gets what ran up to here, and is tainted.
+            Closure closure = new Closure(ids, c.extrasOrNull(), incomplete, "lazy");
             LazyInfo before = LAZIES.get(c.lazy);
             if (before != null) closure.next = before.closure; // two threads raced to read it first
-            LAZIES.put(c.lazy, new LazyInfo(closure, ++clock));
+            int start = before != null ? Math.min(before.startClock, c.startClock) : c.startClock;
+            LAZIES.put(c.lazy, new LazyInfo(closure, start));
         }
 
         // What ran inside it also ran inside whatever it was nested in
@@ -942,6 +966,11 @@ public final class AxiomProbes {
         }
     }
 
+    /** The JUnit Platform test plan about to run may execute tests in parallel. */
+    public static void markConcurrent() {
+        concurrentPlan = true;
+    }
+
     public static void endPlan() {
         synchronized (LOCK) {
             if (openTests > 0) return;
@@ -987,6 +1016,7 @@ public final class AxiomProbes {
                 }
             }
             fixtureClass = testClass;
+            lateTestHits();
             foldGap(fixture);
 
             Arrays.fill(testBits, 0, Math.min(NEXT_ID.get(), testBits.length), false);
@@ -1021,6 +1051,9 @@ public final class AxiomProbes {
                 write = p.written.add(resolvedId);
             } else {
                 closeOpenCaptures();
+                lateGapHits(p);
+                boolean[] own = p.bits;
+                System.arraycopy(own, 0, scannedBits, 0, Math.min(Math.min(NEXT_ID.get(), own.length), scannedBits.length));
                 result = expand(p, true);
                 staticWrites = new ArrayList<>(p.staticWrites);
                 write = p.written.add(resolvedId);
@@ -1054,6 +1087,38 @@ public final class AxiomProbes {
             }
         }
         fixture.absorb(p.extrasOrNull());
+    }
+
+    /**
+     * Hits set in the last test's array after {@link #endTest} read it, by threads that outlived
+     * the test: they ran in the gap, and go to it (and so to the tests that follow).
+     */
+    private static void lateTestHits() {
+        Phase gap = phase;
+        if (gap.testId != null || gap.bits == null) return;
+        boolean[] into = gap.bits;
+        boolean[] bits = testBits;
+        boolean[] scanned = scannedBits;
+        int count = Math.min(Math.min(NEXT_ID.get(), bits.length), Math.min(scanned.length, into.length));
+        for (int i = 0; i < count; i++) {
+            if (bits[i] && !scanned[i]) into[i] = true;
+        }
+    }
+
+    /**
+     * Hits set in the gap's array after {@link #beginTest} folded it into the fixture, by threads
+     * that read {@link #sink} before the test started: they ran during the test. What was folded
+     * is in the fixture, which every witness holds, so only hits missing from it are added.
+     */
+    private static void lateGapHits(Phase p) {
+        boolean[] own = p.bits;
+        if (own == null) return;
+        boolean[] bits = gapBits;
+        boolean[] fix = fixture.bits;
+        int count = Math.min(Math.min(NEXT_ID.get(), bits.length), Math.min(fix.length, own.length));
+        for (int i = 0; i < count; i++) {
+            if (bits[i] && !fix[i]) own[i] = true;
+        }
     }
 
     private static void startGap() {
@@ -1146,6 +1211,7 @@ public final class AxiomProbes {
         if (withShared) {
             x.addExtras(fixture.extrasOrNull());
             x.addExtras(plan.extrasOrNull());
+            if (concurrentPlan && !cumulative) x.taints.add("CONCURRENT_TESTS");
         }
         return x.finish(p);
     }
