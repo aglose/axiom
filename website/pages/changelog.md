@@ -4,6 +4,16 @@ title: Changelog
 
 # Changelog
 
+## v0.4.2
+
+### A PR job tests the PR's jars, and a test that cannot run fails the job
+Found by a blind mutation study on an open-source Android app: in each case the selection was right, but the job still passed.
+- **The PR job built only classes, but Android library tests run jars.** An Android library's unit tests load its main classes, and those of the libraries it depends on, from `runtime_library_classes_jar` (`bundleLibRuntimeToJarDebug`; `bundleAndroidMainClassesToRuntimeJar` for KMP), which `compile*UnitTestKotlin` does not rebuild. `axiom run` tested the last full build's classes, so a PR that broke a library's code could pass. The export init script now registers `axiomPrepareTests`, which builds every input of the exported `Test` tasks (runtime jars, R jars, Java resources, Robolectric config) without running them, and `axiomExportClasspath` depends on it. The action also runs it when `export-manifest: false`. On the mutant that showed it, `axiom run` now fails the same test Gradle does.
+- **A selected test that nothing runs fails the job.** When a module's test classpath could not be resolved, `axiomExportClasspath` left out its row without a word, and `axiom run` warned that the tests on no classpath were not run, then exited 0. Now the export prints the task and the error. `axiom select --manifest` exits **4** if a selected test's class still exists at HEAD but is in no test task of the manifest; tests of classes deleted at HEAD are left out with a note. `axiom run` exits 1 when a requested test is on no module classpath (`--allow-unmatched` accepts it).
+- **`snapshot`, `pack`, `verify`, `audit`, `delta` and `apply-delta` start the JVM with `-XX:MaxRAMPercentage=75`** instead of the default 25%. A 6.3 GB capture recorded with JVM isolation ran out of memory in `snapshot` and `pack` at the default heap.
+
+---
+
 ## v0.4.1
 
 ### Where a job's time and memory go: `axiom phase`, a run timeline, failures when they happen ([#14](https://github.com/aglose/axiom/issues/14))

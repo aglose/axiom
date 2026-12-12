@@ -235,6 +235,9 @@ public final class AxiomRunner {
      * @param timeline when the first failure was known and when each kind of worker was done,
      *     or null for a run that ran nothing
      */
+    /** Requested tests of the last run that no module classpath has (they did not run). */
+    public static final java.util.concurrent.atomic.AtomicInteger LAST_UNMATCHED = new java.util.concurrent.atomic.AtomicInteger();
+
     public record RunSummary(
             int totalRequested,
             int passed,
@@ -1790,6 +1793,7 @@ public final class AxiomRunner {
             int matchedCount = 0;
             int inSeveralRows = 0;
             List<String> unmatched = new ArrayList<>();
+            LAST_UNMATCHED.set(0);
             for (String rawId : testIds) {
                 TestSpec spec = parseTestSpec(rawId, durations.getOrDefault(rawId, 1_000L));
                 List<ClassLocation> rows = spec == null ? List.of() : locateAll(classIndex, spec.className());
@@ -1804,9 +1808,11 @@ public final class AxiomRunner {
                 if (rows.size() > 1) inSeveralRows++;
                 matchedCount++;
             }
+            LAST_UNMATCHED.set(unmatched.size());
             if (!unmatched.isEmpty() && matchedCount > 0) {
-                // Not a failure (a deleted test stays in the golden store until the next snapshot),
-                // but never silent: these ids were requested and did NOT run.
+                // `axiom run` fails on these unless --allow-unmatched (axiom select --manifest already
+                // leaves out tests whose class was deleted): a requested test that did not run must
+                // not pass a PR.
                 System.err.printf(
                         "[axiom-runner] WARNING: %d of %d requested tests are on no module classpath and were NOT run, e.g. %s%n",
                         unmatched.size(), testIds.size(), unmatched.subList(0, Math.min(3, unmatched.size())));

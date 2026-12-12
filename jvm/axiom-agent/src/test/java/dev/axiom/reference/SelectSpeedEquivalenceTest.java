@@ -317,9 +317,9 @@ class SelectSpeedEquivalenceTest {
             // against another target, and against a directory that has nothing of the baseline
             for (String target : new String[] {"android", "desktop"}) {
                 assertEquals(String.valueOf(ReferenceV032.computeSelection(repo.root, golden, target)),
-                        String.valueOf(AxiomMain.computeSelection(repo.root, golden, target)), target);
+                        String.valueOf(v032(AxiomMain.computeSelection(repo.root, golden, target))), target);
                 assertEquals(String.valueOf(ReferenceV032.computeSelection(repo.root, binary, target)),
-                        String.valueOf(AxiomMain.computeSelection(repo.root, binary, target)), target);
+                        String.valueOf(v032(AxiomMain.computeSelection(repo.root, binary, target))), target);
             }
             Path elsewhere = Files.createDirectories(temp.resolve("elsewhere" + seed));
             sameSelection(elsewhere, golden, binary, "empty repo");
@@ -332,12 +332,17 @@ class SelectSpeedEquivalenceTest {
         SelectionResult actual = null;
         for (int run = 0; run < 3; run++) {
             actual = AxiomMain.computeSelection(repo, golden, null);
-            assertEquals(expected, actual, what);
-            assertEquals(String.valueOf(expected), String.valueOf(actual), what + " (order)");
+            assertEquals(expected, v032(actual), what);
+            assertEquals(String.valueOf(expected), String.valueOf(v032(actual)), what + " (order)");
             SelectionResult fromBinary = AxiomMain.computeSelection(repo, binary, null);
-            assertEquals(String.valueOf(ReferenceV032.computeSelection(repo, binary, null)), String.valueOf(fromBinary), what + " (.axb)");
+            assertEquals(String.valueOf(ReferenceV032.computeSelection(repo, binary, null)), String.valueOf(v032(fromBinary)), what + " (.axb)");
         }
         return actual;
+    }
+
+    /** The fields v0.3.2 computed; classesGoneAtHead came later and only feeds select --manifest's checks. */
+    private static SelectionResult v032(SelectionResult r) {
+        return new SelectionResult(r.changedAtoms(), r.toRun(), r.toSkip(), r.reasons(), r.totalTests());
     }
 
     @Test
@@ -359,8 +364,9 @@ class SelectSpeedEquivalenceTest {
         Files.write(golden, lines);
         SelectionResult expected = ReferenceV032.computeSelection(repo.root, golden, null);
         SelectionResult actual = AxiomMain.computeSelection(repo.root, golden, null);
-        assertEquals(String.valueOf(expected), String.valueOf(actual));
+        assertEquals(String.valueOf(expected), String.valueOf(v032(actual)));
         assertEquals(List.of("M:gone/Away#m()V"), actual.reasons().get("gone.AwayTest#t"));
+        assertEquals(java.util.Set.of("gone.AwayTest"), actual.classesGoneAtHead());
     }
 
     // ---- the binary store -----------------------------------------------------------------

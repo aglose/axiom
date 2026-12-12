@@ -18,6 +18,12 @@
 //                     workingDir=<absolute working directory of the test JVMs>
 //                     javaExecutable=<absolute path of the java binary of the task's javaLauncher>
 //                     testClassesDir=<absolute path>   one line per test classes directory
+//
+// Task `axiomPrepareTests` builds every input of those Test tasks without running them: the
+// module's own and its dependencies' runtime jars (Android libraries run their main classes from
+// runtime_library_classes_jar, not from the compiled class directories), R jars, Java resources and
+// Robolectric's config. `axiomExportClasspath` depends on it, so a manifest exported in the same
+// invocation as the compile step never points at jars of an older build.
 //                     forkEvery=<long>                 0 when unset
 //                     maxParallelForks=<int>
 //                     tmpDir=<absolute path of the task's temporary directory>
@@ -67,7 +73,18 @@ gradle.lifecycle.beforeProject {
     val modDir = project.projectDir.absolutePath
     val targetTasks = setOf("testAndroidHostTest", "testDebugUnitTest", "jvmTest", "test")
 
+    val prepare = tasks.register("axiomPrepareTests") {
+        group = "verification"
+        description = "Builds everything the unit-test tasks axiom exports read, without running them."
+        dependsOn(
+            tasks.withType(org.gradle.api.tasks.testing.Test::class.java)
+                .matching { it.name in targetTasks || it.name.endsWith("DebugUnitTest") }
+                .map { it.inputs.files }
+        )
+    }
+
     tasks.register("axiomExportClasspath", AxiomExportClasspathTask::class.java) {
+        dependsOn(prepare)
         outFilePath.set(outPath)
         outputs.upToDateWhen { false }
         rows.set(
@@ -79,7 +96,10 @@ gradle.lifecycle.beforeProject {
                 matched.mapNotNull { t ->
                     val cpFiles = try {
                         t.classpath.files.map { it.absolutePath }
-                    } catch (_: Throwable) {
+                    } catch (e: Throwable) {
+                        // Never silent: without a row, axiom cannot run this task's tests
+                        System.err.println("[axiom] axiomExportClasspath: the classpath of ${t.path} could not be resolved"
+                            + " (${e.javaClass.name}: ${e.message}); its tests are left out of the manifest")
                         emptyList()
                     }
                     if (cpFiles.isEmpty()) {

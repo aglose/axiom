@@ -209,6 +209,7 @@ public final class AxiomMain {
             validateRunInputs(flags);
             stopBuildDaemons();
         }
+        AxiomRunner.LAST_UNMATCHED.set(0);
         AxiomRunner.RunSummary summary = runDirect(
                 manifest,
                 flags.getOrDefault("tests", "ALL"),
@@ -216,6 +217,13 @@ public final class AxiomMain {
                 resolveThreads(flags, budget),
                 lane,
                 flags.containsKey("metrics-out") ? Path.of(flags.get("metrics-out")) : null);
+        int notRun = AxiomRunner.LAST_UNMATCHED.get();
+        if (notRun > 0 && !flags.containsKey("allow-unmatched")) {
+            System.err.printf("[axiom] ERROR: %d requested test(s) are on no module classpath of %s and did not run. A test"
+                    + " that must run and did not cannot pass: export every test task from the commit under test (axiom"
+                    + " select --manifest names them), or pass --allow-unmatched to accept it. Exit code 1.%n", notRun, manifest);
+            return 1;
+        }
         return summary.failed() > 0 ? 1 : 0;
     }
 
@@ -535,7 +543,15 @@ public final class AxiomMain {
 
         Set<String> toSkip = new TreeSet<>(golden.tests.keySet());
         toSkip.removeAll(toRun);
-        return new SelectionResult(changedAtoms, toRun, toSkip, reasons, golden.tests.size());
+        // Selected tests whose class no longer exists at HEAD (deleted or renamed): nothing can run them
+        Set<String> classesGone = new TreeSet<>();
+        for (String tid : toRun) {
+            AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
+            if (spec != null && !currentAtoms.containsKey("H:" + spec.className().replace('.', '/'))) {
+                classesGone.add(spec.className());
+            }
+        }
+        return new SelectionResult(changedAtoms, toRun, toSkip, reasons, golden.tests.size(), classesGone);
     }
 
     /**
@@ -592,6 +608,29 @@ public final class AxiomMain {
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
         Map<String, List<AxiomRunner.ClassLocation>> index =
                 haveManifest || gradleFilterOut != null || gradleTasksOut != null ? AxiomRunner.indexTestClassRows(rows) : Map.of();
+        List<String> unrunnable = new ArrayList<>();
+        if (haveManifest) {
+            // A selected test that no test task of the manifest has never runs. If its class is gone
+            // at HEAD, the test was deleted: leave it out. If the class still exists, its test task is
+            // missing from the manifest (not exported, or its classpath could not be resolved), and
+            // passing would skip a test that must run.
+            Set<String> deleted = new TreeSet<>();
+            for (java.util.Iterator<String> it = res.toRun.iterator(); it.hasNext(); ) {
+                String tid = it.next();
+                AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
+                if (spec == null || !AxiomRunner.locateAll(index, spec.className()).isEmpty()) continue;
+                if (res.classesGoneAtHead().contains(spec.className())) {
+                    deleted.add(tid);
+                    it.remove();
+                } else {
+                    unrunnable.add(tid);
+                }
+            }
+            if (!deleted.isEmpty()) {
+                System.out.printf("[axiom] %d selected test(s) are in classes deleted at HEAD and are left out, e.g. %s%n",
+                        deleted.size(), AxiomRunner.sampleOf(deleted, 3));
+            }
+        }
 
         if (outFile != null) {
             if (outFile.getParent() != null) {
@@ -688,8 +727,23 @@ public final class AxiomMain {
                         StandardCharsets.UTF_8);
             }
         }
+        if (!unrunnable.isEmpty()) {
+            Set<String> classes = new TreeSet<>();
+            for (String tid : unrunnable) {
+                AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
+                if (spec != null) classes.add(spec.className());
+            }
+            System.err.printf("[axiom] ERROR: %d selected test(s) in %d class(es) that exist at HEAD are in no test task of the"
+                            + " manifest, so nothing would run them: %s. Export every test task (axiomExportClasspath prints"
+                            + " the tasks whose classpath it could not resolve) from the commit under test. Exit code %d.%n",
+                    unrunnable.size(), classes.size(), AxiomRunner.sampleOf(classes, 5), EXIT_UNRUNNABLE);
+            return EXIT_UNRUNNABLE;
+        }
         return 0;
     }
+
+    /** {@code axiom select --manifest}: a selected test that exists at HEAD has no test task in the manifest. */
+    public static final int EXIT_UNRUNNABLE = 4;
 
     /**
      * @param lines content of the {@code --gradle-filter-out} file: {@code row<TAB>test id},
@@ -1639,6 +1693,7 @@ public final class AxiomMain {
             "      --memory-log-seconds <s>    how often to log free memory during the run on Linux (default 30, 0 off)",
             "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
             "      --in-process                run inside this JVM instead of forked workers (--forked is the default)",
+            "      --allow-unmatched           exit 0 even if requested tests are on no module classpath (they do not run)",
             "      --trace                     log every worker start, chunk and exit",
             "      --metrics-out <file>        write the run's numbers as key=value lines: time to the first failure,",
             "                                  when the normal workers and the heavy classes were done, worker JVM cost",
@@ -1661,8 +1716,9 @@ public final class AxiomMain {
             "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest, apksim-select,",
             "        merge-check.",
             "",
-            "  Exit codes: 0 ok; 1 test failures, incomplete verification or a usage error; 2 verify found a",
-            "              soundness violation or audit an incomplete witness; 3 --build-status refused the build.",
+            "  Exit codes: 0 ok; 1 test failures, requested tests that did not run, incomplete verification or a",
+            "              usage error; 2 verify found a soundness violation or audit an incomplete witness;",
+            "              3 --build-status refused the build; 4 select --manifest: a selected test has no test task.",
         };
         for (String line : usage) System.err.println(line);
     }
@@ -1672,10 +1728,17 @@ public final class AxiomMain {
 
     public record WitnessRecord(String testId, boolean passed, boolean sealed, long durationUs, List<String> atoms) {}
     public record GoldenStore(Map<String, String> atoms, Map<String, WitnessRecord> tests) {}
+    /** @param classesGoneAtHead classes of selected tests that no longer exist at HEAD (deleted or renamed) */
     public record SelectionResult(
             Set<String> changedAtoms,
             Set<String> toRun,
             Set<String> toSkip,
             Map<String, List<String>> reasons,
-            int totalTests) {}
+            int totalTests,
+            Set<String> classesGoneAtHead) {
+        public SelectionResult(Set<String> changedAtoms, Set<String> toRun, Set<String> toSkip,
+                Map<String, List<String>> reasons, int totalTests) {
+            this(changedAtoms, toRun, toSkip, reasons, totalTests, Set.of());
+        }
+    }
 }
