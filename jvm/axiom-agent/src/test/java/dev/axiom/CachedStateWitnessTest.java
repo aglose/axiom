@@ -14,12 +14,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,9 +53,11 @@ class CachedStateWitnessTest {
     private static final String PKG = "com.demo.cached.";
     private static final String RATE = "M:com/demo/cached/RateFormula#rate(I)D";
     private static final String REST_SECONDS = "M:com/demo/cached/RateFormula#restSeconds(I)D";
+    private static final String PRICE_RATE = "M:com/demo/cached/PriceRule#rate()I";
     private static final List<String> FIXTURES = List.of(
             "RateFormula", "RateTable", "LazyTable", "LazyHolder", "Memo", "Scale",
-            "RecoveringInit", "SlowInit", "SlowInit$Gate", "Unrelated");
+            "RecoveringInit", "SlowInit", "SlowInit$Gate", "Unrelated",
+            "PriceRule", "PriceList", "PriceIndex", "PriceFloor", "PriceReaders");
 
     @TempDir
     Path temp;
@@ -121,6 +125,90 @@ class CachedStateWitnessTest {
                 Set.of("FormulaTest#rateAtTen", "TableTest#lastValue", "TableTest#firstValue",
                         "OtherTest#alsoReadsTheTable"),
                 selectedAfterChangingRate());
+    }
+
+    // ---- A static final read as a field, set by an initializer that calls a helper -------------
+
+    @Test
+    void aFieldReaderIsSelectedWhenAnEarlierTestOfItsClassInitializedTheValue() throws Exception {
+        // The first test initializes the class and asserts nothing; the second one only reads
+        // the field, and is the only test that fails when the helper changes
+        test("PriceTest#aWarm", () -> call("PriceReaders", "total"));
+        test("PriceTest#bReader", () -> call("PriceReaders", "total"));
+        test("FloorTest#reads", () -> call("PriceReaders", "floor"));
+
+        Map<String, Witness> w = witnesses();
+        assertTrue(w.get("PriceTest#bReader").atoms.contains(PRICE_RATE), w.get("PriceTest#bReader").atoms.toString());
+        assertTrue(w.get("PriceTest#bReader").atoms.contains("M:com/demo/cached/PriceList#<clinit>()V"));
+        assertTrue(w.get("PriceTest#bReader").sealed);
+        assertEquals(Set.of("PriceTest#aWarm", "PriceTest#bReader"), selectedAfterRaisingThePrice());
+    }
+
+    @Test
+    void fieldReadersInOtherClassesAreSelectedWhicheverOfThemInitializedTheValue() throws Exception {
+        test("FloorTest#reads", () -> call("PriceReaders", "floor"));
+        test("ReaderTest#reads", () -> call("PriceReaders", "total"));
+        test("OtherReaderTest#reads", () -> call("PriceReaders", "total"));
+        test("WarmTest#warm", () -> call("PriceReaders", "total"));
+
+        assertFalse(witnesses().get("FloorTest#reads").atoms.contains(PRICE_RATE), "the control never ran rate");
+        assertEquals(
+                Set.of("ReaderTest#reads", "OtherReaderTest#reads", "WarmTest#warm"),
+                selectedAfterRaisingThePrice());
+    }
+
+    @Test
+    void aReaderDependsOnWhatTheInitializersBehindItsValueRan() throws Exception {
+        // The index is computed from the list, the list from rate: the reader of the index is
+        // two initializers away from the method that changes
+        test("IndexTest#first", () -> call("PriceReaders", "doubled"));
+        test("IndexTest#second", () -> call("PriceReaders", "doubled"));
+        test("ListTest#reads", () -> call("PriceReaders", "total"));
+        test("FloorTest#reads", () -> call("PriceReaders", "floor"));
+
+        assertEquals(
+                Set.of("IndexTest#first", "IndexTest#second", "ListTest#reads"),
+                selectedAfterRaisingThePrice());
+    }
+
+    @Test
+    void aReaderDependsOnInitializersThatRanInDifferentTests() throws Exception {
+        // Reversed: the list is initialized by one test, the index (which only reads the list's
+        // field) by a later one, and a third test reads nothing but the index
+        test("ListTest#reads", () -> call("PriceReaders", "total"));
+        test("IndexTest#first", () -> call("PriceReaders", "doubled"));
+        test("IndexTest#second", () -> call("PriceReaders", "doubled"));
+        test("FloorTest#reads", () -> call("PriceReaders", "floor"));
+
+        Map<String, Witness> w = witnesses();
+        assertTrue(w.get("IndexTest#second").atoms.contains(PRICE_RATE), w.get("IndexTest#second").atoms.toString());
+        assertEquals(
+                Set.of("ListTest#reads", "IndexTest#first", "IndexTest#second"),
+                selectedAfterRaisingThePrice());
+    }
+
+    @Test
+    void aFieldReaderIsSelectedWhenTheValueWasInitializedOutsideAnyTest() throws Exception {
+        call("PriceReaders", "doubled"); // a field initializer of some test class
+        test("LaterTest#readsTheList", () -> call("PriceReaders", "total"));
+        test("MuchLaterTest#readsTheIndex", () -> call("PriceReaders", "doubled"));
+        test("FloorTest#reads", () -> call("PriceReaders", "floor"));
+
+        assertEquals(
+                Set.of("LaterTest#readsTheList", "MuchLaterTest#readsTheIndex"),
+                selectedAfterRaisingThePrice());
+    }
+
+    @Test
+    void aChangeToTheMethodTheControlReadsSelectsOnlyTheControl() throws Exception {
+        // The same class holds rate and floor: a reader of one is not a reader of the other
+        test("PriceTest#reads", () -> call("PriceReaders", "total"));
+        test("FloorTest#first", () -> call("PriceReaders", "floor"));
+        test("FloorTest#second", () -> call("PriceReaders", "floor"));
+
+        assertEquals(
+                Set.of("FloorTest#first", "FloorTest#second"),
+                selectedAfter("PriceRule", c -> withReturnValue(c, "floor", 1, 2)));
     }
 
     // ---- Code that runs outside the test window ----------------------------------------------
@@ -418,11 +506,21 @@ class CachedStateWitnessTest {
         return out;
     }
 
-    /**
-     * Snapshots the recorded witnesses against the fixture classes, then doubles the slope in
-     * {@code RateFormula.rate} and asks which tests must run.
-     */
+    /** Doubles the slope in {@code RateFormula.rate} and asks which tests must run. */
     private Set<String> selectedAfterChangingRate() throws IOException {
+        return selectedAfter("RateFormula", CachedStateWitnessTest::withDoubledSlope);
+    }
+
+    /** Changes what {@code PriceRule.rate} returns from 7 to 8 and asks which tests must run. */
+    private Set<String> selectedAfterRaisingThePrice() throws IOException {
+        return selectedAfter("PriceRule", c -> withReturnValue(c, "rate", 7, 8));
+    }
+
+    /**
+     * Snapshots the recorded witnesses against the fixture classes, then replaces one class
+     * with a changed version of itself and asks which tests must run.
+     */
+    private Set<String> selectedAfter(String changedClass, UnaryOperator<byte[]> change) throws IOException {
         Path repo = temp.resolve("repo");
         Path classes = repo.resolve("stats/build/classes/java/main/com/demo/cached");
         Files.createDirectories(classes);
@@ -433,12 +531,42 @@ class CachedStateWitnessTest {
         AxiomMain.runSnapshot(repo, witnessFile, golden, "android");
         assertEquals(Set.of(), AxiomMain.computeSelection(repo, golden, "android").toRun(), "nothing changed yet");
 
-        Files.write(classes.resolve("RateFormula.class"), withDoubledSlope(classBytes(PKG + "RateFormula")));
+        byte[] original = classBytes(PKG + changedClass);
+        byte[] changed = change.apply(original);
+        assertFalse(Arrays.equals(original, changed), "the change did not change " + changedClass);
+        Files.write(classes.resolve(changedClass + ".class"), changed);
         Set<String> selected = new TreeSet<>();
         for (String id : AxiomMain.computeSelection(repo, golden, "android").toRun()) {
             selected.add(id.substring(PKG.length()));
         }
         return selected;
+    }
+
+    /** The class with {@code method} returning {@code to} instead of the small int constant {@code from}. */
+    static byte[] withReturnValue(byte[] classFile, String method, int from, int to) {
+        ClassReader cr = new ClassReader(classFile);
+        ClassWriter cw = new ClassWriter(cr, 0);
+        cr.accept(new ClassVisitor(Opcodes.ASM9, cw) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                MethodVisitor mv = super.visitMethod(access, name, desc, sig, ex);
+                if (!method.equals(name)) return mv;
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    @Override
+                    public void visitInsn(int opcode) {
+                        // javac loads -1..5 with ICONST_x and other small ints with BIPUSH
+                        if (from >= 0 && from <= 5 && opcode == Opcodes.ICONST_0 + from) super.visitIntInsn(Opcodes.BIPUSH, to);
+                        else super.visitInsn(opcode);
+                    }
+
+                    @Override
+                    public void visitIntInsn(int opcode, int operand) {
+                        super.visitIntInsn(opcode, opcode == Opcodes.BIPUSH && operand == from ? to : operand);
+                    }
+                };
+            }
+        }, 0);
+        return cw.toByteArray();
     }
 
     private static byte[] withDoubledSlope(byte[] formula) {
@@ -460,7 +588,7 @@ class CachedStateWitnessTest {
         return cw.toByteArray();
     }
 
-    private static byte[] classBytes(String className) throws IOException {
+    static byte[] classBytes(String className) throws IOException {
         String resource = "/" + className.replace('.', '/') + ".class";
         try (InputStream in = CachedStateWitnessTest.class.getResourceAsStream(resource)) {
             if (in == null) throw new IOException("no class file for " + className);
