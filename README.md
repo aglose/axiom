@@ -37,6 +37,7 @@ Capture baseline witnesses with **zero changes to `build.gradle.kts`** (100% Gra
 
 ```bash
 ./gradlew \
+  -Daxiom.home="$(axiom path home)" \
   -I "$(axiom path shadow-init)" \
   -I "$(axiom path export-init)" \
   -Daxiom.witness.dir=/tmp/axiom/witness \
