@@ -80,7 +80,7 @@ axiom run --manifest .axiom/classpaths.tsv --tests @.axiom/selected.txt \
 3. **Select** with `--build-status`: exit code 3 if the stamp is missing, malformed, or says the build failed. Any failed task refuses, a test task included: without `--continue` Gradle compiles nothing after the first failure. So write the stamp from a compile-only invocation.
 4. **Run** by lane. Classes that need the heavy worker (more heap than a normal worker, such as ArchUnit suites) are often the critical path of a PR, so run `--lane fast` in the PR job and `--lane heavy` as a parallel job; `--lane all` (the default) runs both in one job.
 
-Keep a **nightly job** on `main` that runs the full suite under Gradle with the shadow init script, checks it with `axiom verify` against the previous golden store (exit code 2 on a soundness violation), and snapshots and packs the new golden store the PR jobs restore.
+Keep a **nightly job** on `main` that runs the full suite under Gradle with the shadow init script, checks it with `axiom verify` against the previous golden store (exit code 1 for missing skipped-test results, 2 if any skipped test failed), and snapshots and packs the new golden store the PR jobs restore.
 
 With the GitHub Action, `mode: pr` does all four steps:
 
@@ -128,7 +128,7 @@ New flags in v0.3.4:
 | `--memory-log-seconds <s>` | `run` | On Linux, log free memory and live workers this often during the run (default `30`, `0` turns it off) |
 | `--isolated-retries <n>` | `run` | How many classes that failed after others may be rerun alone (default now scales with the run: at least 20, one per 25 classes) |
 
-Exit codes: `0` success, `1` test failures (or a usage error), `2` `axiom verify` found soundness violations, `3` the build status was refused.
+Exit codes: `0` success, `1` test failures, incomplete verification or a usage error, `2` `axiom verify` found soundness violations, `3` the build status was refused.
 
 ## At a glance
 
