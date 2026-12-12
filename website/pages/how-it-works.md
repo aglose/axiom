@@ -34,6 +34,7 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 - **`by lazy`:** call sites of `kotlin.Lazy.getValue()` are bracketed. The first read records what the initializer ran, per lazy instance; a test that reads the value later gets it.
 - **Memoized statics:** a static field written outside a static initializer (a hand-written cache, a lazily created singleton, a fixture stored by `@BeforeAll`) is state one test leaves for the next. A test that reads it without writing it first inherits the whole witness of the test that wrote it.
 - **When it cannot be known:** tests that overlap on different threads of one JVM, a finish without a start, and readers of a class whose initializer was still running when a test ended are marked `[UNSEALED]` and never skipped.
+- **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture runs every test class in a JVM of its own, and every witness also holds everything that ran earlier in that JVM: the class's fixtures and its earlier tests. That covers any value, however it is held, for about twice as many tests selected and three times the capture time on HomeSafe. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow.
 
 ### Canonical Semantic Atoms
 

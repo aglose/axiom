@@ -66,15 +66,17 @@ Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom
 - **`by lazy`** → a later reader gets what the initializer ran, per lazy instance.
 - **Memoized statics** → a reader inherits the witness of the test (or fixture) that wrote the field.
 - **Not knowable** → overlapping tests, a finish without a start, and an initializer still running when a test ended leave the affected tests `[UNSEALED]`.
+- **Held anywhere else** (a map a singleton holds, a library's cache, a system property, a field set through reflection) → by default (`-Daxiom.isolation=class`) every test class runs in a JVM of its own while witnesses are recorded, and every witness holds everything that ran before it in that JVM. A value can only come from code that ran there, so it is in the witness whichever way it is held.
 
-`axiom audit` measures this on your own repository: it runs a sample of tests each alone in a fresh JVM and reports code a test ran that its recorded witness lacks (see the [CLI reference](cli-reference.md)). On HomeSafe, of 120 sampled tests it reports 118 for witnesses recorded by v0.3.5 and 3 for witnesses recorded now; the 3 are generated `kotlinx.serialization` code whose result the library caches (see the limitations below).
+`axiom audit` measures this on your own repository: it runs a sample of tests each alone in a fresh JVM and reports code a test ran that its recorded witness lacks (see the [CLI reference](cli-reference.md)). On HomeSafe, of 120 sampled tests it reports 118 for witnesses recorded by v0.3.5, 3 for witnesses recorded in a shared JVM (`-Daxiom.isolation=jvm`; generated `kotlinx.serialization` code whose result the library caches) and 0 with one JVM per test class.
 
 ## 3. Honest Limitations & Recommended Rollout
 
-Before switching any internal repository from Shadow Mode to Enforcement Mode, keep four boundaries in mind:
+Before switching any internal repository from Shadow Mode to Enforcement Mode, keep these boundaries in mind:
 
 - **Stage-1 custom binary Gradle convention plugins:** Static `build.gradle.kts` scanning cannot see hidden `implementation(project(...))` dependencies injected exclusively inside compiled binary convention plugins. Verify with `axiom composites` or export Gradle's resolved project graph for Stage-1 if your repo uses heavy binary plugins.
-- **State that outlives a test and is not a static field or a `kotlin.Lazy`:** an entry added to a map or an object pool held by a singleton, a value cached inside a library that Axiom does not instrument (the JUnit root store, a DI container), and state read through reflection. A later test that only reads such a value does not get the code that computed it. Static initializers, `by lazy` and statics written outside a static initializer are followed.
+- **State outside the test JVM:** a file another test class wrote under `java.io.tmpdir` (reads there are not recorded), a database or server outside the JVM, a device. One JVM per class covers state inside the JVM only.
+- **With `-Daxiom.isolation=jvm`:** state that outlives a test and is not a static field or a `kotlin.Lazy` (an entry added to a map or pool held by a singleton, a value cached inside a library Axiom does not instrument, state read through reflection) is not followed. Run `axiom audit` before relying on that mode.
 - **Tests that run in parallel inside one JVM** (`junit.jupiter.execution.parallel.enabled`) cannot be told apart and are never skipped.
 - **Flaky or order-dependent tests in the target repo:** Axiom's selection is deterministic, but tests with unguarded mutable global state can behave differently in isolation than in full-suite order.
 

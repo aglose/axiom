@@ -168,6 +168,7 @@ Attaches `-javaagent:axiom-agent-all.jar` to every Gradle `Test` task.
 | `-Daxiom.home` / `AXIOM_HOME` | *(auto-resolved by CLI)* | Path to Axiom installation root |
 | `-Daxiom.witness.dir` / `-Daxiom.out` / `AXIOM_OUT` | `$TMPDIR/axiom-witnesses` | Output directory for per-task `.jsonl` witnesses |
 | `-Daxiom.packages` / `AXIOM_PACKAGES` | *(all app packages)* | Optional comma-separated JVM internal package prefixes |
+| `-Daxiom.isolation` / `AXIOM_ISOLATION` | `class` | `class`: each test class runs in a JVM of its own while witnesses are recorded (`forkEvery = 1`, set at execution), and every witness holds what ran before it in that JVM, so a test depends on any value an earlier one left. `jvm`: the build's own forking; witnesses follow only static fields, class initializers and `kotlin.Lazy`. Faster, fewer tests selected; check it with `axiom audit`. |
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`

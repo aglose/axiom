@@ -46,6 +46,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  * </ol>
  * Where one of these cannot be established (an initializer still running when the test ended,
  * tests overlapping in one JVM) the test is tainted and therefore never skipped.
+ *
+ * <h2>Cumulative witnesses</h2>
+ *
+ * The list above follows state kept in static fields, class initializers and {@code kotlin.Lazy}.
+ * State kept anywhere else (an entry an earlier test put in a map a singleton holds, a cache
+ * inside a library, a system property, a field set through reflection) is not followed. With
+ * {@link #setCumulative} each witness also holds everything that ran earlier in the JVM, in
+ * tests and outside them. That is a dependency on every value the JVM can hold, however it is
+ * held, and it is what {@code -Daxiom.isolation=class} records: the build forks one JVM per test
+ * class, so "earlier in the JVM" is the class's own fixtures and earlier tests.
  */
 public final class AxiomProbes {
 
@@ -100,6 +110,10 @@ public final class AxiomProbes {
     /** What ran before the current JUnit Platform test plan started executing (discovery). */
     private static final Shared plan = new Shared();
     private static String fixtureClass;
+
+    /** Every witness also holds what ran before it in this JVM (see {@link #setCumulative}). */
+    private static volatile boolean cumulative;
+    private static boolean warnedSharedJvm;
 
     /** Starts not yet matched by a finish; more than one when a test is reported twice, or tests overlap. */
     private static int openTests;
@@ -351,6 +365,17 @@ public final class AxiomProbes {
                 }
             }
             startGap();
+        }
+    }
+
+    /**
+     * Makes every witness hold everything that ran earlier in this JVM, in tests and between
+     * them, instead of only the state this recorder can follow. Set before the first test.
+     */
+    public static void setCumulative(boolean on) {
+        synchronized (LOCK) {
+            cumulative = on;
+            warnedSharedJvm = false;
         }
     }
 
@@ -920,6 +945,16 @@ public final class AxiomProbes {
     public static void endPlan() {
         synchronized (LOCK) {
             if (openTests > 0) return;
+            if (cumulative && plan.any) {
+                // A later plan in this JVM runs after this discovery, and may read what it left
+                boolean[] into = fixture.bits;
+                boolean[] bits = plan.bits;
+                for (int i = 0; i < Math.min(bits.length, into.length); i++) {
+                    if (bits[i]) into[i] = true;
+                }
+                fixture.any = true;
+            }
+            if (cumulative) fixture.absorb(plan.extrasOrNull());
             plan.clear();
         }
     }
@@ -941,7 +976,15 @@ public final class AxiomProbes {
             closeOpenCaptures();
             String testClass = testClassOf(testId);
             if (testClass != null && fixtureClass != null && !testClass.equals(fixtureClass)) {
-                fixture.clear();
+                if (!cumulative) {
+                    fixture.clear();
+                } else if (!warnedSharedJvm) {
+                    // Still sound: what the earlier classes ran stays in every later witness
+                    warnedSharedJvm = true;
+                    System.err.println("[axiom] -Daxiom.isolation=class expects one test class per JVM, but "
+                            + testClass + " follows " + fixtureClass + " (is forkEvery set by the build?). "
+                            + "Witnesses keep what every earlier class ran, so more tests are selected.");
+                }
             }
             fixtureClass = testClass;
             foldGap(fixture);
@@ -970,6 +1013,7 @@ public final class AxiomProbes {
                 result = expand(p, true);
                 staticWrites = new ArrayList<>();
                 write = true;
+                if (cumulative) keep(p);
             } else if (openTests > 1) {
                 openTests--;
                 result = expand(p, true);
@@ -981,6 +1025,7 @@ public final class AxiomProbes {
                 staticWrites = new ArrayList<>(p.staticWrites);
                 write = p.written.add(resolvedId);
                 p.result = result;
+                if (cumulative) keep(p);
                 p.bits = null;
                 openTests = 0;
                 startGap();
@@ -994,6 +1039,21 @@ public final class AxiomProbes {
         writeWitnessRecord(resolvedId, passed, durationUs, Arrays.asList(result.taints), staticWrites,
                 Arrays.asList(result.lookups), atoms);
         return atoms;
+    }
+
+    /** Cumulative witnesses: what a finished test ran is part of every later test's witness. */
+    private static void keep(Phase p) {
+        boolean[] bits = p.bits;
+        if (bits == null) return;
+        boolean[] into = fixture.bits;
+        int count = Math.min(Math.min(NEXT_ID.get(), bits.length), into.length);
+        for (int i = 0; i < count; i++) {
+            if (bits[i]) {
+                into[i] = true;
+                fixture.any = true;
+            }
+        }
+        fixture.absorb(p.extrasOrNull());
     }
 
     private static void startGap() {

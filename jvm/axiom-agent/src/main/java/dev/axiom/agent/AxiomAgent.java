@@ -51,11 +51,17 @@ public final class AxiomAgent {
             }
         }
 
+        // class: the build forks one JVM per test class, and every witness keeps what ran before
+        // it in the JVM (AxiomProbes.setCumulative). jvm: only the state the recorder follows.
+        String isolation = opts.getOrDefault("isolation", System.getProperty("axiom.isolation", "jvm"));
+        AxiomProbes.setCumulative("class".equalsIgnoreCase(isolation.trim()));
+
         boolean debug = "true".equalsIgnoreCase(opts.getOrDefault("debug", "false"));
         inst.addTransformer(new AxiomClassTransformer(includePrefixes, debug), false);
 
         if (debug) {
-            System.err.println("[axiom] Agent active. out=" + outPath + " packages=" + includePrefixes);
+            System.err.println("[axiom] Agent active. out=" + outPath + " packages=" + includePrefixes
+                    + " isolation=" + isolation);
         }
     }
 

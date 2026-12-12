@@ -17,8 +17,14 @@ title: Changelog
 - **Compose resources stay key-level:** the generated code that builds a resource object on first read records `R:compose:<key>` like the accessor does, so an initializer that reads a string does not make its readers depend on offsets that move with every string edit.
 - **Measured on HomeSafe (3,679 tests):** 180 sampled tests were each run alone in a fresh JVM and compared with their witness from the shared Gradle run. Before, 177 of them ran code their witness did not have (21,638 atoms, 7,481 of them repository code). After, 22 atoms of repository code in 6 tests remain, all generated `kotlinx.serialization` methods whose result the library caches. Capture time is unchanged (24–28 s either way); witness files grow from 129 MB to 171 MB (320 to 468 atoms per test), and a change to one method selects 0.57% of the suite on average instead of 0.38%.
 - **`axiom audit`:** runs a sample of tests each alone in a fresh JVM with the recorder attached and compares with their recorded witness (`--manifest`, `--golden`, `--sample`, `--packages`, `--out`). Code a test ran alone that its witness lacks is a lost dependency; exit code 2 if there is any. On HomeSafe, 120 sampled tests in 16 s: 118 reported for a store recorded by v0.3.5, 3 for one recorded now.
-- **Still not followed:** entries added to a collection or pool held by a singleton, values cached inside libraries Axiom does not instrument, and state read through reflection.
 - **Needs a new golden store:** witnesses recorded by an older agent lack these dependencies; snapshot again from a full run with this one.
+
+### One test JVM per test class while witnesses are recorded (`-Daxiom.isolation=class`, the default)
+- **What the recorder above cannot follow:** an entry an earlier test put in a map or pool that a singleton holds, a value cached inside a library Axiom does not instrument (the 3 remaining `kotlinx.serialization` findings on HomeSafe), a system property, state read through reflection.
+- **Now:** the capture init script runs each test class in a JVM of its own (`forkEvery = 1`, set while the tests run, so it wins over the build's own setting) and every witness also holds everything that ran earlier in that JVM: the class's fixtures and its earlier tests. A value a test reads was computed in that JVM, so its code is in the witness, however the value is held. If a JVM still runs a second class, the agent warns and keeps the earlier classes in later witnesses.
+- **Cost, measured on HomeSafe (3,679 tests):** capture 25 s → 80 s; a change to one method selects 1.27% of the suite on average instead of 0.62% (median 23 tests instead of 7); 3 tests unsealed instead of 1 (a taint now reaches the later tests of its class); the packed store stays 4.9 MB. `axiom audit` of 120 sampled tests: 0 findings (3 with a shared JVM).
+- **`-Daxiom.isolation=jvm`** keeps the build's forking and the previous witnesses: faster capture and fewer tests selected, with the gaps above. `axiom audit` measures them.
+- **`axiomExportClasspath`** exports the build's own `forkEvery`, not the capture's, so `axiom run` forks as the build does.
 
 ---
 

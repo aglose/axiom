@@ -57,7 +57,7 @@ class CachedStateWitnessTest {
     private static final List<String> FIXTURES = List.of(
             "RateFormula", "RateTable", "LazyTable", "LazyHolder", "Memo", "Scale",
             "RecoveringInit", "SlowInit", "SlowInit$Gate", "Unrelated",
-            "PriceRule", "PriceList", "PriceIndex", "PriceFloor", "PriceReaders");
+            "PriceRule", "PriceList", "PriceIndex", "PriceFloor", "PriceReaders", "RateCache");
 
     @TempDir
     Path temp;
@@ -75,7 +75,9 @@ class CachedStateWitnessTest {
 
     @AfterEach
     void leaveNothingOpen() {
+        AxiomProbes.setCumulative(false);
         AxiomProbes.reset();
+        System.clearProperty("demo.cached.rate");
     }
 
     // ---- The reported miss, in both orders ---------------------------------------------------
@@ -430,6 +432,67 @@ class CachedStateWitnessTest {
     void aFinishWithoutAStartIsUnsealed() throws Exception {
         AxiomProbes.endTest(PKG + "OddRunnerTest#finishedOnly", true, 1L);
         assertEquals(Set.of("TEST_START_NOT_SEEN"), witnesses().get("OddRunnerTest#finishedOnly").taints);
+    }
+
+    // ---- State held anywhere else: -Daxiom.isolation=class -------------------------------------
+
+    /** An earlier test leaves a value in a singleton's map and in a system property; a later one reads them. */
+    private void warmThenRead() throws Exception {
+        test("WarmTest#warm", () -> {
+            call("RateCache", "warm", 4);
+            call("RateCache", "publish", 4);
+        });
+        test("WarmTest#readsTheMap", () -> call("RateCache", "cached", 4));
+        test("WarmTest#readsTheProperty", () -> call("RateCache", "published"));
+    }
+
+    @Test
+    void withoutCumulativeWitnessesStateHeldInsideObjectsIsNotFollowed() throws Exception {
+        // The limit that -Daxiom.isolation=jvm keeps, measured by `axiom audit`
+        warmThenRead();
+        assertEquals(Set.of("WarmTest#warm"), selectedAfterChangingRate());
+    }
+
+    @Test
+    void cumulativeWitnessesHoldWhatEveryEarlierTestOfTheJvmRan() throws Exception {
+        AxiomProbes.setCumulative(true);
+        call("Unrelated", "rest"); // before the first test: a field initializer of the test class
+        warmThenRead();
+
+        Map<String, Witness> w = witnesses();
+        for (String reader : List.of("WarmTest#readsTheMap", "WarmTest#readsTheProperty")) {
+            assertTrue(w.get(reader).atoms.contains(RATE), reader + " reads what rate computed");
+            assertTrue(w.get(reader).atoms.contains("M:com/demo/cached/Unrelated#rest()D"), reader);
+            assertTrue(w.get(reader).sealed, reader);
+        }
+        assertFalse(w.get("WarmTest#warm").atoms.contains("M:com/demo/cached/RateCache#cached(I)D"),
+                "only what ran before a test is added to it");
+        assertEquals(Set.of("WarmTest#warm", "WarmTest#readsTheMap", "WarmTest#readsTheProperty"),
+                selectedAfterChangingRate());
+    }
+
+    @Test
+    void cumulativeWitnessesKeepEarlierClassesWhenTheJvmRunsMoreThanOne() throws Exception {
+        // The build set forkEvery itself: a second class in the JVM must still see the first
+        AxiomProbes.setCumulative(true);
+        test("WarmTest#warm", () -> call("RateCache", "warm", 4));
+        test("OtherClassTest#readsTheMap", () -> call("RateCache", "cached", 4));
+        assertTrue(witnesses().get("OtherClassTest#readsTheMap").atoms.contains(RATE));
+    }
+
+    @Test
+    void cumulativeWitnessesKeepWhatDiscoveryRanForALaterPlan() throws Exception {
+        AxiomProbes.setCumulative(true);
+        AxiomProbes.beginPlan();
+        test("FirstPlanTest#a", () -> call("Unrelated", "rest"));
+        AxiomProbes.endPlan();
+        call("RateCache", "warm", 4); // discovery of the second plan: a @Parameters method
+        AxiomProbes.beginPlan();
+        AxiomProbes.endPlan();
+        AxiomProbes.beginPlan();
+        test("ThirdPlanTest#readsTheMap", () -> call("RateCache", "cached", 4));
+        AxiomProbes.endPlan();
+        assertTrue(witnesses().get("ThirdPlanTest#readsTheMap").atoms.contains(RATE));
     }
 
     // ---- Harness -------------------------------------------------------------------------------

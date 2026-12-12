@@ -13,6 +13,16 @@ gradle.lifecycle.beforeProject {
     val axiomPackages = System.getProperty("axiom.packages")
         ?: System.getenv("AXIOM_PACKAGES")
         ?: ""
+    // class (default): one test JVM per test class, and every witness keeps what ran before it
+    // in that JVM, so a test depends on any value an earlier one left, however it is held.
+    // jvm: the build's own forking; witnesses follow only static fields, class initializers and
+    // kotlin.Lazy (faster capture, fewer tests selected; check it with `axiom audit`).
+    val axiomIsolation = (System.getProperty("axiom.isolation")
+        ?: System.getenv("AXIOM_ISOLATION")
+        ?: "class").trim().lowercase()
+    require(axiomIsolation == "class" || axiomIsolation == "jvm") {
+        "axiom.isolation must be class or jvm, not '$axiomIsolation'"
+    }
     val axiomDebug = System.getProperty("axiom.debug")
         ?: System.getenv("AXIOM_DEBUG")
         ?: "false"
@@ -48,6 +58,25 @@ gradle.lifecycle.beforeProject {
             }
             if (axiomDebug == "true") {
                 append(",debug=true")
+            }
+            append(",isolation=").append(axiomIsolation)
+        }
+        if (axiomIsolation == "class") {
+            // At execution, so that it wins over the build's own setting, and only while the
+            // tests run. The build's value stays readable to axiomExportClasspath, which exports
+            // how the build runs tests for `axiom run`. If something still runs two classes in
+            // one JVM, the agent keeps every earlier class in later witnesses: still sound,
+            // fewer tests skipped.
+            val buildForkEveryKey = "axiom.buildForkEvery.$path"
+            doFirst {
+                val test = this as org.gradle.api.tasks.testing.Test
+                System.setProperty(buildForkEveryKey, test.forkEvery.toString())
+                test.forkEvery = 1
+            }
+            doLast {
+                val test = this as org.gradle.api.tasks.testing.Test
+                System.getProperty(buildForkEveryKey)?.toLongOrNull()?.let { test.forkEvery = it }
+                System.clearProperty(buildForkEveryKey)
             }
         }
         jvmArgs("-javaagent:$aPath=$agentArg")
