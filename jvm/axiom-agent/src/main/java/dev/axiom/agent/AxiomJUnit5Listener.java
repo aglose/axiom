@@ -6,6 +6,7 @@ import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.TestExecutionListener;
 import org.junit.platform.launcher.TestIdentifier;
+import org.junit.platform.launcher.TestPlan;
 
 /**
  * Auto-registered JUnit Platform (JUnit 5) listener via {@code META-INF/services}.
@@ -13,6 +14,30 @@ import org.junit.platform.launcher.TestIdentifier;
 public final class AxiomJUnit5Listener implements TestExecutionListener {
 
     private final ConcurrentHashMap<String, Long> startNanos = new ConcurrentHashMap<>();
+
+    @Override
+    public void testPlanExecutionStarted(TestPlan testPlan) {
+        // Discovery is over: test code it ran belongs to every test of the plan
+        AxiomProbes.beginPlan();
+        if (parallelEnabled(testPlan)) AxiomProbes.markConcurrent();
+    }
+
+    /** Whether JUnit Jupiter may run this plan's tests in parallel (its configuration or a system property). */
+    static boolean parallelEnabled(TestPlan testPlan) {
+        String key = "junit.jupiter.execution.parallel.enabled";
+        if (Boolean.parseBoolean(System.getProperty(key))) return true;
+        try {
+            return testPlan.getConfigurationParameters().getBoolean(key).orElse(false);
+        } catch (Throwable older) {
+            // TestPlan.getConfigurationParameters() is JUnit Platform 1.8+
+            return false;
+        }
+    }
+
+    @Override
+    public void testPlanExecutionFinished(TestPlan testPlan) {
+        AxiomProbes.endPlan();
+    }
 
     @Override
     public void executionStarted(TestIdentifier id) {

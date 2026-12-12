@@ -237,9 +237,20 @@ class SelectSpeedEquivalenceTest {
                 Path expectedGolden = out.resolve("expected-" + target + ".axg");
                 Path golden = out.resolve("golden-" + target + ".axg");
                 ReferenceV032.runSnapshot(repo.root, repo.witnessDir, expectedGolden, target);
-                AxiomMain.runSnapshot(repo.root, repo.witnessDir, golden, target);
-                assertArrayEquals(Files.readAllBytes(expectedGolden), Files.readAllBytes(golden), "snapshot, target " + target);
+                // Since v0.4.0 a store says it is V2 (atoms percent-encoded; none of these has a
+                // comma) and witnesses get the code their methods create: compared without both
+                AxiomMain.runSnapshot(repo.root, repo.witnessDir, golden, target, null, false);
+                assertEquals(withoutHeader(expectedGolden), withoutHeader(golden), "snapshot, target " + target);
                 assertEquals(String.valueOf(ReferenceV032.readGolden(golden)), String.valueOf(AxiomMain.readGolden(golden)));
+                Path full = out.resolve("full-" + target + ".axg");
+                AxiomMain.runSnapshot(repo.root, repo.witnessDir, full, target);
+                var without = AxiomMain.readGolden(golden);
+                var with = AxiomMain.readGolden(full);
+                assertEquals(without.atoms(), with.atoms());
+                assertEquals(without.tests().keySet(), with.tests().keySet());
+                for (var t : without.tests().values()) {
+                    assertTrue(with.tests().get(t.testId()).atoms().containsAll(t.atoms()), t.testId());
+                }
 
                 Path binary = out.resolve("golden-" + target + ".axb");
                 AxiomBinaryStore.writeBinary(binary, AxiomMain.readGolden(golden));
@@ -547,5 +558,10 @@ class SelectSpeedEquivalenceTest {
 
     private static List<Map.Entry<String, String>> entries(Map<String, String> map) {
         return new ArrayList<>(map.entrySet());
+    }
+
+    private static String withoutHeader(Path golden) throws java.io.IOException {
+        String text = Files.readString(golden);
+        return text.startsWith("#") ? text.substring(text.indexOf('\n') + 1) : text;
     }
 }

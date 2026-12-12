@@ -23,7 +23,19 @@ Axiom injects a **5.3 KB zero-dependency bootstrap bridge** (`axiom-boot.jar`) i
 ### Automatic Test Framework Hooks
 - **JUnit 4 & Robolectric 4.x:** Automatically instruments `RunNotifier` (`fireTestStarted`, `fireTestFailure`, `fireTestFinished`) and hooks `InstrumentationConfiguration$Builder.build()` to call `doNotAcquirePackage("dev.axiom.")`. Skips synthetic `$$robo$$*` trampoline entry probes while scanning moved bodies for `R$*`, `PUTSTATIC`, and taints.
 - **JUnit 5:** Registers a `TestExecutionListener` automatically via `META-INF/services`.
-- **Multi-thread / Coroutine Capture:** `AxiomProbes` uses a JVM-wide `volatile boolean[] activeProbes` bitset, capturing method and resource hits from spawned `Dispatchers.IO`, `Dispatchers.Default`, and executor threads at L1-cache speed (~1 ns per hit).
+- **Multi-thread / Coroutine Capture:** `AxiomProbes` uses a JVM-wide probe array, capturing method and resource hits from spawned `Dispatchers.IO`, `Dispatchers.Default`, and executor threads at L1-cache speed (~1 ns per hit).
+
+### Values Computed Once, Read by Later Tests
+
+Tests share a worker JVM, so a value computed once is read by every later test without its code running again. A witness therefore holds more than what ran between a test's start and finish:
+
+- **Before the test starts:** the constructor and field initializers of the test instance, `@BeforeAll` / `@BeforeClass`, class rules and parameter providers run before JUnit reports a start. They are recorded for every test of the class. Code that test discovery runs is recorded for every test of the JUnit Platform plan.
+- **Static initializers:** what a `<clinit>` ran (an `object`, a companion, an enum, a top-level `val`) is recorded against the class. Every test that uses the class gets it, whichever test, or fixture, initialized it. A use of a class is also a use of its superclass and interfaces.
+- **`by lazy`:** call sites of `kotlin.Lazy.getValue()` are bracketed. The first read records what the initializer ran, per lazy instance; a test that reads the value later gets it.
+- **Memoized statics:** a static field written outside a static initializer (a hand-written cache, a lazily created singleton, a fixture stored by `@BeforeAll`) is state one test leaves for the next. A test that reads it without writing it first inherits the whole witness of the test that wrote it.
+- **When it cannot be known:** tests that overlap on different threads of one JVM, a finish without a start, and readers of a class whose initializer was still running when a test ended are marked `[UNSEALED]` and never skipped.
+- **Code a method creates without running it:** a lambda, a coroutine body, a local or anonymous class, a method reference. When it runs is up to whoever holds it, and that can be after the test ended. A test that ran the method depends on that code too (`axiom snapshot` adds it, transitively, from the class files' `EnclosingMethod` and `invokedynamic` method handles).
+- **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture runs every test class in a JVM of its own, and every witness also holds everything that ran earlier in that JVM: the class's fixtures and its earlier tests. That covers any value, however it is held, for about twice as many tests selected and three times the capture time on HomeSafe. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow. Under the JUnit Platform, Gradle starts a JVM for every class file in the test classes dirs, test class or not, which is part of that capture cost. Where one JVM still runs more than one class, witnesses keep the earlier ones: sound, and more tests are selected.
 
 ### Canonical Semantic Atoms
 

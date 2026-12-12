@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -87,7 +88,8 @@ public final class AxiomCanonicalHasher {
             int manifestAndAssetCount,
             Map<String, String> atoms,
             List<Path> serviceFiles,
-            DynamicAtoms.SourceFiles sourceFiles) {
+            DynamicAtoms.SourceFiles sourceFiles,
+            Enclosures enclosures) {
 
         public HashStats(
                 int classFileCount,
@@ -95,7 +97,85 @@ public final class AxiomCanonicalHasher {
                 int manifestAndAssetCount,
                 Map<String, String> atoms,
                 List<Path> serviceFiles) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null);
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null, null);
+        }
+
+        public HashStats(
+                int classFileCount,
+                int xmlResourceCount,
+                int manifestAndAssetCount,
+                Map<String, String> atoms,
+                List<Path> serviceFiles,
+                DynamicAtoms.SourceFiles sourceFiles) {
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, null);
+        }
+    }
+
+    /**
+     * Code a method creates without running it: the lambdas and local and anonymous classes it
+     * defines (Kotlin lambdas and coroutine bodies, {@code object :} expressions; the class file's
+     * {@code EnclosingMethod}), and the methods it makes references to ({@code invokedynamic}
+     * method handles: Java and Kotlin lambdas, {@code Foo::bar}). When that code runs depends on
+     * scheduling: a coroutine resumed after the test ended, a polling loop that happened to be
+     * satisfied at once. A test that ran the method depends on it all the same.
+     */
+    public static final class Enclosures {
+        /** By {@code M:} atom of the creating method: {@code C:<class>} and {@code M:} atoms. */
+        private final Map<String, List<String>> created = new HashMap<>();
+        /** The {@code H:} and {@code M:} atoms of each class some method creates. */
+        private final Map<String, List<String>> classAtoms = new HashMap<>();
+
+        Enclosures(AtomList[] files, Map<String, String> atoms) {
+            for (AtomList file : files) {
+                for (int i = 0; i + 1 < file.enclosedSize; i += 2) {
+                    created.computeIfAbsent(file.enclosed[i], k -> new ArrayList<>(2)).add(file.enclosed[i + 1]);
+                }
+            }
+            for (List<String> targets : created.values()) {
+                for (String t : targets) {
+                    if (t.startsWith("C:") && !classAtoms.containsKey(t)) {
+                        String cls = t.substring(2);
+                        List<String> of = new ArrayList<>();
+                        if (atoms.containsKey("H:" + cls)) of.add("H:" + cls);
+                        if (atoms instanceof java.util.NavigableMap<String, String> sorted) {
+                            of.addAll(sorted.subMap("M:" + cls + "#", true, "M:" + cls + "#\uffff", true).keySet());
+                        } else {
+                            for (String k : atoms.keySet()) {
+                                if (k.startsWith("M:" + cls + "#")) of.add(k);
+                            }
+                        }
+                        classAtoms.put(t, of);
+                    }
+                }
+            }
+        }
+
+        public boolean isEmpty() {
+            return created.isEmpty();
+        }
+
+        /**
+         * {@code atoms} with, for every method in it, the code that method creates, transitively.
+         * Only atoms the repository has are added: library code is not hashed.
+         */
+        public java.util.TreeSet<String> expand(java.util.Collection<String> atoms, Map<String, String> hashed) {
+            java.util.TreeSet<String> out = new java.util.TreeSet<>(atoms);
+            java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+            for (String a : atoms) {
+                if (a.startsWith("M:") && created.containsKey(a)) queue.add(a);
+            }
+            while (!queue.isEmpty()) {
+                List<String> targets = created.get(queue.poll());
+                if (targets == null) continue;
+                for (String t : targets) {
+                    List<String> add = t.startsWith("C:") ? classAtoms.getOrDefault(t, List.of()) : List.of(t);
+                    for (String a : add) {
+                        if (!hashed.containsKey(a) || !out.add(a)) continue;
+                        if (a.startsWith("M:") && created.containsKey(a)) queue.add(a);
+                    }
+                }
+            }
+            return out;
         }
     }
 
@@ -354,6 +434,15 @@ public final class AxiomCanonicalHasher {
         String className;
         /** Once sorted: where the atoms end whose key starts with a character up to F, up to H, up to M. */
         final int[] kindEnd = new int[3];
+        /** Pairs: the {@code M:} atom of a method, then {@code C:<class>} or an {@code M:} atom it creates. */
+        String[] enclosed = new String[0];
+        int enclosedSize;
+
+        void created(String creator, String created) {
+            if (enclosedSize + 2 > enclosed.length) enclosed = Arrays.copyOf(enclosed, Math.max(8, enclosed.length * 2));
+            enclosed[enclosedSize++] = creator;
+            enclosed[enclosedSize++] = created;
+        }
 
         AtomList(Path file) {
             this.file = file;
@@ -372,7 +461,7 @@ public final class AxiomCanonicalHasher {
     private static AtomList hashClassFile(Path file) {
         AtomList atoms = new AtomList(file);
         try {
-            hashClass(Files.readAllBytes(file), atoms);
+            hashClass(Files.readAllBytes(file), atoms, atoms::created);
         } catch (Throwable ignored) {
         }
         // Sorted here, while the atoms are in this thread's cache. Stable: atoms of one class with
@@ -462,6 +551,7 @@ public final class AxiomCanonicalHasher {
                 () -> hashResources(repoRoot, xmlResourceFiles, manifestFiles, rawAssetFiles)).fork();
         Map<String, String> atoms = mergeAtoms(classFiles);
         atoms.putAll(resources.join());
+        Enclosures enclosures = withStats ? new Enclosures(classFiles, atoms) : null;
 
         return new HashStats(
                 classFiles.length,
@@ -471,7 +561,8 @@ public final class AxiomCanonicalHasher {
                 withStats ? sorted(walk.serviceFiles) : new ArrayList<>(),
                 withStats && walkedAsDirectory
                         ? new DynamicAtoms.SourceFiles(repoRoot, new ArrayList<>(walk.sourceFiles))
-                        : null);
+                        : null,
+                enclosures);
     }
 
     /** The {@code R:} atoms of the XML resource files and {@code ENV:robolectric}; each list sorted. */
@@ -738,10 +829,16 @@ public final class AxiomCanonicalHasher {
 
     /** Hashes a single JVM classfile into canonical {@code H:}, {@code F:}, {@code M:}, and {@code TDECL:} atoms. */
     public static void hashClassBytes(byte[] bytecode, Map<String, String> outAtoms) {
-        hashClass(bytecode, outAtoms::put);
+        hashClass(bytecode, outAtoms::put, null);
     }
 
-    private static void hashClass(byte[] bytecode, BiConsumer<String, String> outAtoms) {
+    /**
+     * @param outCreated given the {@code M:} atom of a method and what it creates without running
+     *     it ({@code C:<class>} of a class whose enclosing method it is, or the {@code M:} atom of a
+     *     method an {@code invokedynamic} in it refers to); null to skip
+     */
+    private static void hashClass(byte[] bytecode, BiConsumer<String, String> outAtoms,
+            BiConsumer<String, String> outCreated) {
         final Scratch out = SCRATCH.get();
         ClassReader cr = new ClassReader(bytecode);
         List<String> vtableEntries = new ArrayList<>();
@@ -762,6 +859,14 @@ public final class AxiomCanonicalHasher {
                 String[] sortedIfaces = interfaces == null ? new String[0] : interfaces.clone();
                 Arrays.sort(sortedIfaces);
                 meta[2] = access + "|" + String.join(",", sortedIfaces) + "|" + (signature == null ? "" : signature);
+            }
+
+            @Override
+            public void visitOuterClass(String owner, String name, String descriptor) {
+                // A local or anonymous class (a lambda, a coroutine body) and the method that defines it
+                if (outCreated != null && name != null && descriptor != null) {
+                    outCreated.accept("M:" + owner + "#" + name + descriptor, "C:" + internalName);
+                }
             }
 
             @Override
@@ -841,7 +946,13 @@ public final class AxiomCanonicalHasher {
                         out.append("INDY:"); out.append(n); out.append(d); out.append('|');
                         out.append(bsm.getOwner()); out.append('#'); out.append(bsm.getName()); out.append(bsm.getDesc());
                         out.endUTF(mark);
-                        for (Object a : args) writeStr(String.valueOf(a));
+                        for (Object a : args) {
+                            writeStr(String.valueOf(a));
+                            if (outCreated != null && a instanceof Handle h && h.getTag() >= Opcodes.H_INVOKEVIRTUAL) {
+                                // The body of a lambda, or the target of a method reference
+                                outCreated.accept(methodAtomKey, "M:" + h.getOwner() + "#" + h.getName() + h.getDesc());
+                            }
+                        }
                     }
                     @Override public void visitJumpInsn(int opcode, Label label) { writeInt(opcode); writeInt(labelId(label)); }
                     @Override public void visitLabel(Label label) {

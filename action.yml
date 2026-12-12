@@ -8,7 +8,7 @@ inputs:
   version:
     description: 'Axiom release tag (e.g. v0.3.5). Mode pr needs v0.3.4 or newer.'
     required: false
-    default: 'v0.3.5'
+    default: 'v0.4.0'
   mode:
     description: 'Execution mode: install | pr | shadow | select | update-golden | merge-check'
     required: false

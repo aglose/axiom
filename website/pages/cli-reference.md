@@ -68,6 +68,26 @@ axiom verify \
   [--target android|desktop]
 ```
 
+### `axiom audit`
+Measures whether witnesses are complete. Runs a sample of tests **each alone in a fresh JVM** with the recorder attached, and compares what each ran with its recorded witness. A test that runs alone has to run everything it depends on itself; code it ran that its witness lacks is a dependency the shared-JVM recording lost, and a change to that code would not select the test. Exits with code **2** if any sampled test has one. No mutation and no failing test is needed.
+
+```bash
+axiom audit \
+  --manifest <classpaths.tsv> \
+  --golden <golden.axb> \
+  [--sample 100] [--seed 1] [--tests @ids.txt] \
+  [--packages com.example] \
+  [--jobs 4] [--out <dir>] [--timeout-seconds 600]
+```
+
+- Only tests recorded as passed and sealed are sampled: the others run on every PR whatever their witness says.
+- Only executed code (`M:`, `H:`) that the golden store hashes is compared, so classes of the JDK and of library jars outside the repository are not reported. `--witness-dir <dir>` compares with raw witnesses instead, without that filter. Their lookups are not settled, so a test that read a file, a resource or a service registration counts as unsealed and is not sampled: audit those with `--golden`, or name them with `--tests`.
+- `--packages` must be what the witnesses were recorded with (`-Daxiom.packages`), if anything.
+- `--out` keeps `missing.tsv` (test id, missing atom), the isolated witnesses and the log of every isolated run. A test that passes in the recorded run and fails alone is listed in `failed-alone.txt`: it needs state another test leaves, and is not compared.
+- Each isolated run is one `axiom run` of one test: about half a second per test for plain JVM tests, `--jobs` at a time. `--sample 100000` or `--tests ALL` runs every candidate.
+- Exit code 2 if a test ran code its witness lacks; 1 if the audit compared no test, or a test asked for left no witness (a timeout, an unknown id); 0 otherwise.
+- `--out`'s `witness/` folder holds what each test ran alone. Snapshot it together with a capture (one directory that holds both) to add those runs to the store, for instance for a test whose path depends on timing.
+
 ### `axiom stage1`
 Runs the out-of-band Stage-1 pre-compile planner for a unified git diff or comma-separated file list. Pass `--graph` (exported via `axiom-graph.init.gradle.kts`) to include exact dependencies injected by binary Gradle convention plugins.
 
@@ -150,6 +170,7 @@ Attaches `-javaagent:axiom-agent-all.jar` to every Gradle `Test` task.
 | `-Daxiom.home` / `AXIOM_HOME` | *(auto-resolved by CLI)* | Path to Axiom installation root |
 | `-Daxiom.witness.dir` / `-Daxiom.out` / `AXIOM_OUT` | `$TMPDIR/axiom-witnesses` | Output directory for per-task `.jsonl` witnesses |
 | `-Daxiom.packages` / `AXIOM_PACKAGES` | *(all app packages)* | Optional comma-separated JVM internal package prefixes |
+| `-Daxiom.isolation` / `AXIOM_ISOLATION` | `class` | `class`: each test class runs in a JVM of its own while witnesses are recorded (`forkEvery = 1`, set at execution), and every witness holds what ran before it in that JVM, so a test depends on any value an earlier one left. `jvm`: the build's own forking; witnesses follow only static fields, class initializers and `kotlin.Lazy`. Faster, fewer tests selected; check it with `axiom audit`. Under the JUnit Platform, Gradle starts a JVM for every class file in the test classes dirs, test class or not: part of the capture cost. Where one JVM still runs more than one class, witnesses keep the earlier ones. |
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`

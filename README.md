@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.3.5/axiom-v0.3.5-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.4.0/axiom-v0.4.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -97,7 +97,7 @@ jobs:
           path: .axiom/golden.axb
           key: axiom-golden-${{ github.sha }}
           restore-keys: axiom-golden-
-      - uses: aglose/axiom@v0.3.5
+      - uses: aglose/axiom@v0.4.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # ... checkout, setup-java and cache restore as above ...
-      - uses: aglose/axiom@v0.3.5
+      - uses: aglose/axiom@v0.4.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -128,7 +128,7 @@ New flags in v0.3.4:
 | `--memory-log-seconds <s>` | `run` | On Linux, log free memory and live workers this often during the run (default `30`, `0` turns it off) |
 | `--isolated-retries <n>` | `run` | How many classes that failed after others may be rerun alone (default now scales with the run: at least 20, one per 25 classes) |
 
-Exit codes: `0` success, `1` test failures, incomplete verification or a usage error, `2` `axiom verify` found soundness violations, `3` the build status was refused.
+Exit codes: `0` success, `1` test failures, incomplete verification or a usage error, `2` `axiom verify` found soundness violations or `axiom audit` an incomplete witness, `3` the build status was refused.
 
 ## At a glance
 
@@ -149,7 +149,7 @@ See [Benchmarks](https://axiom-ci.web.app/benchmarks/) and [Soundness Proof](htt
 [![Axiom architecture](docs/architecture.svg)](https://axiom-ci.web.app/how-it-works/)
 
 1. **Stage 1 — Out-of-band pre-compile planner:** Parses single-root and rootless multi-composite `settings.gradle(.kts)` and `build.gradle(.kts)` graphs in milliseconds (no Gradle invocation) to skip unaffected modules before compiling.
-2. **Stage 2 — Exact bytecode witness agent (`axiom-boot` + `axiom-agent`):** A 308 KB shaded ASM agent hooks JUnit 4 `RunNotifier`, JUnit 5 `TestExecutionListener`, and Robolectric 4.x `SandboxClassLoader` automatically. Every test records canonical SHA-256 atoms for executed methods (`M:`), class hierarchy + vtable + `<clinit>` (`H:`), per-key XML resources (`R:`), manifests & binary assets (`ENV:`), and new `@Test` declarations (`TDECL:`). Reflection by name, `ServiceLoader`, classpath resources and file reads are recorded as exact lookups; tests whose lookups cannot be tracked (`System.getenv`, generated resources, files outside the repository) are marked `[UNSEALED]` and never skipped.
+2. **Stage 2 — Exact bytecode witness agent (`axiom-boot` + `axiom-agent`):** A 308 KB shaded ASM agent hooks JUnit 4 `RunNotifier`, JUnit 5 `TestExecutionListener`, and Robolectric 4.x `SandboxClassLoader` automatically. Every test records canonical SHA-256 atoms for executed methods (`M:`), class hierarchy + vtable + `<clinit>` (`H:`), per-key XML resources (`R:`), manifests & binary assets (`ENV:`), and new `@Test` declarations (`TDECL:`). A witness also covers code that ran before the test started (test-instance field initializers, `@BeforeAll`) and the code that computed values the test only reads: static initializers, `by lazy` initializers and memoized statics filled by an earlier test in the same JVM. By default each test class is recorded in a JVM of its own, and a witness also holds everything that ran before it there, so a value an earlier test left in a map, a library cache or a system property is covered too (`-Daxiom.isolation=jvm` turns this off for a faster capture). Reflection by name, `ServiceLoader`, classpath resources and file reads are recorded as exact lookups; tests whose lookups cannot be tracked (`System.getenv`, generated resources, files outside the repository) are marked `[UNSEALED]` and never skipped.
 3. **Stage 3 — Warm isolated execution (`AxiomRunner` & `AxiomDaemon`):** Bypasses Gradle `Test` task overhead using per-worker isolated `URLClassLoader` pools, LPT test-class sharding, JDK 25 Project Leyden `-XX:AOTCache`, and an optional resident HTTP daemon (`87 ms` warm runs).
 4. **CI Shadow Mode & Merge-Queue Verifier:** Deploy in zero-risk Shadow Mode with `axiom verify` (exits non-zero if any skipped test ever fails in CI), then reuse disjoint PR proofs across merge-queue batches with `axiom merge-check`.
 

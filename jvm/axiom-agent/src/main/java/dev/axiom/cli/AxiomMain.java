@@ -35,7 +35,7 @@ import java.util.TreeSet;
  * identically with the native Rust {@code axiom-cli} binary:
  * <pre>
  * A\t<atomKey>\t<hash128>
- * T\t<testId>\t<passed:1|0>\t<sealed:1|0>\t<duration_us>\t<atom1,atom2,...>
+ * T\t<testId>\t<passed:1|0>\t<sealed:1|0>\t<duration_us>\t<atom1,atom2,...>   (in an atom, % and , are percent-encoded)
  * </pre>
  */
 public final class AxiomMain {
@@ -153,6 +153,9 @@ public final class AxiomMain {
                         Path.of(require(flags, "golden")),
                         Path.of(require(flags, "actual-witness-dir")),
                         target);
+            }
+            case "audit" -> {
+                return WitnessAudit.run(flags);
             }
             default -> {
                 System.err.println("Unknown command: " + cmd);
@@ -374,6 +377,12 @@ public final class AxiomMain {
 
     public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut)
             throws IOException {
+        runSnapshot(repo, witnessDir, outFile, target, unsealedOut, true);
+    }
+
+    /** @param createdCode whether witnesses get the code their methods create (only tests turn it off) */
+    public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut,
+            boolean createdCode) throws IOException {
         long t0 = System.nanoTime();
         AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
         Map<String, String> atoms = stats.atoms();
@@ -383,19 +392,20 @@ public final class AxiomMain {
         Map<String, WitnessRecord> witnesses = witnessSet.records();
         // Files, resources and services that tests looked up: hashed now, re-hashed from the working tree by `select`
         atoms.putAll(DynamicAtoms.compute(sources, witnessSet.dynamicAtoms(), stats));
+        if (createdCode) witnesses = withCreatedCode(witnesses, stats.enclosures(), atoms);
 
         if (outFile.getParent() != null) {
             Files.createDirectories(outFile.getParent());
         }
         try (BufferedWriter w = Files.newBufferedWriter(outFile, StandardCharsets.UTF_8)) {
-            w.write("#AXIOM-GOLDEN-V1\n");
+            w.write("#AXIOM-GOLDEN-V2 atoms in T lines are percent-encoded\n");
             for (Map.Entry<String, String> e : atoms.entrySet()) {
                 w.write("A\t" + e.getKey() + "\t" + e.getValue() + "\n");
             }
             for (WitnessRecord rec : witnesses.values()) {
                 w.write("T\t" + rec.testId + "\t" + (rec.passed ? "1" : "0")
                         + "\t" + (rec.sealed ? "1" : "0") + "\t" + rec.durationUs + "\t"
-                        + String.join(",", rec.atoms) + "\n");
+                        + joinAtoms(rec.atoms) + "\n");
             }
         }
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
@@ -1162,6 +1172,51 @@ public final class AxiomMain {
         return missing > 0 ? 1 : 0;
     }
 
+    /**
+     * A test's atoms on its {@code T} line of a {@code .axg}, comma-separated. An atom can hold a
+     * comma (a Kotlin test named {@code `a, b`} gives {@code M:...#a, b()V}), so {@code %} and
+     * {@code ,} in an atom are percent-encoded.
+     */
+    static String joinAtoms(java.util.Collection<String> atoms) {
+        StringBuilder sb = new StringBuilder(atoms.size() * 48);
+        for (String a : atoms) {
+            if (sb.length() > 0) sb.append(',');
+            if (a.indexOf(',') < 0 && a.indexOf('%') < 0) {
+                sb.append(a);
+            } else {
+                sb.append(a.replace("%", "%25").replace(",", "%2C"));
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Inverse of {@link #joinAtoms}. */
+    static List<String> splitAtoms(String field) {
+        if (field.isEmpty()) return List.of();
+        String[] parts = field.split(",");
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].indexOf('%') >= 0) parts[i] = parts[i].replace("%2C", ",").replace("%25", "%");
+        }
+        return List.of(parts);
+    }
+
+    /**
+     * Gives every test that ran a method the code the method creates without running it: its
+     * lambdas, coroutine bodies, local and anonymous classes and method references (see
+     * {@link AxiomCanonicalHasher.Enclosures}). Whether that code ran inside the test's window
+     * was up to scheduling.
+     */
+    static Map<String, WitnessRecord> withCreatedCode(
+            Map<String, WitnessRecord> witnesses, AxiomCanonicalHasher.Enclosures enclosures, Map<String, String> hashed) {
+        if (enclosures == null || enclosures.isEmpty()) return witnesses;
+        Map<String, WitnessRecord> out = new TreeMap<>();
+        for (WitnessRecord rec : witnesses.values()) {
+            out.put(rec.testId, new WitnessRecord(rec.testId, rec.passed, rec.sealed, rec.durationUs,
+                    new ArrayList<>(enclosures.expand(rec.atoms, hashed))));
+        }
+        return out;
+    }
+
     public static GoldenStore readGolden(Path goldenFile) throws IOException {
         if (goldenFile.toString().endsWith(".axb")) {
             return AxiomBinaryStore.readGoldenStore(goldenFile);
@@ -1176,9 +1231,7 @@ public final class AxiomMain {
                 if ("A".equals(parts[0]) && parts.length >= 3) {
                     atoms.put(parts[1], parts[2]);
                 } else if ("T".equals(parts[0]) && parts.length >= 6) {
-                    List<String> atomList = parts[5].isEmpty()
-                            ? List.of()
-                            : List.of(parts[5].split(","));
+                    List<String> atomList = splitAtoms(parts[5]);
                     tests.put(parts[1], new WitnessRecord(
                             parts[1],
                             "1".equals(parts[2]),
@@ -1525,11 +1578,24 @@ public final class AxiomMain {
             "",
             "  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir> [--target android]",
             "",
+            "  audit    --manifest <classpaths.tsv> --golden <golden.axg|.axb> [flags]",
+            "      Runs a sample of tests each alone in a fresh JVM with the recorder attached. Code a test",
+            "      runs alone that its recorded witness lacks is a dependency the recording lost (exit 2).",
+            "      --witness-dir <dir>         compare with raw witnesses instead of --golden",
+            "      --sample <n>                how many tests (default 100); --seed <n> picks which (default 1)",
+            "      --tests <@file|id,id>       these tests instead of a sample",
+            "      --packages <a.b;c.d>        record and count only these packages (as given to the agent)",
+            "      --jobs <n>                  isolated runs at a time (default: half the CPUs, at most 4)",
+            "      --out <dir>                 keep missing.tsv, the isolated witnesses and the logs",
+            "      --timeout-seconds <s>       give up on one test after this long (default 600)",
+            "      --agent-jar, --boot-jar     the recorder to attach (default: this installation's)",
+            "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
+            "",
             "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest, apksim-select,",
             "        merge-check.",
             "",
-            "  Exit codes: 0 ok; 1 test failures, incomplete verification or a usage error; 2 verify found a soundness violation;",
-            "              3 --build-status refused the build.",
+            "  Exit codes: 0 ok; 1 test failures, incomplete verification or a usage error; 2 verify found a",
+            "              soundness violation or audit an incomplete witness; 3 --build-status refused the build.",
         };
         for (String line : usage) System.err.println(line);
     }
