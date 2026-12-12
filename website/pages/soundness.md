@@ -67,6 +67,8 @@ Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom
 - **Memoized statics** → a reader inherits the witness of the test (or fixture) that wrote the field.
 - **Not knowable** → overlapping tests, a finish without a start, and an initializer still running when a test ended leave the affected tests `[UNSEALED]`.
 
+`axiom audit` measures this on your own repository: it runs a sample of tests each alone in a fresh JVM and reports code a test ran that its recorded witness lacks (see the [CLI reference](cli-reference.md)). On HomeSafe, of 120 sampled tests it reports 118 for witnesses recorded by v0.3.5 and 3 for witnesses recorded now; the 3 are generated `kotlinx.serialization` code whose result the library caches (see the limitations below).
+
 ## 3. Honest Limitations & Recommended Rollout
 
 Before switching any internal repository from Shadow Mode to Enforcement Mode, keep four boundaries in mind:

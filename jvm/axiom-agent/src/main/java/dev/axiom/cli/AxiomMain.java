@@ -154,6 +154,9 @@ public final class AxiomMain {
                         Path.of(require(flags, "actual-witness-dir")),
                         target);
             }
+            case "audit" -> {
+                return WitnessAudit.run(flags);
+            }
             default -> {
                 System.err.println("Unknown command: " + cmd);
                 printUsage();
@@ -1525,11 +1528,24 @@ public final class AxiomMain {
             "",
             "  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir> [--target android]",
             "",
+            "  audit    --manifest <classpaths.tsv> --golden <golden.axg|.axb> [flags]",
+            "      Runs a sample of tests each alone in a fresh JVM with the recorder attached. Code a test",
+            "      runs alone that its recorded witness lacks is a dependency the recording lost (exit 2).",
+            "      --witness-dir <dir>         compare with raw witnesses instead of --golden",
+            "      --sample <n>                how many tests (default 100); --seed <n> picks which (default 1)",
+            "      --tests <@file|id,id>       these tests instead of a sample",
+            "      --packages <a.b;c.d>        record and count only these packages (as given to the agent)",
+            "      --jobs <n>                  isolated runs at a time (default: half the CPUs, at most 4)",
+            "      --out <dir>                 keep missing.tsv, the isolated witnesses and the logs",
+            "      --timeout-seconds <s>       give up on one test after this long (default 600)",
+            "      --agent-jar, --boot-jar     the recorder to attach (default: this installation's)",
+            "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
+            "",
             "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest, apksim-select,",
             "        merge-check.",
             "",
-            "  Exit codes: 0 ok; 1 test failures, incomplete verification or a usage error; 2 verify found a soundness violation;",
-            "              3 --build-status refused the build.",
+            "  Exit codes: 0 ok; 1 test failures, incomplete verification or a usage error; 2 verify found a",
+            "              soundness violation or audit an incomplete witness; 3 --build-status refused the build.",
         };
         for (String line : usage) System.err.println(line);
     }

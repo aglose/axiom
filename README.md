@@ -128,7 +128,7 @@ New flags in v0.3.4:
 | `--memory-log-seconds <s>` | `run` | On Linux, log free memory and live workers this often during the run (default `30`, `0` turns it off) |
 | `--isolated-retries <n>` | `run` | How many classes that failed after others may be rerun alone (default now scales with the run: at least 20, one per 25 classes) |
 
-Exit codes: `0` success, `1` test failures, incomplete verification or a usage error, `2` `axiom verify` found soundness violations, `3` the build status was refused.
+Exit codes: `0` success, `1` test failures, incomplete verification or a usage error, `2` `axiom verify` found soundness violations or `axiom audit` an incomplete witness, `3` the build status was refused.
 
 ## At a glance
 

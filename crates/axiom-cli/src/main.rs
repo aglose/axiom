@@ -60,7 +60,7 @@ fn main() {
                 run_select(&golden, &current);
             }
         }
-        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "delta" | "apply-delta" | "attest" | "apksim-select" => {
+        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "audit" | "delta" | "apply-delta" | "attest" | "apksim-select" => {
             delegate_to_jvm(&args[1..]);
         }
         other => {
@@ -549,8 +549,9 @@ fn print_usage() {
     println!("  axiom run         --manifest <tsv> [--tests ALL|@file|ids] [--build-status <file>] [--lane all|fast|heavy]");
     println!("                    [--stop-build-daemons] [--memory-budget <size>]");
     println!("  axiom verify      --repo <dir> --golden <golden.axb> --actual-witness-dir <dir>");
+    println!("  axiom audit       --manifest <classpaths.tsv> --golden <golden.axb> [--sample 100] [--packages a.b] [--out <dir>]");
     println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-check|replay|delta|apply-delta|attest|apksim-select> [flags]");
-    println!("Exit codes: 0 ok | 1 test failures or error | 2 verify found soundness violations | 3 build status refused");
+    println!("Exit codes: 0 ok | 1 test failures, incomplete verification or error | 2 verify found soundness violations or audit an incomplete witness | 3 build status refused");
 }
 
 #[cfg(test)]

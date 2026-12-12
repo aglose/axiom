@@ -68,6 +68,24 @@ axiom verify \
   [--target android|desktop]
 ```
 
+### `axiom audit`
+Measures whether witnesses are complete. Runs a sample of tests **each alone in a fresh JVM** with the recorder attached, and compares what each ran with its recorded witness. A test that runs alone has to run everything it depends on itself; code it ran that its witness lacks is a dependency the shared-JVM recording lost, and a change to that code would not select the test. Exits with code **2** if any sampled test has one. No mutation and no failing test is needed.
+
+```bash
+axiom audit \
+  --manifest <classpaths.tsv> \
+  --golden <golden.axb> \
+  [--sample 100] [--seed 1] [--tests @ids.txt] \
+  [--packages com.example] \
+  [--jobs 4] [--out <dir>] [--timeout-seconds 600]
+```
+
+- Only tests recorded as passed and sealed are sampled: the others run on every PR whatever their witness says.
+- Only executed code (`M:`, `H:`) that the golden store hashes is compared, so classes of the JDK and of library jars outside the repository are not reported. `--witness-dir <dir>` compares with raw witnesses instead, without that filter.
+- `--packages` must be what the witnesses were recorded with (`-Daxiom.packages`), if anything.
+- `--out` keeps `missing.tsv` (test id, missing atom), the isolated witnesses and the log of every isolated run. A test that passes in the recorded run and fails alone is listed in `failed-alone.txt`: it needs state another test leaves, and is not compared.
+- Each isolated run is one `axiom run` of one test: about half a second per test for plain JVM tests, `--jobs` at a time.
+
 ### `axiom stage1`
 Runs the out-of-band Stage-1 pre-compile planner for a unified git diff or comma-separated file list. Pass `--graph` (exported via `axiom-graph.init.gradle.kts`) to include exact dependencies injected by binary Gradle convention plugins.
 
