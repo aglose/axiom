@@ -188,6 +188,53 @@ class V034CliRegressionTest {
     }
 
     @Test
+    void selectFailsOnATestNothingWouldRunAndDropsTestsOfDeletedClasses(@TempDir Path temp) throws Exception {
+        Path manifest = fixtureManifest(temp);
+        Path repo = Files.createDirectories(temp.resolve("repo"));
+        // A test class that exists at HEAD but is in no test task of the manifest
+        org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+        cw.visit(org.objectweb.asm.Opcodes.V17, org.objectweb.asm.Opcodes.ACC_PUBLIC, "com/example/OrphanTest", null,
+                "java/lang/Object", null);
+        cw.visitEnd();
+        Path cls = repo.resolve("orphan/build/classes/java/test/com/example/OrphanTest.class");
+        Files.createDirectories(cls.getParent());
+        Files.write(cls, cw.toByteArray());
+        Path out = temp.resolve("selected.txt");
+
+        // Deleted at HEAD: left out with a note, not an error
+        Path deleted = golden(temp, FAST + "#first", "com.gone.DeletedTest#t");
+        Output d = cli(() -> assertEquals(0, AxiomMain.runCli("select", "--repo", repo.toString(), "--golden", deleted.toString(),
+                "--out", out.toString(), "--manifest", manifest.toString())));
+        assertTrue(d.out().contains("are in classes deleted at HEAD and are left out"), d.out());
+        assertEquals(List.of(FAST + "#first"), Files.readAllLines(out));
+
+        // Still at HEAD but no task runs it: exit 4, so a PR cannot pass on tests that never ran
+        Path orphan = golden(temp, FAST + "#first", "com.example.OrphanTest#t");
+        Output o = cli(() -> assertEquals(AxiomMain.EXIT_UNRUNNABLE, AxiomMain.runCli("select", "--repo", repo.toString(),
+                "--golden", orphan.toString(), "--out", out.toString(), "--manifest", manifest.toString())));
+        assertTrue(o.err().contains("com.example.OrphanTest"), o.err());
+        assertTrue(o.err().contains("in no test task of the manifest"), o.err());
+
+        // Without a manifest there is nothing to check against
+        cli(() -> assertEquals(0, AxiomMain.runCli("select", "--repo", repo.toString(), "--golden", orphan.toString(),
+                "--out", out.toString())));
+    }
+
+    @Test
+    void runFailsWhenARequestedTestIsOnNoClasspathUnlessAllowed(@TempDir Path temp) throws Exception {
+        Path manifest = fixtureManifest(temp);
+        Output failed = cli(() -> assertEquals(1, AxiomMain.runCli("run", "--manifest", manifest.toString(),
+                "--tests", FAST + "#first,com.gone.NoSuchTest#t", "--in-process", "--threads", "1")));
+        assertTrue(failed.out().contains("1 tests executed (1 passed, 0 failed)"), failed.out());
+        assertTrue(failed.err().contains("1 requested test(s) are on no module classpath"), failed.err());
+
+        cli(() -> assertEquals(0, AxiomMain.runCli("run", "--manifest", manifest.toString(),
+                "--tests", FAST + "#first,com.gone.NoSuchTest#t", "--in-process", "--threads", "1", "--allow-unmatched")));
+        cli(() -> assertEquals(0, AxiomMain.runCli("run", "--manifest", manifest.toString(),
+                "--tests", FAST + "#first", "--in-process", "--threads", "1")));
+    }
+
+    @Test
     void aRefusedBuildExitsWithCode3BeforeAnythingRuns(@TempDir Path temp) throws Exception {
         Path manifest = fixtureManifest(temp);
         Path repo = Files.createDirectories(temp.resolve("repo"));

@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.4.1/axiom-v0.4.1-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.4.2/axiom-v0.4.2-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -75,7 +75,7 @@ axiom run --manifest .axiom/classpaths.tsv --tests @.axiom/selected.txt \
   --build-status .axiom/build-status.txt --lane fast --stop-build-daemons
 ```
 
-1. **Compile** the main and test classes with `axiom-build-status.init.gradle.kts`, in the same invocation that exports the manifest. The script writes a small stamp (`axiom-build-status 1`, `outcome=success|failure`, one `failedTask=` line per failed task) when the build finishes, also when Gradle reuses its configuration cache. Delete the stamp before Gradle runs: a crashed or killed Gradle writes none.
+1. **Compile** the main and test classes with `axiom-build-status.init.gradle.kts`, in the same invocation that exports the manifest. `axiomExportClasspath` also builds what the tests read besides classes (`axiomPrepareTests`: runtime jars, R jars, resources), so `axiom run` never tests an older build's jars. The script writes a small stamp (`axiom-build-status 1`, `outcome=success|failure`, one `failedTask=` line per failed task) when the build finishes, also when Gradle reuses its configuration cache. Delete the stamp before Gradle runs: a crashed or killed Gradle writes none.
 2. **Optionally stop the build daemons** (`axiom run --stop-build-daemons`): on a CI runner the Gradle daemon that just compiled keeps several GiB that the test workers can use instead.
 3. **Select** with `--build-status`: exit code 3 if the stamp is missing, malformed, or says the build failed. Any failed task refuses, a test task included: without `--continue` Gradle compiles nothing after the first failure. So write the stamp from a compile-only invocation.
 4. **Run** by lane. Classes that need the heavy worker (more heap than a normal worker, such as ArchUnit suites) are often the critical path of a PR, so run `--lane fast` in the PR job and `--lane heavy` as a parallel job; `--lane all` (the default) runs both in one job.
@@ -97,7 +97,7 @@ jobs:
           path: .axiom/golden.axb
           key: axiom-golden-${{ github.sha }}
           restore-keys: axiom-golden-
-      - uses: aglose/axiom@v0.4.1
+      - uses: aglose/axiom@v0.4.2
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # ... checkout, setup-java and cache restore as above ...
-      - uses: aglose/axiom@v0.4.1
+      - uses: aglose/axiom@v0.4.2
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -128,7 +128,7 @@ New flags in v0.3.4:
 | `--memory-log-seconds <s>` | `run` | On Linux, log free memory and live workers this often during the run (default `30`, `0` turns it off) |
 | `--isolated-retries <n>` | `run` | How many classes that failed after others may be rerun alone (default now scales with the run: at least 20, one per 25 classes) |
 
-Exit codes: `0` success, `1` test failures, incomplete verification or a usage error, `2` `axiom verify` found soundness violations or `axiom audit` an incomplete witness, `3` the build status was refused.
+Exit codes: `0` success, `1` test failures, requested tests that did not run, incomplete verification or a usage error, `2` `axiom verify` found soundness violations or `axiom audit` an incomplete witness, `3` the build status was refused, `4` `axiom select --manifest` selected a test that no exported test task runs.
 
 ## Where a job's time and memory go
 

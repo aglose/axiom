@@ -8,7 +8,7 @@ use std::time::Instant;
 mod phase;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
-const VERSION: &str = "0.4.1";
+const VERSION: &str = "0.4.2";
 
 /// Init scripts `axiom path <name>` can locate, with the file each one names.
 const INIT_SCRIPTS: [(&str, &str); 5] = [
@@ -89,7 +89,14 @@ fn delegate_to_jvm(sub_args: &[String]) {
         eprintln!("[axiom] Could not locate axiom-agent-all.jar (set AXIOM_HOME or install via Homebrew).");
         process::exit(1);
     });
-    let status = Command::new("java")
+    let mut java = Command::new("java");
+    // The commands that load every witness of a capture at once may use most of the machine's
+    // memory: the JVM's default (a quarter of it) runs out on a large capture. A -Xmx the user
+    // sets (JAVA_TOOL_OPTIONS) takes precedence over this.
+    if matches!(sub_args.first().map(String::as_str), Some("snapshot" | "pack" | "verify" | "audit" | "delta" | "apply-delta")) {
+        java.arg("-XX:MaxRAMPercentage=75");
+    }
+    let status = java
         .arg("-cp")
         .arg(&jar)
         .arg("dev.axiom.cli.AxiomMain")
@@ -555,13 +562,13 @@ fn print_usage() {
     println!("  axiom select      --golden <golden.axg> --current <current.axg>");
     println!("  axiom select      --repo <dir> --golden <golden.axb> [--manifest <tsv>] [--build-status <file>] [--out <file>] [--heavy-out <file>]");
     println!("  axiom run         --manifest <tsv> [--tests ALL|@file|ids] [--build-status <file>] [--lane all|fast|heavy]");
-    println!("                    [--stop-build-daemons] [--memory-budget <size>]");
+    println!("                    [--stop-build-daemons] [--memory-budget <size>] [--allow-unmatched]");
     println!("  axiom verify      --repo <dir> --golden <golden.axb> --actual-witness-dir <dir>");
     println!("  axiom audit       --manifest <classpaths.tsv> --golden <golden.axb> [--sample 100] [--packages a.b] [--out <dir>]");
     println!("  axiom phase       --name <phase> [--log <file>] -- <command> [args...]   (records wall time and memory of one CI step)");
     println!("  axiom phase report [--log <file>] [--format text|markdown]");
     println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-check|replay|delta|apply-delta|attest|apksim-select> [flags]");
-    println!("Exit codes: 0 ok | 1 test failures, incomplete verification or error | 2 verify found soundness violations or audit an incomplete witness | 3 build status refused");
+    println!("Exit codes: 0 ok | 1 test failures, requested tests that did not run, incomplete verification or error | 2 verify found soundness violations or audit an incomplete witness | 3 build status refused | 4 select --manifest: a selected test has no test task");
 }
 
 #[cfg(test)]

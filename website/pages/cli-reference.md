@@ -47,6 +47,8 @@ axiom pack --golden <golden.axg> --out <golden.axb>
 ### `axiom select`
 Computes the exact proven `RUN` and `SKIP` test sets against a `.axb` or `.axg` Golden Witness Store. Pass `--manifest` and `--gradle-filter-out` to emit a task-scoped TSV for `axiom-filter.init.gradle.kts`, and `--gradle-tasks-out` to get the paths of the test tasks that have selected tests, one per line, so the Gradle invocation can name exactly those tasks.
 
+With `--manifest`, every selected test must be in a test task of the manifest. A selected test whose class was deleted at HEAD is left out (with a note). One whose class still exists but whose test task is not in the manifest (not exported, or its classpath could not be resolved) fails the step with exit code **4**: nothing would run it.
+
 ```bash
 axiom select \
   --repo <dir> \
@@ -96,7 +98,7 @@ axiom stage1 --repo <dir> [--golden <golden.axb>] [--graph <module-graph.tsv>] [
 ```
 
 ### `axiom run`
-Executes selected tests (or `ALL`) on forked worker JVMs that are started the way Gradle starts the test JVM of each `Test` task. Supports JUnit 4, Robolectric 4.x, JUnit 5, ArchUnit `@ArchTest` fields, and JUnit Platform `[engine:...]` unique IDs. Fails closed if `0` requested tests match the manifest.
+Executes selected tests (or `ALL`) on forked worker JVMs that are started the way Gradle starts the test JVM of each `Test` task. Supports JUnit 4, Robolectric 4.x, JUnit 5, ArchUnit `@ArchTest` fields, and JUnit Platform `[engine:...]` unique IDs. Fails closed if `0` requested tests match the manifest, and exits 1 if any requested test is on no module classpath (it did not run) unless `--allow-unmatched` is passed.
 
 ```bash
 axiom run \
@@ -220,7 +222,9 @@ Attaches `-javaagent:axiom-agent-all.jar` to every Gradle `Test` task.
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`
-Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps\tmaxHeap\tbase64Launch`) for `axiom run` and `axiom daemon`: one row per `Test` task with its classpath, system properties and `maxHeapSize`, and in the seventh column how Gradle launches its test JVMs (working directory, toolchain `java`, test classes directories, `forkEvery`, JVM arguments). The environment is never exported. The task appends, so delete the file before exporting; if a row is there twice, the last one is used. Manifests of older exports (five or six columns) still load.
+Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps\tmaxHeap\tbase64Launch`) for `axiom run` and `axiom daemon`: one row per `Test` task with its classpath, system properties and `maxHeapSize`, and in the seventh column how Gradle launches its test JVMs (working directory, toolchain `java`, test classes directories, `forkEvery`, JVM arguments). The environment is never exported. The task appends, so delete the file before exporting; if a row is there twice, the last one is used. A task whose classpath cannot be resolved is left out with a message on stderr.
+
+It also registers `axiomPrepareTests`, which builds every input of those `Test` tasks without running them: the runtime jars of the module and its dependencies (an Android library runs its main classes from `runtime_library_classes_jar`, which compile tasks do not rebuild), R jars, Java resources and Robolectric's config. `axiomExportClasspath` depends on it, so exporting in the same invocation as the compile step (as `mode: pr` does) leaves no stale jar on a classpath. Before v0.4.2 a PR job that ran only compile tasks tested the classes of the last full build in every Android library module. Manifests of older exports (five or six columns) still load.
 
 | System Property / Env Var | Default | Description |
 |---|---|---|
