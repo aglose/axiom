@@ -16,7 +16,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(ROOT, "work", "site")
 FIREBASE_PROJECT = "axiom-ci"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 
 def find_zensical():

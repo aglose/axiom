@@ -4,14 +4,14 @@ title: Changelog
 
 # Changelog
 
-## Unreleased
+## v0.4.1
 
 ### Where a job's time and memory go: `axiom phase`, a run timeline, failures when they happen ([#14](https://github.com/aglose/axiom/issues/14))
 - **`axiom phase --name <step> -- <command>`** runs one step of a CI job unchanged and records its wall time, the resident memory of the job's processes by kind (Gradle daemon, Kotlin daemon, Gradle workers, axiom, axiom workers), what is still held when the step ends, and on Linux the memory cgroup's usage, high-water mark and OOM kills. `axiom phase report` prints the table (`--format markdown` for a job summary). It is the native binary: no JVM of its own.
 - **`axiom run` prints a timeline** after its summary: when the first failure was final, when the normal workers were done, when the last heavy (ArchUnit) class was done, and what the worker JVMs cost. `--metrics-out <file>` writes the same numbers as `key=value` lines, with the lowest available memory and the cgroup peak. One `--lane all` run says what a fast-lane job and a heavy-lane job would each wait for.
 - **Failures are printed when they are final** (`[axiom-runner] FAIL at 3.6 s: …`, the first 20), not only in the list at the end of the run.
 - **A heavy class that nothing can run next to runs last.** With one worker, or when the heavy class's memory leaves no room for a normal worker, it used to start first and every other test waited for it. The run takes as long as before; on the generated project the other tests were done after 14.3 s instead of 37.7 s (one worker) and 7.3 s instead of 30.9 s (two).
-- **GitHub Action:** every step is recorded (`compile`, `select`, `run`, `snapshot`, `pack`, `verify`) and the phase table and run timeline go to the job summary. New inputs `phase-log` and `job-summary`, new outputs `phase-log` and `run-metrics`. With a release that has no `axiom phase` the action runs as before.
+- **GitHub Action:** every step is recorded (`compile`, `select`, `run`, `snapshot`, `pack`, `verify`) and the phase table and run timeline go to the job summary. New inputs `phase-log` and `job-summary`, new outputs `phase-log` and `run-metrics`. Its default version is v0.4.1; with an older `version` input, which has no `axiom phase`, the action runs as before.
 - **Capture without `--rerun-tasks`:** the docs no longer pass it. The shadow init script already makes every `Test` task run again (checked on Gradle 8.14.2: every test task executed, none up to date or from the build cache, nothing recompiled); `--rerun-tasks` added a recompile of every module. The README capture command also lacked `axiomExportClasspath`.
 - **Measured** on a generated project (`scripts/bench/`: 1,859 tests, 4 CPUs, 6 GiB, medians of 3 runs; see [Benchmarks](benchmarks.md)): the capture takes 37.0 s against 26.1 s for the plain Gradle test job (29.0 s with `-Daxiom.isolation=jvm`), snapshot and pack 0.4 s; a pull request against a store 11 changes behind runs 1.0 s longer than against a fresh one; two lanes have all results after 23.5 s instead of 37.8 s for the same runner time. Worker sizing and `--stop-build-daemons` defaults are unchanged: the numbers for each setting are in the benchmarks.
 

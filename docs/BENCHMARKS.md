@@ -58,7 +58,7 @@ Every step of an Axiom job, each one run under [`axiom phase`](../website/pages/
 
 - **Project:** `gen-fixture.py`, 24 modules and an `arch` module, 230 JUnit 4 test classes, 1,859 tests. One ArchUnit class imports the JDK and every module and is given 20 s of extra CPU work (`HEAVY_SECONDS=20`) to stand in for the ArchUnit class of a large code base. Three classes keep 300 to 600 MB alive.
 - **Machine:** Linux aarch64 container (Docker on an Apple Silicon host), 4 CPUs, 6 GiB memory limit (cgroup v2), nothing else running in it.
-- **Versions:** Axiom v0.4.0 with `axiom phase`, Temurin JDK 21.0.7, Gradle 8.14.2, JUnit 4.13.2, ArchUnit 1.3.0.
+- **Versions:** Axiom v0.4.1 (built from main before the version bump), Temurin JDK 21.0.7, Gradle 8.14.2, JUnit 4.13.2, ArchUnit 1.3.0.
 - **Cache state:** Gradle daemon alive (`-Xmx1g`), everything compiled, Gradle build cache off for test tasks, so the plain test job really runs its tests.
 - **Numbers:** the median of 3 runs of the whole script. The fastest and slowest run of a step were within 4% of each other, except the up-to-date `compile` (0.4 to 2.8 s), the `isolation=jvm` capture (28.8 to 32.0 s) and `--memory-reserve 1g` (28.7 to 30.9 s, with 2 or 3 workers).
 
