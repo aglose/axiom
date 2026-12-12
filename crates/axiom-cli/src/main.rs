@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
+mod phase;
+
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
 const VERSION: &str = "0.4.0";
 
@@ -37,6 +39,7 @@ fn main() {
             let what = args.get(2).map(|s| s.as_str()).unwrap_or("home");
             print_installed_path(what);
         }
+        "phase" => process::exit(phase::main(&args[2..])),
         "composites" => {
             let repo = flag_value(&args, "--repo").unwrap_or_else(|| ".".to_string());
             list_composites(Path::new(&repo));
@@ -555,6 +558,8 @@ fn print_usage() {
     println!("                    [--stop-build-daemons] [--memory-budget <size>]");
     println!("  axiom verify      --repo <dir> --golden <golden.axb> --actual-witness-dir <dir>");
     println!("  axiom audit       --manifest <classpaths.tsv> --golden <golden.axb> [--sample 100] [--packages a.b] [--out <dir>]");
+    println!("  axiom phase       --name <phase> [--log <file>] -- <command> [args...]   (records wall time and memory of one CI step)");
+    println!("  axiom phase report [--log <file>] [--format text|markdown]");
     println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-check|replay|delta|apply-delta|attest|apksim-select> [flags]");
     println!("Exit codes: 0 ok | 1 test failures, incomplete verification or error | 2 verify found soundness violations or audit an incomplete witness | 3 build status refused");
 }
