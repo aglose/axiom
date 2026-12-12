@@ -19,7 +19,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -149,12 +148,11 @@ public final class AxiomMain {
                     require(flags, "attestations"),
                     flags.getOrDefault("main-drift", ""));
             case "verify" -> {
-                int violations = runVerify(
+                return runVerify(
                         Path.of(require(flags, "repo")),
                         Path.of(require(flags, "golden")),
                         Path.of(require(flags, "actual-witness-dir")),
                         target);
-                return violations > 0 ? 2 : 0;
             }
             default -> {
                 System.err.println("Unknown command: " + cmd);
@@ -1130,19 +1128,38 @@ public final class AxiomMain {
 
     private static int runVerify(Path repo, Path goldenFile, Path actualWitnessDir, String target) throws IOException {
         SelectionResult res = computeSelection(repo, goldenFile, target);
-        Map<String, WitnessRecord> actual = readWitnessDir(actualWitnessDir);
+        // Verification needs only outcomes. Avoid materializing every atom and lookup a second time.
+        Map<String, Boolean> outcomes = new HashMap<>();
+        for (Path file : witnessFiles(actualWitnessDir)) {
+            try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String id = extractJsonString(line, "\"test\":\"");
+                    if (id != null) {
+                        // A passing retry must never hide a failure, even across files.
+                        outcomes.merge(id, line.contains("\"passed\":true"), Boolean::logicalAnd);
+                    }
+                }
+            }
+        }
 
         int violations = 0;
+        int missing = 0;
         for (String skipped : res.toSkip) {
-            WitnessRecord rec = actual.get(skipped);
-            if (rec != null && !rec.passed) {
+            Boolean passed = outcomes.get(skipped);
+            if (passed == null) {
+                if (++missing <= 10) {
+                    System.err.println("[axiom] Missing result for skipped test -> " + skipped);
+                }
+            } else if (!passed) {
                 violations++;
                 System.err.println("[axiom] P0 SOUNDNESS VIOLATION: Skipped test FAILED -> " + skipped);
             }
         }
-        System.out.printf("[axiom] Shadow verification: %d skipped tests checked, %d soundness violations%n",
-                res.toSkip.size(), violations);
-        return violations;
+        System.out.printf("[axiom] Shadow verification: %d skipped tests checked, %d soundness violations, %d missing results%n",
+                res.toSkip.size() - missing, violations, missing);
+        if (violations > 0) return 2;
+        return missing > 0 ? 1 : 0;
     }
 
     public static GoldenStore readGolden(Path goldenFile) throws IOException {
@@ -1295,18 +1312,18 @@ public final class AxiomMain {
         return raws;
     }
 
+    private static List<Path> witnessFiles(Path witnessDir) throws IOException {
+        if (!Files.exists(witnessDir)) return List.of();
+        if (Files.isRegularFile(witnessDir)) return List.of(witnessDir);
+        try (var stream = Files.walk(witnessDir)) {
+            return stream.filter(p -> p.toString().endsWith(".jsonl")).sorted().toList();
+        }
+    }
+
     private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
-        if (Files.exists(witnessDir)) {
-            List<Path> files = new ArrayList<>();
-            if (Files.isRegularFile(witnessDir)) {
-                files.add(witnessDir);
-            } else {
-                try (var stream = Files.walk(witnessDir)) {
-                    stream.filter(p -> p.toString().endsWith(".jsonl")).forEach(files::add);
-                }
-            }
-            Collections.sort(files);
+        List<Path> files = witnessFiles(witnessDir);
+        if (!files.isEmpty()) {
             // Files are parsed in parallel. Merging the witnesses of a test is a union of sets, an
             // AND and a maximum: the result does not depend on the order, which is kept anyway.
             List<Map<String, RawWitness>> perFile;
@@ -1511,7 +1528,7 @@ public final class AxiomMain {
             "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest, apksim-select,",
             "        merge-check.",
             "",
-            "  Exit codes: 0 ok; 1 test failures or a usage error; 2 verify found a soundness violation;",
+            "  Exit codes: 0 ok; 1 test failures, incomplete verification or a usage error; 2 verify found a soundness violation;",
             "              3 --build-status refused the build.",
         };
         for (String line : usage) System.err.println(line);
