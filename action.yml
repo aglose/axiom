@@ -85,6 +85,14 @@ inputs:
     description: 'pr mode: extra arguments for axiom run (for example --memory-budget 40g --max-workers 12)'
     required: false
     default: ''
+  phase-log:
+    description: 'File that every step of this action appends its cost to with axiom phase (wall time, memory by kind of process, what is still held afterwards). Wrap your own steps with `axiom phase --name <step> --log <file> -- <command>` to see them in the same table. Needs a release that has axiom phase; older ones run the steps unmeasured.'
+    required: false
+    default: '.axiom/phases.tsv'
+  job-summary:
+    description: 'true to write the phase table (and, in pr mode, the timeline of the test run) to the job summary'
+    required: false
+    default: 'true'
 
 outputs:
   axiom-bin:
@@ -114,6 +122,12 @@ outputs:
   manifest:
     description: 'Path of the classpath manifest (pr mode)'
     value: ${{ steps.run.outputs.manifest }}
+  phase-log:
+    description: 'Path of the phase log (empty when the installed release has no axiom phase)'
+    value: ${{ steps.run.outputs.phase-log }}
+  run-metrics:
+    description: 'Path of the key=value metrics of the test run (pr mode; empty when the installed release cannot write them)'
+    value: ${{ steps.run.outputs.run-metrics }}
 
 runs:
   using: 'composite'
@@ -150,6 +164,12 @@ runs:
           echo "filter-init=$("$AXIOM" path filter-init)"
           # Releases before v0.3.4 do not know this name; pr mode reports that itself.
           echo "build-status-init=$("$AXIOM" path build-status-init 2>/dev/null || true)"
+          # Releases without `axiom phase` answer "Unknown command" and exit 1.
+          if "$AXIOM" phase --name probe --log /dev/null -- true >/dev/null 2>&1; then
+            echo "has-phase=true"
+          else
+            echo "has-phase=false"
+          fi
         } >> "$GITHUB_OUTPUT"
 
     - name: Execute Axiom mode
@@ -175,6 +195,9 @@ runs:
         IN_LANE: ${{ inputs.lane }}
         IN_STOP_BUILD_DAEMONS: ${{ inputs.stop-build-daemons }}
         IN_RUN_ARGS: ${{ inputs.run-args }}
+        IN_PHASE_LOG: ${{ inputs.phase-log }}
+        IN_JOB_SUMMARY: ${{ inputs.job-summary }}
+        HAS_PHASE: ${{ steps.install.outputs.has-phase }}
         BUILD_STATUS_INIT: ${{ steps.install.outputs.build-status-init }}
         EXPORT_INIT: ${{ steps.install.outputs.export-init }}
       run: |
@@ -204,6 +227,43 @@ runs:
           TARGET_ARGS+=(--target "$IN_TARGET")
         fi
 
+        # Each step runs under `axiom phase`, which records what it cost and passes on its exit
+        # code. A release without it runs the step as it is.
+        PHASE_LOG=""
+        RUN_METRICS=""
+        if [ "$HAS_PHASE" = "true" ] && [ -n "$IN_PHASE_LOG" ]; then
+          PHASE_LOG="$(abs_path "$IN_PHASE_LOG")"
+          mkdir -p "$(dirname "$PHASE_LOG")"
+          echo "phase-log=$PHASE_LOG" >> "$GITHUB_OUTPUT"
+        fi
+        run_phase() {
+          local name="$1"
+          shift
+          if [ -n "$PHASE_LOG" ]; then
+            axiom phase --name "$name" --log "$PHASE_LOG" -- "$@"
+          else
+            "$@"
+          fi
+        }
+        # Whatever way the step ends, the job summary gets the table of what was measured.
+        write_job_summary() {
+          if [ "$IN_JOB_SUMMARY" != "true" ] || [ -z "${GITHUB_STEP_SUMMARY:-}" ]; then return 0; fi
+          if [ -n "$PHASE_LOG" ] && [ -s "$PHASE_LOG" ]; then
+            axiom phase report --log "$PHASE_LOG" --format markdown >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          fi
+          if [ -n "$RUN_METRICS" ] && [ -s "$RUN_METRICS" ]; then
+            {
+              echo
+              echo "Test run (\`axiom run\`, times in ms since it started, -1: did not happen):"
+              echo
+              echo '```'
+              grep -E '^(lane|passed|failed|totalMs|firstFailureMs|normalDoneMs|heavyDoneMs|normalJvms|heavyJvms|jvmAliveMs|jvmCpuMs|heavyClass)=' "$RUN_METRICS" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        }
+        trap write_job_summary EXIT
+
         case "$IN_MODE" in
           install)
             axiom --version
@@ -213,7 +273,7 @@ runs:
               echo "[axiom-action] No baseline golden store at $IN_GOLDEN; skipping shadow verify."
               exit 0
             fi
-            axiom verify \
+            run_phase verify axiom verify \
               --repo "$IN_REPO" \
               --golden "$IN_GOLDEN" \
               --actual-witness-dir "$IN_WITNESS_DIR" \
@@ -225,7 +285,7 @@ runs:
             if [ -n "$IN_BUILD_STATUS" ]; then SELECT+=(--build-status "$IN_BUILD_STATUS"); fi
             if [ -n "$IN_HEAVY_OUT" ]; then SELECT+=(--heavy-out "$IN_HEAVY_OUT"); fi
             SELECT+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
-            "${SELECT[@]}"
+            run_phase select "${SELECT[@]}"
             echo "selected-count=$(count_lines "$IN_OUT")" >> "$GITHUB_OUTPUT"
             ;;
           pr)
@@ -284,7 +344,7 @@ runs:
 
             echo "[axiom-action] (cd $REPO && ${GRADLE[*]})"
             set +e
-            (cd "$REPO" && "${GRADLE[@]}")
+            (cd "$REPO" && run_phase compile "${GRADLE[@]}")
             GRADLE_RC=$?
             set -e
             echo "[axiom-action] Build status stamp ($STATUS):"
@@ -298,7 +358,7 @@ runs:
             if [ -n "$IN_HEAVY_OUT" ]; then SELECT+=(--heavy-out "$(abs_path "$IN_HEAVY_OUT")"); fi
             SELECT+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
             set +e
-            "${SELECT[@]}"
+            run_phase select "${SELECT[@]}"
             SELECT_RC=$?
             set -e
             if [ "$SELECT_RC" -ne 0 ]; then
@@ -314,10 +374,18 @@ runs:
 
             RUN=(axiom run --manifest "$MANIFEST" --golden "$GOLDEN" --tests "@$OUT" --build-status "$STATUS" --lane "$IN_LANE")
             if [ "$IN_STOP_BUILD_DAEMONS" = "true" ]; then RUN+=(--stop-build-daemons); fi
+            RUN_NAME="run"
+            if [ "$IN_LANE" != "all" ]; then RUN_NAME="run-$IN_LANE"; fi
+            if [ -n "$PHASE_LOG" ]; then
+              # The release that has `axiom phase` also writes the timeline of the run
+              RUN_METRICS="$(dirname "$PHASE_LOG")/$RUN_NAME.metrics"
+              RUN+=(--metrics-out "$RUN_METRICS")
+              echo "run-metrics=$RUN_METRICS" >> "$GITHUB_OUTPUT"
+            fi
             split_words "$IN_RUN_ARGS"
             RUN+=(${WORDS[@]+"${WORDS[@]}"})
             set +e
-            "${RUN[@]}"
+            run_phase "$RUN_NAME" "${RUN[@]}"
             RUN_RC=$?
             set -e
             if [ "$RUN_RC" -ne 0 ]; then
@@ -327,12 +395,12 @@ runs:
             ;;
           update-golden)
             TMP_AXG="$(mktemp -t axiom-golden.XXXXXX.axg)"
-            axiom snapshot \
+            run_phase snapshot axiom snapshot \
               --repo "$IN_REPO" \
               --witness-dir "$IN_WITNESS_DIR" \
               --out "$TMP_AXG" \
               ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
-            axiom pack --golden "$TMP_AXG" --out "$IN_GOLDEN"
+            run_phase pack axiom pack --golden "$TMP_AXG" --out "$IN_GOLDEN"
             rm -f "$TMP_AXG"
             ;;
           merge-check)

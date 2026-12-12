@@ -803,7 +803,7 @@ fn report_main(args: &[String]) -> i32 {
 /// "Gradle daemon x1 4.1 GiB, Gradle worker x4 1.9 GiB": the kinds of a sample, largest first.
 fn describe_kinds(by_kind: &BTreeMap<Kind, (u32, u64)>, max: usize) -> String {
     let mut kinds: Vec<(Kind, u32, u64)> = by_kind.iter().map(|(k, (c, b))| (*k, *c, *b)).filter(|(_, _, b)| *b > 0).collect();
-    kinds.sort_by(|a, b| b.2.cmp(&a.2));
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
     let shown: Vec<String> = kinds.iter().take(max)
         .map(|(kind, count, bytes)| format!("{} x{count} {}", kind.title(), human_bytes(*bytes)))
         .collect();

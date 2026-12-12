@@ -111,7 +111,8 @@ axiom run \
   [--isolated-retries 20] \
   [--worker-jvm-args "-XX:+UseSerialGC"] \
   [--in-process] \
-  [--trace]
+  [--trace] \
+  [--metrics-out <run.metrics>]
 ```
 
 - **Test ids are matched exactly.** Kotlin backtick names may contain commas or end in a space, so prefer `--tests @selected.txt` (one id per line, never trimmed). In a comma-separated list, a comma only separates ids where a new `Class#` or `[engine:` id starts.
@@ -127,6 +128,46 @@ axiom run \
 - **`--in-process`** runs the tests inside Axiom's own JVM instead, through one class loader per task. That saves the start of a JVM, but the tests see Axiom's working directory and JVM arguments, not the task's; use it for pure-JVM tests on a developer machine only. `axiom daemon` works this way for small requests.
 - **`--worker-jvm-args "…"`** appends JVM arguments (separated by spaces) to every worker, after the task's own. Write `--worker-jvm-args=--add-opens=…` when the value itself starts with `--`.
 - **`--trace`** prints one line per finished chunk (when, how long, which task) and one per worker start, to show where the time goes.
+- **Failures are printed when they happen.** A failure is final long before a run ends that still waits for a slow class, so the first 20 are printed as `[axiom-runner] FAIL at 12.3 s: …` the moment they are final. Every failure is still listed at the end.
+- **Timeline.** After its summary the run prints when the first failure was final, when the normal workers had nothing left, when the last heavy class was done, and what the worker JVMs cost (how many were started, how long they were alive together, their CPU time):
+  `Timeline: first failure at 12.3 s | normal workers done at 41.2 s | heavy classes done at 312.3 s | worker JVMs: 14 normal + 1 heavy, 412.0 s alive, 388.1 s CPU`.
+  One job that runs everything ends with its slowest heavy class; this line says what a fast-lane job and a heavy-lane job would each have waited for, on the same tests.
+- **`--metrics-out <file>`** writes those numbers as `key=value` lines after the header `axiom-run-metrics 1`: `lane`, `threads`, `requested`, `passed`, `failed`, `setupMs`, `execMs`, `totalMs`, `firstFailureMs`, `normalDoneMs`, `heavyDoneMs` (times in ms since the run started, `-1` when it did not happen), `normalJvms`, `heavyJvms`, `jvmAliveMs`, `jvmCpuMs`, and on Linux `memoryStartBytes`, `memoryLowestBytes`, `cgroupLimitBytes`, `cgroupPeakBytes`, `cgroupPeakBeforeBytes`, `oomKills`; one `heavyClass=` line per heavy class. A value that cannot be measured is left out. The file is deleted when the run starts, so it never holds the numbers of an earlier run.
+
+### `axiom phase`
+Runs one step of a CI job and records what it cost. The command runs unchanged (same input and output, same exit code; a command ended by a signal exits `128 + signal`), and one row is appended to a log.
+
+```bash
+axiom phase --name <phase> [--log .axiom/phases.tsv] [--interval-ms 1000] -- <command> [args...]
+axiom phase report [--log .axiom/phases.tsv] [--format text|markdown]
+```
+
+```bash
+axiom phase --name capture  -- ./gradlew -I "$(axiom path shadow-init)" -Daxiom.witness.dir=.axiom/witness testDebugUnitTest
+axiom phase --name snapshot -- axiom snapshot --repo . --witness-dir .axiom/witness --out .axiom/golden.axg
+axiom phase --name pack     -- axiom pack --golden .axiom/golden.axg --out .axiom/golden.axb
+axiom phase --name replay   -- axiom run --manifest .axiom/classpaths.tsv --golden .axiom/golden.axb --tests ALL
+axiom phase report
+```
+
+```
+[axiom] Phases recorded in .axiom/phases.tsv
+  phase       wall  share  exit  peak RSS  largest at the peak                           held after  cgroup peak
+  capture   4m 00s    76%     0   6.0 GiB  Gradle daemon x1 4.0 GiB, Gradle worker x4 2.0 GiB     4.0 GiB      7.0 GiB
+  snapshot   9.8 s     3%     0   4.9 GiB  Gradle daemon x1 4.0 GiB, axiom x1 890 MiB            4.0 GiB      5.1 GiB
+  pack       1.2 s     0%     0   4.3 GiB  Gradle daemon x1 4.0 GiB, axiom x1 310 MiB            4.0 GiB      4.4 GiB
+  replay    1m 05s    21%     0  12.0 GiB  axiom worker x8 8.0 GiB, Gradle daemon x1 4.0 GiB     4.0 GiB     13.0 GiB
+  total     5m 16s
+```
+
+- **Why.** The steps of a job outlive each other: the Gradle daemon that compiled still holds its heap while the test workers start. The memory cgroup's high-water mark says how much the job used, not which step used it, and it includes what Gradle did before Axiom ran.
+- **Which processes count.** The command and everything it starts, plus the build's long-lived JVMs of the same user with everything they started: Gradle daemons, Kotlin compile daemons and Gradle worker processes (Gradle's test JVMs are workers), which are not children of the command that uses them. On Linux only those in the job's own cgroup count. macOS has no cgroups, so every Gradle and Kotlin daemon of the user counts there, including those of other builds.
+- **Kinds.** `Gradle daemon`, `Kotlin daemon`, `Gradle worker`, `Gradle client`, `axiom` (the JVM of an `axiom` command), `axiom worker` (a test JVM of `axiom run`), and `other`.
+- **Peak RSS** is the largest sum of resident memory over those processes in one sample, with the kinds that held most of it. Memory that several JVMs share (the JDK's class data archive) is counted once per JVM, so the sum is an upper bound. **Held after** is what was still resident when the step had ended: what the next step starts with. That is the number `run --stop-build-daemons` gives back.
+- **Cgroup peak** (Linux) is the usage of the memory cgroup that limits the job, without page cache, sampled while the step ran. The report also names the step during which the cgroup's own high-water mark (`memory.peak`, page cache included) was last raised, and warns about a step during which processes were OOM-killed.
+- **Sampling.** Every 100 ms for the first two seconds of a step, then every `--interval-ms`. A process that lives shorter than that between two samples is missed. On Linux a sample reads `/proc`; on macOS it runs `ps`.
+- **The log** is one line per step after the header `#axiom-phases 1`: tab-separated `key=value` fields (`phase`, `start`, `wallMs`, `exit`, `samples`, `rssStart`, `rssPeak`, `rssPeakByKind`, `rssKindMax`, `rssEnd`, `rssEndByKind`, `rssTop`, and on Linux `cgroup`, `cgroupLimit`, `cgroupStart`, `cgroupPeak`, `cgroupPeakNoCache`, `cgroupEnd`, `cgroupEndNoCache`, `highWaterBefore`, `highWaterAfter`, `oomKills`). Sizes are bytes. `rssKindMax` holds the largest sum each kind reached at any moment, which can be at another moment than the overall peak. The default path is `$AXIOM_PHASE_LOG`, or `.axiom/phases.tsv`. Rows are appended: delete the file at the start of a job.
+- **Cost.** `axiom phase` is the native binary, with no JVM of its own; its own memory is not in the numbers.
 
 ### `axiom daemon` & `axiom daemon-run`
 Starts a persistent localhost worker pool for sub-100 ms local edit-test loops.
