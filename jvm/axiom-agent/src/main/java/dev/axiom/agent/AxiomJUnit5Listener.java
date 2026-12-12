@@ -6,6 +6,7 @@ import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.TestExecutionListener;
 import org.junit.platform.launcher.TestIdentifier;
+import org.junit.platform.launcher.TestPlan;
 
 /**
  * Auto-registered JUnit Platform (JUnit 5) listener via {@code META-INF/services}.
@@ -13,6 +14,17 @@ import org.junit.platform.launcher.TestIdentifier;
 public final class AxiomJUnit5Listener implements TestExecutionListener {
 
     private final ConcurrentHashMap<String, Long> startNanos = new ConcurrentHashMap<>();
+
+    @Override
+    public void testPlanExecutionStarted(TestPlan testPlan) {
+        // Discovery is over: test code it ran belongs to every test of the plan
+        AxiomProbes.beginPlan();
+    }
+
+    @Override
+    public void testPlanExecutionFinished(TestPlan testPlan) {
+        AxiomProbes.endPlan();
+    }
 
     @Override
     public void executionStarted(TestIdentifier id) {

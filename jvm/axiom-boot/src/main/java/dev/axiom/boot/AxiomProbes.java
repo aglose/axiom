@@ -2,15 +2,20 @@ package dev.axiom.boot;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -21,37 +26,297 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>Because every JVM ClassLoader (including Robolectric's {@code SandboxClassLoader})
  * delegates bootstrap classes here, instrumented bytecode never hits {@code ClassCastException}
  * across ClassLoader boundaries.
+ *
+ * <h2>What a test's witness holds</h2>
+ *
+ * A test depends on the code that ran while it ran, and on the code that computed every value
+ * it read. The second part is what a JVM shared by many tests hides: a value computed once is
+ * read by every later test without its code running again. So a witness is the union of
+ * <ol>
+ *   <li>what ran between {@link #beginTest} and {@link #endTest};</li>
+ *   <li>what ran <em>outside</em> any test since the previous class finished: the constructor and
+ *       field initializers of the test instance, {@code @BeforeAll} / {@code @BeforeClass},
+ *       class rules, parameter providers. Every test of the class gets it;</li>
+ *   <li>for each class the test touched, what that class's static initializer ran
+ *       ({@link #enterInit} / {@link #exitInit}), whenever and in whichever test that was;</li>
+ *   <li>for each {@code kotlin.Lazy} it read that was initialized earlier, what the initializer
+ *       ran ({@link #lazyRead} / {@link #lazyDone});</li>
+ *   <li>for each static field it read that an earlier test (or fixture) wrote outside a static
+ *       initializer, the whole witness of that writer ({@link #staticWrite}).</li>
+ * </ol>
+ * Where one of these cannot be established (an initializer still running when the test ended,
+ * tests overlapping in one JVM) the test is tainted and therefore never skipped.
  */
 public final class AxiomProbes {
 
     private static final int INITIAL_CAPACITY = 16_384;
+    private static final boolean[] NO_PROBES = new boolean[0];
+
+    /** Guards registry growth, phases, captures and everything derived from them. Never held while test code runs. */
+    private static final Object LOCK = new Object();
+
+    // ---- Atom registry ------------------------------------------------------------------
+
     private static final ConcurrentHashMap<String, Integer> ATOM_TO_ID = new ConcurrentHashMap<>(INITIAL_CAPACITY);
     private static volatile String[] idToAtom = new String[INITIAL_CAPACITY];
+    /** By atom id; null for the atoms that are nothing more than a name (nearly all of them). */
+    private static volatile Meta[] meta = new Meta[INITIAL_CAPACITY];
     private static final AtomicInteger NEXT_ID = new AtomicInteger(0);
-    private static final Object GROW_LOCK = new Object();
+
+    private static final class Meta {
+        /** A static field ({@code SR:<class>#<field>}): never written to a witness, it stands for its class. */
+        boolean staticField;
+        /** Static field: the id of {@code H:<class>}, or -1 when that class is not instrumented. */
+        int owner = -1;
+        /** Static field: who last wrote it outside a static initializer; null if nobody did. */
+        volatile Phase writer;
+        /** Class: the ids of {@code H:<superclass>} and {@code H:<interface>}; null if none is instrumented. */
+        int[] supers;
+        /** Class: what its static initializer ran; one entry per time it ran (once per class loader). */
+        Closure init;
+    }
+
+    // ---- Where hits go -------------------------------------------------------------------
 
     /**
-     * Global active probe array for the currently executing test in this worker JVM.
-     * Captures hits across spawned coroutine/executor threads with minimal overhead:
-     * a single volatile read + L1-cached branch check.
+     * The probe array of whatever is running: a test, the stretch between two tests, or
+     * {@link #NO_PROBES} while an initializer is being captured (which sends every hit to
+     * {@link #slowHit}). Hits from threads the test spawned land here too.
      */
-    public static volatile boolean[] activeProbes = new boolean[INITIAL_CAPACITY];
+    private static volatile boolean[] sink;
+    /** Where taints, lookups and resource keys go: the innermost capture, else the phase. */
+    private static volatile Scope current;
+    /** Advances whenever {@link #current} changes and whenever a lazy value has been computed. */
+    private static volatile int clock;
 
-    /** Atoms hit during classloading/fixture init before a test begins (class-level setup). */
-    private static volatile boolean[] classFixtureProbes = new boolean[INITIAL_CAPACITY];
+    private static volatile Phase phase;
+    private static boolean[] testBits = new boolean[INITIAL_CAPACITY];
+    private static boolean[] gapBits = new boolean[INITIAL_CAPACITY];
+    /** Scratch for {@link Expansion}: all false between two expansions. */
+    private static boolean[] marks = new boolean[INITIAL_CAPACITY];
 
-    private static volatile boolean testRunning = false;
-    private static volatile boolean classFixtureRunning = false;
-    private static volatile String currentTestId = null;
-    private static final Set<String> activeDynamicAtoms = ConcurrentHashMap.newKeySet();
-    private static final Set<String> classFixtureDynamicAtoms = ConcurrentHashMap.newKeySet();
-    private static final Set<String> activeTaints = ConcurrentHashMap.newKeySet();
-    private static final Set<String> activeStaticWrites = ConcurrentHashMap.newKeySet();
-    private static final Set<String> activeLookups = ConcurrentHashMap.newKeySet();
+    /** What ran outside tests since the current test class started. */
+    private static final Shared fixture = new Shared();
+    /** What ran before the current JUnit Platform test plan started executing (discovery). */
+    private static final Shared plan = new Shared();
+    private static String fixtureClass;
+
+    /** Starts not yet matched by a finish; more than one when a test is reported twice, or tests overlap. */
+    private static int openTests;
+
+    private static Capture[] captures = new Capture[8];
+    private static int depth;
+    private static int nextToken;
+
+    /** Every lazy whose initializer was seen running, by identity ({@code kotlin.Lazy} does not override equals). */
+    private static final WeakHashMap<Object, LazyInfo> LAZIES = new WeakHashMap<>();
+    private static volatile Seen[] lazySites = new Seen[256];
+    private static final AtomicInteger NEXT_LAZY_SITE = new AtomicInteger(0);
+
     private static volatile Path outputFile = null;
     private static final Object IO_LOCK = new Object();
 
+    static {
+        phase = new Phase(null, gapBits);
+        current = phase;
+        sink = gapBits;
+    }
+
     private AxiomProbes() {}
+
+    /** Taints, lookups and the like: what a stretch of execution depends on besides its probe hits. */
+    private static final class Extras {
+        final Set<String> dynamicAtoms = ConcurrentHashMap.newKeySet();
+        final Set<String> taints = ConcurrentHashMap.newKeySet();
+        final Set<String> lookups = ConcurrentHashMap.newKeySet();
+        /** Earlier phases whose state was read through a static field. */
+        final Set<Phase> carried = ConcurrentHashMap.newKeySet();
+        /** Lazies read that had been initialized before this stretch began. */
+        final Set<LazyInfo> lazyDeps = ConcurrentHashMap.newKeySet();
+
+        void addAll(Extras o) {
+            dynamicAtoms.addAll(o.dynamicAtoms);
+            taints.addAll(o.taints);
+            lookups.addAll(o.lookups);
+            carried.addAll(o.carried);
+            lazyDeps.addAll(o.lazyDeps);
+        }
+    }
+
+    private static class Scope {
+        int startClock;
+        private volatile Extras extras;
+
+        /** Most scopes (nearly every class initializer) never need one. */
+        final Extras extras() {
+            Extras e = extras;
+            if (e == null) {
+                synchronized (this) {
+                    e = extras;
+                    if (e == null) extras = e = new Extras();
+                }
+            }
+            return e;
+        }
+
+        final Extras extrasOrNull() {
+            return extras;
+        }
+
+        final void absorb(Extras o) {
+            if (o != null) extras().addAll(o);
+        }
+
+        final void dropExtras() {
+            extras = null;
+        }
+    }
+
+    /** A test, or the stretch between two tests. */
+    private static final class Phase extends Scope {
+        /** Null between tests. */
+        final String testId;
+        boolean[] bits;
+        /** Arrays replaced when the registry grew; threads that still held them may have written since. */
+        List<boolean[]> retired;
+        boolean wroteStatics;
+        final Set<String> staticWrites = ConcurrentHashMap.newKeySet();
+        /** The thread that reported the start of the test. */
+        final Thread thread = Thread.currentThread();
+        /** Test ids a witness line was written for (a test can be reported under two). */
+        final Set<String> written = new HashSet<>();
+        /** Once it is over: what a later reader of its static state inherits. */
+        volatile Result result;
+
+        Phase(String testId, boolean[] bits) {
+            this.testId = testId;
+            this.bits = bits;
+        }
+    }
+
+    /** Probe hits kept across several phases. */
+    private static final class Shared extends Scope {
+        boolean[] bits = new boolean[INITIAL_CAPACITY];
+        boolean any;
+
+        void clear() {
+            if (any) Arrays.fill(bits, false);
+            any = false;
+            dropExtras();
+        }
+    }
+
+    /** A static initializer or a lazy initializer while it runs. */
+    private static final class Capture extends Scope {
+        /** Static initializer: the id of {@code H:<class>}; -1 for a lazy. */
+        final int classId;
+        final Object lazy;
+        final int token;
+        final Thread thread = Thread.currentThread();
+        final IntSet ids = new IntSet();
+
+        Capture(int classId, Object lazy, int token) {
+            this.classId = classId;
+            this.lazy = lazy;
+            this.token = token;
+        }
+    }
+
+    /** What an initializer ran. Immutable once built, apart from {@link #next}. */
+    private static final class Closure {
+        final int[] ids;
+        final Extras extras;
+        /** Its end was not seen (it threw, or was still running when a test ended): readers cannot be sealed. */
+        final boolean incomplete;
+        final String label;
+        Closure next;
+
+        Closure(int[] ids, Extras extras, boolean incomplete, String label) {
+            this.ids = ids;
+            this.extras = extras;
+            this.incomplete = incomplete;
+            this.label = label;
+        }
+    }
+
+    private static final class LazyInfo {
+        final Closure closure;
+        final int initClock;
+
+        LazyInfo(Closure closure, int initClock) {
+            this.closure = closure;
+            this.initClock = initClock;
+        }
+    }
+
+    /** The lazy last read at a call site, and the clock at that read. */
+    private static final class Seen extends WeakReference<Object> {
+        final int clock;
+
+        Seen(Object lazy, int clock) {
+            super(lazy);
+            this.clock = clock;
+        }
+    }
+
+    private static final class Result {
+        final String[] atoms;
+        final String[] taints;
+        final String[] lookups;
+
+        Result(String[] atoms, String[] taints, String[] lookups) {
+            this.atoms = atoms;
+            this.taints = taints;
+            this.lookups = lookups;
+        }
+    }
+
+    /** Open-addressing set of atom ids (stored as id + 1; 0 is an empty slot). */
+    private static final class IntSet {
+        private int[] table = new int[16];
+        private int size;
+
+        boolean add(int id) {
+            int key = id + 1;
+            int mask = table.length - 1;
+            int i = (id * 0x9E3779B9) >>> 7 & mask;
+            while (table[i] != 0) {
+                if (table[i] == key) return false;
+                i = (i + 1) & mask;
+            }
+            table[i] = key;
+            if (++size * 2 > table.length) {
+                int[] old = table;
+                table = new int[old.length * 2];
+                size = 0;
+                for (int k : old) {
+                    if (k != 0) add(k - 1);
+                }
+            }
+            return true;
+        }
+
+        boolean contains(int id) {
+            int key = id + 1;
+            int mask = table.length - 1;
+            int i = (id * 0x9E3779B9) >>> 7 & mask;
+            while (table[i] != 0) {
+                if (table[i] == key) return true;
+                i = (i + 1) & mask;
+            }
+            return false;
+        }
+
+        int[] toSortedArray() {
+            int[] out = new int[size];
+            int n = 0;
+            for (int k : table) {
+                if (k != 0) out[n++] = k - 1;
+            }
+            Arrays.sort(out);
+            return out;
+        }
+    }
 
     public static void configureOutput(Path witnessFile) {
         outputFile = witnessFile;
@@ -64,42 +329,147 @@ public final class AxiomProbes {
         }
     }
 
+    /**
+     * Forgets everything recorded so far (open tests, fixtures, initializers, lazies, static
+     * writers) but keeps the registered atoms, whose ids are compiled into instrumented classes.
+     * For tests of the recorder, which share one JVM.
+     */
+    public static void reset() {
+        synchronized (LOCK) {
+            Arrays.fill(captures, null);
+            depth = 0;
+            openTests = 0;
+            fixtureClass = null;
+            fixture.clear();
+            plan.clear();
+            LAZIES.clear();
+            Arrays.fill(lazySites, null);
+            for (Meta m : meta) {
+                if (m != null) {
+                    m.init = null;
+                    m.writer = null;
+                }
+            }
+            startGap();
+        }
+    }
+
     /** Registers a canonical atom key (e.g. {@code M:com/foo/Bar#baz()V}) and returns a dense integer ID. */
     public static int registerAtom(String atomKey) {
         Integer existing = ATOM_TO_ID.get(atomKey);
         if (existing != null) {
             return existing;
         }
-        synchronized (GROW_LOCK) {
+        synchronized (LOCK) {
             existing = ATOM_TO_ID.get(atomKey);
             if (existing != null) {
                 return existing;
             }
-            int id = NEXT_ID.getAndIncrement();
+            int id = NEXT_ID.get();
             if (id >= idToAtom.length) {
-                int newCap = idToAtom.length * 2;
-                idToAtom = Arrays.copyOf(idToAtom, newCap);
-                activeProbes = Arrays.copyOf(activeProbes, newCap);
-                classFixtureProbes = Arrays.copyOf(classFixtureProbes, newCap);
+                grow(idToAtom.length * 2);
             }
             idToAtom[id] = atomKey;
+            NEXT_ID.set(id + 1);
             ATOM_TO_ID.put(atomKey, id);
             return id;
         }
     }
 
-    /** Ultra-hot sticky probe invoked from instrumented method entries & {@code <clinit>}. */
+    /**
+     * Registers a static field and returns the id its reads ({@link #hit}) and writes
+     * ({@link #staticWrite}) are reported with. A read counts as a use of the class.
+     *
+     * @param ownerInstrumented whether the class that declares it gets probes (and so has an {@code H:} atom)
+     */
+    public static int registerStaticField(String owner, String field, boolean ownerInstrumented) {
+        int id = registerAtom("SR:" + owner + "#" + field);
+        int ownerId = ownerInstrumented ? registerAtom("H:" + owner) : -1;
+        synchronized (LOCK) {
+            Meta m = metaFor(id);
+            m.staticField = true;
+            if (ownerId >= 0) m.owner = ownerId;
+        }
+        return id;
+    }
+
+    /** Tells which other instrumented classes ({@code H:} ids) a class extends or implements: a use of it is a use of them. */
+    public static void registerSupers(int classId, int[] superIds) {
+        synchronized (LOCK) {
+            metaFor(classId).supers = superIds.clone();
+        }
+    }
+
+    /** Registers one call site of {@code kotlin.Lazy.getValue()}. */
+    public static int registerLazySite() {
+        int site = NEXT_LAZY_SITE.getAndIncrement();
+        synchronized (LOCK) {
+            if (site >= lazySites.length) {
+                lazySites = Arrays.copyOf(lazySites, Math.max(site + 1, lazySites.length * 2));
+            }
+        }
+        return site;
+    }
+
+    private static Meta metaFor(int id) {
+        Meta m = meta[id];
+        if (m == null) meta[id] = m = new Meta();
+        return m;
+    }
+
+    private static void grow(int capacity) {
+        idToAtom = Arrays.copyOf(idToAtom, capacity);
+        meta = Arrays.copyOf(meta, capacity);
+        marks = Arrays.copyOf(marks, capacity);
+        fixture.bits = Arrays.copyOf(fixture.bits, capacity);
+        plan.bits = Arrays.copyOf(plan.bits, capacity);
+        Phase p = phase;
+        boolean[] old = p.bits;
+        boolean test = old == testBits;
+        testBits = Arrays.copyOf(testBits, capacity);
+        gapBits = Arrays.copyOf(gapBits, capacity);
+        // A thread that read `sink` just before this may still write to the old array
+        if (p.retired == null) p.retired = new ArrayList<>();
+        p.retired.add(old);
+        p.bits = test ? testBits : gapBits;
+        if (depth == 0) sink = p.bits;
+    }
+
+    private static void absorbRetired(Phase p) {
+        if (p.retired == null) return;
+        boolean[] bits = p.bits;
+        for (boolean[] old : p.retired) {
+            for (int i = 0; i < old.length; i++) {
+                if (old[i]) bits[i] = true;
+            }
+        }
+        p.retired = null;
+    }
+
+    // ---- Probes --------------------------------------------------------------------------
+
+    /** Ultra-hot sticky probe invoked from instrumented method entries, static field reads & {@code <clinit>}. */
     public static void hit(int atomId) {
-        if (testRunning) {
-            boolean[] probes = activeProbes;
-            if (atomId >= 0 && atomId < probes.length && !probes[atomId]) {
+        boolean[] probes = sink;
+        if (atomId >= 0 && atomId < probes.length) {
+            if (!probes[atomId]) {
                 probes[atomId] = true;
             }
-        } else if (classFixtureRunning) {
-            boolean[] probes = classFixtureProbes;
-            if (atomId >= 0 && atomId < probes.length && !probes[atomId]) {
-                probes[atomId] = true;
+        } else {
+            slowHit(atomId);
+        }
+    }
+
+    /** An initializer is being captured, or the registry outgrew the array this thread saw. */
+    private static void slowHit(int atomId) {
+        if (atomId < 0) return;
+        synchronized (LOCK) {
+            if (depth > 0) {
+                captures[depth - 1].ids.add(atomId);
+                return;
             }
+            boolean[] bits = phase.bits;
+            if (atomId < bits.length) bits[atomId] = true;
         }
     }
 
@@ -110,27 +480,235 @@ public final class AxiomProbes {
 
     /** Records a key-level Android/Compose resource read ({@code R:<module>:<type>:<key>}). */
     public static void recordResourceKey(String atomKey) {
-        if (testRunning) {
-            activeDynamicAtoms.add(atomKey);
-        } else if (classFixtureRunning) {
-            classFixtureDynamicAtoms.add(atomKey);
-        }
+        current.extras().dynamicAtoms.add(atomKey);
     }
 
     /** Records a negative lookup witness ({@code N:<kind>:<name>}) when a class/resource/service is absent. */
     public static void recordNegativeLookup(String kind, String name) {
-        String key = "N:" + kind + ":" + name;
-        if (testRunning) {
-            activeDynamicAtoms.add(key);
-        } else if (classFixtureRunning) {
-            classFixtureDynamicAtoms.add(key);
+        current.extras().dynamicAtoms.add("N:" + kind + ":" + name);
+    }
+
+    /** Marks whatever is running as unsealed (e.g., unbounded reflection) so RTS never skips it unsoundly. */
+    public static void recordTaint(String reason) {
+        current.extras().taints.add(reason);
+    }
+
+    // ---- Static initializers --------------------------------------------------------------
+    //
+    // A class is initialized once per class loader, by whichever test touches it first (or by
+    // no test at all: a field initializer of a test class, a @BeforeAll). The values it computes
+    // stay in its static fields for every later test, which only reads them. So what the
+    // initializer ran is recorded against the class, and every witness that uses the class
+    // (H:<class>) is given it, transitively.
+
+    /** First instruction of an instrumented {@code <clinit>}. */
+    public static void enterInit(int classId) {
+        synchronized (LOCK) {
+            push(new Capture(classId, null, 0));
         }
     }
 
-    /** Marks the active test as unsealed (e.g., unbounded reflection) so RTS never skips it unsoundly. */
-    public static void recordTaint(String reason) {
-        if (testRunning) {
-            activeTaints.add(reason);
+    /** Before every {@code RETURN} of an instrumented {@code <clinit>}. One that throws never gets here. */
+    public static void exitInit(int classId) {
+        synchronized (LOCK) {
+            Thread t = Thread.currentThread();
+            for (int i = depth - 1; i >= 0; i--) {
+                Capture c = captures[i];
+                if (c.classId == classId && c.thread == t) {
+                    close(i);
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- kotlin.Lazy -----------------------------------------------------------------------
+    //
+    // `val x by lazy { ... }` is the same thing one level down: the initializer runs in the
+    // first test that reads x, and later tests get the value. Call sites of Lazy.getValue() in
+    // instrumented code are bracketed with lazyRead / lazyDone.
+
+    /**
+     * Before {@code lazy.getValue()}.
+     *
+     * @param initialized {@code lazy.isInitialized()}, asked by the call site
+     * @return 0, or the token of the capture that {@link #lazyDone} must close
+     */
+    public static int lazyRead(Object lazy, boolean initialized, int site) {
+        if (initialized) {
+            Seen[] sites = lazySites;
+            Seen seen = site >= 0 && site < sites.length ? sites[site] : null;
+            if (seen == null || seen.clock != clock || !seen.refersTo(lazy)) {
+                lazySeen(lazy, site);
+            }
+            return 0;
+        }
+        synchronized (LOCK) {
+            int token = ++nextToken == 0 ? ++nextToken : nextToken;
+            push(new Capture(-1, lazy, token));
+            return token;
+        }
+    }
+
+    /** After {@code lazy.getValue()} returned. An initializer that throws never gets here. */
+    public static void lazyDone(int token) {
+        if (token == 0) return;
+        synchronized (LOCK) {
+            for (int i = depth - 1; i >= 0; i--) {
+                if (captures[i].token == token) {
+                    close(i);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** A read of a lazy that already holds its value: a dependency if it was computed before the current scope began. */
+    private static void lazySeen(Object lazy, int site) {
+        synchronized (LOCK) {
+            Scope scope = depth > 0 ? captures[depth - 1] : phase;
+            LazyInfo info = LAZIES.get(lazy);
+            if (info != null && info.initClock < scope.startClock) {
+                scope.extras().lazyDeps.add(info);
+            }
+            if (site >= 0 && site < lazySites.length) {
+                lazySites[site] = new Seen(lazy, clock);
+            }
+        }
+    }
+
+    // ---- Static fields written outside static initializers ----------------------------------
+
+    /**
+     * A {@code PUTSTATIC} outside {@code <clinit>}: a memoized value, a lazily created singleton,
+     * a fixture stored by {@code @BeforeAll}. Whoever reads the field in a later phase without
+     * writing it first reads this phase's state, and inherits this phase's witness.
+     */
+    public static void staticWrite(int fieldId) {
+        Meta[] metas = meta;
+        Meta m = fieldId >= 0 && fieldId < metas.length ? metas[fieldId] : null;
+        if (m == null || m.writer == phase) return;
+        synchronized (LOCK) {
+            for (int i = depth - 1; i >= 0; i--) {
+                // A helper called by the field's own static initializer: part of that initializer
+                if (m.owner >= 0 && captures[i].classId == m.owner) return;
+            }
+            Phase p = phase;
+            Phase previous = m.writer;
+            if (previous == p) return;
+            if (previous != null && wasRead(p, fieldId)) {
+                // Read before written: the old value came from `previous`
+                p.extras().carried.add(previous);
+                for (int i = 0; i < depth; i++) {
+                    captures[i].extras().carried.add(previous);
+                }
+            }
+            m.writer = p;
+            p.wroteStatics = true;
+            String name = idToAtom[fieldId];
+            if (p.testId != null && name != null) {
+                p.staticWrites.add(name.substring(3)); // without "SR:"
+            }
+        }
+    }
+
+    private static boolean wasRead(Phase p, int fieldId) {
+        if (p.bits != null && fieldId < p.bits.length && p.bits[fieldId]) return true;
+        for (int i = 0; i < depth; i++) {
+            if (captures[i].ids.contains(fieldId)) return true;
+        }
+        return false;
+    }
+
+    // ---- Captures ---------------------------------------------------------------------------
+
+    private static void push(Capture c) {
+        if (depth == captures.length) captures = Arrays.copyOf(captures, depth * 2);
+        captures[depth++] = c;
+        c.startClock = ++clock;
+        current = c;
+        sink = NO_PROBES;
+    }
+
+    /** Ends capture {@code index} and, as incomplete, the ones its thread left open above it. */
+    private static void close(int index) {
+        Thread t = captures[index].thread;
+        for (int j = depth - 1; j > index; j--) {
+            if (captures[j].thread == t) closeOne(j, true);
+        }
+        closeOne(index, false);
+    }
+
+    private static void closeOne(int j, boolean incomplete) {
+        Capture c = captures[j];
+        // While c ran, hits also went to the captures other threads opened above it
+        for (int k = j + 1; k < depth; k++) {
+            for (int id : captures[k].ids.toSortedArray()) c.ids.add(id);
+            c.absorb(captures[k].extrasOrNull());
+        }
+        int[] ids = c.ids.toSortedArray();
+        Meta[] metas = meta;
+        for (int id : ids) {
+            Meta m = id < metas.length ? metas[id] : null;
+            if (m != null && m.staticField && m.writer != null) {
+                // The value it read was left there by that phase (possibly the one still running)
+                c.extras().carried.add(m.writer);
+            }
+        }
+        if (c.lazy == null) {
+            Meta m = metaFor(c.classId);
+            Closure closure = new Closure(ids, c.extrasOrNull(), incomplete, "class " + idToAtom[c.classId].substring(2));
+            if (!sameAsRecorded(m.init, closure)) {
+                closure.next = m.init;
+                m.init = closure;
+            }
+        } else if (!incomplete) {
+            Closure closure = new Closure(ids, c.extrasOrNull(), false, "lazy");
+            LazyInfo before = LAZIES.get(c.lazy);
+            if (before != null) closure.next = before.closure; // two threads raced to read it first
+            LAZIES.put(c.lazy, new LazyInfo(closure, ++clock));
+        }
+
+        // What ran inside it also ran inside whatever it was nested in
+        if (j > 0) {
+            Capture parent = captures[j - 1];
+            for (int id : ids) parent.ids.add(id);
+            parent.absorb(c.extrasOrNull());
+        } else {
+            Phase p = phase;
+            boolean[] bits = p.bits;
+            for (int id : ids) {
+                if (id < bits.length) bits[id] = true;
+            }
+            p.absorb(c.extrasOrNull());
+        }
+
+        System.arraycopy(captures, j + 1, captures, j, depth - j - 1);
+        captures[--depth] = null;
+        clock++;
+        if (depth > 0) {
+            current = captures[depth - 1];
+        } else {
+            current = phase;
+            sink = phase.bits;
+        }
+    }
+
+    /** A class is initialized once per class loader, almost always running the very same code. */
+    private static boolean sameAsRecorded(Closure recorded, Closure closure) {
+        for (Closure r = recorded; r != null; r = r.next) {
+            if (r.extras == null && closure.extras == null && r.incomplete == closure.incomplete
+                    && Arrays.equals(r.ids, closure.ids)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** A test is starting or ending: whatever is still open either threw or runs on another thread. */
+    private static void closeOpenCaptures() {
+        for (int j = depth - 1; j >= 0; j--) {
+            closeOne(j, true);
         }
     }
 
@@ -148,9 +726,8 @@ public final class AxiomProbes {
 
     /** {@code Class.forName(name)}: the test depends on that class existing with its current shape. */
     public static void recordClassLookup(String name, String site) {
-        if (!testRunning) return;
         if (name == null || name.isEmpty()) {
-            activeTaints.add("REFLECTION_CLASS_FOR_NAME:" + site);
+            recordTaint("REFLECTION_CLASS_FOR_NAME:" + site);
             return;
         }
         addLookup("CLASS", name, "", site);
@@ -162,10 +739,9 @@ public final class AxiomProbes {
      * A resource that is not found stays a taint: there is no file whose appearance could be watched.
      */
     public static void recordResourceLookup(Object receiver, String name, boolean all, String site) {
-        if (!testRunning) return;
         try {
             if (name == null) {
-                activeTaints.add("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
                 return;
             }
             String absolute = name;
@@ -196,12 +772,12 @@ public final class AxiomProbes {
                 }
             }
             if (urls.length() == 0) {
-                activeTaints.add("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
                 return;
             }
             addLookup("RES", absolute, urls.toString(), site);
         } catch (Throwable t) {
-            activeTaints.add("CLASSPATH_RESOURCE_LOOKUP:" + site);
+            recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
         }
     }
 
@@ -211,7 +787,6 @@ public final class AxiomProbes {
      * fixtures) wrote and are not a dependency.
      */
     public static void recordFileRead(Object pathLike, String site) {
-        if (!testRunning) return;
         try {
             java.io.File file;
             if (pathLike instanceof String) {
@@ -222,7 +797,7 @@ public final class AxiomProbes {
                 file = ((Path) pathLike).toFile();
             } else {
                 // FileDescriptor, a zip/in-memory file system, null: not something to hash later
-                activeTaints.add("FILESYSTEM_READ:" + site);
+                recordTaint("FILESYSTEM_READ:" + site);
                 return;
             }
             Path abs = file.toPath().toAbsolutePath().normalize();
@@ -232,13 +807,12 @@ public final class AxiomProbes {
             }
             addLookup("FILE", abs.toString(), "", site);
         } catch (Throwable t) {
-            activeTaints.add("FILESYSTEM_READ:" + site);
+            recordTaint("FILESYSTEM_READ:" + site);
         }
     }
 
     /** {@code ServiceLoader.load(service)}: providers come from the thread's context class loader. */
     public static void recordServiceLookup(Class<?> service, String site) {
-        if (!testRunning) return;
         ClassLoader context = null;
         try {
             context = Thread.currentThread().getContextClassLoader();
@@ -255,10 +829,9 @@ public final class AxiomProbes {
      * classes themselves leave their own {@code M:}/{@code H:} atoms when they are instantiated.
      */
     public static void recordServiceLookup(Class<?> service, ClassLoader loader, String site) {
-        if (!testRunning) return;
         try {
             if (service == null) {
-                activeTaints.add("REFLECTION_SERVICE_LOADER:" + site);
+                recordTaint("REFLECTION_SERVICE_LOADER:" + site);
                 return;
             }
             ClassLoader cl = loader != null ? loader : ClassLoader.getSystemClassLoader();
@@ -270,12 +843,12 @@ public final class AxiomProbes {
             }
             addLookup("SVC", service.getName(), String.join(" ", urls), site);
         } catch (Throwable t) {
-            activeTaints.add("REFLECTION_SERVICE_LOADER:" + site);
+            recordTaint("REFLECTION_SERVICE_LOADER:" + site);
         }
     }
 
     private static void addLookup(String kind, String target, String urls, String site) {
-        activeLookups.add(kind + "|" + encodeField(target) + "|" + encodeField(urls) + "|" + encodeField(site));
+        current.extras().lookups.add(kind + "|" + encodeField(target) + "|" + encodeField(urls) + "|" + encodeField(site));
     }
 
     /**
@@ -318,83 +891,293 @@ public final class AxiomProbes {
         return out.toString();
     }
 
-    /** Records a write to a non-final static field ({@code PUTSTATIC}) for hermeticity leak detection. */
-    public static void recordStaticWrite(String fieldKey) {
-        if (testRunning) {
-            activeStaticWrites.add(fieldKey);
-        }
-    }
-
     /** Records a dynamic lookup ({@code Class.forName}, {@code getResource}, {@code ServiceLoader}) and taints if needed. */
     public static void recordDynamicLookup(String kind, String target) {
         if (target == null || target.isEmpty()) {
             recordTaint("DYNAMIC_" + kind + "_UNKNOWN");
             return;
         }
-        String key = "L:" + kind + ":" + target;
-        if (testRunning) {
-            activeDynamicAtoms.add(key);
-        } else if (classFixtureRunning) {
-            classFixtureDynamicAtoms.add(key);
+        current.extras().dynamicAtoms.add("L:" + kind + ":" + target);
+    }
+
+    // ---- Tests ---------------------------------------------------------------------------
+
+    /**
+     * The JUnit Platform is about to execute a test plan. What ran since the last test is test
+     * discovery, which some engines use to run test code for every class of the plan at once
+     * (JUnit 4 {@code @Parameters} under the vintage engine): every test of the plan gets it.
+     */
+    public static void beginPlan() {
+        synchronized (LOCK) {
+            if (openTests > 0) return; // a launcher started by a test
+            closeOpenCaptures();
+            plan.clear();
+            foldGap(plan);
+            startGap();
         }
     }
 
-    public static void beginTestClass() {
-        Arrays.fill(classFixtureProbes, false);
-        classFixtureDynamicAtoms.clear();
-        classFixtureRunning = true;
-    }
-
-    public static void endTestClass() {
-        classFixtureRunning = false;
-        Arrays.fill(classFixtureProbes, false);
-        classFixtureDynamicAtoms.clear();
+    public static void endPlan() {
+        synchronized (LOCK) {
+            if (openTests > 0) return;
+            plan.clear();
+        }
     }
 
     public static void beginTest(String testId) {
-        currentTestId = testId;
-        Arrays.fill(activeProbes, false);
-        activeDynamicAtoms.clear();
-        activeTaints.clear();
-        activeStaticWrites.clear();
-        activeLookups.clear();
-        testRunning = true;
+        synchronized (LOCK) {
+            if (openTests > 0) {
+                // On the thread that started the open test, this is the same test reported again:
+                // a JUnit 4 test under the JUnit Platform is reported by the RunNotifier hook and
+                // by the listener, not always under the same id. (A launcher run by a test is told
+                // apart no better, and gets the enclosing test's witness: a superset.) From another
+                // thread, tests overlap in this JVM, and which of them ran what cannot be known.
+                openTests++;
+                if (Thread.currentThread() != phase.thread) {
+                    phase.extras().taints.add("CONCURRENT_TESTS");
+                }
+                return;
+            }
+            closeOpenCaptures();
+            String testClass = testClassOf(testId);
+            if (testClass != null && fixtureClass != null && !testClass.equals(fixtureClass)) {
+                fixture.clear();
+            }
+            fixtureClass = testClass;
+            foldGap(fixture);
+
+            Arrays.fill(testBits, 0, Math.min(NEXT_ID.get(), testBits.length), false);
+            Phase p = new Phase(testId == null ? "null" : testId, testBits);
+            p.startClock = ++clock;
+            phase = p;
+            current = p;
+            sink = testBits;
+            openTests = 1;
+        }
     }
 
     public static List<String> endTest(String testId, boolean passed, long durationUs) {
-        testRunning = false;
-        int count = NEXT_ID.get();
-        boolean[] probes = activeProbes;
-        boolean[] fixtureProbes = classFixtureProbes;
-        String[] names = idToAtom;
+        Result result;
+        List<String> staticWrites;
+        String resolvedId;
+        synchronized (LOCK) {
+            Phase p = phase;
+            resolvedId = testId != null ? testId : String.valueOf(p.testId);
+            boolean write;
+            if (openTests == 0) {
+                // A finish without a start: what this test ran is not known
+                p.extras().taints.add("TEST_START_NOT_SEEN");
+                result = expand(p, true);
+                staticWrites = new ArrayList<>();
+                write = true;
+            } else if (openTests > 1) {
+                openTests--;
+                result = expand(p, true);
+                staticWrites = new ArrayList<>(p.staticWrites);
+                write = p.written.add(resolvedId);
+            } else {
+                closeOpenCaptures();
+                result = expand(p, true);
+                staticWrites = new ArrayList<>(p.staticWrites);
+                write = p.written.add(resolvedId);
+                p.result = result;
+                p.bits = null;
+                openTests = 0;
+                startGap();
+            }
+            if (!write) {
+                return Arrays.asList(result.atoms); // already written under this id
+            }
+        }
+        Collections.sort(staticWrites);
+        List<String> atoms = Arrays.asList(result.atoms);
+        writeWitnessRecord(resolvedId, passed, durationUs, Arrays.asList(result.taints), staticWrites,
+                Arrays.asList(result.lookups), atoms);
+        return atoms;
+    }
 
-        List<String> atoms = new ArrayList<>();
-        int limit = Math.min(count, Math.min(probes.length, Math.min(fixtureProbes.length, names.length)));
-        for (int i = 0; i < limit; i++) {
-            if (probes[i] || fixtureProbes[i]) {
-                String name = names[i];
-                if (name != null) {
-                    atoms.add(name);
+    private static void startGap() {
+        Arrays.fill(gapBits, 0, Math.min(NEXT_ID.get(), gapBits.length), false);
+        Phase gap = new Phase(null, gapBits);
+        gap.startClock = ++clock;
+        phase = gap;
+        current = gap;
+        sink = gapBits;
+    }
+
+    /** Ends the stretch between two tests: what ran in it belongs to the tests that follow. */
+    private static void foldGap(Shared target) {
+        Phase gap = phase;
+        if (gap.testId != null || gap.bits == null) return;
+        absorbRetired(gap);
+        boolean[] bits = gap.bits;
+        boolean[] into = target.bits;
+        Meta[] metas = meta;
+        int count = Math.min(NEXT_ID.get(), bits.length);
+        boolean any = false;
+        for (int i = 0; i < count; i++) {
+            if (bits[i]) {
+                any = true;
+                into[i] = true;
+                Meta m = metas[i];
+                if (m != null && m.staticField && m.writer != null && m.writer != gap) {
+                    gap.extras().carried.add(m.writer);
                 }
             }
         }
-        atoms.addAll(classFixtureDynamicAtoms);
-        atoms.addAll(activeDynamicAtoms);
-        Collections.sort(atoms);
+        if (gap.wroteStatics) {
+            gap.result = expand(gap, false);
+        }
+        if (any) target.any = true;
+        target.absorb(gap.extrasOrNull());
+        gap.bits = null;
+    }
 
-        List<String> taints = new ArrayList<>(activeTaints);
-        Collections.sort(taints);
+    /**
+     * The class whose fixtures a test shares: the top-level class of {@code fqcn#method}, or the
+     * {@code [class:...]} / {@code [runner:...]} segment of a JUnit Platform unique id. Null when
+     * it cannot be told, which keeps the fixture record growing rather than dropping any of it.
+     */
+    static String testClassOf(String testId) {
+        if (testId == null) return null;
+        String cls;
+        if (testId.startsWith("[")) {
+            int at = testId.indexOf("[class:");
+            int skip = 7;
+            if (at < 0) {
+                at = testId.indexOf("[runner:");
+                skip = 8;
+            }
+            int end = at < 0 ? -1 : testId.indexOf(']', at);
+            if (end < 0) return null;
+            cls = testId.substring(at + skip, end);
+        } else {
+            int hash = testId.indexOf('#');
+            if (hash <= 0) return null;
+            cls = testId.substring(0, hash);
+        }
+        int nested = cls.indexOf('$');
+        return nested > 0 ? cls.substring(0, nested) : cls;
+    }
 
-        List<String> staticWrites = new ArrayList<>(activeStaticWrites);
-        Collections.sort(staticWrites);
+    // ---- From probe hits to a witness -----------------------------------------------------
 
-        List<String> lookups = new ArrayList<>(activeLookups);
-        Collections.sort(lookups);
+    /** The witness of {@code p}: its hits (with the fixture's and the plan's), and everything those stand for. */
+    private static Result expand(Phase p, boolean withShared) {
+        absorbRetired(p);
+        Expansion x = new Expansion();
+        boolean[] own = p.bits;
+        boolean[] fix = withShared && fixture.any ? fixture.bits : null;
+        boolean[] pre = withShared && plan.any ? plan.bits : null;
+        Meta[] metas = meta;
+        int count = Math.min(NEXT_ID.get(), own.length);
+        for (int i = 0; i < count; i++) {
+            if (own[i]) {
+                Meta m = metas[i];
+                if (m != null && m.staticField && m.writer != null && m.writer != p) {
+                    x.carried.add(m.writer); // a value another phase left in a static field
+                }
+                x.add(i);
+            } else if ((fix != null && fix[i]) || (pre != null && pre[i])) {
+                x.add(i);
+            }
+        }
+        x.addExtras(p.extrasOrNull());
+        if (withShared) {
+            x.addExtras(fixture.extrasOrNull());
+            x.addExtras(plan.extrasOrNull());
+        }
+        return x.finish(p);
+    }
 
-        String resolvedId = testId != null ? testId : String.valueOf(currentTestId);
-        writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites, lookups, atoms);
-        currentTestId = null;
-        return atoms;
+    private static final class Expansion {
+        private int[] ids = new int[256];
+        private int n;
+        private final Set<String> dynamicAtoms = new HashSet<>();
+        private final Set<String> taints = new HashSet<>();
+        private final Set<String> lookups = new HashSet<>();
+        final Set<Phase> carried = new LinkedHashSet<>();
+        private final Set<Closure> visited = new HashSet<>();
+        private final ArrayDeque<Closure> queue = new ArrayDeque<>();
+
+        void add(int id) {
+            if (id < 0 || id >= marks.length || marks[id]) return;
+            marks[id] = true;
+            if (n == ids.length) ids = Arrays.copyOf(ids, n * 2);
+            ids[n++] = id;
+            Meta m = meta[id];
+            if (m == null) return;
+            if (m.owner >= 0) add(m.owner);
+            if (m.supers != null) {
+                for (int s : m.supers) add(s);
+            }
+            enqueue(m.init);
+        }
+
+        private void enqueue(Closure chain) {
+            for (Closure c = chain; c != null; c = c.next) {
+                if (visited.add(c)) queue.add(c);
+            }
+        }
+
+        void addExtras(Extras e) {
+            if (e == null) return;
+            dynamicAtoms.addAll(e.dynamicAtoms);
+            taints.addAll(e.taints);
+            lookups.addAll(e.lookups);
+            carried.addAll(e.carried);
+            for (LazyInfo lazy : e.lazyDeps) enqueue(lazy.closure);
+        }
+
+        Result finish(Phase self) {
+            Closure c;
+            while ((c = queue.poll()) != null) {
+                for (int id : c.ids) add(id);
+                addExtras(c.extras);
+                if (c.incomplete) taints.add("INITIALIZER_END_NOT_SEEN:" + c.label);
+            }
+            Set<String> atoms = null;
+            for (Phase earlier : carried) {
+                if (earlier == self) continue;
+                Result r = earlier.result;
+                if (r == null) {
+                    // Still running (another thread wrote the field): its witness does not exist yet
+                    taints.add("STATIC_STATE_OF_UNFINISHED_PHASE");
+                    continue;
+                }
+                if (atoms == null) atoms = new HashSet<>();
+                Collections.addAll(atoms, r.atoms);
+                Collections.addAll(taints, r.taints);
+                Collections.addAll(lookups, r.lookups);
+            }
+            String[] names = idToAtom;
+            Meta[] metas = meta;
+            List<String> out = new ArrayList<>(n + dynamicAtoms.size());
+            for (int k = 0; k < n; k++) {
+                int id = ids[k];
+                marks[id] = false;
+                String name = names[id];
+                Meta m = metas[id];
+                if (name != null && (m == null || !m.staticField)) {
+                    if (atoms == null) out.add(name);
+                    else atoms.add(name);
+                }
+            }
+            if (atoms == null) {
+                out.addAll(dynamicAtoms);
+            } else {
+                atoms.addAll(dynamicAtoms);
+                out.addAll(atoms);
+            }
+            Collections.sort(out);
+            return new Result(out.toArray(new String[0]), sorted(taints), sorted(lookups));
+        }
+
+        private static String[] sorted(Set<String> set) {
+            String[] a = set.toArray(new String[0]);
+            Arrays.sort(a);
+            return a;
+        }
     }
 
     private static void writeWitnessRecord(

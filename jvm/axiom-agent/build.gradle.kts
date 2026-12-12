@@ -24,10 +24,15 @@ dependencies {
     testImplementation("pl.pragmatists:JUnitParams:1.1.1")
     // Fixture-only: a test that misuses Mockito, for the misuse report (MockitoMisuse)
     testImplementation("org.mockito:mockito-core:5.12.0")
+    // Fixture-only: kotlin.Lazy, whose initializers the witness recorder follows
+    testImplementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.0")
 }
 
 tasks.test {
     useJUnitPlatform()
+    // The witness listener is on this module's own class path. Tests here open witness windows
+    // of their own (AxiomProbes.beginTest), which must not overlap with windows for themselves.
+    systemProperty("junit.platform.execution.listeners.deactivate", "dev.axiom.agent.AxiomJUnit5Listener")
 }
 
 // Self-contained agent + CLI jar with relocated ASM (`dev.axiom.shadow.asm.*`) so it NEVER

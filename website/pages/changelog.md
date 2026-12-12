@@ -4,6 +4,22 @@ title: Changelog
 
 # Changelog
 
+## Unreleased
+
+### Witnesses follow values that were computed once and are read by later tests
+- **The miss:** an adopter's fault-injection study on v0.3.5 doubled the return value of one formula; eight tests failed and five of them were not selected. They read a table of values that a static initializer had built through a reference to the formula before those tests ran. `H:<class>` hashes a class's own `<clinit>`, not what the `<clinit>` calls, and that code had only been recorded for whichever test (or no test) initialized the class. Reproduced with Kotlin and JUnit 5 in both orders of the test classes: 6 of 12 failing tests were not selected before, 0 after.
+- **Static initializers:** what a `<clinit>` ran is recorded against the class, and every test that uses the class gets it, transitively. A use of a class is a use of its superclass and interfaces.
+- **Code outside the test window:** the test instance's constructor and field initializers, `@BeforeAll` / `@BeforeClass`, class rules and parameter providers run before JUnit reports a start, and what they ran was dropped. It is now recorded for every test of the class (for every test of the JUnit Platform plan when test discovery ran it). Taints and lookups made there count too.
+- **`by lazy`:** call sites of `kotlin.Lazy.getValue()` are bracketed; a test that reads an already computed value gets what the initializer ran, per lazy instance.
+- **Memoized statics:** a test that reads a static field written outside a static initializer by an earlier test or fixture (a hand-written cache, a lazily created singleton) inherits that writer's witness.
+- **Fail closed:** tests that overlap on different threads of one JVM (`CONCURRENT_TESTS`), a finish without a start (`TEST_START_NOT_SEEN`) and readers of a class whose initializer was still running when a test ended (`INITIALIZER_END_NOT_SEEN`) are `[UNSEALED]`. They used to get whatever the shared probes held.
+- **Compose resources stay key-level:** the generated code that builds a resource object on first read records `R:compose:<key>` like the accessor does, so an initializer that reads a string does not make its readers depend on offsets that move with every string edit.
+- **Measured on HomeSafe (3,679 tests):** 180 sampled tests were each run alone in a fresh JVM and compared with their witness from the shared Gradle run. Before, 177 of them ran code their witness did not have (21,638 atoms, 7,481 of them repository code). After, 22 atoms of repository code in 6 tests remain, all generated `kotlinx.serialization` methods whose result the library caches. Capture time is unchanged (24–28 s either way); witness files grow from 129 MB to 171 MB (320 to 468 atoms per test), and a change to one method selects 0.57% of the suite on average instead of 0.38%.
+- **Still not followed:** entries added to a collection or pool held by a singleton, values cached inside libraries Axiom does not instrument, and state read through reflection.
+- **Needs a new golden store:** witnesses recorded by an older agent lack these dependencies; snapshot again from a full run with this one.
+
+---
+
 ## v0.3.5
 
 ### Workers sized after the daemons' memory is back, and Mockito misuse reports that name the test that made them

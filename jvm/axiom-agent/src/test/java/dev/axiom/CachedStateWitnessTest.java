@@ -1,0 +1,501 @@
+package dev.axiom;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.axiom.agent.AxiomClassTransformer;
+import dev.axiom.boot.AxiomProbes;
+import dev.axiom.cli.AxiomMain;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.CountDownLatch;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
+/**
+ * A test depends on the code that computed the values it reads, also when that code ran once,
+ * earlier, in the same JVM: in another test, or outside any test.
+ *
+ * <p>Found by an adopter's fault-injection study (12 December 2026): doubling the return value
+ * of {@code RateFormula.rate} failed five tests that were not selected. They read
+ * {@code RateTable} values, which a static initializer had built through a reference to
+ * {@code rate} before those tests ran; their witnesses named the table class but not
+ * {@code rate}.
+ *
+ * <p>The fixture classes ({@code com.demo.cached}) are instrumented by the real transformer and
+ * loaded by a fresh class loader per test, so each test starts with nothing initialized. Tests
+ * are driven through {@link AxiomProbes#beginTest} / {@link AxiomProbes#endTest}, as the JUnit
+ * hooks do; code that JUnit runs outside those (constructing the test instance,
+ * {@code @BeforeAll}) is simply run between them.
+ */
+class CachedStateWitnessTest {
+
+    private static final String PKG = "com.demo.cached.";
+    private static final String RATE = "M:com/demo/cached/RateFormula#rate(I)D";
+    private static final String REST_SECONDS = "M:com/demo/cached/RateFormula#restSeconds(I)D";
+    private static final List<String> FIXTURES = List.of(
+            "RateFormula", "RateTable", "LazyTable", "LazyHolder", "Memo", "Scale",
+            "RecoveringInit", "SlowInit", "SlowInit$Gate", "Unrelated");
+
+    @TempDir
+    Path temp;
+
+    private Path witnessFile;
+    private ClassLoader loader;
+
+    @BeforeEach
+    void freshJvmState() {
+        AxiomProbes.reset();
+        witnessFile = temp.resolve("witness.jsonl");
+        AxiomProbes.configureOutput(witnessFile);
+        loader = new InstrumentingLoader();
+    }
+
+    @AfterEach
+    void leaveNothingOpen() {
+        AxiomProbes.reset();
+    }
+
+    // ---- The reported miss, in both orders ---------------------------------------------------
+
+    @Test
+    void tableReadersAreSelectedWhenTheFormulaTestsRanFirst() throws Exception {
+        test("FormulaTest#rateAtTen", () -> call("RateFormula", "rate", 10));
+        test("TableTest#lastValue", () -> call("RateTable", "lastValue"));
+        test("TableTest#firstValue", () -> call("RateTable", "firstValue"));
+        test("UnrelatedTest#rest", () -> call("Unrelated", "rest"));
+
+        assertEquals(
+                Set.of("FormulaTest#rateAtTen", "TableTest#lastValue", "TableTest#firstValue"),
+                selectedAfterChangingRate());
+    }
+
+    @Test
+    void tableReadersAreSelectedWhenTheTableTestsRanFirst() throws Exception {
+        test("UnrelatedTest#rest", () -> call("Unrelated", "rest"));
+        test("TableTest#firstValue", () -> call("RateTable", "firstValue"));
+        test("TableTest#lastValue", () -> call("RateTable", "lastValue"));
+        test("FormulaTest#rateAtTen", () -> call("RateFormula", "rate", 10));
+
+        assertEquals(
+                Set.of("FormulaTest#rateAtTen", "TableTest#lastValue", "TableTest#firstValue"),
+                selectedAfterChangingRate());
+    }
+
+    @Test
+    void aClassInitializedOutsideAnyTestStillGivesItsReadersWhatItsInitializerRan() throws Exception {
+        // No witness of the adopter's table tests named rate: the table was built before
+        // the first of them started (a field initializer of the test class does that)
+        test("FormulaTest#rateAtTen", () -> call("RateFormula", "rate", 10));
+        call("RateTable", "lastValue");
+        test("TableTest#lastValue", () -> call("RateTable", "lastValue"));
+        test("TableTest#firstValue", () -> call("RateTable", "firstValue"));
+        // Much later, in another class, with nothing of the table's fixture left
+        test("OtherTest#rest", () -> call("Unrelated", "rest"));
+        test("OtherTest#alsoReadsTheTable", () -> call("RateTable", "firstValue"));
+
+        Map<String, Witness> w = witnesses();
+        for (String reader : List.of("TableTest#lastValue", "TableTest#firstValue", "OtherTest#alsoReadsTheTable")) {
+            assertTrue(w.get(reader).atoms.contains(RATE), reader + " reads values that rate computed");
+        }
+        assertFalse(w.get("OtherTest#rest").atoms.contains(RATE));
+        assertEquals(
+                Set.of("FormulaTest#rateAtTen", "TableTest#lastValue", "TableTest#firstValue",
+                        "OtherTest#alsoReadsTheTable"),
+                selectedAfterChangingRate());
+    }
+
+    // ---- Code that runs outside the test window ----------------------------------------------
+
+    @Test
+    void whatRunsBetweenTestsBelongsToTheTestsOfTheClassThatFollows() throws Exception {
+        test("FirstTest#only", () -> call("Unrelated", "rest"));
+        // JUnit constructs the test instance (and runs @BeforeAll) before it reports the start
+        Object scale = construct("Scale", 10);
+        test("ScaleTest#reads", () -> invoke(scale, "read"));
+        Object second = construct("Scale", 12);
+        test("ScaleTest#readsAgain", () -> invoke(second, "read"));
+        test("ScaleTest$Nested#inner", () -> invoke(second, "read"));
+        test("LastTest#only", () -> call("Unrelated", "rest"));
+
+        Map<String, Witness> w = witnesses();
+        for (String t : List.of("ScaleTest#reads", "ScaleTest#readsAgain", "ScaleTest$Nested#inner")) {
+            assertTrue(w.get(t).atoms.contains("M:com/demo/cached/Scale#<init>(I)V"), t + ": the constructor ran for it");
+            assertTrue(w.get(t).atoms.contains(RATE), t + ": and so did what the constructor called");
+        }
+        assertFalse(w.get("FirstTest#only").atoms.contains(RATE), "earlier class");
+        assertFalse(w.get("LastTest#only").atoms.contains(RATE), "a later class does not inherit another class's fixture");
+        assertEquals(
+                Set.of("ScaleTest#reads", "ScaleTest#readsAgain", "ScaleTest$Nested#inner"),
+                selectedAfterChangingRate());
+    }
+
+    @Test
+    void whatTestDiscoveryRanBelongsToEveryTestOfThePlan() throws Exception {
+        // Under the JUnit Platform one plan holds every class of the worker; a JUnit 4
+        // @Parameters method of each of them runs before the first test starts
+        construct("Scale", 1);
+        AxiomProbes.beginPlan();
+        test("FirstParamTest#row0", () -> call("Unrelated", "rest"));
+        test("SecondParamTest#row0", () -> call("Unrelated", "rest"));
+        AxiomProbes.endPlan();
+        AxiomProbes.beginPlan();
+        test("NextPlanTest#only", () -> call("Unrelated", "rest"));
+        AxiomProbes.endPlan();
+
+        Map<String, Witness> w = witnesses();
+        assertTrue(w.get("FirstParamTest#row0").atoms.contains(RATE));
+        assertTrue(w.get("SecondParamTest#row0").atoms.contains(RATE));
+        assertFalse(w.get("NextPlanTest#only").atoms.contains(RATE));
+    }
+
+    @Test
+    void aLookupMadeOutsideTheTestWindowIsNotLost() throws Exception {
+        // Before: taints and lookups were only recorded while a test ran
+        AxiomProbes.recordTaint("ENV_VAR_LOOKUP:com/demo/SomeTest#<clinit>");
+        test("SomeTest#reads", () -> call("Unrelated", "rest"));
+        test("LaterTest#reads", () -> call("Unrelated", "rest"));
+
+        Map<String, Witness> w = witnesses();
+        assertEquals(Set.of("ENV_VAR_LOOKUP:com/demo/SomeTest#<clinit>"), w.get("SomeTest#reads").taints);
+        assertTrue(w.get("LaterTest#reads").taints.isEmpty());
+    }
+
+    // ---- kotlin.Lazy ---------------------------------------------------------------------------
+
+    @Test
+    void aLaterReaderOfALazyDependsOnWhatItsInitializerRan() throws Exception {
+        test("LazyTest#first", () -> call("LazyTable", "second"));
+        test("LazyTest#second", () -> call("LazyTable", "first"));
+        test("UnrelatedTest#rest", () -> call("Unrelated", "rest"));
+
+        Map<String, Witness> w = witnesses();
+        assertTrue(w.get("LazyTest#second").atoms.contains(RATE), w.get("LazyTest#second").atoms.toString());
+        assertTrue(w.get("LazyTest#second").taints.isEmpty());
+        assertEquals(Set.of("LazyTest#first", "LazyTest#second"), selectedAfterChangingRate());
+    }
+
+    @Test
+    void aLazyOfOneInstanceSaysNothingAboutTheLazyOfAnother() throws Exception {
+        // Same call site of Lazy.getValue(), a new lazy per test instance: nothing is shared
+        test("HolderTest#weight", () -> {
+            Object holder = construct("LazyHolder", false);
+            invoke(holder, "value");
+            invoke(holder, "value");
+        });
+        test("HolderTest#rest", () -> {
+            Object holder = construct("LazyHolder", true);
+            invoke(holder, "value");
+            invoke(holder, "value");
+        });
+
+        Map<String, Witness> w = witnesses();
+        assertTrue(w.get("HolderTest#weight").atoms.contains(RATE));
+        assertTrue(w.get("HolderTest#rest").atoms.contains(REST_SECONDS));
+        assertFalse(w.get("HolderTest#rest").atoms.contains(RATE), "its own lazy never called rate");
+    }
+
+    @Test
+    void aLazyKeptAcrossTestsIsFollowedPerInstance() throws Exception {
+        Object[] shared = new Object[1];
+        test("SharedHolderTest#creates", () -> {
+            shared[0] = construct("LazyHolder", false);
+            invoke(shared[0], "value");
+        });
+        test("SharedHolderTest#reads", () -> invoke(shared[0], "value"));
+
+        assertTrue(witnesses().get("SharedHolderTest#reads").atoms.contains(RATE));
+    }
+
+    @Test
+    void aLazyThatThrowsInsideAStaticInitializerHidesNothingThatRanAfterIt() throws Exception {
+        test("RecoveringTest#first", () -> call("RecoveringInit", "value"));
+        test("RecoveringTest#second", () -> call("RecoveringInit", "value"));
+
+        Witness second = witnesses().get("RecoveringTest#second");
+        assertTrue(second.atoms.contains(RATE), second.atoms.toString());
+        assertTrue(second.taints.isEmpty(), "the initializer itself returned normally: " + second.taints);
+    }
+
+    // ---- Static fields written outside a static initializer -------------------------------------
+
+    @Test
+    void aReaderOfAMemoizedStaticInheritsTheWitnessOfTheTestThatFilledIt() throws Exception {
+        test("MemoTest#fills", () -> call("Memo", "get"));
+        test("MemoTest#reads", () -> call("Memo", "get"));
+        test("MemoTest#setsItsOwn", () -> {
+            call("Memo", "set", 1.0);
+            call("Memo", "get");
+        });
+
+        Map<String, Witness> w = witnesses();
+        assertTrue(w.get("MemoTest#reads").atoms.contains(RATE), "the cached value came from rate");
+        assertTrue(w.get("MemoTest#reads").atoms.contains("M:com/demo/cached/Memo#get()D"));
+        assertFalse(w.get("MemoTest#setsItsOwn").atoms.contains(RATE), "it wrote the field before reading it");
+        assertEquals(Set.of("MemoTest#fills", "MemoTest#reads"), selectedAfterChangingRate());
+    }
+
+    @Test
+    void aStaticFilledByAFixtureIsCarriedToReadersInOtherClasses() throws Exception {
+        call("Memo", "get"); // @BeforeAll of MemoTest
+        test("MemoTest#reads", () -> call("Memo", "get"));
+        test("ElsewhereTest#reads", () -> call("Memo", "get"));
+
+        Map<String, Witness> w = witnesses();
+        assertTrue(w.get("MemoTest#reads").atoms.contains(RATE));
+        assertTrue(w.get("ElsewhereTest#reads").atoms.contains(RATE));
+    }
+
+    // ---- When it cannot be known: never skip --------------------------------------------------
+
+    @Test
+    void aTestThatEndsWhileAnInitializerStillRunsLeavesItsReadersUnsealed() throws Exception {
+        Class<?> gate = loader.loadClass(PKG + "SlowInit$Gate");
+        CountDownLatch entered = (CountDownLatch) gate.getField("ENTERED").get(null);
+        CountDownLatch release = (CountDownLatch) gate.getField("RELEASE").get(null);
+        Thread[] background = new Thread[1];
+        test("AsyncTest#startsBackgroundWork", () -> {
+            background[0] = new Thread(() -> {
+                try {
+                    call("SlowInit", "value");
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            background[0].start();
+            entered.await();
+        });
+        release.countDown();
+        background[0].join();
+        test("LaterTest#readsIt", () -> call("SlowInit", "value"));
+
+        Witness later = witnesses().get("LaterTest#readsIt");
+        assertEquals(Set.of("INITIALIZER_END_NOT_SEEN:class com/demo/cached/SlowInit"), later.taints);
+        assertFalse(later.sealed, "what the rest of the initializer ran was not recorded for anyone");
+    }
+
+    @Test
+    void aTestReportedTwiceIsOneSealedTest() throws Exception {
+        // The RunNotifier hook and the JUnit Platform listener both report a JUnit 4 test that
+        // runs under the vintage engine, one inside the other and not always under the same id
+        AxiomProbes.beginTest(PKG + "VintageTest#sameId");
+        AxiomProbes.beginTest(PKG + "VintageTest#sameId");
+        call("RateFormula", "rate", 1);
+        AxiomProbes.endTest(PKG + "VintageTest#sameId", true, 1L);
+        AxiomProbes.endTest(PKG + "VintageTest#sameId", true, 1L);
+
+        AxiomProbes.beginTest(PKG + "VintageTest#row[0]");
+        AxiomProbes.beginTest(PKG + "VintageTest#row");
+        call("RateFormula", "rate", 1);
+        AxiomProbes.endTest(PKG + "VintageTest#row[0]", true, 1L);
+        AxiomProbes.endTest(PKG + "VintageTest#row", true, 1L);
+        test("AfterTest#alone", () -> call("Unrelated", "rest"));
+
+        List<String> lines = Files.readAllLines(witnessFile, StandardCharsets.UTF_8);
+        assertEquals(1, lines.stream().filter(l -> l.contains("VintageTest#sameId")).count(), "one record for one id");
+        Map<String, Witness> w = witnesses();
+        for (String id : List.of("VintageTest#sameId", "VintageTest#row[0]", "VintageTest#row")) {
+            assertTrue(w.get(id).sealed, id + ": " + w.get(id).taints);
+            assertTrue(w.get(id).atoms.contains(RATE), id);
+        }
+        assertFalse(w.get("AfterTest#alone").atoms.contains(RATE), "the window closed with the second finish");
+    }
+
+    @Test
+    void testsThatOverlapOnDifferentThreadsAreUnsealed() throws Exception {
+        // junit.jupiter.execution.parallel.enabled: two tests share the probes of one JVM
+        AxiomProbes.beginTest(PKG + "ParallelTest#a");
+        Thread other = new Thread(() -> AxiomProbes.beginTest(PKG + "ParallelTest#b"));
+        other.start();
+        other.join();
+        call("RateFormula", "rate", 1);
+        AxiomProbes.endTest(PKG + "ParallelTest#a", true, 1L);
+        AxiomProbes.endTest(PKG + "ParallelTest#b", true, 1L);
+        test("AfterTest#alone", () -> call("Unrelated", "rest"));
+
+        Map<String, Witness> w = witnesses();
+        assertEquals(Set.of("CONCURRENT_TESTS"), w.get("ParallelTest#a").taints);
+        assertEquals(Set.of("CONCURRENT_TESTS"), w.get("ParallelTest#b").taints);
+        assertTrue(w.get("ParallelTest#b").atoms.contains(RATE), "whichever of them ran it");
+        assertTrue(w.get("AfterTest#alone").sealed);
+    }
+
+    @Test
+    void aFinishWithoutAStartIsUnsealed() throws Exception {
+        AxiomProbes.endTest(PKG + "OddRunnerTest#finishedOnly", true, 1L);
+        assertEquals(Set.of("TEST_START_NOT_SEEN"), witnesses().get("OddRunnerTest#finishedOnly").taints);
+    }
+
+    // ---- Harness -------------------------------------------------------------------------------
+
+    private interface Body {
+        void run() throws Exception;
+    }
+
+    /** One test, the way the JUnit hooks report it. */
+    private void test(String id, Body body) throws Exception {
+        AxiomProbes.beginTest(PKG + id);
+        try {
+            body.run();
+        } finally {
+            AxiomProbes.endTest(PKG + id, true, 1L);
+        }
+    }
+
+    private Object call(String cls, String method, Object... args) throws Exception {
+        Class<?> c = loader.loadClass(PKG + cls);
+        for (var m : c.getMethods()) {
+            if (m.getName().equals(method) && m.getParameterCount() == args.length) {
+                return unwrap(() -> m.invoke(null, args));
+            }
+        }
+        throw new NoSuchMethodException(cls + "#" + method);
+    }
+
+    private Object construct(String cls, Object... args) throws Exception {
+        var ctor = loader.loadClass(PKG + cls).getConstructors()[0];
+        return unwrap(() -> ctor.newInstance(args));
+    }
+
+    private static Object invoke(Object target, String method) throws Exception {
+        var m = target.getClass().getMethod(method);
+        return unwrap(() -> m.invoke(target));
+    }
+
+    private interface Reflective {
+        Object run() throws ReflectiveOperationException;
+    }
+
+    private static Object unwrap(Reflective call) throws Exception {
+        try {
+            return call.run();
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof Exception cause) throw cause;
+            throw e;
+        }
+    }
+
+    private record Witness(Set<String> atoms, Set<String> taints, boolean sealed) {}
+
+    /** The recorded witnesses by test id, without the fixture package. */
+    private Map<String, Witness> witnesses() throws IOException {
+        Map<String, Witness> out = new LinkedHashMap<>();
+        for (String line : Files.readAllLines(witnessFile, StandardCharsets.UTF_8)) {
+            String id = between(line, "\"test\":\"", "\"").substring(PKG.length());
+            out.put(id, new Witness(array(line, "atoms"), array(line, "taints"), line.contains("\"sealed\":true")));
+        }
+        return out;
+    }
+
+    private static String between(String s, String start, String end) {
+        int a = s.indexOf(start) + start.length();
+        return s.substring(a, s.indexOf(end, a));
+    }
+
+    private static Set<String> array(String line, String field) {
+        String body = between(line, "\"" + field + "\":[", "]");
+        Set<String> out = new TreeSet<>();
+        if (body.isEmpty()) return out;
+        for (String item : body.substring(1, body.length() - 1).split("\",\"")) out.add(item);
+        return out;
+    }
+
+    /**
+     * Snapshots the recorded witnesses against the fixture classes, then doubles the slope in
+     * {@code RateFormula.rate} and asks which tests must run.
+     */
+    private Set<String> selectedAfterChangingRate() throws IOException {
+        Path repo = temp.resolve("repo");
+        Path classes = repo.resolve("stats/build/classes/java/main/com/demo/cached");
+        Files.createDirectories(classes);
+        for (String name : FIXTURES) {
+            Files.write(classes.resolve(name + ".class"), classBytes(PKG + name));
+        }
+        Path golden = temp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, witnessFile, golden, "android");
+        assertEquals(Set.of(), AxiomMain.computeSelection(repo, golden, "android").toRun(), "nothing changed yet");
+
+        Files.write(classes.resolve("RateFormula.class"), withDoubledSlope(classBytes(PKG + "RateFormula")));
+        Set<String> selected = new TreeSet<>();
+        for (String id : AxiomMain.computeSelection(repo, golden, "android").toRun()) {
+            selected.add(id.substring(PKG.length()));
+        }
+        return selected;
+    }
+
+    private static byte[] withDoubledSlope(byte[] formula) {
+        ClassReader cr = new ClassReader(formula);
+        ClassWriter cw = new ClassWriter(cr, 0);
+        cr.accept(new ClassVisitor(Opcodes.ASM9, cw) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                MethodVisitor mv = super.visitMethod(access, name, desc, sig, ex);
+                if (!"rate".equals(name)) return mv;
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    @Override
+                    public void visitLdcInsn(Object value) {
+                        super.visitLdcInsn(Double.valueOf(3.0).equals(value) ? Double.valueOf(6.0) : value);
+                    }
+                };
+            }
+        }, 0);
+        return cw.toByteArray();
+    }
+
+    private static byte[] classBytes(String className) throws IOException {
+        String resource = "/" + className.replace('.', '/') + ".class";
+        try (InputStream in = CachedStateWitnessTest.class.getResourceAsStream(resource)) {
+            if (in == null) throw new IOException("no class file for " + className);
+            return in.readAllBytes();
+        }
+    }
+
+    /** Defines the fixture classes itself, instrumented; everything else comes from the test class path. */
+    private static final class InstrumentingLoader extends ClassLoader {
+        private final AxiomClassTransformer transformer = new AxiomClassTransformer(List.of("com/demo/cached/"), false);
+        private final List<String> defined = new ArrayList<>();
+
+        InstrumentingLoader() {
+            super(CachedStateWitnessTest.class.getClassLoader());
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.startsWith(PKG)) return super.loadClass(name, resolve);
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> c = findLoadedClass(name);
+                if (c == null) {
+                    try {
+                        byte[] raw = classBytes(name);
+                        byte[] instrumented = transformer.transform(this, name.replace('.', '/'), null, null, raw);
+                        if (instrumented == null) throw new ClassNotFoundException(name + " was not instrumented");
+                        c = defineClass(name, instrumented, 0, instrumented.length);
+                        defined.add(name);
+                    } catch (IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+                if (resolve) resolveClass(c);
+                return c;
+            }
+        }
+    }
+}
