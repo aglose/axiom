@@ -512,7 +512,12 @@ fn parse_axg(path: &Path) -> (BTreeMap<String, String>, BTreeMap<String, TestRec
         if parts[0] == "A" && parts.len() >= 3 {
             atoms.insert(parts[1].to_string(), parts[2].to_string());
         } else if parts[0] == "T" && parts.len() >= 6 {
-            let list = if parts[5].is_empty() { Vec::new() } else { parts[5].split(',').map(|s| s.to_string()).collect() };
+            // Atoms can hold a comma (a Kotlin test named `a, b`): `%` and `,` are percent-encoded
+            let list = if parts[5].is_empty() {
+                Vec::new()
+            } else {
+                parts[5].split(',').map(|s| if s.contains('%') { s.replace("%2C", ",").replace("%25", "%") } else { s.to_string() }).collect()
+            };
             tests.insert(parts[1].to_string(), TestRec { passed: parts[2] == "1", sealed: parts[3] == "1", atoms: list });
         }
     }
@@ -556,7 +561,17 @@ fn print_usage() {
 
 #[cfg(test)]
 mod tests {
-    use super::jvm_only_select_flag;
+    use super::{jvm_only_select_flag, parse_axg};
+
+    #[test]
+    fn golden_atoms_with_a_comma_are_decoded() {
+        let path = std::env::temp_dir().join(format!("axiom-comma-{}.axg", std::process::id()));
+        std::fs::write(&path, "#AXIOM-GOLDEN-V2\nA\tM:demo/T#a, b()V\th\nT\tdemo.T#a, b\t1\t1\t5\tM:demo/T#a%2C b()V,H:demo/T,M:x#100%25()V\n").unwrap();
+        let (atoms, tests) = parse_axg(&path);
+        std::fs::remove_file(&path).ok();
+        assert!(atoms.contains_key("M:demo/T#a, b()V"));
+        assert_eq!(vec!["M:demo/T#a, b()V", "H:demo/T", "M:x#100%()V"], tests["demo.T#a, b"].atoms);
+    }
 
     #[test]
     fn native_select_refuses_flags_it_would_ignore() {
