@@ -213,7 +213,9 @@ public final class AxiomMain {
                 manifest,
                 flags.getOrDefault("tests", "ALL"),
                 flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
-                resolveThreads(flags, budget));
+                resolveThreads(flags, budget),
+                lane,
+                flags.containsKey("metrics-out") ? Path.of(flags.get("metrics-out")) : null);
         return summary.failed() > 0 ? 1 : 0;
     }
 
@@ -922,19 +924,24 @@ public final class AxiomMain {
         return sizing.workers();
     }
 
-    private static AxiomRunner.RunSummary runDirect(Path manifest, String testsArg, Path goldenFile, int threads) throws Exception {
+    private static AxiomRunner.RunSummary runDirect(
+            Path manifest, String testsArg, Path goldenFile, int threads, AxiomRunner.Lane lane, Path metricsOut) throws Exception {
         List<String> testIds = AxiomRunner.parseTestsArg(testsArg);
+        // Numbers of an earlier run must not pass for this one's if it ends without writing any
+        if (metricsOut != null) Files.deleteIfExists(metricsOut);
         AxiomRunner.RunSummary s;
         long lowestBytes;
         long startBytes;
         // OOM counters before and after: a run whose workers (or the whole job) die for memory says so
         AxiomRunner.CgroupMemory cgroupAtStart = AxiomRunner.cgroupMemory();
+        AxiomRunner.CgroupMemory cgroupAtEnd = null;
         try (AxiomRunner.MemoryWatch watch = new AxiomRunner.MemoryWatch()) {
             s = AxiomRunner.run(manifest, testIds, goldenFile, threads);
             lowestBytes = watch.lowestBytes();
             startBytes = watch.startBytes();
         } finally {
-            String cgroupLine = AxiomRunner.describeCgroupMemory(cgroupAtStart, AxiomRunner.cgroupMemory());
+            cgroupAtEnd = AxiomRunner.cgroupMemory();
+            String cgroupLine = AxiomRunner.describeCgroupMemory(cgroupAtStart, cgroupAtEnd);
             if (cgroupLine != null) {
                 if (cgroupLine.startsWith("WARNING")) System.err.println("[axiom-runner] " + cgroupLine);
                 else System.out.println("[axiom-runner] " + cgroupLine);
@@ -942,6 +949,13 @@ public final class AxiomMain {
         }
         System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed) | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
                 s.passed() + s.failed(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), threads);
+        if (s.timeline() != null) {
+            System.out.println("[axiom-runner] Timeline: " + s.timeline().describe());
+        }
+        if (metricsOut != null) {
+            if (metricsOut.toAbsolutePath().getParent() != null) Files.createDirectories(metricsOut.toAbsolutePath().getParent());
+            Files.write(metricsOut, runMetrics(s, lane, threads, startBytes, lowestBytes, cgroupAtStart, cgroupAtEnd), StandardCharsets.UTF_8);
+        }
         if (lowestBytes > 0L) {
             // Page cache is not counted as used: it is given back before anything is killed
             double gib = 1024.0 * 1024.0 * 1024.0;
@@ -953,6 +967,57 @@ public final class AxiomMain {
             System.err.println("  FAIL: " + f);
         }
         return s;
+    }
+
+    /** First line of a {@code run --metrics-out} file; the lines after it are {@code key=value}. */
+    public static final String RUN_METRICS_HEADER = "axiom-run-metrics 1";
+
+    /**
+     * What {@code run --metrics-out} writes: the numbers of one run, one {@code key=value} per
+     * line, for comparing schedules and settings (one job or two lanes, worker counts). Times are
+     * milliseconds since the run started and sizes are bytes; a value that is not known is left
+     * out, and -1 for a time means it did not happen. {@code heavyClass} repeats per heavy class.
+     */
+    public static List<String> runMetrics(
+            AxiomRunner.RunSummary s, AxiomRunner.Lane lane, int threads, long memoryStartBytes, long memoryLowestBytes,
+            AxiomRunner.CgroupMemory cgroupAtStart, AxiomRunner.CgroupMemory cgroupAtEnd) {
+        List<String> out = new ArrayList<>();
+        out.add(RUN_METRICS_HEADER);
+        out.add("lane=" + lane.label());
+        out.add("threads=" + threads);
+        out.add("requested=" + s.totalRequested());
+        out.add("passed=" + s.passed());
+        out.add("failed=" + s.failed());
+        out.add("setupMs=" + s.setupMs());
+        out.add("execMs=" + s.execMs());
+        out.add("totalMs=" + s.totalMs());
+        dev.axiom.runner.RunTimeline.Snapshot t = s.timeline();
+        if (t != null) {
+            out.add("firstFailureMs=" + t.firstFailureMs());
+            out.add("normalDoneMs=" + t.normalDoneMs());
+            out.add("heavyDoneMs=" + t.heavyDoneMs());
+            out.add("normalJvms=" + t.normalJvms());
+            out.add("heavyJvms=" + t.heavyJvms());
+            out.add("jvmAliveMs=" + t.jvmAliveMs());
+            if (t.jvmCpuMs() >= 0L) out.add("jvmCpuMs=" + t.jvmCpuMs());
+        }
+        if (memoryStartBytes > 0L) out.add("memoryStartBytes=" + memoryStartBytes);
+        if (memoryLowestBytes > 0L) out.add("memoryLowestBytes=" + memoryLowestBytes);
+        if (cgroupAtEnd != null) {
+            out.add("cgroup=" + cgroupAtEnd.version());
+            if (cgroupAtEnd.limitBytes() > 0L) out.add("cgroupLimitBytes=" + cgroupAtEnd.limitBytes());
+            if (cgroupAtEnd.peakBytes() > 0L) out.add("cgroupPeakBytes=" + cgroupAtEnd.peakBytes());
+            if (cgroupAtStart != null && cgroupAtStart.peakBytes() > 0L) out.add("cgroupPeakBeforeBytes=" + cgroupAtStart.peakBytes());
+            if (cgroupAtStart != null && cgroupAtStart.oomKills() >= 0L && cgroupAtEnd.oomKills() >= 0L) {
+                out.add("oomKills=" + Math.max(0L, cgroupAtEnd.oomKills() - cgroupAtStart.oomKills()));
+            }
+        }
+        for (String note : s.notes()) {
+            if (note.startsWith(AxiomRunner.HEAVY_CLASS_NOTE)) {
+                out.add("heavyClass=" + note.substring(AxiomRunner.HEAVY_CLASS_NOTE.length()).replace('\n', ' '));
+            }
+        }
+        return out;
     }
 
     private static void runPack(Path goldenAxg, Path outAxb) throws IOException {
@@ -1575,6 +1640,8 @@ public final class AxiomMain {
             "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
             "      --in-process                run inside this JVM instead of forked workers (--forked is the default)",
             "      --trace                     log every worker start, chunk and exit",
+            "      --metrics-out <file>        write the run's numbers as key=value lines: time to the first failure,",
+            "                                  when the normal workers and the heavy classes were done, worker JVM cost",
             "",
             "  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir> [--target android]",
             "",

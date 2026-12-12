@@ -232,6 +232,8 @@ public final class AxiomRunner {
      * @param notes things that are not failures but must not go unseen: a requested name that
      *     no longer exists and was covered by running its class, a class that only passed when
      *     run alone
+     * @param timeline when the first failure was known and when each kind of worker was done,
+     *     or null for a run that ran nothing
      */
     public record RunSummary(
             int totalRequested,
@@ -241,10 +243,17 @@ public final class AxiomRunner {
             long execMs,
             long totalMs,
             List<String> failures,
-            List<String> notes) {
+            List<String> notes,
+            RunTimeline.Snapshot timeline) {
         public RunSummary(
                 int totalRequested, int passed, int failed, long setupMs, long execMs, long totalMs, List<String> failures) {
-            this(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, List.of());
+            this(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, List.of(), null);
+        }
+
+        public RunSummary(
+                int totalRequested, int passed, int failed, long setupMs, long execMs, long totalMs,
+                List<String> failures, List<String> notes) {
+            this(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, notes, null);
         }
     }
 
@@ -1482,7 +1491,8 @@ public final class AxiomRunner {
                     inner.execMs(),
                     (tEnd - t0) / 1_000_000L,
                     inner.failures(),
-                    inner.notes());
+                    inner.notes(),
+                    inner.timeline());
         }
     }
 
@@ -1659,6 +1669,14 @@ public final class AxiomRunner {
             ModuleChunk c = queue.pollFirst();
             remainingUs.merge(module, -c.totalUs(), Long::sum);
             return c;
+        }
+
+        /** Whether any chunk has not been handed out yet. */
+        synchronized boolean hasPending() {
+            for (java.util.ArrayDeque<ModuleChunk> queue : pending.values()) {
+                if (!queue.isEmpty()) return true;
+            }
+            return false;
         }
 
         /** Puts retry chunks back at the front of their module's queue. */
@@ -1900,6 +1918,7 @@ public final class AxiomRunner {
             AtomicInteger failedCount = new AtomicInteger();
             List<String> failures = Collections.synchronizedList(new ArrayList<>());
             List<String> notes = Collections.synchronizedList(new ArrayList<>());
+            java.util.concurrent.atomic.AtomicLong firstFailureNanos = new java.util.concurrent.atomic.AtomicLong(-1L);
             ClassLoader parent = ClassLoader.getPlatformClassLoader();
             ThreadLocal<LinkedHashMap<String, URLClassLoader>> localLoaders = this.workerLoaders;
 
@@ -1918,6 +1937,7 @@ public final class AxiomRunner {
                     failedCount.addAndGet(r.failed());
                     failures.addAll(r.failures());
                     notes.addAll(r.notes());
+                    if (r.failed() > 0) firstFailureNanos.compareAndSet(-1L, System.nanoTime());
                     return null;
                 });
             }
@@ -1928,8 +1948,10 @@ public final class AxiomRunner {
             }
 
             long execMs = (System.nanoTime() - tStart) / 1_000_000L;
+            long firstFailure = firstFailureNanos.get();
             return new RunSummary(
-                    totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs, failures, notes);
+                    totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs, failures, notes,
+                    RunTimeline.Snapshot.inProcess(firstFailure < 0L ? -1L : (firstFailure - tStart) / 1_000_000L, execMs));
         }
 
         private void closeAllLoaders() {

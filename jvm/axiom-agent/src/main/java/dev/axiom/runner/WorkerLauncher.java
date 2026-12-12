@@ -58,6 +58,8 @@ final class WorkerLauncher implements AutoCloseable {
     private final List<String> extraJvmArgs;
     private final boolean trace;
     private final AtomicInteger workerIds = new AtomicInteger();
+    /** What the worker JVMs of this launcher have cost so far. */
+    final JvmStats stats = new JvmStats();
     private final Map<String, String> javaByExecutable = new ConcurrentHashMap<>();
     private Path runDir;
     private Path workerClasses;
@@ -328,7 +330,8 @@ final class WorkerLauncher implements AutoCloseable {
         args.add("-cp");
         args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + workerClasses());
         args.add("dev.axiom.runner.AxiomWorkerMain");
-        // The classpath of an Android module is far longer than a command line may be
+        // The classpath of an Android module is far longer than a command line may be. `axiom phase`
+        // tells a worker JVM from other processes by this path (axiom-run-*/worker-*.args)
         Path argFile = runDir().resolve("worker-" + id + ".args");
         Files.writeString(argFile, argFileContent(args), StandardCharsets.UTF_8);
 
@@ -349,7 +352,48 @@ final class WorkerLauncher implements AutoCloseable {
             System.err.printf("[axiom-trace] start worker %d for %s: %s @%s (cwd %s)%n",
                     id, row.key(), java, argFile, pb.directory() == null ? "inherited" : pb.directory());
         }
-        return new Worker(id, row.key(), heap, kind, pb.start(), argFile);
+        Worker worker = new Worker(id, row.key(), heap, kind, pb.start(), argFile, stats);
+        stats.started(kind);
+        return worker;
+    }
+
+    /**
+     * Counts the worker JVMs a launcher starts and what they cost. A launcher can serve several
+     * runs (the daemon): a run takes a {@link #snapshot} before and after and keeps the difference.
+     */
+    static final class JvmStats {
+        private final AtomicInteger normal = new AtomicInteger();
+        private final AtomicInteger heavy = new AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicLong aliveNanos = new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicLong cpuNanos = new java.util.concurrent.atomic.AtomicLong();
+        private final AtomicInteger cpuKnown = new AtomicInteger();
+
+        void started(Kind kind) {
+            (kind == Kind.HEAVY ? heavy : normal).incrementAndGet();
+        }
+
+        /** @param cpu the JVM's CPU time, or -1 if it could not be read (it was already gone) */
+        void ended(long alive, long cpu) {
+            aliveNanos.addAndGet(Math.max(0L, alive));
+            if (cpu >= 0L) {
+                cpuNanos.addAndGet(cpu);
+                cpuKnown.incrementAndGet();
+            }
+        }
+
+        Snapshot snapshot() {
+            return new Snapshot(normal.get(), heavy.get(), aliveNanos.get(), cpuNanos.get(), cpuKnown.get());
+        }
+
+        /** @param cpuNanos CPU time of the JVMs it could be read for; -1 after {@link #minus} if for none */
+        record Snapshot(int normal, int heavy, long aliveNanos, long cpuNanos, int cpuKnown) {
+            Snapshot minus(Snapshot earlier) {
+                int known = cpuKnown - earlier.cpuKnown;
+                return new Snapshot(
+                        normal - earlier.normal, heavy - earlier.heavy, aliveNanos - earlier.aliveNanos,
+                        known > 0 ? cpuNanos - earlier.cpuNanos : -1L, known);
+            }
+        }
     }
 
     /** A live worker JVM and the pipes to it. */
@@ -365,6 +409,9 @@ final class WorkerLauncher implements AutoCloseable {
         private final byte[] lastOutput = new byte[LAST_OUTPUT_BYTES];
         private long outputBytes;
         private final Thread drain;
+        private final JvmStats stats;
+        private final long startNanos = System.nanoTime();
+        private boolean ended;
         /** Chunks this JVM has finished: a class that fails in a JVM that ran others first may be a victim of them. */
         int chunksDone;
         /** Set before the coordinator kills the worker itself (memory pressure): its chunk is not a crash. */
@@ -372,7 +419,8 @@ final class WorkerLauncher implements AutoCloseable {
         /** When the chunk it is running was sent, or 0 while idle. */
         volatile long chunkStartNanos;
 
-        Worker(int id, String rowKey, String heap, Kind kind, Process proc, Path argFile) {
+        Worker(int id, String rowKey, String heap, Kind kind, Process proc, Path argFile, JvmStats stats) {
+            this.stats = stats;
             this.id = id;
             this.rowKey = rowKey;
             this.heap = heap;
@@ -460,8 +508,24 @@ final class WorkerLauncher implements AutoCloseable {
             return null;
         }
 
+        /** Reports what this JVM cost, once. Its CPU time can only be read while it is alive. */
+        private synchronized void reportEnd() {
+            if (ended) return;
+            ended = true;
+            long cpu = -1L;
+            try {
+                if (proc.isAlive()) {
+                    cpu = proc.toHandle().info().totalCpuDuration().map(java.time.Duration::toNanos).orElse(-1L);
+                }
+            } catch (RuntimeException e) {
+                // not available on this platform
+            }
+            stats.ended(System.nanoTime() - startNanos, cpu);
+        }
+
         /** Asks the worker to exit and makes sure it does. */
         void stop() {
+            reportEnd();
             try {
                 to.write("QUIT\n");
                 to.flush();

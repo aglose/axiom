@@ -40,8 +40,10 @@ rm -rf "$AXIOM_DIR" && mkdir -p "$AXIOM_DIR/witness"
   -I "$(axiom path export-init)" \
   -Daxiom.witness.dir="$AXIOM_DIR/witness" \
   -Daxiom.export.file="$AXIOM_DIR/classpaths.tsv" \
-  :shared:testAndroidHostTest axiomExportClasspath --rerun-tasks
+  :shared:testAndroidHostTest axiomExportClasspath
 ```
+
+The shadow init script makes every `Test` task it attaches to run again, whatever Gradle has cached, and writes its witness file anew. Do not add `--rerun-tasks`: it also recompiles every module, which a capture does not need.
 
 ## 4. Build and Pack the Golden Witness Store
 

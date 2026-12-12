@@ -22,7 +22,7 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
   run: |
     ./gradlew -I "${{ steps.axiom.outputs.shadow-init }}" \
       -Daxiom.witness.dir=.axiom/witness \
-      :shared:testAndroidHostTest --rerun-tasks
+      :shared:testAndroidHostTest
 
 - name: Verify 0 Soundness Violations
   uses: aglose/axiom@main
@@ -72,7 +72,7 @@ jobs:
           ./gradlew \
             -I "$(axiom path shadow-init)" \
             -Daxiom.witness.dir=/tmp/pr-witness \
-            :shared:testAndroidHostTest --rerun-tasks
+            :shared:testAndroidHostTest
 
       - name: Assert 0 Soundness Violations
         if: hashFiles('.axiom/golden.axb') != ''
@@ -85,6 +85,41 @@ jobs:
 ```
 
 After `main` merges, refresh `.axiom/golden.axb` (or append a compact `.axd` commit delta) and upload it to your CI cache.
+
+## Measuring a job: time and memory by step
+
+Before changing a default (worker count, stopping daemons, one job or two lanes), measure the job you have. Three things make a job's own numbers hard to read: its steps outlive each other (the Gradle daemon that compiled still holds its heap while test workers start), the memory cgroup's high-water mark covers everything the job did, and a run that waits for one slow class hides when everything else was done.
+
+`axiom phase` runs a step unchanged and records its wall time, the resident memory of the job's processes by kind, what is still held when it ends, and the cgroup's usage. `axiom phase report` prints the table; `--format markdown` is made for the job summary:
+
+```yaml
+- name: Capture witnesses
+  run: |
+    axiom phase --name capture -- ./gradlew \
+      -I "$(axiom path shadow-init)" -I "$(axiom path export-init)" \
+      -Daxiom.witness.dir=.axiom/witness -Daxiom.manifest=.axiom/classpaths.tsv \
+      testDebugUnitTest axiomExportClasspath
+- name: Snapshot, pack and replay
+  run: |
+    axiom phase --name snapshot -- axiom snapshot --repo . --witness-dir .axiom/witness --out .axiom/golden.axg
+    axiom phase --name pack     -- axiom pack --golden .axiom/golden.axg --out .axiom/golden.axb
+    axiom phase --name replay   -- axiom run --manifest .axiom/classpaths.tsv --golden .axiom/golden.axb \
+      --tests ALL --metrics-out .axiom/replay.metrics
+- name: Phase table
+  if: always()
+  run: axiom phase report --format markdown >> "$GITHUB_STEP_SUMMARY"
+```
+
+The action records its own steps the same way (`compile`, `select`, `run`, `snapshot`, `pack`, `verify`) into `phase-log` (default `.axiom/phases.tsv`) and writes the table to the job summary; steps you wrap yourself with the same `--log` appear in the same table.
+
+What to read from it:
+
+- **Which step holds the memory.** *Peak RSS* with its largest kinds says whether a peak is Gradle's (daemon, Kotlin daemon, test workers of a capture) or the replay's (`axiom worker`). *Held after* is what the next step starts with: a daemon that still holds several GiB after `compile` is what `run --stop-build-daemons` gives back to the test workers. The report names the step during which the cgroup's high-water mark was last raised.
+- **Whether the heavy class is the critical path.** `axiom run` prints a timeline: `no failure | normal workers done at 41.2 s | heavy classes done at 312.3 s | …`. When the heavy classes finish long after the normal workers, the job waits for them alone. Two jobs (`--lane fast` and `--lane heavy`) then report the fast lane's result when the normal workers are done; they cost a second runner and a second checkout and compile. Compare `normalDoneMs` and `heavyDoneMs` of one `--lane all` run with the wall time of the two lanes on the same selection.
+- **How early a failure is known.** The first failures are printed when they are final (`FAIL at 12.3 s`), and `firstFailureMs` is in `--metrics-out`.
+- **What a capture costs over the test job you already run.** Measure both with the same tasks and the same cache state. The shadow init script already makes every `Test` task run again, so `--rerun-tasks` is not needed and makes Gradle recompile everything as well.
+
+Compare like with like: same runner size, same Gradle build cache and daemon state, same test inventory, and the median of several runs. [`scripts/bench/phases.sh`](https://github.com/aglose/axiom/blob/main/scripts/bench/phases.sh) does all of the above on a generated project.
 
 ## Phase 2: PR Enforcement
 

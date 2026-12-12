@@ -326,7 +326,8 @@ public final class MockitoMisuse {
                 + ". Mockito reports a misuse at the next Mockito call on the thread, so the test that fails is often"
                 + " not the one that made it. Gradle fails the same way unless it retries the failed test alone");
         return new AxiomRunner.RunSummary(
-                s.totalRequested(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), failures, notes);
+                s.totalRequested(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), failures, notes,
+                s.timeline());
     }
 
     /** Where the text after {@code from} continues past one of ForkedRun's path tags, if one starts there. */
