@@ -4,30 +4,37 @@
 # Measures every step of an Axiom job on a generated project (gen-fixture.py), each one under
 # `axiom phase`: wall time, memory by kind of process, and what is still held when the step
 # ends.
-#   1. compile, the plain Gradle test job, the capture (same tests under the recorder), snapshot, pack
-#   2. a change to one method in each of the first k modules, for every k of DRIFT: compile,
+#   1. compile and the plain Gradle test job
+#   2. the capture (the same tests under the recorder): with the build's own forking
+#      (-Daxiom.isolation=jvm) and as recorded by default (one test JVM per class); snapshot, pack
+#   3. a change to one method in each of the first k modules, for every k of DRIFT: compile,
 #      select, run. k=1 is a pull request against a fresh golden store; larger k is the same
 #      pull request against a store that is k-1 changes behind main
-#   3. the whole suite under `axiom run`: one job, then the fast and the heavy lane as two jobs
+#   4. the whole suite under `axiom run`: one job, then the fast and the heavy lane as two jobs
+#   5. the whole suite with the tests of one module broken: when is the first failure known?
+#   6. the whole suite once more for every entry of REPLAY_VARIANTS
 # and prints when the first failure was known and when each kind of worker was done.
 #
 #   HEAVY_SECONDS=30                extra CPU seconds in the ArchUnit class (default 0), when the fixture is generated
-#   DRIFT="1 4 12"                  the k of step 2
+#   DRIFT="1 4 12"                  the k of step 3
 #   AXIOM=<axiom binary>            default: axiom on PATH
 #   AXIOM_HOME=<install or checkout> where the jars and init scripts are (default: `axiom path home`)
 #   GRADLE=<gradle command>         default: gradle
 #   RUN_ARGS="--max-workers 4"      extra arguments for every `axiom run`
+#   REPLAY_VARIANTS="--threads 2;--threads 4;--stop-build-daemons"
+#                                   step 6, separated by ;. --stop-build-daemons goes last: nothing
+#                                   after it has a daemon alive. Leave it out on a machine where
+#                                   other builds are running: on macOS it stops all of the user's
 #   RERUN_TASKS=1                   also time the capture with --rerun-tasks (it recompiles everything)
-#   STOP_DAEMONS=1                  pass --stop-build-daemons to the runs. Leave it off on a machine
-#                                   where other builds are running: on macOS it stops all of the user's
 #
-# Results: <work-dir>/axiom/phases-<time>.tsv, run-*.metrics, and the log of every step.
+# Results: <work-dir>/axiom/phases-<time>.tsv and logs-<time>/ with the log of every step and the
+# run-*.metrics of every `axiom run`. medians.py prints the medians over several runs of this script.
 # Publish numbers only with: the machine (CPUs, memory, OS), the JDK and Gradle versions, whether
 # the Gradle build cache and daemons were warm, and the median of repeated runs.
 set -uo pipefail
 
 if [ $# -lt 1 ]; then
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
 fi
 mkdir -p "$1"
@@ -51,7 +58,6 @@ MODULES="$(find "$FX" -maxdepth 1 -type d -name 'm[0-9]*' | wc -l | tr -d ' ')"
 
 # shellcheck disable=SC2206 # word splitting is the point
 RUN_EXTRA=(${RUN_ARGS:-})
-if [ "${STOP_DAEMONS:-0}" = "1" ]; then RUN_EXTRA+=(--stop-build-daemons); fi
 
 # phase <name> <command...>: runs it under `axiom phase`, output to a log file; never stops the script
 phase() {
@@ -79,7 +85,10 @@ phase compile "${GRADLE_FX[@]}" --build-cache testClasses
 # cleanTest and no build cache: the tests really run, as they do under the recorder
 phase gradle-tests "${GRADLE_FX[@]}" cleanTest test
 
-# 2. Capture: the same tests under the recording agent, and the class path export
+# 2. Capture: the same tests under the recording agent, and the class path export.
+# First with the build's own forking, to see what one test JVM per class (the default) costs
+phase capture-shared-jvm "${GRADLE_FX[@]}" -I "$("$AXIOM" path shadow-init)" "-Daxiom.home=$AXIOM_HOME" \
+  "-Daxiom.witness.dir=$OUT/witness-shared-jvm" -Daxiom.isolation=jvm test
 : > "$MANIFEST"
 phase capture "${GRADLE_FX[@]}" "${SHADOW[@]}" "${EXPORT[@]}" test axiomExportClasspath
 if [ "${RERUN_TASKS:-0}" = "1" ]; then
@@ -88,6 +97,16 @@ if [ "${RERUN_TASKS:-0}" = "1" ]; then
 fi
 phase snapshot "$AXIOM" snapshot --repo "$FX" --witness-dir "$WITNESS" --out "$OUT/golden.axg"
 phase pack "$AXIOM" pack --golden "$OUT/golden.axg" --out "$OUT/golden.axb"
+
+# axiom_run <name> <arguments of axiom run...>: one `axiom run` as a phase, metrics in the logs directory
+RUNS=()
+axiom_run() {
+  local name="$1"
+  shift
+  RUNS+=("$name")
+  phase "$name" "$AXIOM" run --manifest "$MANIFEST" --golden "$OUT/golden.axb" \
+    --metrics-out "$LOGS/run-$name.metrics" "$@" "${RUN_EXTRA[@]+"${RUN_EXTRA[@]}"}"
+}
 
 # 3. One method changes in each of the first k modules
 lib_of() {
@@ -105,8 +124,7 @@ for k in ${DRIFT:-1 4 12}; do
   phase "change$k-compile" "${GRADLE_FX[@]}" --build-cache "${BUILD_STATUS[@]}" "${EXPORT[@]}" testClasses axiomExportClasspath
   phase "change$k-select" "$AXIOM" select --repo "$FX" --golden "$OUT/golden.axb" --manifest "$MANIFEST" \
     --build-status "$STATUS" --out "$OUT/selected-change$k.txt"
-  phase "change$k-run" "$AXIOM" run --manifest "$MANIFEST" --golden "$OUT/golden.axb" --tests "@$OUT/selected-change$k.txt" \
-    --build-status "$STATUS" --metrics-out "$OUT/run-change$k.metrics" "${RUN_EXTRA[@]+"${RUN_EXTRA[@]}"}"
+  axiom_run "change$k-run" --tests "@$OUT/selected-change$k.txt" --build-status "$STATUS"
   for ((i = 0; i < k; i++)); do
     cp "$OUT/Lib-$i.java.orig" "$(lib_of "$i")"
   done
@@ -116,24 +134,45 @@ phase restore-compile "${GRADLE_FX[@]}" --build-cache "${EXPORT[@]}" testClasses
 
 # 4. The whole suite under `axiom run`: one job, then the two lanes as two jobs would run them
 for lane in all fast heavy; do
-  phase "replay-$lane" "$AXIOM" run --manifest "$MANIFEST" --golden "$OUT/golden.axb" --tests ALL \
-    --lane "$lane" --metrics-out "$OUT/run-$lane.metrics" "${RUN_EXTRA[@]+"${RUN_EXTRA[@]}"}"
+  axiom_run "replay-$lane" --tests ALL --lane "$lane"
 done
+
+# 5. The tests of one module fail (its join() returns a longer string): when does the job say so?
+BROKEN=$((MODULES / 2))
+cp "$(lib_of "$BROKEN")" "$OUT/Lib-broken.java.orig"
+sed 's/sb.append(part).append(k % 10);/sb.append(part).append(k % 10).append(k);/' "$OUT/Lib-broken.java.orig" > "$(lib_of "$BROKEN")"
+phase failing-compile "${GRADLE_FX[@]}" --build-cache "${EXPORT[@]}" testClasses axiomExportClasspath
+for lane in all fast; do
+  axiom_run "failing-$lane" --tests ALL --lane "$lane"
+done
+cp "$OUT/Lib-broken.java.orig" "$(lib_of "$BROKEN")"
+: > "$MANIFEST"
+phase restore-compile-2 "${GRADLE_FX[@]}" --build-cache "${EXPORT[@]}" testClasses axiomExportClasspath
+
+# 6. The whole suite under other worker settings
+if [ -n "${REPLAY_VARIANTS:-}" ]; then
+  IFS=';' read -r -a VARIANTS <<< "$REPLAY_VARIANTS"
+  for variant in "${VARIANTS[@]}"; do
+    # shellcheck disable=SC2206 # word splitting is the point
+    args=($variant)
+    [ "${#args[@]}" -gt 0 ] || continue
+    name="replay$(printf '%s' " ${args[*]}" | sed 's/ --/-/g; s/ /-/g')"
+    axiom_run "$name" --tests ALL "${args[@]}"
+  done
+fi
 
 echo
 "$AXIOM" phase report --log "$LOG"
 echo
-echo "== run timelines (ms since the run started; -1: did not happen; selected: tests asked for)"
-for run in ${DRIFT:-1 4 12} all fast heavy; do
-  case "$run" in
-    all | fast | heavy) f="$OUT/run-$run.metrics" ;;
-    *) f="$OUT/run-change$run.metrics"; run="change$run" ;;
-  esac
+echo "== sizes: witness files $(du -sh "$WITNESS" | cut -f1) (shared JVM: $(du -sh "$OUT/witness-shared-jvm" | cut -f1)), golden.axg $(du -h "$OUT/golden.axg" | cut -f1), golden.axb $(du -h "$OUT/golden.axb" | cut -f1)"
+echo "== runs (ms since the run started; -1: did not happen; requested: tests asked for)"
+for run in "${RUNS[@]}"; do
+  f="$LOGS/run-$run.metrics"
   [ -f "$f" ] || continue
-  printf '  %-9s' "$run"
-  for key in requested passed failed totalMs firstFailureMs normalDoneMs heavyDoneMs normalJvms heavyJvms jvmAliveMs jvmCpuMs; do
+  printf '  %-28s' "$run"
+  for key in requested passed failed totalMs firstFailureMs normalDoneMs heavyDoneMs normalJvms heavyJvms jvmAliveMs jvmCpuMs memoryLowestBytes oomKills; do
     printf ' %s=%s' "$key" "$(sed -n "s/^$key=//p" "$f")"
   done
-  echo
+  printf ' workers=%s\n' "$(sed -n 's/.*Up to \([0-9]*\) workers.*/\1/p' "$LOGS/$run.log" | head -n 1)"
 done
 echo "== log: $LOG"

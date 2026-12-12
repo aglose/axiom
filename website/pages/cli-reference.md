@@ -150,14 +150,19 @@ axiom phase --name replay   -- axiom run --manifest .axiom/classpaths.tsv --gold
 axiom phase report
 ```
 
+These four steps on the generated project of the [benchmarks](benchmarks.md) (1,859 tests, 4 CPUs, 6 GiB):
+
 ```
 [axiom] Phases recorded in .axiom/phases.tsv
-  phase       wall  share  exit  peak RSS  largest at the peak                           held after  cgroup peak
-  capture   4m 00s    76%     0   6.0 GiB  Gradle daemon x1 4.0 GiB, Gradle worker x4 2.0 GiB     4.0 GiB      7.0 GiB
-  snapshot   9.8 s     3%     0   4.9 GiB  Gradle daemon x1 4.0 GiB, axiom x1 890 MiB            4.0 GiB      5.1 GiB
-  pack       1.2 s     0%     0   4.3 GiB  Gradle daemon x1 4.0 GiB, axiom x1 310 MiB            4.0 GiB      4.4 GiB
-  replay    1m 05s    21%     0  12.0 GiB  axiom worker x8 8.0 GiB, Gradle daemon x1 4.0 GiB     4.0 GiB     13.0 GiB
-  total     5m 16s
+  phase       wall  share  exit  peak RSS  largest at the peak                                           held after  cgroup peak
+  capture   36.4 s    49%     0   3.1 GiB  Gradle worker x4 2.6 GiB, Gradle daemon x1 388 MiB (+1 more)     385 MiB      3.0 GiB
+  snapshot  300 ms     0%     0   462 MiB  Gradle daemon x1 385 MiB, axiom x1 75 MiB (+1 more)              385 MiB      446 MiB
+  pack      122 ms     0%     0   462 MiB  Gradle daemon x1 385 MiB, axiom x1 75 MiB (+1 more)              385 MiB      445 MiB
+  replay    37.7 s    51%     0   1.8 GiB  axiom worker x1 1.3 GiB, Gradle daemon x1 425 MiB (+2 more)      425 MiB      1.7 GiB
+  total     1m 14s
+  Peak RSS is the largest sum over the job's processes in one sample; pages that several JVMs share are counted in each.
+  Cgroup peak is the memory cgroup's usage without page cache, sampled while the phase ran.
+  Cgroup v2 limit: 6.0 GiB.
 ```
 
 - **Why.** The steps of a job outlive each other: the Gradle daemon that compiled still holds its heap while the test workers start. The memory cgroup's high-water mark says how much the job used, not which step used it, and it includes what Gradle did before Axiom ran.
