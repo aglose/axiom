@@ -479,7 +479,7 @@ class V034RunnerRegressionTest {
     }
 
     /** A JUnit 4 class that names an ArchUnit type, as {@code @AnalyzeClasses} does, and allocates 150 MB in its test. */
-    private static byte[] allocatingArchUnitClass(String internalName) {
+    static byte[] allocatingArchUnitClass(String internalName) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, internalName, null, "java/lang/Object", null);
         cw.visitAnnotation("Lcom/tngtech/archunit/junit/AnalyzeClasses;", false).visitEnd();

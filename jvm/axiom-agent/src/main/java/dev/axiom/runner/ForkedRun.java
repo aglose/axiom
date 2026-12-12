@@ -76,6 +76,9 @@ final class ForkedRun {
     /** One class in this many of the run may be run again alone. */
     private static final int CLASSES_PER_ISOLATED_RETRY = 25;
     private static final long DEFAULT_MEMORY_LOG_MS = 30_000L;
+    /** Failures that are printed when they happen; all of them are listed at the end of the run. */
+    static final int EARLY_FAILURE_LINES = 20;
+    private static final int EARLY_FAILURE_CHARS = 300;
     /** What a test is estimated at when the golden has no duration for it ({@code AxiomRunner.WarmPool}). */
     private static final long UNRECORDED_TEST_US = 1_000L;
 
@@ -110,6 +113,8 @@ final class ForkedRun {
     private final WorkerLauncher launcher;
 
     private ChunkScheduler scheduler;
+    /** One worker thread: nothing runs next to a heavy class. */
+    private boolean oneAtATime;
     private final ConcurrentLinkedDeque<ModuleChunk> heavyQueue = new ConcurrentLinkedDeque<>();
     private MemoryPlan mem;
     private long tStart;
@@ -137,6 +142,8 @@ final class ForkedRun {
     private final Map<String, String> brokenRows = new ConcurrentHashMap<>();
     private final Set<Worker> liveNormalWorkers = ConcurrentHashMap.newKeySet();
     private final Set<Worker> liveHeavyWorkers = ConcurrentHashMap.newKeySet();
+    private final RunTimeline timeline = new RunTimeline();
+    private final AtomicInteger earlyFailureLines = new AtomicInteger();
 
     ForkedRun(
             Map<String, ModuleClasspath> classpaths,
@@ -166,6 +173,8 @@ final class ForkedRun {
 
     RunSummary run(Map<String, List<TestSpec>> byModule, int totalRequested, long tStart) throws Exception {
         this.tStart = tStart;
+        timeline.start(tStart);
+        WorkerLauncher.JvmStats.Snapshot jvmsBefore = launcher.stats.snapshot();
         long budgetBytes = Long.getLong("axiom.worker.budget.bytes", -1L);
         this.mem = MemoryPlan.of(threads, AxiomRunner.workerHeap(), AxiomRunner.heavyWorkerHeap(), budgetBytes);
 
@@ -220,6 +229,7 @@ final class ForkedRun {
             System.err.printf("[axiom-runner] %s uses ArchUnit: it runs on its own worker with -Xmx%s%n",
                     heavy.specs().get(0).className(), mem.heavyHeapFor(classpaths.get(heavy.moduleId()).maxHeap()));
         }
+        this.oneAtATime = workerCount == 1;
         List<Callable<Void>> workers = new ArrayList<>(workerCount);
         for (int w = 0; w < workerCount; w++) {
             workers.add(() -> {
@@ -253,7 +263,8 @@ final class ForkedRun {
         long execMs = (System.nanoTime() - tStart) / 1_000_000L;
         return new RunSummary(
                 totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs,
-                new ArrayList<>(failures), new ArrayList<>(notes));
+                new ArrayList<>(failures), new ArrayList<>(notes),
+                timeline.snapshot(launcher.stats.snapshot().minus(jvmsBefore)));
     }
 
     /** Classes per chunk for a row: Gradle's {@code forkEvery} when the task sets it. */
@@ -278,7 +289,7 @@ final class ForkedRun {
         String loadedRow = null;
         try {
             while (true) {
-                ModuleChunk heavy = heavyQueue.pollFirst();
+                ModuleChunk heavy = nextHeavy();
                 boolean yield = heavy == null && worker != null && (takeTicket(yieldTickets) || takeTicket(governorTickets));
                 if (heavy != null || yield) {
                     if (worker != null) {
@@ -376,6 +387,7 @@ final class ForkedRun {
                 }
                 boolean alone = worker.chunksDone == 1 && chunk.classNames().size() == 1;
                 record(reply, chunk, alone);
+                timeline.normalDone();
                 if (chunk.isolated() || forksEveryChunk(mcp)) {
                     stop(worker);
                     worker = null;
@@ -390,6 +402,31 @@ final class ForkedRun {
                 memory.release(mem.normalMb());
             }
         }
+    }
+
+    /**
+     * The heavy class to run now, if any. A heavy class that nothing can run next to (there is
+     * one worker thread, or its memory and one normal worker's do not fit together) waits until
+     * the other tests are handed out: the run takes as long in either order, the other tests
+     * are most of its results, and a failure among them is then known before the slow class
+     * starts instead of after it. A heavy class that leaves room for normal workers starts at
+     * once and runs next to them.
+     */
+    private ModuleChunk nextHeavy() {
+        ModuleChunk heavy = heavyQueue.pollFirst();
+        if (heavy != null && runsAlone(heavy) && scheduler.hasPending()) {
+            heavyQueue.addFirst(heavy);
+            return null;
+        }
+        return heavy;
+    }
+
+    private boolean runsAlone(ModuleChunk heavy) {
+        if (oneAtATime) return true;
+        ModuleClasspath mcp = classpaths.get(heavy.moduleId());
+        // Without a row it fails at once (runHeavy): nothing to wait for
+        if (mcp == null) return false;
+        return mem.heavyPermitsFor(mem.heavyHeapFor(mcp.maxHeap())) + mem.normalMb() > mem.totalMb();
     }
 
     private void stop(Worker worker) {
@@ -416,8 +453,24 @@ final class ForkedRun {
 
     /** Adds one failure with the tag that says how it came about, and counts it. */
     private void addFailure(String tag, String failure) {
-        failures.add(tagged(tag, failure));
+        String line = tagged(tag, failure);
+        failures.add(line);
         failuresByTag.computeIfAbsent(tag, t -> new AtomicInteger()).incrementAndGet();
+        // A failure is known long before a run ends that still waits for a slow class: say so now
+        double seconds = timeline.failure();
+        int shown = earlyFailureLines.incrementAndGet();
+        if (shown <= EARLY_FAILURE_LINES) {
+            System.err.println(earlyFailureLine(seconds, line));
+        } else if (shown == EARLY_FAILURE_LINES + 1) {
+            System.err.println("[axiom-runner] more failures follow; every failure is listed at the end of the run");
+        }
+    }
+
+    /** One line for a failure at the moment it is final: its first line, cut to a readable length. */
+    static String earlyFailureLine(double seconds, String failure) {
+        String first = failure.lines().findFirst().orElse("").strip();
+        if (first.length() > EARLY_FAILURE_CHARS) first = first.substring(0, EARLY_FAILURE_CHARS) + "...";
+        return String.format(java.util.Locale.ROOT, "[axiom-runner] FAIL at %.1f s: %s", seconds, first);
     }
 
     /**
@@ -570,6 +623,7 @@ final class ForkedRun {
         } else {
             record(reply, chunk, true);
         }
+        timeline.heavyDone();
     }
 
     /**
