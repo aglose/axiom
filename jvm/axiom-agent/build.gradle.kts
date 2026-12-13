@@ -26,6 +26,8 @@ dependencies {
     testImplementation("org.mockito:mockito-core:5.12.0")
     // Fixture-only: kotlin.Lazy, whose initializers the witness recorder follows
     testImplementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.0")
+    // The init scripts under gradle/ run in nested builds of generated projects (ExportInitScriptTest)
+    testImplementation(gradleTestKit())
 }
 
 tasks.test {
@@ -38,6 +40,10 @@ tasks.test {
     dependsOn(tasks.shadowJar, bootJar)
     val agentJarFile = tasks.shadowJar.flatMap { it.archiveFile }
     val bootJarFile = bootJar.flatMap { it.archiveFile }
+    // The init scripts that tests run in nested Gradle builds
+    val initScripts = rootProject.layout.projectDirectory.dir("gradle")
+    inputs.dir(initScripts).withPropertyName("initScripts").withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("axiom.test.initScripts", initScripts.asFile.absolutePath)
     doFirst {
         systemProperty("axiom.test.agentJar", agentJarFile.get().asFile.absolutePath)
         systemProperty("axiom.test.bootJar", bootJarFile.get().asFile.absolutePath)

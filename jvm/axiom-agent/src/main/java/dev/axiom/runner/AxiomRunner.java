@@ -104,6 +104,12 @@ public final class AxiomRunner {
      * @param tmpDir the task's temporary directory, or null. Gradle passes {@code <tmpDir>/work} as
      *     {@code org.gradle.internal.worker.tmpdir} (ProjectBuilder and TestKit use it);
      *     {@code java.io.tmpdir} stays the JVM's default
+     * @param excludes the task's exclude patterns ({@code Test.exclude}), Ant-style, against the
+     *     path of a class file in a test classes directory: Gradle runs no class file they match.
+     *     Include patterns and include/exclude specs (closures) are not exported: ignoring them
+     *     only runs more than Gradle does, never less
+     * @param otherTaskExcludes every other {@code Test} task of the project, by name, with its
+     *     exclude patterns. A class this task leaves out may still run in one of them
      */
     public record Launch(
             Path workingDir,
@@ -111,8 +117,53 @@ public final class AxiomRunner {
             List<String> jvmArgs,
             List<Path> testClassesDirs,
             long forkEvery,
-            Path tmpDir) {
+            Path tmpDir,
+            List<String> excludes,
+            Map<String, List<String>> otherTaskExcludes) {
         public static final Launch NONE = new Launch(null, null, List.of(), List.of(), 0L, null);
+
+        /** A launch without include or exclude patterns. */
+        public Launch(
+                Path workingDir, String javaExecutable, List<String> jvmArgs, List<Path> testClassesDirs, long forkEvery,
+                Path tmpDir) {
+            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, List.of(), Map.of());
+        }
+
+        /**
+         * Whether the task's exclude patterns let the class file at {@code relativePath} (with '/'
+         * separators, relative to its test classes directory) through, as
+         * {@code testClassesDirs.asFileTree.matching(patterns)} does: no pattern matches the file
+         * or a directory it is in.
+         */
+        public boolean patternsAllow(String relativePath) {
+            return !excludedBy(excludes, relativePath);
+        }
+
+        /**
+         * Whether no {@code Test} task of the project runs the class file at {@code relativePath}:
+         * this task's exclude patterns leave it out, and so do those of every other test task of
+         * the project. Only then is a test of it one that Gradle does not run either.
+         */
+        public boolean noTaskOfTheProjectRuns(String relativePath) {
+            if (patternsAllow(relativePath)) return false;
+            for (List<String> other : otherTaskExcludes.values()) {
+                if (!excludedBy(other, relativePath)) return false;
+            }
+            return true;
+        }
+
+        private static boolean excludedBy(List<String> patterns, String relativePath) {
+            if (patterns.isEmpty()) return false;
+            String path = relativePath;
+            while (true) {
+                for (String p : patterns) {
+                    if (antMatches(p, path)) return true;
+                }
+                int slash = path.lastIndexOf('/');
+                if (slash <= 0) return false;
+                path = path.substring(0, slash);
+            }
+        }
 
         /** Decodes the manifest column: Base64 of {@code key=value} lines; keys may repeat, unknown keys are ignored. */
         public static Launch decode(String base64) {
@@ -129,6 +180,8 @@ public final class AxiomRunner {
             List<Path> classesDirs = new ArrayList<>();
             long forkEvery = 0L;
             Path tmpDir = null;
+            List<String> excludes = new ArrayList<>();
+            Map<String, List<String>> otherTaskExcludes = new TreeMap<>();
             for (String line : text.split("\n")) {
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
@@ -146,6 +199,20 @@ public final class AxiomRunner {
                         }
                         case "forkEvery" -> forkEvery = Math.max(0L, parseLongOr(value, 0L));
                         case "tmpDir" -> tmpDir = value.isBlank() ? null : Path.of(value);
+                        case "exclude" -> {
+                            if (!value.isBlank()) excludes.add(value);
+                        }
+                        case "otherTask" -> {
+                            if (!value.isBlank()) otherTaskExcludes.computeIfAbsent(value, k -> new ArrayList<>());
+                        }
+                        case "otherExclude" -> {
+                            // <task name>:<pattern>; a task name has no ':'
+                            int colon = value.indexOf(':');
+                            if (colon > 0 && colon < value.length() - 1) {
+                                otherTaskExcludes.computeIfAbsent(value.substring(0, colon), k -> new ArrayList<>())
+                                        .add(value.substring(colon + 1));
+                            }
+                        }
                         default -> {
                             // written by a newer export script
                         }
@@ -154,7 +221,10 @@ public final class AxiomRunner {
                     // one unusable value must not cost the row
                 }
             }
-            return new Launch(workingDir, java, List.copyOf(jvmArgs), List.copyOf(classesDirs), forkEvery, tmpDir);
+            Map<String, List<String>> others = new TreeMap<>();
+            otherTaskExcludes.forEach((k, v) -> others.put(k, List.copyOf(v)));
+            return new Launch(workingDir, java, List.copyOf(jvmArgs), List.copyOf(classesDirs), forkEvery, tmpDir,
+                    List.copyOf(excludes), Collections.unmodifiableMap(others));
         }
 
         /** The manifest column for this launch (what the export script writes). */
@@ -166,6 +236,11 @@ public final class AxiomRunner {
             sb.append("forkEvery=").append(forkEvery).append('\n');
             if (tmpDir != null) sb.append("tmpDir=").append(tmpDir).append('\n');
             for (String a : jvmArgs) sb.append("jvmArg=").append(a).append('\n');
+            for (String p : excludes) sb.append("exclude=").append(p).append('\n');
+            otherTaskExcludes.forEach((task, patterns) -> {
+                sb.append("otherTask=").append(task).append('\n');
+                for (String p : patterns) sb.append("otherExclude=").append(task).append(':').append(p).append('\n');
+            });
             return Base64.getEncoder().encodeToString(sb.toString().getBytes(StandardCharsets.UTF_8));
         }
     }
@@ -1227,6 +1302,47 @@ public final class AxiomRunner {
     public record ClassLocation(String moduleId, Path classFile) {}
 
     /**
+     * Gradle's (Ant's) pattern match of {@code path} ('/'-separated, relative): {@code **} is any
+     * number of directories, {@code *} and {@code ?} match within one name, and a pattern that
+     * ends with '/' ends with {@code **}. Case-sensitive, as Gradle's default.
+     */
+    static boolean antMatches(String pattern, String path) {
+        String p = pattern.replace('\\', '/');
+        if (p.endsWith("/")) p = p + "**";
+        // Empty names (a leading '/', "//") are dropped, as Gradle drops them
+        String[] ps = java.util.Arrays.stream(p.split("/")).filter(x -> !x.isEmpty()).toArray(String[]::new);
+        String[] fs = java.util.Arrays.stream(path.split("/")).filter(x -> !x.isEmpty()).toArray(String[]::new);
+        return antMatches(ps, 0, fs, 0);
+    }
+
+    private static boolean antMatches(String[] ps, int pi, String[] fs, int fi) {
+        if (pi == ps.length) return fi == fs.length;
+        if (ps[pi].equals("**")) {
+            for (int k = fi; k <= fs.length; k++) {
+                if (antMatches(ps, pi + 1, fs, k)) return true;
+            }
+            return false;
+        }
+        return fi < fs.length && segmentMatches(ps[pi], 0, fs[fi], 0) && antMatches(ps, pi + 1, fs, fi + 1);
+    }
+
+    private static boolean segmentMatches(String p, int pi, String s, int si) {
+        while (pi < p.length()) {
+            char c = p.charAt(pi);
+            if (c == '*') {
+                for (int k = si; k <= s.length(); k++) {
+                    if (segmentMatches(p, pi + 1, s, k)) return true;
+                }
+                return false;
+            }
+            if (si >= s.length() || (c != '?' && c != s.charAt(si))) return false;
+            pi++;
+            si++;
+        }
+        return si == s.length();
+    }
+
+    /**
      * Top-level test classes of every row in the manifest, by fully qualified name. A class
      * that several rows have is listed under the first of them; {@link #indexTestClassRows}
      * has them all.
@@ -1248,20 +1364,42 @@ public final class AxiomRunner {
      * not known, and running it wherever it exists never skips it.
      */
     public static Map<String, List<ClassLocation>> indexTestClassRows(Map<String, ModuleClasspath> classpaths) {
+        return indexTestClassRows(classpaths, null);
+    }
+
+    /**
+     * {@link #indexTestClassRows(Map)}, and in {@code filteredOut} (when not null) every class,
+     * nested ones by their own name, whose class file is in a row's test classes directories but
+     * that no test task of the row's project runs by its exclude patterns, and that no row has:
+     * Gradle does not run it either. A nested class that its own file's patterns let through,
+     * while its outer class's do not, is indexed under its own name.
+     */
+    public static Map<String, List<ClassLocation>> indexTestClassRows(
+            Map<String, ModuleClasspath> classpaths, Set<String> filteredOut) {
         List<ModuleClasspath> rows = new ArrayList<>(classpaths.values());
         // Each row is scanned on its own and the results are merged in manifest order, so the
         // outcome does not depend on which scan finishes first
-        List<Map<String, Path>> perRow = rows.parallelStream().map(AxiomRunner::testClassesOf).toList();
+        Map<ModuleClasspath, Set<String>> filteredPerRow = new java.util.concurrent.ConcurrentHashMap<>();
+        List<Map<String, Path>> perRow = rows.parallelStream()
+                .map(row -> testClassesOf(row, filteredPerRow.computeIfAbsent(row, r -> java.util.concurrent.ConcurrentHashMap.newKeySet())))
+                .toList();
         Map<String, List<ClassLocation>> index = new HashMap<>();
         for (int i = 0; i < rows.size(); i++) {
             String key = rows.get(i).key();
             perRow.get(i).forEach((cls, file) ->
                     index.computeIfAbsent(cls, k -> new ArrayList<>(1)).add(new ClassLocation(key, file)));
         }
+        if (filteredOut != null) {
+            for (Set<String> f : filteredPerRow.values()) {
+                for (String cls : f) {
+                    if (!index.containsKey(cls)) filteredOut.add(cls);
+                }
+            }
+        }
         return index;
     }
 
-    private static Map<String, Path> testClassesOf(ModuleClasspath row) {
+    private static Map<String, Path> testClassesOf(ModuleClasspath row, Set<String> filteredOut) {
         List<Path> roots = new ArrayList<>();
         for (Path dir : row.launch().testClassesDirs()) {
             if (Files.isDirectory(dir)) roots.add(dir);
@@ -1279,18 +1417,46 @@ public final class AxiomRunner {
             }
         }
         Map<String, Path> classes = new HashMap<>();
+        Launch launch = row.launch();
         for (Path root : roots) {
+            // Gradle matches every class file against the task's patterns on its own path, nested
+            // ones included: a nested class can run while its outer class is left out
+            Map<String, String> relByName = new java.util.LinkedHashMap<>();
+            Map<String, Path> fileByName = new HashMap<>();
             try (var stream = Files.walk(root)) {
                 stream.filter(p -> p.toString().endsWith(".class")).forEach(p -> {
-                    String rel = root.relativize(p).toString();
-                    String fqcn = rel.substring(0, rel.length() - 6).replace(File.separatorChar, '.');
-                    if (!fqcn.contains("$")) classes.putIfAbsent(fqcn, p);
+                    String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
+                    String fqcn = rel.substring(0, rel.length() - 6).replace('/', '.');
+                    relByName.put(fqcn, rel);
+                    fileByName.put(fqcn, p);
                 });
             } catch (IOException | RuntimeException ignored) {
                 // an unreadable directory has no tests to offer
+                continue;
             }
+            relByName.forEach((fqcn, rel) -> {
+                String outer = outerClassName(fqcn);
+                boolean nested = !outer.equals(fqcn);
+                if (launch.patternsAllow(rel)) {
+                    // A nested class is found next to its outer class, unless the outer one is left out
+                    String outerRel = relByName.get(outer);
+                    if (!nested || (outerRel != null && !launch.patternsAllow(outerRel))) {
+                        classes.putIfAbsent(fqcn, fileByName.get(fqcn));
+                    }
+                } else if (launch.noTaskOfTheProjectRuns(rel)) {
+                    filteredOut.add(fqcn);
+                }
+                // Otherwise another test task of the project may run it: it stays unknown, and a
+                // requested test of it is one that axiom cannot run
+            });
         }
         return classes;
+    }
+
+    /** The top-level class of {@code className}: the part before the first '$'. */
+    public static String outerClassName(String className) {
+        int dollar = className.indexOf('$');
+        return dollar > 0 ? className.substring(0, dollar) : className;
     }
 
     /** The location of {@code className}; a nested class is found next to its outer class. */
@@ -1704,6 +1870,8 @@ public final class AxiomRunner {
         private final Map<String, Long> durations = new HashMap<>();
         private final List<String> allGoldenTests = new ArrayList<>();
         private final Map<String, List<ClassLocation>> classIndex;
+        /** Classes in a task's test classes directories that its include/exclude patterns leave out. */
+        private final Set<String> filteredOut = new java.util.HashSet<>();
         private final int threads;
         /** Serves many requests (the daemon): start-up time counts for more than launch fidelity. */
         private final boolean warm;
@@ -1732,7 +1900,7 @@ public final class AxiomRunner {
                     allGoldenTests.add(e.getKey());
                 }
             }
-            this.classIndex = indexTestClassRows(classpaths);
+            this.classIndex = indexTestClassRows(classpaths, filteredOut);
             this.threads = Math.max(1, threads);
             this.executor = Executors.newFixedThreadPool(this.threads);
         }
@@ -1793,12 +1961,18 @@ public final class AxiomRunner {
             int matchedCount = 0;
             int inSeveralRows = 0;
             List<String> unmatched = new ArrayList<>();
+            List<String> leftOutByPatterns = new ArrayList<>();
             LAST_UNMATCHED.set(0);
             for (String rawId : testIds) {
                 TestSpec spec = parseTestSpec(rawId, durations.getOrDefault(rawId, 1_000L));
                 List<ClassLocation> rows = spec == null ? List.of() : locateAll(classIndex, spec.className());
                 if (rows.isEmpty()) {
-                    unmatched.add(rawId);
+                    if (spec != null && filteredOut.contains(spec.className())) {
+                        // The test task's include/exclude patterns leave the class out: Gradle does not run it
+                        leftOutByPatterns.add(rawId);
+                    } else {
+                        unmatched.add(rawId);
+                    }
                     continue;
                 }
                 // The id does not say which test task recorded it, so it runs in every one that has the class
@@ -1809,6 +1983,16 @@ public final class AxiomRunner {
                 matchedCount++;
             }
             LAST_UNMATCHED.set(unmatched.size());
+            if (!leftOutByPatterns.isEmpty()) {
+                System.err.printf(
+                        "[axiom-runner] %d of %d requested tests are in classes that the exclude patterns of every test"
+                                + " task of their project leave out, so Gradle does not run them either; not run, e.g. %s%n",
+                        leftOutByPatterns.size(), testIds.size(), leftOutByPatterns.subList(0, Math.min(3, leftOutByPatterns.size())));
+                if (matchedCount == 0 && unmatched.isEmpty()) {
+                    long ms = (System.nanoTime() - tStart) / 1_000_000L;
+                    return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of());
+                }
+            }
             if (!unmatched.isEmpty() && matchedCount > 0) {
                 // `axiom run` fails on these unless --allow-unmatched (axiom select --manifest already
                 // leaves out tests whose class was deleted): a requested test that did not run must

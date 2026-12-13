@@ -4,6 +4,19 @@ title: Changelog
 
 # Changelog
 
+## Unreleased
+
+### A test task behind a bytecode transform gets its manifest row, and a row that cannot be written fails the export
+Found by the same blind mutation study, on v0.4.0: a one-line change to a module's main code failed one of its tests under Gradle; axiom selected that test, but the PR job passed.
+- **The miss:** the module applied a plugin that registers an AGP bytecode transform for its unit tests (`transformClassesWith`, as screenshot-test plugins do), so its test classes are read from the output of `transformDebugUnitTestClassesWithAsm`. `axiomExportClasspath` resolved each `Test` task's classpath while the configuration cache was stored, before that task had run; Gradle refuses to read such a value early, and the task's row was left out. `axiom run` warned that the selected tests were on no module classpath and exited 0 (v0.4.2 already made that exit 1 and `axiom select --manifest` exit 4).
+- **Fix:** the export carries each `Test` task's classpath and test classes directories as file collections and resolves them when it runs, after `axiomPrepareTests` has built them, with or without the configuration cache. On the module that showed it, the manifest now has its row, `axiom run` runs the selected test and fails it as Gradle does, and passes on the unchanged code.
+- **A row that still cannot be written fails `axiomExportClasspath`**, naming each test task and its error, instead of printing a line and leaving the row out. `-Daxiom.export.allowUnresolved=true` leaves those tasks out with a warning; `axiom select --manifest` and `axiom run` then still fail if a test they need is in one. A launch setting that cannot be read (working directory, JVM arguments, ...) is now reported on stderr too, instead of being dropped without a word.
+- **Tests that no test task of their project runs are left out, as Gradle leaves them out.** With the row in place, `axiom run` ran test classes that the build excludes from its plain unit-test tasks (`exclude("ui/*.class")`, `exclude("**/screenshot/**")`: screenshot tests verified by a separate task) and failed on them. The export now writes each task's `exclude` patterns, and those of every other `Test` task of the project, into the launch column. A class file is left out only when its own path (nested classes included) is excluded by this task and by every other test task of the project, matched as Gradle matches (Ant patterns against the path in a test classes directory; an excluded directory excludes its contents). `axiom select --manifest` then leaves a selected test of it out with a note instead of exiting 4, and `axiom run` does not count it as on no classpath. When another test task may run the class, nothing changes: exit 4 and 1, as before. Include patterns and include/exclude specs (closures) are not exported: ignoring them can only run more than Gradle, never less. Manifests of older exports have no patterns and behave as before.
+- **`axiom daemon-run` fails when a requested test is on no module classpath** (HTTP 500, exit 1), as `axiom run` does; it answered 200 and exited 0.
+- **Tested** in nested Gradle builds of a generated project (Gradle TestKit): a plugin that routes test classes through a task output gets its row with the configuration cache stored, reused and off; the task's exclude patterns and those of its project's other test task reach the manifest; an unresolvable classpath fails the export, and is left out with a warning when allowed. The pattern matcher, nested classes, a class another task may run, `run` and `select` on an excluded class, and `daemon-run` have tests of their own.
+
+---
+
 ## v0.4.2
 
 ### A PR job tests the PR's jars, and a test that cannot run fails the job

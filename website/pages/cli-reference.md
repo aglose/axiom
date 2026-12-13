@@ -184,6 +184,8 @@ axiom daemon --manifest <classpaths.tsv> [--golden <golden.axb>] [--port 47831] 
 axiom daemon-run --port 47831 --tests <ALL|@selected.txt|csv> [--reload true|false]
 ```
 
+`daemon-run` exits 1 when a test fails or when a requested test is on no module classpath of the daemon's manifest (it did not run).
+
 ### `axiom merge-check`, `axiom delta`, `axiom apply-delta`, & `axiom attest`
 Maintain compact `.axd` commit deltas on `main`, generate `.axp` PR attestations, and verify speculative merge-queue batches:
 
@@ -222,13 +224,14 @@ Attaches `-javaagent:axiom-agent-all.jar` to every Gradle `Test` task.
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`
-Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps\tmaxHeap\tbase64Launch`) for `axiom run` and `axiom daemon`: one row per `Test` task with its classpath, system properties and `maxHeapSize`, and in the seventh column how Gradle launches its test JVMs (working directory, toolchain `java`, test classes directories, `forkEvery`, JVM arguments). The environment is never exported. The task appends, so delete the file before exporting; if a row is there twice, the last one is used. A task whose classpath cannot be resolved is left out with a message on stderr.
+Registers `axiomExportClasspath` on every project to export `classpaths.tsv` (`module\ttask\tmoduleDir\tclasspath\tbase64SysProps\tmaxHeap\tbase64Launch`) for `axiom run` and `axiom daemon`: one row per `Test` task with its classpath, system properties and `maxHeapSize`, and in the seventh column how Gradle launches its test JVMs (working directory, toolchain `java`, test classes directories, `forkEvery`, JVM arguments) and which class files it runs (the task's `exclude` patterns and those of every other `Test` task of the project: a selected test whose class file every test task of its project excludes is not run, as under Gradle; include patterns and specs are not exported, so axiom never runs fewer classes than Gradle). The environment is never exported. The task appends, so delete the file before exporting; if a row is there twice, the last one is used. The classpath and the test classes directories are resolved when the task runs, after `axiomPrepareTests` has built them, so a classpath that holds the output of another task (an AGP bytecode transform, `transform<Variant>UnitTestClassesWithAsm`) is exported with or without the configuration cache. A task whose classpath still cannot be resolved fails `axiomExportClasspath` with the task and the error; with `-Daxiom.export.allowUnresolved=true` it is left out with a warning instead (`axiom select --manifest` and `axiom run` then fail if a test they need is in it).
 
 It also registers `axiomPrepareTests`, which builds every input of those `Test` tasks without running them: the runtime jars of the module and its dependencies (an Android library runs its main classes from `runtime_library_classes_jar`, which compile tasks do not rebuild), R jars, Java resources and Robolectric's config. `axiomExportClasspath` depends on it, so exporting in the same invocation as the compile step (as `mode: pr` does) leaves no stale jar on a classpath. Before v0.4.2 a PR job that ran only compile tasks tested the classes of the last full build in every Android library module. Manifests of older exports (five or six columns) still load.
 
 | System Property / Env Var | Default | Description |
 |---|---|---|
 | `-Daxiom.export.file` / `-Daxiom.manifest` / `AXIOM_MANIFEST` | `$TMPDIR/axiom-classpaths.tsv` | Destination TSV manifest path |
+| `-Daxiom.export.allowUnresolved` | `false` | `true`: a `Test` task whose classpath cannot be resolved is left out of the manifest with a warning instead of failing the export |
 
 ### `axiom-graph.init.gradle.kts`
 Registers `axiomExportGraph` on every project to export exact resolved `ProjectDependency` edges (`modulePath\tprojectDir\tdep1,dep2,...`) for Stage-1 planning on repos with binary Gradle convention plugins.

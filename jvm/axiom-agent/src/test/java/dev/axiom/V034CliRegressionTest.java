@@ -235,6 +235,145 @@ class V034CliRegressionTest {
     }
 
     @Test
+    void theTaskExcludePatternsMatchAsGradleMatchesThem() {
+        AxiomRunner.Launch launch = new AxiomRunner.Launch(null, null, List.of(), List.of(), 0L, null,
+                List.of("ui/*.class", "**/screenshot/**", "**/generated", "legacy/", "/abs//Dup?.class"), Map.of());
+        assertFalse(launch.patternsAllow("ui/PreviewTest.class"));
+        assertFalse(launch.patternsAllow("ui/PreviewTest$Inner.class"), "* matches '$' too");
+        assertTrue(launch.patternsAllow("ui/nested/PreviewTest.class"), "* stays within one directory");
+        assertTrue(launch.patternsAllow("app/ui/PreviewTest.class"), "the pattern starts at the classes directory");
+        assertFalse(launch.patternsAllow("screenshot/ColorsTest.class"));
+        assertFalse(launch.patternsAllow("com/example/screenshot/deep/ColorsTest.class"));
+        assertFalse(launch.patternsAllow("com/example/generated/Thing.class"), "an excluded directory excludes its contents");
+        assertFalse(launch.patternsAllow("legacy/OldTest.class"), "a pattern ending with / ends with **");
+        assertFalse(launch.patternsAllow("abs/Dup1.class"), "empty names in a pattern are dropped, as Gradle drops them");
+        assertTrue(launch.patternsAllow("abs/Dup12.class"));
+        assertTrue(launch.patternsAllow("com/example/RateTest.class"));
+        assertTrue(launch.patternsAllow("com/example/screenshotter/RateTest.class"));
+
+        // A class this task leaves out is one Gradle does not run only if every other test task of the project leaves it out
+        AxiomRunner.Launch alone = new AxiomRunner.Launch(null, null, List.of(), List.of(), 0L, null,
+                List.of("ui/*.class"), Map.of());
+        assertTrue(alone.noTaskOfTheProjectRuns("ui/PreviewTest.class"));
+        assertFalse(alone.noTaskOfTheProjectRuns("com/example/RateTest.class"));
+        AxiomRunner.Launch withOthers = new AxiomRunner.Launch(null, null, List.of(), List.of(), 0L, null,
+                List.of("ui/*.class"), Map.of("testReleaseUnitTest", List.of("ui/**"), "screenshotTest", List.of()));
+        assertFalse(withOthers.noTaskOfTheProjectRuns("ui/PreviewTest.class"), "screenshotTest may run it");
+        AxiomRunner.Launch othersExcludeToo = new AxiomRunner.Launch(null, null, List.of(), List.of(), 0L, null,
+                List.of("ui/*.class"), Map.of("testReleaseUnitTest", List.of("ui/**")));
+        assertTrue(othersExcludeToo.noTaskOfTheProjectRuns("ui/PreviewTest.class"));
+
+        // The manifest column carries them; an old column has none
+        AxiomRunner.Launch decoded = AxiomRunner.Launch.decode(withOthers.encode());
+        assertEquals(withOthers.excludes(), decoded.excludes());
+        assertEquals(new java.util.TreeMap<>(withOthers.otherTaskExcludes()), decoded.otherTaskExcludes());
+        AxiomRunner.Launch old = AxiomRunner.Launch.decode(new AxiomRunner.Launch(null, null, List.of(), List.of(), 0L, null).encode());
+        assertEquals(List.of(), old.excludes());
+        assertEquals(Map.of(), old.otherTaskExcludes());
+    }
+
+    @Test
+    void aNestedClassIsJudgedByItsOwnClassFileAndAClassAnotherTaskMayRunStaysUnknown(@TempDir Path temp) throws Exception {
+        Path dir = Files.createDirectories(temp.resolve("classes/p"));
+        for (String name : List.of("FooScreenshotTest", "FooScreenshotTest$Logic", "BarTest", "ui/PreviewTest")) {
+            Path f = dir.resolve(name + ".class");
+            Files.createDirectories(f.getParent());
+            Files.write(f, new byte[] {(byte) 0xCA, (byte) 0xFE});
+        }
+        Map<String, AxiomRunner.ModuleClasspath> rows = new java.util.LinkedHashMap<>();
+        Path manifest = temp.resolve("classpaths.tsv");
+        AxiomRunner.Launch launch = new AxiomRunner.Launch(null, null, List.of(), List.of(temp.resolve("classes")), 0L, null,
+                List.of("**/*ScreenshotTest.class", "p/ui/**"), Map.of("integrationTest", List.of("**/*ScreenshotTest.class")));
+        Files.writeString(manifest, ":m\ttest\t" + temp + "\t" + temp.resolve("classes") + "\t\t\t" + launch.encode() + "\n");
+        rows.putAll(AxiomRunner.readManifest(manifest));
+        java.util.Set<String> filteredOut = new java.util.TreeSet<>();
+        Map<String, List<AxiomRunner.ClassLocation>> index = AxiomRunner.indexTestClassRows(rows, filteredOut);
+
+        // Gradle runs FooScreenshotTest$Logic: its own file does not match the pattern
+        assertFalse(AxiomRunner.locateAll(index, "p.FooScreenshotTest$Logic").isEmpty());
+        assertTrue(AxiomRunner.locateAll(index, "p.FooScreenshotTest").isEmpty());
+        assertEquals(java.util.Set.of("p.FooScreenshotTest"), filteredOut, "integrationTest may run p.ui.PreviewTest");
+        assertFalse(AxiomRunner.locateAll(index, "p.BarTest").isEmpty());
+    }
+
+    @Test
+    void aTestThatItsTaskPatternsLeaveOutIsNotRunAndDoesNotFailTheJob(@TempDir Path temp) throws Exception {
+        // As under Gradle: the class is in the task's test classes directory, and an exclude pattern leaves it out
+        Path classesDir = Path.of(dev.axiom.fixtures.FastLaneFixture.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        AxiomRunner.Launch launch = new AxiomRunner.Launch(null, null, List.of(), List.of(classesDir), 0L, null,
+                List.of("dev/axiom/fixtures/FastLane*.class"), Map.of());
+        Path manifest = temp.resolve("classpaths.tsv");
+        Files.writeString(manifest, ":fixture\ttest\t" + temp + "\t" + V033RegressionTest.fixtureClasspath() + "\t\t\t"
+                + launch.encode() + "\n", StandardCharsets.UTF_8);
+
+        Output run = cli(() -> assertEquals(0, AxiomMain.runCli("run", "--manifest", manifest.toString(),
+                "--tests", FAST + "#first", "--in-process", "--threads", "1")));
+        assertTrue(run.err().contains("1 of 1 requested tests are in classes that the exclude patterns of every test task"
+                + " of their project leave out"), run.err());
+        assertFalse(run.err().contains("no module classpath"), run.err());
+
+        // A test that is on no classpath at all still fails the run
+        Output gone = cli(() -> assertEquals(1, AxiomMain.runCli("run", "--manifest", manifest.toString(),
+                "--tests", FAST + "#first," + HEAVY + "#noCycles,com.gone.NoSuchTest#t", "--in-process", "--threads", "1")));
+        assertTrue(gone.err().contains("1 requested test(s) are on no module classpath"), gone.err());
+
+        // select leaves it out with a note instead of failing with exit 4
+        Path repo = Files.createDirectories(temp.resolve("repo"));
+        for (String name : List.of("FastLaneFixture", "ArchUnitMarkedFixture")) {
+            Path cls = repo.resolve("fixture/build/classes/java/test/dev/axiom/fixtures/" + name + ".class");
+            Files.createDirectories(cls.getParent());
+            Files.copy(classesDir.resolve("dev/axiom/fixtures/" + name + ".class"), cls);
+        }
+        Path out = temp.resolve("selected.txt");
+        Path golden = golden(temp, FAST + "#first", HEAVY + "#noCycles");
+        Output select = cli(() -> assertEquals(0, AxiomMain.runCli("select", "--repo", repo.toString(), "--golden",
+                golden.toString(), "--out", out.toString(), "--manifest", manifest.toString())));
+        assertTrue(select.out().contains("2 selected test(s) are in classes that the exclude patterns of every test task of"
+                + " their project leave out"), select.out());
+        List<String> selected = Files.readAllLines(out);
+        assertTrue(selected.contains(HEAVY + "#noCycles"), selected.toString());
+        assertTrue(selected.stream().noneMatch(t -> t.startsWith(FAST)), selected.toString());
+
+        // Another test task of the project that does not exclude the class may run it: still exit 4 and 1
+        AxiomRunner.Launch other = new AxiomRunner.Launch(null, null, List.of(), List.of(classesDir), 0L, null,
+                List.of("dev/axiom/fixtures/FastLane*.class"), Map.of("integrationTest", List.of()));
+        Files.writeString(manifest, ":fixture\ttest\t" + temp + "\t" + V033RegressionTest.fixtureClasspath() + "\t\t\t"
+                + other.encode() + "\n", StandardCharsets.UTF_8);
+        cli(() -> assertEquals(AxiomMain.EXIT_UNRUNNABLE, AxiomMain.runCli("select", "--repo", repo.toString(), "--golden",
+                golden.toString(), "--out", out.toString(), "--manifest", manifest.toString())));
+        Output unknown = cli(() -> assertEquals(1, AxiomMain.runCli("run", "--manifest", manifest.toString(),
+                "--tests", FAST + "#first," + HEAVY + "#noCycles", "--in-process", "--threads", "1")));
+        assertTrue(unknown.err().contains("1 requested test(s) are on no module classpath"), unknown.err());
+    }
+
+    @Test
+    void daemonRunFailsWhenARequestedTestIsOnNoClasspath(@TempDir Path temp) throws Exception {
+        Path manifest = fixtureManifest(temp);
+        int port;
+        try (java.net.ServerSocket free = new java.net.ServerSocket(0)) {
+            port = free.getLocalPort();
+        }
+        int daemonPort = port;
+        cli(() -> dev.axiom.runner.AxiomDaemon.startServer(daemonPort, manifest, null, 1));
+        try {
+            // Before: HTTP 200 and exit 0, with the missing test only in a warning on the daemon's stderr
+            Output missing = cli(() -> assertEquals(1, dev.axiom.runner.AxiomDaemon.sendRunRequest(
+                    daemonPort, FAST + "#first,com.gone.NoSuchTest#t", false)));
+            assertTrue(missing.out().contains("1 tests (1 passed, 0 failed)"), missing.out());
+            assertTrue(missing.out().contains("1 requested test(s) are on no module classpath"), missing.out());
+            assertTrue(missing.out().contains("(HTTP 500)"), missing.out());
+
+            Output ok = cli(() -> assertEquals(0, dev.axiom.runner.AxiomDaemon.sendRunRequest(
+                    daemonPort, FAST + "#first", false)));
+            assertFalse(ok.out().contains("no module classpath"), ok.out());
+        } finally {
+            java.net.http.HttpClient.newHttpClient().send(
+                    java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + daemonPort + "/shutdown")).build(),
+                    java.net.http.HttpResponse.BodyHandlers.discarding());
+        }
+    }
+
+    @Test
     void aRefusedBuildExitsWithCode3BeforeAnythingRuns(@TempDir Path temp) throws Exception {
         Path manifest = fixtureManifest(temp);
         Path repo = Files.createDirectories(temp.resolve("repo"));
