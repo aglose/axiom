@@ -4,7 +4,7 @@ title: Changelog
 
 # Changelog
 
-## Unreleased
+## v0.4.3
 
 ### A test task behind a bytecode transform gets its manifest row, and a row that cannot be written fails the export
 Found by the same blind mutation study, on v0.4.0: a one-line change to a module's main code failed one of its tests under Gradle; axiom selected that test, but the PR job passed.
