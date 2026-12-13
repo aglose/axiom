@@ -47,7 +47,10 @@ public final class AxiomDaemon {
             try {
                 // Same forms as `axiom run --tests`, including @file (the daemon is localhost-only)
                 List<String> testIds = testsParam.isBlank() ? List.of() : AxiomRunner.parseTestsArg(testsParam);
+                AxiomRunner.LAST_UNMATCHED.set(0);
                 AxiomRunner.RunSummary summary = pool.execute(testIds);
+                // A requested test on no module classpath did not run: the request fails, as `axiom run` does
+                int notRun = AxiomRunner.LAST_UNMATCHED.get();
                 long totalMs = (System.nanoTime() - t0) / 1_000_000L;
                 StringBuilder out = new StringBuilder();
                 out.append(String.format("[axiom-daemon] %d tests (%d passed, %d failed) | exec=%d ms | rpc=%d ms%n",
@@ -58,8 +61,12 @@ public final class AxiomDaemon {
                 for (String f : summary.failures()) {
                     out.append("  FAIL: ").append(f).append('\n');
                 }
+                if (notRun > 0) {
+                    out.append(String.format("[axiom-daemon] ERROR: %d requested test(s) are on no module classpath of %s"
+                            + " and did not run%n", notRun, manifestFile));
+                }
                 byte[] bytes = out.toString().getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(summary.failed() == 0 ? 200 : 500, bytes.length);
+                exchange.sendResponseHeaders(summary.failed() == 0 && notRun == 0 ? 200 : 500, bytes.length);
                 try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
             } catch (Throwable t) {
                 byte[] err = ("ERROR: " + t + "\n").getBytes(StandardCharsets.UTF_8);

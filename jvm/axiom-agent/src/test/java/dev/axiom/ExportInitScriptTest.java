@@ -1,0 +1,263 @@
+package dev.axiom;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.gradle.testkit.runner.BuildResult;
+import org.gradle.testkit.runner.GradleRunner;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * {@code axiom-export.init.gradle.kts} in a real (nested) Gradle build of a generated project.
+ *
+ * <p>The miss: a module applied a plugin that registers a bytecode transform for its unit tests (as
+ * AGP's {@code transformClassesWith} does, which adds {@code transform<Variant>UnitTestClassesWithAsm}).
+ * The Test task's classpath then holds a value mapped from the output of a task that has not run when
+ * the configuration cache is stored. The export resolved the classpath at that moment, the
+ * resolution threw, and the task got no row: its tests were selected, but `axiom run` ran none of
+ * them. Here the {@code fixture.instrumented-tests} plugin builds the same shape without AGP.
+ */
+class ExportInitScriptTest {
+
+    private static final String PLUGIN = """
+            package fixture;
+
+            import java.io.File;
+            import java.io.IOException;
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.util.stream.Stream;
+            import org.gradle.api.DefaultTask;
+            import org.gradle.api.Plugin;
+            import org.gradle.api.Project;
+            import org.gradle.api.file.ConfigurableFileCollection;
+            import org.gradle.api.file.DirectoryProperty;
+            import org.gradle.api.file.FileCollection;
+            import org.gradle.api.provider.Provider;
+            import org.gradle.api.tasks.InputFiles;
+            import org.gradle.api.tasks.OutputDirectory;
+            import org.gradle.api.tasks.SourceSetContainer;
+            import org.gradle.api.tasks.TaskAction;
+            import org.gradle.api.tasks.TaskProvider;
+            import org.gradle.api.tasks.testing.Test;
+
+            /** Routes the test classes through a task that rewrites them, as a bytecode transform does. */
+            public class InstrumentedTestsPlugin implements Plugin<Project> {
+                public abstract static class InstrumentClasses extends DefaultTask {
+                    @InputFiles public abstract ConfigurableFileCollection getClasses();
+                    @OutputDirectory public abstract DirectoryProperty getOutputDir();
+
+                    @TaskAction public void instrument() throws IOException {
+                        Path out = getOutputDir().get().getAsFile().toPath();
+                        for (File root : getClasses().getFiles()) {
+                            if (!root.isDirectory()) continue;
+                            try (Stream<Path> files = Files.walk(root.toPath())) {
+                                for (Path p : (Iterable<Path>) files::iterator) {
+                                    if (!Files.isRegularFile(p)) continue;
+                                    Path target = out.resolve(root.toPath().relativize(p).toString());
+                                    Files.createDirectories(target.getParent());
+                                    Files.copy(p, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                @Override public void apply(Project project) {
+                    project.getPluginManager().apply("java");
+                    FileCollection testClasses = project.getExtensions().getByType(SourceSetContainer.class)
+                            .getByName("test").getOutput().getClassesDirs();
+                    TaskProvider<InstrumentClasses> instrument = project.getTasks().register(
+                            "instrumentTestClasses", InstrumentClasses.class, t -> {
+                                t.getClasses().from(testClasses);
+                                t.getOutputDir().set(project.getLayout().getBuildDirectory().dir("instrumented/test"));
+                            });
+                    // A value MAPPED from the task's output: reading it before the task ran throws
+                    Provider<File> instrumented = instrument.flatMap(InstrumentClasses::getOutputDir).map(d -> d.getAsFile());
+                    project.getTasks().named("test", Test.class, test -> {
+                        FileCollection rest = test.getClasspath().minus(testClasses);
+                        test.setClasspath(project.files(instrumented).plus(rest));
+                        test.setTestClassesDirs(project.files(instrumented));
+                    });
+                }
+            }
+            """;
+
+    private static final String TEST_CLASS = """
+            package fixture.app;
+
+            public class ThingTest {
+                public void works() {}
+            }
+            """;
+
+    private static Path initScript;
+
+    @BeforeAll
+    static void locateInitScript() {
+        String dir = System.getProperty("axiom.test.initScripts");
+        Path base = dir != null ? Path.of(dir) : Path.of("../../gradle").toAbsolutePath().normalize();
+        initScript = base.resolve("axiom-export.init.gradle.kts");
+        assertTrue(Files.isRegularFile(initScript), "no init script at " + initScript);
+    }
+
+    @Test
+    void aTestTaskWhoseClasspathHoldsAMappedTaskOutputGetsItsRowWithAndWithoutTheConfigurationCache(@TempDir Path temp)
+            throws Exception {
+        Path project = fixture(temp, false);
+
+        for (String mode : List.of("--configuration-cache", "--no-configuration-cache")) {
+            Path manifest = temp.resolve("classpaths" + mode + ".tsv");
+            BuildResult r = export(project, manifest, mode).build();
+            assertFalse(r.getOutput().contains("[axiom]"), r.getOutput());
+
+            Map<String, String[]> rows = rows(manifest);
+            assertEquals(List.of(":instrumented|test", ":plain|test"), rows.keySet().stream().sorted().toList(), mode);
+
+            // The row names the rewritten classes, as the Test task runs them, and they exist:
+            // axiomPrepareTests built them before the classpath was read
+            Path instrumented = project.resolve("instrumented/build/instrumented/test").toRealPath();
+            String[] row = rows.get(":instrumented|test");
+            List<String> classpath = List.of(row[3].split(File.pathSeparator));
+            assertTrue(classpath.stream().anyMatch(e -> Path.of(e).equals(instrumented)), String.join("\n", classpath));
+            assertFalse(classpath.stream().anyMatch(e -> e.endsWith("classes/java/test")), String.join("\n", classpath));
+            assertTrue(Files.isRegularFile(instrumented.resolve("fixture/app/ThingTest.class")));
+            assertEquals(List.of(instrumented.toString()), launch(row, "testClassesDir"), mode);
+            assertEquals(List.of(project.resolve("instrumented").toRealPath().toString()), launch(row, "workingDir"), mode);
+
+            String[] plain = rows.get(":plain|test");
+            assertEquals(List.of(project.resolve("plain/build/classes/java/test").toRealPath().toString()),
+                    launch(plain, "testClassesDir"), mode);
+            // Gradle runs only the class files the task's patterns let through, and so does axiom
+            assertEquals(List.of("**/screenshot/**", "ui/*.class"), launch(plain, "exclude"), mode);
+            assertEquals(List.of(), launch(row, "exclude"), mode);
+            // The other test task of :plain, with its own patterns
+            assertEquals(List.of("integrationTest"), launch(plain, "otherTask"), mode);
+            assertEquals(List.of("integrationTest:ui/**"), launch(plain, "otherExclude"), mode);
+        }
+
+        // A build that reuses the stored configuration writes the same rows
+        Path first = temp.resolve("reuse-1.tsv");
+        Path second = temp.resolve("reuse-2.tsv");
+        export(project, first, "--configuration-cache").build();
+        Files.move(first, second);
+        BuildResult reused = export(project, first, "--configuration-cache").build();
+        assertTrue(reused.getOutput().contains("Reusing configuration cache"), reused.getOutput());
+        assertEquals(sortedLines(second), sortedLines(first));
+    }
+
+    @Test
+    void aClasspathThatCannotBeResolvedFailsTheExportUnlessItIsAllowed(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, true);
+        Path manifest = temp.resolve("classpaths.tsv");
+
+        BuildResult failed = export(project, manifest, "--no-configuration-cache").buildAndFail();
+        assertTrue(failed.getOutput().contains("axiomExportClasspath could not resolve 1 test task(s)"), failed.getOutput());
+        assertTrue(failed.getOutput().contains(":broken:test: classpath: "), failed.getOutput());
+        assertTrue(failed.getOutput().contains("the classpath of this fixture cannot be resolved"), failed.getOutput());
+
+        Files.deleteIfExists(manifest);
+        BuildResult allowed = export(project, manifest, "--no-configuration-cache", "-Daxiom.export.allowUnresolved=true")
+                .build();
+        assertTrue(allowed.getOutput().contains("WARNING: axiomExportClasspath left 1 test task(s) out of the manifest"),
+                allowed.getOutput());
+        assertTrue(allowed.getOutput().contains(":broken:test"), allowed.getOutput());
+        // The other tasks still get their rows
+        assertEquals(List.of(":instrumented|test", ":plain|test"), rows(manifest).keySet().stream().sorted().toList());
+    }
+
+    // ---- fixture ---------------------------------------------------------------------------
+
+    private static GradleRunner export(Path project, Path manifest, String... args) {
+        List<String> all = new ArrayList<>(List.of(
+                "-I", initScript.toString(), "-Daxiom.manifest=" + manifest, "axiomExportClasspath", "--stacktrace"));
+        all.addAll(List.of(args));
+        return GradleRunner.create().withProjectDir(project.toFile()).withArguments(all).forwardOutput();
+    }
+
+    private static Path fixture(Path temp, boolean withBrokenModule) throws Exception {
+        Path root = Files.createDirectories(temp.resolve("project"));
+        write(root.resolve("settings.gradle"), "rootProject.name = 'fixture'\ninclude ':plain', ':instrumented'"
+                + (withBrokenModule ? ", ':broken'" : "") + "\n");
+        write(root.resolve("buildSrc/build.gradle"), """
+                plugins { id 'java-gradle-plugin' }
+                gradlePlugin {
+                    plugins {
+                        instrumentedTests {
+                            id = 'fixture.instrumented-tests'
+                            implementationClass = 'fixture.InstrumentedTestsPlugin'
+                        }
+                    }
+                }
+                """);
+        write(root.resolve("buildSrc/src/main/java/fixture/InstrumentedTestsPlugin.java"), PLUGIN);
+        write(root.resolve("plain/build.gradle"), """
+                plugins { id 'java' }
+                tasks.named('test') {
+                    exclude 'ui/*.class'
+                    exclude '**/screenshot/**'
+                }
+                tasks.register('integrationTest', Test) {
+                    testClassesDirs = sourceSets.test.output.classesDirs
+                    classpath = sourceSets.test.runtimeClasspath
+                    exclude 'ui/**'
+                }
+                """);
+        write(root.resolve("plain/src/test/java/fixture/app/ThingTest.java"), TEST_CLASS);
+        write(root.resolve("instrumented/build.gradle"), "plugins { id 'fixture.instrumented-tests' }\n");
+        write(root.resolve("instrumented/src/test/java/fixture/app/ThingTest.java"), TEST_CLASS);
+        if (withBrokenModule) {
+            write(root.resolve("broken/build.gradle"), """
+                    plugins { id 'java' }
+                    // Its task dependencies are known (compileTestJava), but its files cannot be read
+                    def unreadable = tasks.named('compileTestJava').map {
+                        throw new IllegalStateException('the classpath of this fixture cannot be resolved')
+                    }
+                    tasks.named('test') { classpath = files(unreadable) }
+                    """);
+        }
+        return root;
+    }
+
+    private static void write(Path file, String text) throws Exception {
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, text, StandardCharsets.UTF_8);
+    }
+
+    /** The manifest's rows by "module|task". */
+    private static Map<String, String[]> rows(Path manifest) throws Exception {
+        Map<String, String[]> rows = new LinkedHashMap<>();
+        for (String line : Files.readAllLines(manifest)) {
+            if (line.isBlank()) continue;
+            String[] cols = line.split("\t", -1);
+            assertEquals(7, cols.length, line);
+            rows.put(cols[0] + "|" + cols[1], cols);
+        }
+        return rows;
+    }
+
+    private static List<String> launch(String[] row, String key) {
+        String text = new String(Base64.getDecoder().decode(row[6]), StandardCharsets.UTF_8);
+        List<String> values = new ArrayList<>();
+        for (String line : text.split("\n")) {
+            if (line.startsWith(key + "=")) values.add(line.substring(key.length() + 1));
+        }
+        return values;
+    }
+
+    private static List<String> sortedLines(Path file) throws Exception {
+        return Files.readAllLines(file).stream().sorted().toList();
+    }
+}

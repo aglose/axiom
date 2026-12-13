@@ -606,8 +606,10 @@ public final class AxiomMain {
         long t0 = System.nanoTime();
         SelectionResult res = computeSelection(repo, goldenFile, target);
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        Set<String> filteredOut = new TreeSet<>();
         Map<String, List<AxiomRunner.ClassLocation>> index =
-                haveManifest || gradleFilterOut != null || gradleTasksOut != null ? AxiomRunner.indexTestClassRows(rows) : Map.of();
+                haveManifest || gradleFilterOut != null || gradleTasksOut != null
+                        ? AxiomRunner.indexTestClassRows(rows, filteredOut) : Map.of();
         List<String> unrunnable = new ArrayList<>();
         if (haveManifest) {
             // A selected test that no test task of the manifest has never runs. If its class is gone
@@ -615,12 +617,17 @@ public final class AxiomMain {
             // missing from the manifest (not exported, or its classpath could not be resolved), and
             // passing would skip a test that must run.
             Set<String> deleted = new TreeSet<>();
+            Set<String> leftOutByPatterns = new TreeSet<>();
             for (java.util.Iterator<String> it = res.toRun.iterator(); it.hasNext(); ) {
                 String tid = it.next();
                 AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
                 if (spec == null || !AxiomRunner.locateAll(index, spec.className()).isEmpty()) continue;
                 if (res.classesGoneAtHead().contains(spec.className())) {
                     deleted.add(tid);
+                    it.remove();
+                } else if (filteredOut.contains(spec.className())) {
+                    // The test task's include/exclude patterns leave the class out: Gradle does not run it
+                    leftOutByPatterns.add(tid);
                     it.remove();
                 } else {
                     unrunnable.add(tid);
@@ -629,6 +636,11 @@ public final class AxiomMain {
             if (!deleted.isEmpty()) {
                 System.out.printf("[axiom] %d selected test(s) are in classes deleted at HEAD and are left out, e.g. %s%n",
                         deleted.size(), AxiomRunner.sampleOf(deleted, 3));
+            }
+            if (!leftOutByPatterns.isEmpty()) {
+                System.out.printf("[axiom] %d selected test(s) are in classes that the exclude patterns of every test task of"
+                                + " their project leave out (Gradle does not run them either) and are left out, e.g. %s%n",
+                        leftOutByPatterns.size(), AxiomRunner.sampleOf(leftOutByPatterns, 3));
             }
         }
 

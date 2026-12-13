@@ -355,7 +355,7 @@ runs:
             echo "[axiom-action] Build status stamp ($STATUS):"
             if [ -f "$STATUS" ]; then sed 's/^/  /' "$STATUS"; else echo "  (none written)"; fi
             if [ "$GRADLE_RC" -ne 0 ]; then
-              echo "::error::Gradle failed (exit $GRADLE_RC). Not selecting or running tests: the classes may be stale." >&2
+              echo "::error::Gradle failed (exit $GRADLE_RC). Not selecting or running tests: the classes may be stale. If the log says axiomExportClasspath could not resolve a test task, that task's tests could not be run by axiom." >&2
               exit "$GRADLE_RC"
             fi
 
