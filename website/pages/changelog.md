@@ -4,6 +4,20 @@ title: Changelog
 
 # Changelog
 
+## v0.5.0
+
+### Every requested test id is accounted for, and the counts are per requested test
+Reported in #23: a run's `tests executed` did not match the number of selected ids, and nothing said which ids made up the gap.
+- **Counts changed (breaking for anything that parses them):** `N tests executed (P passed, F failed), S skipped` now counts requested tests, once per test task they run in. A parameterized test or a `@TestFactory` is one test however many invocations it has; before, each invocation counted. On a generated project of 3000 ids (4 Jupiter modules and 1 JUnit 4 module), v0.4.3 printed `3480 tests executed (3480 passed, 0 failed)`. v0.5.0 prints `2700 tests executed (2700 passed, 0 failed), 300 skipped` and `3000 requested ids: 2700 passed, 300 skipped; 0 unaccounted. 240 stand for more than one test execution`.
+- **Skipped is not passed.** `@Disabled`, JUnit 4 `@Ignore` (on a method or a class) and tests stopped by a failed assumption are counted as skipped and fail nothing. Before, an ignored JUnit 4 test counted as passed.
+- **One account line after the summary.** It says what became of each line of `--tests`: `passed`, `failed`, `skipped`, `aborted`, `covered_by_class` (the name is gone and the rest of its class ran in its place), `duplicate`, `other_lane`, `filtered_out`, `unmatched`, `invalid` or `unaccounted`. The outcomes add up to the number of requested ids.
+- **`--reconcile-out <file>`** writes that account as TSV: one row per line of `--tests` with `id`, `outcome`, `tasks`, `invocations` and `detail`. It is also written when nothing matched. **`--strict-reconcile`** exits 1 if an id is `unmatched`, `invalid` or `unaccounted`, even with `--allow-unmatched`. `--metrics-out` gains `skipped=`, one `ids.<outcome>=` line per outcome and `invocations=`. The action's job summary shows them.
+- **A requested test that cannot be shown to have run fails.** On the JUnit Platform the request is discovered before it runs. A method that is still there but is no test any more (its `@Test` was removed) used to vanish from the counts; now the rest of its class runs in its place, as for a renamed test. A stale unique id (its method is gone) used to make Jupiter fail the whole class with `failed to discover tests`; now it is treated as a gone name. A failure in `@BeforeAll`, `@AfterAll` or class initialization fails each requested test of the class. A gone name counts as covered only if a test that ran in its place passed. A worker that sends no outcome for a requested test fails it.
+- **Also found:** tests that are default methods of an interface are matched by name. A Kotlin name that contains `(` is no longer taken for another method that it starts with.
+- **Cost:** on that 3000-id project, with 12 interleaved runs each, `exec` went from 883 to 916 ms forked (`--threads 4`) and from 887 to 921 ms in-process (`--threads 1`): about 4%, or about 11 µs per requested id. The tests there have empty bodies, so on real tests the share is smaller. Sampled CPU time in the runner is the same as before.
+
+---
+
 ## v0.4.3
 
 ### A test task behind a bytecode transform gets its manifest row, and a row that cannot be written fails the export
