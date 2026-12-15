@@ -250,27 +250,59 @@ public final class Junit4ClassRun {
         RestOfClass rest;
         if (anyMatch && !(runner instanceof Filterable)) {
             // The runner ignored the filter, so the first pass already was the whole class
-            rest = new RestOfClass(seen.size(), firstUnrequestedFailure[0]);
+            int passedTests = 0;
+            synchronized (seen) {
+                for (String n : seen) {
+                    if (startedCount.getOrDefault(n, 0) > abortedCount.getOrDefault(n, 0) && !failed.containsKey(n)) passedTests++;
+                }
+            }
+            rest = new RestOfClass(seen.size(), passedTests, firstUnrequestedFailure[0]);
         } else {
             rest = runRestOfClass(testClass, acceptedByFilter);
         }
         String verdict;
+        // What the gone names come to when no verdict fails them: covered by the class only if a
+        // test that ran in their place passed; one that was ignored or stopped by an assumption proves nothing
+        String kind = "class";
         if (rest.failure != null) {
             verdict = "the requested name is not in " + testClass.getName()
                     + " any more; its other tests were run instead and one failed: " + rest.failure;
         } else if (!ranInFirstPass && rest.started == 0) {
             // Fail closed: a class that runs no test at all proves nothing
             verdict = "No tests found matching %s in " + testClass.getName() + sample(ancestorsOfTest.keySet());
-        } else {
+        } else if (rest.passed > 0) {
             verdict = null;
+        } else if (rest.started > 0) {
+            verdict = null;
+            kind = rest.aborted > 0 ? "aborted" : "skipped";
+        } else {
+            // Every test of the class was asked for by name: the gone names come to what those came to
+            verdict = null;
+            boolean anyPassed = false;
+            boolean anyAborted = false;
+            String firstFailure = null;
+            for (int i = 0; i < methodNames.length; i++) {
+                if (gone.contains(i) || outcomes[i] == null) continue;
+                if (outcomes[i].startsWith("failed\t")) {
+                    if (firstFailure == null) firstFailure = out[i] != null ? out[i] : methodNames[i];
+                }
+                anyPassed |= outcomes[i].startsWith("passed\t");
+                anyAborted |= outcomes[i].startsWith("aborted\t");
+            }
+            if (firstFailure != null) {
+                verdict = "the requested name is not in " + testClass.getName()
+                        + " any more; the class's other tests were run and one failed: " + firstFailure;
+            } else if (!anyPassed) {
+                kind = anyAborted ? "aborted" : "skipped";
+            }
         }
         List<String> goneNames = new ArrayList<>();
         for (int i : gone) {
             goneNames.add(methodNames[i]);
             out[i] = verdict == null ? null : verdict.replace("%s", methodNames[i]);
-            outcomes[i] = outcome(verdict == null ? "class" : "failed", rest.started);
+            outcomes[i] = outcome(verdict == null ? kind : "failed", rest.started);
         }
-        if (verdict == null) {
+        if (verdict == null && "class".equals(kind)) {
             int shown = Math.min(3, goneNames.size());
             notes.add(testClass.getName() + ": " + goneNames.size()
                     + " requested test name(s) are not in the class any more " + goneNames.subList(0, shown)
@@ -282,18 +314,30 @@ public final class Junit4ClassRun {
 
     /** How many tests of the second pass started, and the first failure among them. */
     private static final class RestOfClass {
+        /** Tests that started or were ignored. */
         final int started;
+        /** Tests that started and neither failed nor were stopped by an assumption. */
+        final int passed;
+        /** Tests stopped by an assumption. */
+        final int aborted;
         final String failure;
 
-        RestOfClass(int started, String failure) {
+        RestOfClass(int started, int passed, String failure) {
+            this(started, passed, 0, failure);
+        }
+
+        RestOfClass(int started, int passed, int aborted, String failure) {
             this.started = started;
+            this.passed = passed;
+            this.aborted = aborted;
             this.failure = failure;
         }
     }
 
     /** Runs every test of the class that the first pass did not let through. */
     private static RestOfClass runRestOfClass(Class<?> testClass, final Set<Description> alreadyRun) {
-        final int[] started = {0};
+        // started (or ignored), ran, aborted, failed
+        final int[] started = {0, 0, 0, 0};
         final String[] failure = {null};
         try {
             Runner runner = Request.aClass(testClass).getRunner();
@@ -318,6 +362,7 @@ public final class Junit4ClassRun {
                 public void testStarted(Description d) {
                     synchronized (started) {
                         started[0]++;
+                        started[1]++;
                     }
                 }
 
@@ -329,7 +374,17 @@ public final class Junit4ClassRun {
                 }
 
                 @Override
+                public void testAssumptionFailure(Failure f) {
+                    synchronized (started) {
+                        started[2]++;
+                    }
+                }
+
+                @Override
                 public void testFailure(Failure f) {
+                    synchronized (started) {
+                        started[3]++;
+                    }
                     synchronized (failure) {
                         if (failure[0] == null) failure[0] = String.valueOf(f);
                     }
@@ -341,7 +396,7 @@ public final class Junit4ClassRun {
         } catch (Throwable t) {
             if (failure[0] == null) failure[0] = String.valueOf(t);
         }
-        return new RestOfClass(started[0], failure[0]);
+        return new RestOfClass(started[0], Math.max(0, started[1] - started[2] - started[3]), started[2], failure[0]);
     }
 
     /** Every test under {@code d}, mapped to the display and method names of its ancestors. */

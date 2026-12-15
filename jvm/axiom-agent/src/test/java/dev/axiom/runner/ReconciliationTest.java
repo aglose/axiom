@@ -182,21 +182,56 @@ class ReconciliationTest {
     @Test
     void withoutTheLauncherAFailedTestStaysFailedWhenAfterEachAborts() {
         // A loader that hides the JUnit Platform launcher and JUnit 4 takes the direct Jupiter path
-        ClassLoader noLauncher = new ClassLoader(loader()) {
-            @Override
-            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-                if (name.startsWith("org.junit.platform.launcher.") || name.startsWith("org.junit.runner.")) {
-                    throw new ClassNotFoundException(name);
-                }
-                return super.loadClass(name, resolve);
-            }
-        };
         String cls = PKG + "AfterEachAbortsFixture";
-        TestExecution.ClassResult r = TestExecution.runClass(noLauncher, cls, List.of(TestExecution.parse(cls + "#fails")));
+        TestExecution.ClassResult r = TestExecution.runClass(noLauncher(), cls, List.of(TestExecution.parse(cls + "#fails")));
         assertEquals(List.of(TestExecution.FAILED), kinds(r), r.failures().toString());
         assertTrue(r.failures().toString().contains("the real failure"), r.failures().toString());
         // Through the Platform the same class fails the same way
         assertEquals(List.of(TestExecution.FAILED), kinds(runClass(cls, "fails")));
+    }
+
+    // ---- What the third review found -----------------------------------------------------
+
+    @Test
+    void aJupiterTestInAClassWithJunit4TestsRunsOnThePlatformAndItsFailureCounts() {
+        TestExecution.ClassResult modern = runClass(PKG + "MixedEnginesFixture", "modern");
+        assertEquals(List.of(TestExecution.FAILED), kinds(modern), modern.notes().toString());
+        TestExecution.ClassResult both = runClass(PKG + "MixedEnginesFixture", "legacy", "modern");
+        assertEquals(List.of(TestExecution.PASSED, TestExecution.FAILED), kinds(both), both.notes().toString());
+        assertEquals(1, both.passed());
+        assertEquals(1, both.failed());
+        TestExecution.ClassResult inherited = runClass(PKG + "JupiterOnJunit4BaseFixture", "sub");
+        assertEquals(List.of(TestExecution.FAILED), kinds(inherited), inherited.notes().toString());
+        TestExecution.ClassResult base = runClass(PKG + "JupiterOnJunit4BaseFixture", "baseLegacy");
+        assertEquals(List.of(TestExecution.PASSED), kinds(base), base.failures().toString());
+    }
+
+    @Test
+    void withoutTheLauncherAFailureInAfterEachAfterAnAbortFailsTheTest() {
+        String cls = PKG + "AbortThenAfterEachFailsFixture";
+        TestExecution.ClassResult r = TestExecution.runClass(noLauncher(), cls, List.of(TestExecution.parse(cls + "#aborts")));
+        assertEquals(List.of(TestExecution.FAILED), kinds(r), r.failures().toString());
+        assertEquals(List.of(TestExecution.FAILED), kinds(runClass(cls, "aborts")));
+    }
+
+    @Test
+    void aGoneNameWhoseClassHasOnlyRequestedTestsComesToWhatTheyCameTo() {
+        TestExecution.ClassResult jupiter = runClass(PKG + "OnlyTestFailsFixture", "renamedTo", "renamedFrom");
+        assertEquals(List.of(TestExecution.FAILED, TestExecution.FAILED), kinds(jupiter), jupiter.notes().toString());
+        assertEquals(0, jupiter.passed());
+        TestExecution.ClassResult junit4 = runClass(PKG + "Junit4OnlyTestFailsFixture", "renamedTo", "renamedFrom");
+        assertEquals(List.of(TestExecution.FAILED, TestExecution.FAILED), kinds(junit4), junit4.notes().toString());
+        assertEquals(0, junit4.passed());
+        TestExecution.ClassResult aborted = runClass(PKG + "AbortingStandInFixture", "renamedTo", "renamedFrom");
+        assertEquals(List.of(TestExecution.ABORTED, TestExecution.ABORTED), kinds(aborted), aborted.notes().toString());
+    }
+
+    @Test
+    void aJunit4GoneNameIsNotCoveredByTestsThatWereIgnoredOrStoppedByAnAssumption() {
+        TestExecution.ClassResult r = runClass(PKG + "Junit4NothingPassesFixture", "renamedFrom");
+        assertEquals(List.of(TestExecution.ABORTED), kinds(r), r.notes().toString());
+        assertEquals(0, r.passed());
+        assertEquals(1, r.skipped());
     }
 
     @Test
@@ -388,6 +423,19 @@ class ReconciliationTest {
 
     private static ClassLoader loader() {
         return ReconciliationTest.class.getClassLoader();
+    }
+
+    /** A loader that hides the JUnit Platform launcher and JUnit 4, so Jupiter classes take the direct path. */
+    private static ClassLoader noLauncher() {
+        return new ClassLoader(loader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (name.startsWith("org.junit.platform.launcher.") || name.startsWith("org.junit.runner.")) {
+                    throw new ClassNotFoundException(name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
     }
 
     private static TestExecution.ClassResult runClass(String className, String... methods) {

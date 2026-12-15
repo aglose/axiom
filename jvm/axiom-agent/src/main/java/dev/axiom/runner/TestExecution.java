@@ -123,7 +123,13 @@ public final class TestExecution {
                     && (hasJunit4Tests(testClass) || runWith || isJunit3Class(testClass));
             boolean hasJunitPlatform = hasClass(cl, "org.junit.platform.launcher.core.LauncherFactory");
 
-            if (hasJunitPlatform && (hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
+            // A class with JUnit 4 tests may have Jupiter tests too (a class half migrated, or one that
+            // extends a JUnit 4 base class): those run on the JUnit Platform, as Gradle runs them
+            boolean[] jupiterTest = hasJunitPlatform && hasJunit4 && !runWith && !hasUniqueIds && !isArchUnit
+                    ? jupiterTests(testClass, specs) : null;
+            if (jupiterTest != null) {
+                splitBetweenEngines(cl, testClass, specs, jupiterTest, tally);
+            } else if (hasJunitPlatform && (hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
                 viaJUnitPlatform(cl, testClass, specs, isArchUnit, tally);
             } else if (hasJunit4) {
                 viaJUnit4(cl, testClass, specs, tally);
@@ -144,6 +150,60 @@ public final class TestExecution {
             tally.failures.add(className + " -> " + cause + (root == cause ? "" : " (caused by " + root + ")"));
         }
         return tally.result(className, specs);
+    }
+
+    /** Which requests name a JUnit Jupiter test method; null if none does. */
+    private static boolean[] jupiterTests(Class<?> testClass, List<Requested> specs) {
+        boolean[] out = new boolean[specs.size()];
+        boolean any = false;
+        for (int i = 0; i < out.length; i++) {
+            for (Method m : methodsNamed(testClass, bareName(specs.get(i).methodName()))) {
+                if (isTestable(m.getAnnotations(), new HashSet<>())) {
+                    out[i] = true;
+                    any = true;
+                    break;
+                }
+            }
+        }
+        return any ? out : null;
+    }
+
+    /** Annotated {@code @Testable}, directly or through an annotation ({@code @Test}, {@code @ParameterizedTest}, ...). */
+    private static boolean isTestable(java.lang.annotation.Annotation[] annotations, Set<String> seen) {
+        for (var ann : annotations) {
+            Class<?> type = ann.annotationType();
+            String name = type.getName();
+            if ("org.junit.platform.commons.annotation.Testable".equals(name)) return true;
+            if (name.startsWith("java.lang.") || !seen.add(name)) continue;
+            if (isTestable(type.getAnnotations(), seen)) return true;
+        }
+        return false;
+    }
+
+    /** Runs the Jupiter requests of a class on the JUnit Platform and the others on JUnit 4. */
+    private static void splitBetweenEngines(
+            ClassLoader cl, Class<?> testClass, List<Requested> specs, boolean[] jupiterTest, Tally tally) throws Exception {
+        for (boolean platform : new boolean[] {true, false}) {
+            List<Integer> index = new ArrayList<>();
+            List<Requested> part = new ArrayList<>();
+            for (int i = 0; i < specs.size(); i++) {
+                if (jupiterTest[i] == platform) {
+                    index.add(i);
+                    part.add(specs.get(i));
+                }
+            }
+            if (part.isEmpty()) continue;
+            Tally sub = new Tally(part.size());
+            if (platform) {
+                viaJUnitPlatform(cl, testClass, part, false, sub);
+            } else {
+                viaJUnit4(cl, testClass, part, sub);
+            }
+            for (int k = 0; k < part.size(); k++) tally.outcomes[index.get(k)] = sub.outcomes[k];
+            tally.failures.addAll(sub.failures);
+            tally.notes.addAll(sub.notes);
+            tally.unattributedFailures += sub.unattributedFailures;
+        }
     }
 
     private static final class Tally {
@@ -946,8 +1006,16 @@ public final class TestExecution {
             boolean failed = false;
             boolean skipped = false;
             boolean aborted = false;
+            boolean claimedPassed = false;
+            boolean claimedFailed = false;
+            boolean claimedAborted = false;
             for (Node node : nodes.values()) {
                 if (node.test && node.started) ran++;
+                if (claimed.contains(node.uid) && node.test) {
+                    claimedPassed |= "SUCCESSFUL".equals(node.status);
+                    claimedFailed |= node.failed();
+                    claimedAborted |= "ABORTED".equals(node.status);
+                }
                 // A claimed node (a requested test, or a requested factory and what it made) has its own outcome
                 if (claimed.contains(node.uid)) continue;
                 if (node.test && node.started) standIns++;
@@ -962,8 +1030,13 @@ public final class TestExecution {
             // Nothing passed in its place: what replaced it aborted or is disabled, or an assumption in @BeforeAll stopped the class
             if (aborted) return new Outcome(ABORTED, standIns);
             if (skipped) return new Outcome(SKIPPED, standIns);
-            // Every test of the class was asked for by name and ran (a rename whose new name is selected too)
-            if (ran > 0) return new Outcome(CLASS, 0);
+            // Every test of the class was asked for by name and ran (a rename whose new name is selected
+            // too): the gone names come to what those came to
+            if (ran > 0) {
+                if (claimedFailed) return new Outcome(FAILED, 0);
+                if (claimedPassed) return new Outcome(CLASS, 0);
+                return new Outcome(claimedAborted ? ABORTED : SKIPPED, 0);
+            }
             return null;
         }
 
@@ -1143,11 +1216,20 @@ public final class TestExecution {
                 thrown = t;
             }
             if (inst != null) {
-                try {
-                    for (Method a : afterEach) a.invoke(inst);
-                } catch (Throwable t) {
-                    if (thrown == null) thrown = t;
-                    else thrown.addSuppressed(t);
+                for (Method a : afterEach) {
+                    try {
+                        a.invoke(inst);
+                    } catch (Throwable t) {
+                        // As Jupiter does: the first failure wins, but a failure replaces an abort
+                        if (thrown == null) {
+                            thrown = t;
+                        } else if (isAbort(thrown) && !isAbort(t)) {
+                            t.addSuppressed(thrown);
+                            thrown = t;
+                        } else {
+                            thrown.addSuppressed(t);
+                        }
+                    }
                 }
             }
             if (thrown == null) {
@@ -1155,7 +1237,7 @@ public final class TestExecution {
             } else {
                 Throwable t = thrown;
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
-                if (isA(cause.getClass(), "org.opentest4j.TestAbortedException")) {
+                if (isAbort(t)) {
                     // A failed assumption stops the test; it is no failure
                     tally.outcomes[i] = new Outcome(ABORTED, 1);
                     continue;
@@ -1164,6 +1246,12 @@ public final class TestExecution {
                 tally.failures.add(spec.id() + " -> " + cause);
             }
         }
+    }
+
+    /** A failed assumption, as a reflective call throws it. */
+    private static boolean isAbort(Throwable t) {
+        Throwable cause = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+        return isA(cause.getClass(), "org.opentest4j.TestAbortedException");
     }
 
     private static boolean hasAnnotation(java.lang.annotation.Annotation[] annotations, String name) {
