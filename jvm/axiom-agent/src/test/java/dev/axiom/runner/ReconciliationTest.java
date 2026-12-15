@@ -354,6 +354,41 @@ class ReconciliationTest {
         assertEquals(0, r.failed());
     }
 
+    // ---- What the sixth review found -----------------------------------------------------
+
+    @Test
+    void anOverrideOfAnInheritedJunit4TestKeepsItsOwnOutcomeInAMixedClass() {
+        TestExecution.ClassResult foo = runClass(PKG + "OverrideInMixedFixture", "foo");
+        assertEquals(List.of(TestExecution.ABORTED), kinds(foo), foo.notes().toString());
+        TestExecution.ClassResult bar = runClass(PKG + "OverrideInMixedFixture", "bar");
+        assertEquals(List.of(TestExecution.SKIPPED), kinds(bar), bar.notes().toString());
+        assertEquals(0, foo.passed() + bar.passed());
+    }
+
+    @Test
+    void aJunit4RowRequestedByNameIsOnlyThatRowOnTheVintageEngine() throws Exception {
+        String vintage = System.getProperty("axiom.test.vintageEngine");
+        List<java.net.URL> urls = new ArrayList<>();
+        for (String entry : (fixtureClasspath() + File.pathSeparator + vintage).split(File.pathSeparator)) {
+            if (!entry.isBlank()) urls.add(new File(entry).toURI().toURL());
+        }
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        try (java.net.URLClassLoader withVintage = new java.net.URLClassLoader(
+                urls.toArray(new java.net.URL[0]), ClassLoader.getPlatformClassLoader())) {
+            Thread.currentThread().setContextClassLoader(withVintage);
+            String cls = PKG + "VintageRowsFixture";
+            // The unique id sends the class through the JUnit Platform, where t[1] is found by its method
+            String uid = "[engine:junit-vintage]/[runner:" + cls + "]/[test:%5B0%5D]/[test:u%5B0%5D(" + cls + ")]";
+            TestExecution.ClassResult r = TestExecution.runClass(withVintage, cls,
+                    List.of(TestExecution.parse(cls + "#t[0]"), TestExecution.parse(uid)));
+            assertEquals(TestExecution.PASSED, r.outcomes().get(0).kind(), r.failures().toString());
+            assertEquals(1, r.outcomes().get(0).invocations(), r.outcomes().toString());
+        } finally {
+            TestExecution.forget(null);
+            Thread.currentThread().setContextClassLoader(previous);
+        }
+    }
+
     @Test
     void aDuplicateOfAnIdThatDidNotRunDoesNotSayItRan() {
         Reconciliation rec = new Reconciliation();

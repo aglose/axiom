@@ -156,6 +156,8 @@ public final class TestExecution {
     private static final int ON_PLATFORM = 2;
     /** On the JUnit Platform only for what may stand in there: a Platform that finds nothing in the class proves nothing. */
     private static final int STAND_IN = 4;
+    /** The name is a method of the class, though no test by its own annotations. */
+    private static final int A_METHOD = 8;
 
     /**
      * For a class that has JUnit 4 tests and Jupiter tests too, the engines each request runs
@@ -174,9 +176,9 @@ public final class TestExecution {
             int on = 0;
             for (Method m : named) {
                 if (isTestable(m.getAnnotations(), new HashSet<>())) on |= ON_PLATFORM;
-                if (hasAnnotation(m.getAnnotations(), "org.junit.Test") || (junit3 && m.getName().startsWith("test"))) on |= ON_JUNIT4;
+                if (isJunit4Test(testClass, m) || (junit3 && m.getName().startsWith("test"))) on |= ON_JUNIT4;
             }
-            out[i] = on == 0 ? ON_JUNIT4 | ON_PLATFORM | STAND_IN : on;
+            out[i] = on != 0 ? on : ON_JUNIT4 | ON_PLATFORM | STAND_IN | (named.isEmpty() ? 0 : A_METHOD);
         }
         return out;
     }
@@ -251,7 +253,14 @@ public final class TestExecution {
                 boolean both = (engines[i] & (ON_JUNIT4 | ON_PLATFORM)) == (ON_JUNIT4 | ON_PLATFORM);
                 // A request that one engine gave no outcome fails (fail closed), even if the other ran it
                 Outcome got = sub.outcomes[k] != null ? sub.outcomes[k] : new Outcome(FAILED, 0);
-                tally.outcomes[i] = both && tally.outcomes[i] != null ? worse(tally.outcomes[i], got) : got;
+                if (both && tally.outcomes[i] != null && engine == ON_JUNIT4 && (engines[i] & A_METHOD) != 0
+                        && !CLASS.equals(got.kind())) {
+                    // JUnit 4 ran the name itself (an override of an inherited @Test without an
+                    // annotation of its own): what it came to is the outcome, not the Jupiter stand-ins
+                    tally.outcomes[i] = got;
+                } else {
+                    tally.outcomes[i] = both && tally.outcomes[i] != null ? worse(tally.outcomes[i], got) : got;
+                }
             }
             tally.failures.addAll(sub.failures);
             tally.notes.addAll(sub.notes);
@@ -853,7 +862,9 @@ public final class TestExecution {
                 sourceName = memberName(source, "getFieldName");
                 sourceClass = memberName(source, "getClassName");
             }
-            return new Node(uid, parent == null ? null : String.valueOf(parent), test, sourceClass, sourceName);
+            Node node = new Node(uid, parent == null ? null : String.valueOf(parent), test, sourceClass, sourceName);
+            if (sourceName != null) node.displayName = String.valueOf(getDisplayName.invoke(identifier));
+            return node;
         }
 
         private static String memberName(Object source, String getter) {
@@ -941,6 +952,8 @@ public final class TestExecution {
         boolean skipped;
         /** SUCCESSFUL, ABORTED or FAILED once it finished. */
         String status;
+        /** Set for nodes with a method or field source. */
+        String displayName;
 
         Node(String uid, String parent, boolean test, String sourceClass, String sourceName) {
             this.uid = uid;
@@ -990,12 +1003,18 @@ public final class TestExecution {
             }
             String name = spec.methodName();
             String bare = bareName(name);
+            // A row of a JUnit 4 parameterized test (t[1], run by the vintage engine) is the row
+            // itself when the run has it, not every row of its method
+            Set<String> row = new java.util.LinkedHashSet<>();
             for (Node node : nodes.values()) {
                 if (node.sourceName == null) continue;
                 if (!node.sourceName.equals(name) && !node.sourceName.equals(bare)) continue;
-                if (anyClass || inHierarchy(testClass, node.sourceClass)) out.add(node.uid);
+                if (anyClass || inHierarchy(testClass, node.sourceClass)) {
+                    out.add(node.uid);
+                    if (!name.equals(bare) && (node.sourceName.equals(name) || name.equals(node.displayName))) row.add(node.uid);
+                }
             }
-            return out;
+            return row.isEmpty() ? out : row;
         }
 
         private static boolean inHierarchy(Class<?> testClass, String className) {
@@ -1258,12 +1277,29 @@ public final class TestExecution {
         }
     }
 
+    /**
+     * Whether the class has a JUnit 4 test. JUnit 4 also runs a {@code @Test} method of a
+     * superclass that the class overrides without annotations, so superclasses are read too.
+     */
     private static boolean hasJunit4Tests(Class<?> testClass) {
-        for (Method m : testClass.getMethods()) {
-            for (var ann : m.getAnnotations()) {
-                if ("org.junit.Test".equals(ann.annotationType().getName())) {
+        for (Class<?> c = testClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isPublic(m.getModifiers()) && hasAnnotation(m.getAnnotations(), "org.junit.Test")) {
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    /** Whether JUnit 4 runs this method: it, or a method of a superclass that it overrides, has {@code @Test}. */
+    private static boolean isJunit4Test(Class<?> testClass, Method m) {
+        for (Class<?> c = testClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Method declared = c.getDeclaredMethod(m.getName(), m.getParameterTypes());
+                if (hasAnnotation(declared.getAnnotations(), "org.junit.Test")) return true;
+            } catch (NoSuchMethodException notHere) {
+                // not declared at this level
             }
         }
         return false;
