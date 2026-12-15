@@ -234,6 +234,78 @@ class ReconciliationTest {
         assertEquals(1, r.skipped());
     }
 
+    // ---- What the fourth review found ----------------------------------------------------
+
+    @Test
+    void withTheVintageEngineTheJupiterHalfOfAClassAddsNoFailureOfItsOwn() throws Exception {
+        String vintage = System.getProperty("axiom.test.vintageEngine");
+        assertNotNull(vintage, "the build passes the vintage engine's jar");
+        List<java.net.URL> urls = new ArrayList<>();
+        for (String entry : (fixtureClasspath() + File.pathSeparator + vintage).split(File.pathSeparator)) {
+            if (!entry.isBlank()) urls.add(new File(entry).toURI().toURL());
+        }
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        try (java.net.URLClassLoader withVintage = new java.net.URLClassLoader(
+                urls.toArray(new java.net.URL[0]), ClassLoader.getPlatformClassLoader())) {
+            Thread.currentThread().setContextClassLoader(withVintage);
+            String pass = PKG + "MixedEnginesPassFixture";
+            TestExecution.ClassResult modern = TestExecution.runClass(withVintage, pass, List.of(TestExecution.parse(pass + "#modern")));
+            assertEquals(List.of(TestExecution.PASSED), kinds(modern), modern.failures().toString());
+            assertEquals(0, modern.failed(), modern.failures().toString());
+            String mixed = PKG + "MixedEnginesFixture";
+            TestExecution.ClassResult both = TestExecution.runClass(withVintage, mixed,
+                    List.of(TestExecution.parse(mixed + "#legacy"), TestExecution.parse(mixed + "#modern")));
+            assertEquals(List.of(TestExecution.PASSED, TestExecution.FAILED), kinds(both), both.failures().toString());
+            assertEquals(1, both.failed(), both.failures().toString());
+            String overload = PKG + "OverloadAcrossEnginesFixture";
+            TestExecution.ClassResult foo = TestExecution.runClass(withVintage, overload, List.of(TestExecution.parse(overload + "#foo")));
+            assertEquals(List.of(TestExecution.FAILED), kinds(foo), foo.failures().toString());
+            assertEquals(1, foo.failed(), foo.failures().toString());
+        } finally {
+            TestExecution.forget(null);
+            Thread.currentThread().setContextClassLoader(previous);
+        }
+    }
+
+    @Test
+    void aNameThatBothEnginesHaveFailsIfEitherOfItsTestsFails() {
+        TestExecution.ClassResult r = runClass(PKG + "OverloadAcrossEnginesFixture", "foo");
+        assertEquals(List.of(TestExecution.FAILED), kinds(r), r.failures().toString());
+        assertEquals(1, r.failed());
+    }
+
+    @Test
+    void aGoneNameInAClassWithJunit4AndJupiterTestsIsStoodInForByBoth() {
+        TestExecution.ClassResult r = runClass(PKG + "GoneInMixedFixture", "renamedFrom");
+        assertEquals(List.of(TestExecution.FAILED), kinds(r), r.failures() + " " + r.notes());
+        assertEquals(0, r.passed());
+    }
+
+    @Test
+    void aGoneNameNextToARequestedFactoryThatFailedFails() {
+        TestExecution.ClassResult r = runClass(PKG + "FactoryPartlyFailsFixture", "f", "gone");
+        assertEquals(List.of(TestExecution.FAILED, TestExecution.FAILED), kinds(r), r.failures() + " " + r.notes());
+        assertEquals(0, r.passed());
+    }
+
+    @Test
+    void junit4StandInsAreCountedPerTestAcrossEnclosedClasses() {
+        TestExecution.ClassResult stopped = runClass(PKG + "EnclosedStoppedFixture", "a", "old");
+        assertEquals(List.of(TestExecution.PASSED, TestExecution.ABORTED), kinds(stopped), stopped.notes().toString());
+        assertEquals(1, stopped.passed());
+        TestExecution.ClassResult mixed = runClass(PKG + "EnclosedMixedFixture", "a", "old");
+        assertEquals(List.of(TestExecution.PASSED, TestExecution.CLASS), kinds(mixed), mixed.notes().toString());
+    }
+
+    @Test
+    void aRunnerThatCannotBeFilteredGivesGoneNamesWhatTheOtherTestsCameTo() {
+        TestExecution.ClassResult fails = runClass(PKG + "UnfilterableFailsFixture", "renamedTo", "renamedFrom");
+        assertEquals(List.of(TestExecution.FAILED, TestExecution.FAILED), kinds(fails), fails.notes().toString());
+        TestExecution.ClassResult nothing = runClass(PKG + "UnfilterableNothingPassesFixture", "renamedFrom");
+        assertEquals(List.of(TestExecution.ABORTED), kinds(nothing), nothing.notes().toString());
+        assertEquals(0, nothing.passed());
+    }
+
     @Test
     void aDuplicateOfAnIdThatDidNotRunDoesNotSayItRan() {
         Reconciliation rec = new Reconciliation();

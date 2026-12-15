@@ -249,14 +249,22 @@ public final class Junit4ClassRun {
         boolean ranInFirstPass = !seen.isEmpty() || classSkipped[0];
         RestOfClass rest;
         if (anyMatch && !(runner instanceof Filterable)) {
-            // The runner ignored the filter, so the first pass already was the whole class
+            // The runner ignored the filter, so the first pass already was the whole class: its
+            // tests that nobody asked for by name are what stood in
+            int standIns = 0;
             int passedTests = 0;
+            int abortedTests = 0;
             synchronized (seen) {
                 for (String n : seen) {
-                    if (startedCount.getOrDefault(n, 0) > abortedCount.getOrDefault(n, 0) && !failed.containsKey(n)) passedTests++;
+                    if (wanted.contains(n)) continue;
+                    standIns++;
+                    int started = startedCount.getOrDefault(n, 0);
+                    int aborted = abortedCount.getOrDefault(n, 0);
+                    if (aborted > 0) abortedTests++;
+                    if (started > aborted && !stoodInFailed.containsKey(bareMethodName(n))) passedTests++;
                 }
             }
-            rest = new RestOfClass(seen.size(), passedTests, firstUnrequestedFailure[0]);
+            rest = new RestOfClass(standIns, passedTests, abortedTests, firstUnrequestedFailure[0]);
         } else {
             rest = runRestOfClass(testClass, acceptedByFilter);
         }
@@ -272,7 +280,8 @@ public final class Junit4ClassRun {
             verdict = "No tests found matching %s in " + testClass.getName() + sample(ancestorsOfTest.keySet());
         } else if (rest.passed > 0) {
             verdict = null;
-        } else if (rest.started > 0) {
+        } else if (rest.started > 0 || rest.aborted > 0) {
+            // What ran in their place was ignored or stopped by an assumption (a class-level one too)
             verdict = null;
             kind = rest.aborted > 0 ? "aborted" : "skipped";
         } else {
@@ -322,10 +331,6 @@ public final class Junit4ClassRun {
         final int aborted;
         final String failure;
 
-        RestOfClass(int started, int passed, String failure) {
-            this(started, passed, 0, failure);
-        }
-
         RestOfClass(int started, int passed, int aborted, String failure) {
             this.started = started;
             this.passed = passed;
@@ -336,8 +341,12 @@ public final class Junit4ClassRun {
 
     /** Runs every test of the class that the first pass did not let through. */
     private static RestOfClass runRestOfClass(Class<?> testClass, final Set<Description> alreadyRun) {
-        // started (or ignored), ran, aborted, failed
-        final int[] started = {0, 0, 0, 0};
+        // Tests that started or were ignored; tests that started; tests (or classes) stopped by an
+        // assumption; tests that failed. Counted per test, since a class-level event pairs with no start
+        final int[] started = {0};
+        final Set<Description> ran = Collections.synchronizedSet(new HashSet<>());
+        final Set<Description> stopped = Collections.synchronizedSet(new HashSet<>());
+        final Set<Description> failedTests = Collections.synchronizedSet(new HashSet<>());
         final String[] failure = {null};
         try {
             Runner runner = Request.aClass(testClass).getRunner();
@@ -362,8 +371,8 @@ public final class Junit4ClassRun {
                 public void testStarted(Description d) {
                     synchronized (started) {
                         started[0]++;
-                        started[1]++;
                     }
+                    ran.add(d);
                 }
 
                 @Override
@@ -375,16 +384,12 @@ public final class Junit4ClassRun {
 
                 @Override
                 public void testAssumptionFailure(Failure f) {
-                    synchronized (started) {
-                        started[2]++;
-                    }
+                    stopped.add(f.getDescription());
                 }
 
                 @Override
                 public void testFailure(Failure f) {
-                    synchronized (started) {
-                        started[3]++;
-                    }
+                    failedTests.add(f.getDescription());
                     synchronized (failure) {
                         if (failure[0] == null) failure[0] = String.valueOf(f);
                     }
@@ -396,7 +401,13 @@ public final class Junit4ClassRun {
         } catch (Throwable t) {
             if (failure[0] == null) failure[0] = String.valueOf(t);
         }
-        return new RestOfClass(started[0], Math.max(0, started[1] - started[2] - started[3]), started[2], failure[0]);
+        int passed = 0;
+        synchronized (ran) {
+            for (Description d : ran) {
+                if (!stopped.contains(d) && !failedTests.contains(d)) passed++;
+            }
+        }
+        return new RestOfClass(started[0], passed, stopped.size(), failure[0]);
     }
 
     /** Every test under {@code d}, mapped to the display and method names of its ancestors. */

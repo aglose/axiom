@@ -125,10 +125,10 @@ public final class TestExecution {
 
             // A class with JUnit 4 tests may have Jupiter tests too (a class half migrated, or one that
             // extends a JUnit 4 base class): those run on the JUnit Platform, as Gradle runs them
-            boolean[] jupiterTest = hasJunitPlatform && hasJunit4 && !runWith && !hasUniqueIds && !isArchUnit
-                    ? jupiterTests(testClass, specs) : null;
-            if (jupiterTest != null) {
-                splitBetweenEngines(cl, testClass, specs, jupiterTest, tally);
+            int[] engines = hasJunitPlatform && hasJunit4 && !runWith && !hasUniqueIds && !isArchUnit
+                    ? engines(testClass, specs) : null;
+            if (engines != null) {
+                splitBetweenEngines(cl, testClass, specs, engines, tally);
             } else if (hasJunitPlatform && (hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
                 viaJUnitPlatform(cl, testClass, specs, isArchUnit, tally);
             } else if (hasJunit4) {
@@ -152,20 +152,48 @@ public final class TestExecution {
         return tally.result(className, specs);
     }
 
-    /** Which requests name a JUnit Jupiter test method; null if none does. */
-    private static boolean[] jupiterTests(Class<?> testClass, List<Requested> specs) {
-        boolean[] out = new boolean[specs.size()];
-        boolean any = false;
+    private static final int ON_JUNIT4 = 1;
+    private static final int ON_PLATFORM = 2;
+
+    /**
+     * For a class that has JUnit 4 tests and Jupiter tests too, the engines each request runs
+     * on; null for a class without Jupiter tests. A Jupiter test runs on the JUnit Platform and
+     * a JUnit 4 test on JUnit 4. A name that both have (an overload), a name that is gone and a
+     * method that is no test any more run on both, so whatever stands in for them in either
+     * half of the class counts.
+     */
+    private static int[] engines(Class<?> testClass, List<Requested> specs) {
+        if (!hasJupiterTests(testClass)) return null;
+        boolean junit3 = isJunit3Class(testClass);
+        int[] out = new int[specs.size()];
         for (int i = 0; i < out.length; i++) {
-            for (Method m : methodsNamed(testClass, bareName(specs.get(i).methodName()))) {
-                if (isTestable(m.getAnnotations(), new HashSet<>())) {
-                    out[i] = true;
-                    any = true;
-                    break;
-                }
+            List<Method> named = methodsNamed(testClass, specs.get(i).methodName());
+            if (named.isEmpty()) named = methodsNamed(testClass, bareName(specs.get(i).methodName()));
+            int on = 0;
+            for (Method m : named) {
+                if (isTestable(m.getAnnotations(), new HashSet<>())) on |= ON_PLATFORM;
+                if (hasAnnotation(m.getAnnotations(), "org.junit.Test") || (junit3 && m.getName().startsWith("test"))) on |= ON_JUNIT4;
+            }
+            out[i] = on == 0 ? ON_JUNIT4 | ON_PLATFORM : on;
+        }
+        return out;
+    }
+
+    /** Whether the class (or a class or interface above it) declares a Jupiter test method. */
+    private static boolean hasJupiterTests(Class<?> testClass) {
+        List<Class<?>> types = new ArrayList<>();
+        for (Class<?> c = testClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            types.add(c);
+            types.addAll(Arrays.asList(c.getInterfaces()));
+        }
+        for (int i = 0; i < types.size(); i++) {
+            Class<?> c = types.get(i);
+            if (i >= 1 && c.isInterface()) types.addAll(Arrays.asList(c.getInterfaces()));
+            for (Method m : c.getDeclaredMethods()) {
+                if (isTestable(m.getAnnotations(), new HashSet<>())) return true;
             }
         }
-        return any ? out : null;
+        return false;
     }
 
     /** Annotated {@code @Testable}, directly or through an annotation ({@code @Test}, {@code @ParameterizedTest}, ...). */
@@ -180,30 +208,58 @@ public final class TestExecution {
         return false;
     }
 
-    /** Runs the Jupiter requests of a class on the JUnit Platform and the others on JUnit 4. */
+    /**
+     * Runs the Jupiter requests of a class on the JUnit Platform (without the vintage engine,
+     * which would report the Jupiter methods as JUnit 4 tests it cannot find) and the JUnit 4
+     * requests on JUnit 4. A request that runs on both comes to the worse of the two.
+     */
     private static void splitBetweenEngines(
-            ClassLoader cl, Class<?> testClass, List<Requested> specs, boolean[] jupiterTest, Tally tally) throws Exception {
-        for (boolean platform : new boolean[] {true, false}) {
+            ClassLoader cl, Class<?> testClass, List<Requested> specs, int[] engines, Tally tally) throws Exception {
+        for (int engine : new int[] {ON_PLATFORM, ON_JUNIT4}) {
             List<Integer> index = new ArrayList<>();
             List<Requested> part = new ArrayList<>();
             for (int i = 0; i < specs.size(); i++) {
-                if (jupiterTest[i] == platform) {
+                if ((engines[i] & engine) != 0) {
                     index.add(i);
                     part.add(specs.get(i));
                 }
             }
             if (part.isEmpty()) continue;
             Tally sub = new Tally(part.size());
-            if (platform) {
-                viaJUnitPlatform(cl, testClass, part, false, sub);
+            if (engine == ON_PLATFORM) {
+                Platform p = platform(cl);
+                p.withoutVintage = true;
+                try {
+                    viaJUnitPlatform(cl, testClass, part, false, sub);
+                } finally {
+                    p.withoutVintage = false;
+                }
             } else {
                 viaJUnit4(cl, testClass, part, sub);
             }
-            for (int k = 0; k < part.size(); k++) tally.outcomes[index.get(k)] = sub.outcomes[k];
+            for (int k = 0; k < part.size(); k++) {
+                int i = index.get(k);
+                boolean both = engines[i] == (ON_JUNIT4 | ON_PLATFORM);
+                // A request that one engine gave no outcome fails (fail closed), even if the other ran it
+                Outcome got = sub.outcomes[k] != null ? sub.outcomes[k] : new Outcome(FAILED, 0);
+                tally.outcomes[i] = both && tally.outcomes[i] != null ? worse(tally.outcomes[i], got) : got;
+            }
             tally.failures.addAll(sub.failures);
             tally.notes.addAll(sub.notes);
             tally.unattributedFailures += sub.unattributedFailures;
         }
+    }
+
+    /**
+     * What a request that ran on two engines comes to: failed if either failed; otherwise the
+     * stronger evidence that it ran (passed, then covered by its class, aborted, skipped).
+     */
+    static Outcome worse(Outcome a, Outcome b) {
+        int invocations = a.invocations() + b.invocations();
+        for (String kind : new String[] {FAILED, PASSED, CLASS, ABORTED, SKIPPED}) {
+            if (kind.equals(a.kind()) || kind.equals(b.kind())) return new Outcome(kind, invocations);
+        }
+        return new Outcome(a.kind(), invocations);
     }
 
     private static final class Tally {
@@ -674,11 +730,29 @@ public final class TestExecution {
             return out;
         }
 
+        /** Set while the Jupiter half of a class that has JUnit 4 tests too runs. */
+        boolean withoutVintage;
+        private Object noVintageFilters;
+        private Method requestFilters;
+
         Object request(List<Object> selectors) throws Exception {
             Object builder = newRequest.invoke(null);
             Object selArray = java.lang.reflect.Array.newInstance(selectorIface, selectors.size());
             for (int i = 0; i < selectors.size(); i++) java.lang.reflect.Array.set(selArray, i, selectors.get(i));
             requestSelectors.invoke(builder, selArray);
+            if (withoutVintage) {
+                if (noVintageFilters == null) {
+                    Class<?> filterIface = cl.loadClass("org.junit.platform.engine.Filter");
+                    Object exclude = cl.loadClass("org.junit.platform.launcher.EngineFilter")
+                            .getMethod("excludeEngines", String[].class)
+                            .invoke(null, (Object) new String[] {"junit-vintage"});
+                    Object filters = java.lang.reflect.Array.newInstance(filterIface, 1);
+                    java.lang.reflect.Array.set(filters, 0, exclude);
+                    requestFilters = newRequest.getReturnType().getMethod("filters", filters.getClass());
+                    noVintageFilters = filters;
+                }
+                requestFilters.invoke(builder, noVintageFilters);
+            }
             return buildRequest.invoke(builder);
         }
 
@@ -1011,10 +1085,13 @@ public final class TestExecution {
             boolean claimedAborted = false;
             for (Node node : nodes.values()) {
                 if (node.test && node.started) ran++;
-                if (claimed.contains(node.uid) && node.test) {
-                    claimedPassed |= "SUCCESSFUL".equals(node.status);
+                if (claimed.contains(node.uid)) {
+                    // A requested factory or template that failed fails too, not only its tests
                     claimedFailed |= node.failed();
-                    claimedAborted |= "ABORTED".equals(node.status);
+                    if (node.test) {
+                        claimedPassed |= "SUCCESSFUL".equals(node.status);
+                        claimedAborted |= "ABORTED".equals(node.status);
+                    }
                 }
                 // A claimed node (a requested test, or a requested factory and what it made) has its own outcome
                 if (claimed.contains(node.uid)) continue;
