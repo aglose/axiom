@@ -181,7 +181,9 @@ public final class Reconciliation {
             Entry e = lines.get(i);
             Line line;
             if (duplicateLine.get(i)) {
-                line = new Line(e.id, DUPLICATE, 0, 0, "the same id is requested earlier; it ran once");
+                String first = outcomeOf(e);
+                line = new Line(e.id, DUPLICATE, 0, 0, "the same id is requested earlier"
+                        + (e.notRun == null ? "; it ran once there (" + first + ")" : " (" + first + ")"));
             } else {
                 String outcome = outcomeOf(e);
                 line = new Line(e.id, outcome, e.tasks, e.invocations, detailOf(e, outcome));

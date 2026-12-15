@@ -42,6 +42,18 @@ public class JupiterOutcomesFixture {
         return Stream.of(DynamicTest.dynamicTest("one", () -> {}), DynamicTest.dynamicTest("two", () -> {}));
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    @Disabled("on purpose")
+    void disabledParameterized(int value) {
+        fail("a disabled template must not run");
+    }
+
+    @TestFactory
+    Stream<DynamicTest> emptyFactory() {
+        return Stream.empty();
+    }
+
     @Test
     void fails() {
         fail("fails on purpose");

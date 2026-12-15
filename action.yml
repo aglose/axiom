@@ -257,7 +257,7 @@ runs:
               echo "Test run (\`axiom run\`, times in ms since it started, -1: did not happen):"
               echo
               echo '```'
-              grep -E '^(lane|passed|failed|totalMs|firstFailureMs|normalDoneMs|heavyDoneMs|normalJvms|heavyJvms|jvmAliveMs|jvmCpuMs|heavyClass)=' "$RUN_METRICS" || true
+              grep -E '^(lane|passed|failed|skipped|ids\.[a-z_]+|totalMs|firstFailureMs|normalDoneMs|heavyDoneMs|normalJvms|heavyJvms|jvmAliveMs|jvmCpuMs|heavyClass)=' "$RUN_METRICS" || true
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -359,6 +359,21 @@ public final class AxiomRunner {
         }
     }
 
+    /** No requested test is on any module classpath; the account of every id is still there. */
+    public static final class NothingMatchedException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+        private final transient Reconciliation.Report report;
+
+        NothingMatchedException(Reconciliation.Report report, String message) {
+            super(message);
+            this.report = report;
+        }
+
+        public Reconciliation.Report report() {
+            return report;
+        }
+    }
+
     /** Parses either {@code fqcn#method} or a JUnit Platform unique ID ({@code [engine:...]}). */
     public static TestSpec parseTestSpec(String rawId, long estimatedUs) {
         TestExecution.Requested r = TestExecution.parse(rawId);
@@ -2044,7 +2059,7 @@ public final class AxiomRunner {
 
             // Fail closed: never silently exit 0 when tests were requested but 0 matched any classpath!
             if (matchedCount == 0) {
-                throw new IllegalStateException(
+                throw new NothingMatchedException(rec.report(),
                         "[axiom-runner] ERROR: 0 of " + testIds.size()
                                 + " requested tests matched any module classpath in " + manifestFile
                                 + " (indexed " + classIndex.size() + " classes across " + classpaths.size()

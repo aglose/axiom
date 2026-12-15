@@ -714,7 +714,13 @@ final class ForkedRun {
      */
     private void reportOutcomes(ClassOutcome o, List<TestSpec> specs) {
         if (o.outcomes() == null) {
-            String kind = o.failed() > 0 ? TestExecution.FAILED : TestExecution.PASSED;
+            // Never a pass on the strength of counts alone: only what the class's counts can cover passes
+            String kind = o.failed() > 0 || o.passed() < specs.size() ? TestExecution.FAILED : TestExecution.PASSED;
+            if (TestExecution.FAILED.equals(kind) && o.failed() == 0) {
+                failedCount.addAndGet(specs.size());
+                addFailure(NO_RESULT, o.className() + " -> the worker sent no readable outcome for its "
+                        + specs.size() + " requested test(s)");
+            }
             for (TestSpec spec : specs) reconciliation.reported(spec.id(), kind, 1, null);
             return;
         }

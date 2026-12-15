@@ -143,6 +143,8 @@ axiom phase report          # or --format markdown >> "$GITHUB_STEP_SUMMARY"
 
 `axiom run` prints each failure when it is final and, after its summary, a timeline: when the first failure was known, when the normal workers were done, when the last heavy (ArchUnit) class was done, and what the worker JVMs cost. `--metrics-out` writes the same numbers as `key=value` lines. One `--lane all` run therefore says what a fast-lane job and a heavy-lane job would each wait for. The GitHub Action records its steps this way and writes the table to the job summary. See [Measuring a job](https://axiom-ci.web.app/ci-and-merge-queue/) and `scripts/bench/phases.sh`, which measures all of it on a generated project.
 
+Every requested id is accounted for: after its summary `axiom run` prints how many of the ids passed, failed, were skipped, were covered by their class, were duplicates or are on no classpath, so the number of selected tests can be squared with the number that ran. `--reconcile-out <file>` writes the outcome of each id as TSV, and `--strict-reconcile` fails the run if any id has none.
+
 ## At a glance
 
 Measured on HomeSafe (3,679 unit tests across 9 KMP/Android modules, JDK 25 Apple Silicon) and 5 additional real-world Android monorepos:

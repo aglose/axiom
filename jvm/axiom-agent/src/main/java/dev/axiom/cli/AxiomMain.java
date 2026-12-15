@@ -173,6 +173,9 @@ public final class AxiomMain {
      * no worker.
      */
     private static int runRun(Map<String, String> flags) throws Exception {
+        // A report of an earlier run must not pass for this one's, however this one ends
+        Path reconcileOut = flags.containsKey("reconcile-out") ? Path.of(flags.get("reconcile-out")) : null;
+        if (reconcileOut != null) Files.deleteIfExists(reconcileOut);
         Path manifest = Path.of(require(flags, "manifest"));
         AxiomRunner.Lane lane = AxiomRunner.Lane.parse(flags.get("lane"));
         long budget = memoryBudget(flags.get("memory-budget"), System.getenv("AXIOM_MEMORY_BUDGET"));
@@ -211,16 +214,20 @@ public final class AxiomMain {
             stopBuildDaemons();
         }
         AxiomRunner.LAST_UNMATCHED.set(0);
-        Path reconcileOut = flags.containsKey("reconcile-out") ? Path.of(flags.get("reconcile-out")) : null;
-        // A report of an earlier run must not pass for this one's if it ends without writing one
-        if (reconcileOut != null) Files.deleteIfExists(reconcileOut);
-        AxiomRunner.RunSummary summary = runDirect(
-                manifest,
-                flags.getOrDefault("tests", "ALL"),
-                flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
-                resolveThreads(flags, budget),
-                lane,
-                flags.containsKey("metrics-out") ? Path.of(flags.get("metrics-out")) : null);
+        AxiomRunner.RunSummary summary;
+        try {
+            summary = runDirect(
+                    manifest,
+                    flags.getOrDefault("tests", "ALL"),
+                    flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
+                    resolveThreads(flags, budget),
+                    lane,
+                    flags.containsKey("metrics-out") ? Path.of(flags.get("metrics-out")) : null);
+        } catch (AxiomRunner.NothingMatchedException e) {
+            // The run fails, and the report still says where every id went
+            if (reconcileOut != null && e.report() != null) e.report().write(reconcileOut);
+            throw e;
+        }
         Reconciliation.Report report = summary.reconciliation();
         if (reconcileOut != null && report != null) {
             report.write(reconcileOut);

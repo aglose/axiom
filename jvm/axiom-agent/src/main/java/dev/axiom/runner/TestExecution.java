@@ -396,42 +396,44 @@ public final class TestExecution {
         long found = p.testsFound(summaryListener);
         long containersFailed = p.containersFailed(summaryListener);
         tally.failures.addAll(p.failures(summaryListener, testClass.getName()));
-        if (found == 0L && containersFailed == 0L) {
-            // Fail closed: nothing at all was discovered for what was requested
-            for (int i = 0; i < n; i++) tally.outcomes[i] = new Outcome(FAILED, 0);
-            tally.failures.add(testClass.getName() + " -> JUnit Platform discovered 0 tests for "
-                    + n + " requested id(s), first: " + specs.get(0).id());
-            return;
-        }
 
-        // What each request came to; the tests no request claims stand in for the names that are gone
+        // What each request came to. A name that reflection did not find may still be a test
+        // the engine has (a default method of an interface): it gets its own outcome. The
+        // tests no request claims stand in for the names that are really gone.
         Set<String> claimed = new HashSet<>();
-        List<String> goneNames = new ArrayList<>();
         for (int i = 0; i < n; i++) {
-            if (gone[i]) continue;
             Set<String> matched = ran.match(specs.get(i), testClass, isArchUnit);
             if (matched.isEmpty()) {
-                // Only an ArchUnit class gets here: its whole class ran, which covers the rule
+                // A name that is gone, or a rule of an ArchUnit class, which ran as a whole
                 gone[i] = true;
                 continue;
             }
+            gone[i] = false;
             Set<String> covered = ran.withDescendants(matched);
             claimed.addAll(covered);
             tally.outcomes[i] = ran.outcome(covered, matched);
         }
         if (anyOf(gone)) {
             Outcome standIn = ran.standInOutcome(claimed);
+            List<String> goneNames = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 if (!gone[i]) continue;
                 tally.outcomes[i] = standIn;
                 if (!isArchUnit) goneNames.add(specs.get(i).uniqueId() != null ? specs.get(i).uniqueId() : specs.get(i).methodName());
             }
-            if (!goneNames.isEmpty() && CLASS.equals(standIn.kind())) {
+            if (!goneNames.isEmpty() && standIn != null && CLASS.equals(standIn.kind())) {
                 tally.notes.add(goneNote(testClass.getName(), goneNames, (int) found));
             }
         } else {
             // A failure that no requested test accounts for (an engine that failed on its own) still fails the class
             tally.unattributedFailures += ran.failuresOutside(claimed);
+        }
+        if (found == 0L && containersFailed == 0L && Arrays.stream(tally.outcomes).allMatch(o -> o == null)) {
+            // Fail closed: nothing at all was discovered for what was requested (a skipped
+            // container or an empty @TestFactory that was asked for has an outcome already)
+            for (int i = 0; i < n; i++) tally.outcomes[i] = new Outcome(FAILED, 0);
+            tally.failures.add(testClass.getName() + " -> JUnit Platform discovered 0 tests for "
+                    + n + " requested id(s), first: " + specs.get(0).id());
         }
     }
 
@@ -442,13 +444,13 @@ public final class TestExecution {
         return false;
     }
 
-    /** {@code adds[1]} / {@code adds(int)[1]} -> {@code adds}. */
+    /**
+     * {@code adds[1]} -> {@code adds}. Only a bracket is cut: a Kotlin test name may contain a
+     * parenthesis ({@code `returns 0 (empty input)`}), and a prefix of it is another method.
+     */
     static String bareName(String name) {
-        for (int i = 1; i < name.length(); i++) {
-            char c = name.charAt(i);
-            if (c == '(' || c == '[') return name.substring(0, i);
-        }
-        return name;
+        int bracket = name.indexOf('[');
+        return bracket > 0 ? name.substring(0, bracket) : name;
     }
 
     /** Last JUnit Platform handles used by this thread, for the class loader they were resolved in. */
@@ -852,11 +854,14 @@ public final class TestExecution {
 
         private static boolean inHierarchy(Class<?> testClass, String className) {
             if (className == null) return false;
+            List<Class<?>> interfaces = new ArrayList<>();
             for (Class<?> c = testClass; c != null; c = c.getSuperclass()) {
                 if (c.getName().equals(className)) return true;
+                interfaces.addAll(Arrays.asList(c.getInterfaces()));
             }
-            for (Class<?> i : testClass.getInterfaces()) {
-                if (i.getName().equals(className)) return true;
+            for (int i = 0; i < interfaces.size(); i++) {
+                if (interfaces.get(i).getName().equals(className)) return true;
+                interfaces.addAll(Arrays.asList(interfaces.get(i).getInterfaces()));
             }
             return false;
         }
@@ -936,17 +941,25 @@ public final class TestExecution {
          */
         Outcome standInOutcome(Set<String> claimed) {
             int ran = 0;
+            int standIns = 0;
             boolean failed = false;
             boolean skipped = false;
+            boolean aborted = false;
             for (Node node : nodes.values()) {
                 if (node.test && node.started) ran++;
                 if (claimed.contains(node.uid) && node.test) continue;
+                if (node.test && node.started) standIns++;
                 failed |= node.failed();
                 skipped |= node.skipped;
+                aborted |= "ABORTED".equals(node.status);
             }
-            if (failed) return new Outcome(FAILED, ran);
-            if (ran > 0) return new Outcome(CLASS, ran);
+            if (failed) return new Outcome(FAILED, standIns);
+            if (standIns > 0) return new Outcome(CLASS, standIns);
+            // Nothing ran in its place: what replaced it is disabled, or an assumption in @BeforeAll stopped the class
+            if (aborted) return new Outcome(ABORTED, 0);
             if (skipped) return new Outcome(SKIPPED, 0);
+            // Every test of the class was asked for by name and ran (a rename whose new name is selected too)
+            if (ran > 0) return new Outcome(CLASS, 0);
             return null;
         }
 
@@ -991,15 +1004,27 @@ public final class TestExecution {
     private static List<Method> methodsNamed(Class<?> testClass, String name) {
         List<Method> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
+        List<Class<?>> interfaces = new ArrayList<>();
         for (Class<?> c = testClass; c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Method m : c.getDeclaredMethods()) {
-                if (m.getName().equals(name) && !m.isSynthetic() && !m.isBridge()
-                        && seen.add(Arrays.toString(m.getParameterTypes()))) {
-                    out.add(m);
-                }
-            }
+            addNamed(c, name, seen, out);
+            interfaces.addAll(Arrays.asList(c.getInterfaces()));
+        }
+        // Default @Test methods of interfaces (Jupiter runs them in the class that implements them)
+        for (int i = 0; i < interfaces.size(); i++) {
+            Class<?> itf = interfaces.get(i);
+            addNamed(itf, name, seen, out);
+            interfaces.addAll(Arrays.asList(itf.getInterfaces()));
         }
         return out;
+    }
+
+    private static void addNamed(Class<?> c, String name, Set<String> seen, List<Method> out) {
+        for (Method m : c.getDeclaredMethods()) {
+            if (m.getName().equals(name) && !m.isSynthetic() && !m.isBridge()
+                    && seen.add(Arrays.toString(m.getParameterTypes()))) {
+                out.add(m);
+            }
+        }
     }
 
     private static boolean isArchUnitClass(Class<?> testClass, List<Requested> specs) {
@@ -1088,8 +1113,19 @@ public final class TestExecution {
                 if ("org.junit.jupiter.api.AfterEach".equals(n)) { m.setAccessible(true); afterEach.add(m); }
             }
         }
+        boolean classDisabled = hasAnnotation(testClass.getAnnotations(), "org.junit.jupiter.api.Disabled");
         for (int i = 0; i < specs.size(); i++) {
             Requested spec = specs.get(i);
+            Method declared = null;
+            try {
+                declared = testClass.getDeclaredMethod(spec.methodName());
+            } catch (NoSuchMethodException ignored) {
+                // reported as the failure of the call below
+            }
+            if (classDisabled || (declared != null && hasAnnotation(declared.getAnnotations(), "org.junit.jupiter.api.Disabled"))) {
+                tally.outcomes[i] = new Outcome(SKIPPED, 0);
+                continue;
+            }
             try {
                 Object inst = testClass.getDeclaredConstructor().newInstance();
                 for (Method b : beforeEach) b.invoke(inst);
@@ -1102,10 +1138,29 @@ public final class TestExecution {
                 }
                 tally.outcomes[i] = new Outcome(PASSED, 1);
             } catch (Throwable t) {
-                tally.outcomes[i] = new Outcome(FAILED, 1);
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
+                if (isA(cause.getClass(), "org.opentest4j.TestAbortedException")) {
+                    // A failed assumption stops the test; it is no failure
+                    tally.outcomes[i] = new Outcome(ABORTED, 1);
+                    continue;
+                }
+                tally.outcomes[i] = new Outcome(FAILED, 1);
                 tally.failures.add(spec.id() + " -> " + cause);
             }
         }
+    }
+
+    private static boolean hasAnnotation(java.lang.annotation.Annotation[] annotations, String name) {
+        for (var ann : annotations) {
+            if (name.equals(ann.annotationType().getName())) return true;
+        }
+        return false;
+    }
+
+    private static boolean isA(Class<?> c, String name) {
+        for (; c != null; c = c.getSuperclass()) {
+            if (name.equals(c.getName())) return true;
+        }
+        return false;
     }
 }

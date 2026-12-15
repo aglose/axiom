@@ -112,9 +112,9 @@ public final class Junit4ClassRun {
         // ran in place of each requested method that is gone, and which names were ignored or
         // stopped on an assumption
         final Map<String, Integer> startedCount = Collections.synchronizedMap(new HashMap<>());
+        final Map<String, Integer> abortedCount = Collections.synchronizedMap(new HashMap<>());
         final Map<String, Integer> stoodInCount = Collections.synchronizedMap(new HashMap<>());
-        final Set<String> ignored = Collections.synchronizedSet(new HashSet<>());
-        final Set<String> assumptionFailed = Collections.synchronizedSet(new HashSet<>());
+        final Map<String, Integer> stoodInAborted = Collections.synchronizedMap(new HashMap<>());
         final List<String> classLevelFailures = Collections.synchronizedList(new ArrayList<>());
         final boolean[] classSkipped = {false};
         // Tests the first pass let through, as the runner described them before the run
@@ -171,7 +171,6 @@ public final class Junit4ClassRun {
                 public void testIgnored(Description d) {
                     if (d.getMethodName() != null) {
                         started(d.getMethodName());
-                        ignored.add(d.getMethodName());
                     } else {
                         classSkipped[0] = true;
                     }
@@ -182,7 +181,8 @@ public final class Junit4ClassRun {
                     String name = f.getDescription().getMethodName();
                     if (name != null) {
                         started(name);
-                        assumptionFailed.add(name);
+                        abortedCount.merge(name, 1, Integer::sum);
+                        if (!wanted.contains(name)) stoodInAborted.merge(bareMethodName(name), 1, Integer::sum);
                     } else {
                         classSkipped[0] = true;
                     }
@@ -226,22 +226,20 @@ public final class Junit4ClassRun {
                 outcomes[i] = outcome("failed", started);
             } else if (seen.contains(n)) {
                 // An assumption fails after the test started; @Ignore never starts it
-                if (assumptionFailed.contains(n) && started <= 1) outcomes[i] = outcome("aborted", started);
-                else if (ignored.contains(n) && started == 0) outcomes[i] = outcome("skipped", 0);
-                else outcomes[i] = outcome("passed", started);
-            } else if (classSkipped[0]) {
-                // @Ignore on the class, or an assumption in @BeforeClass: nothing of it ran
-                outcomes[i] = outcome("skipped", 0);
+                outcomes[i] = ranAs(started, abortedCount.getOrDefault(n, 0));
             } else {
                 String method = bareMethodName(n);
                 if (stoodInFailed.containsKey(method)) {
                     out[i] = stoodInFailed.get(method);
-                    outcomes[i] = outcome("failed", stoodInCount.getOrDefault(method, 1));
-                } else if (!stoodIn.contains(method)) {
-                    gone.add(i);
-                } else {
+                    outcomes[i] = outcome("failed", Math.max(1, stoodInCount.getOrDefault(method, 0)));
+                } else if (stoodIn.contains(method)) {
                     // Another name of the same method ran in its place (a parameter row that was edited)
-                    outcomes[i] = outcome("passed", stoodInCount.getOrDefault(method, 0));
+                    outcomes[i] = ranAs(stoodInCount.getOrDefault(method, 0), stoodInAborted.getOrDefault(method, 0));
+                } else if (classSkipped[0]) {
+                    // @Ignore on the class, or an assumption in @BeforeClass: nothing of it ran
+                    outcomes[i] = outcome("skipped", 0);
+                } else {
+                    gone.add(i);
                 }
             }
         }
@@ -370,6 +368,13 @@ public final class Junit4ClassRun {
         Collections.sort(sorted);
         int shown = Math.min(3, sorted.size());
         return " (it has " + sorted.size() + " test(s), e.g. " + sorted.subList(0, shown) + ")";
+    }
+
+    /** What tests that started this often, and stopped on an assumption that often, came to. */
+    private static String ranAs(int started, int aborted) {
+        if (started == 0) return outcome("skipped", 0);
+        if (aborted >= started) return outcome("aborted", started);
+        return outcome("passed", started);
     }
 
     private static String outcome(String kind, int invocations) {

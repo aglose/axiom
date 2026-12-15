@@ -64,7 +64,8 @@ class ReconciliationTest {
         TestExecution.ClassResult r = runClass(PARTLY, "first", "second", "wasATest");
         assertEquals(TestExecution.PASSED, r.outcomes().get(0).kind());
         assertEquals(TestExecution.PASSED, r.outcomes().get(1).kind());
-        assertEquals(new TestExecution.Outcome(TestExecution.CLASS, 2), r.outcomes().get(2));
+        // Both tests of the class were asked for by name, so nothing else ran in its place
+        assertEquals(new TestExecution.Outcome(TestExecution.CLASS, 0), r.outcomes().get(2));
         assertEquals(3, r.passed(), r.failures().toString());
         assertEquals(0, r.failed());
         assertTrue(r.notes().stream().anyMatch(n -> n.contains(TestExecution.GONE_MARKER) && n.contains("wasATest")),
@@ -117,6 +118,86 @@ class ReconciliationTest {
         TestExecution.ClassResult ignoredClass = runClass(IGNORED_CLASS, "one");
         assertEquals(List.of(TestExecution.SKIPPED), kinds(ignoredClass));
         assertEquals(0, ignoredClass.failed());
+    }
+
+    // ---- What the review of #23 found ------------------------------------------------------
+
+    @Test
+    void aGoneNameWithAParenthesisIsNotTakenForAnotherMethodThatItStartsWith() {
+        // A Kotlin backtick name may contain "("; its prefix "first" is a different, passing test
+        TestExecution.ClassResult r = runClass(PARTLY, "first(null) throws");
+        assertEquals(TestExecution.CLASS, r.outcomes().get(0).kind(), "the class runs in its place: " + r.notes());
+    }
+
+    @Test
+    void anAssumptionInBeforeAllAbortsEveryRequestIncludingAGoneName() {
+        TestExecution.ClassResult r = runClass(PKG + "BeforeAllAbortsFixture", "first", "renamedLongAgo");
+        assertEquals(List.of(TestExecution.ABORTED, TestExecution.ABORTED), kinds(r), r.failures().toString());
+        assertEquals(0, r.failed());
+        assertEquals(2, r.skipped());
+    }
+
+    @Test
+    void aDefaultTestMethodOfAnInterfaceIsFoundAndGetsItsOwnOutcome() {
+        TestExecution.ClassResult r = runClass(PKG + "InterfaceDefaultFixture", "contractHolds");
+        assertEquals(List.of(TestExecution.PASSED), kinds(r), r.failures() + " " + r.notes());
+        assertEquals(0, r.failed());
+    }
+
+    @Test
+    void aDisabledTemplateOrAnEmptyFactoryAskedForAloneDoesNotFailClosed() {
+        assertEquals(List.of(TestExecution.SKIPPED), kinds(runClass(JUPITER, "disabledParameterized")));
+        TestExecution.ClassResult empty = runClass(JUPITER, "emptyFactory");
+        assertEquals(new TestExecution.Outcome(TestExecution.PASSED, 0), empty.outcomes().get(0), empty.failures().toString());
+    }
+
+    @Test
+    void junit4RunsThatAllStopOnAnAssumptionAreAbortedAndIgnoredStandInsAreSkipped() {
+        TestExecution.ClassResult r = runClass(PKG + "Junit4RowsFixture", "assumes[x]", "ignored[5]");
+        assertEquals(List.of(TestExecution.ABORTED, TestExecution.SKIPPED), kinds(r), r.failures().toString());
+        assertEquals(0, r.passed());
+        assertEquals(0, r.failed());
+    }
+
+    @Test
+    void aDuplicateOfAnIdThatDidNotRunDoesNotSayItRan() {
+        Reconciliation rec = new Reconciliation();
+        rec.add("gone.T#x");
+        rec.add("gone.T#x");
+        rec.notRun("gone.T#x", Reconciliation.UNMATCHED, "no classpath");
+        String detail = rec.report().lines().get(1).detail();
+        assertFalse(detail.contains("ran once"), detail);
+        assertTrue(detail.contains(Reconciliation.UNMATCHED), detail);
+    }
+
+    @Test
+    void aRunWhereNothingMatchesStillWritesTheReportAndAStaleReportIsGone(@TempDir Path temp) throws Exception {
+        Path manifest = manifest(temp);
+        Path report = temp.resolve("r.tsv");
+        Files.writeString(report, "stale\n");
+        Path tests = Files.writeString(temp.resolve("ids.txt"), "com.gone.A#t\nnonsense\n");
+        String[] args = {"run", "--manifest", manifest.toString(), "--tests", "@" + tests, "--in-process",
+                "--threads", "1", "--reconcile-out", report.toString()};
+        try {
+            capture(args);
+        } catch (AxiomRunner.NothingMatchedException expected) {
+            // the run fails; the report is written first
+        }
+        List<String> rows = Files.readAllLines(report);
+        assertEquals(List.of(Reconciliation.HEADER), rows.subList(0, 1));
+        assertEquals(3, rows.size(), rows.toString());
+        assertTrue(rows.get(1).startsWith("com.gone.A#t\tunmatched"), rows.toString());
+        assertTrue(rows.get(2).startsWith("nonsense\tinvalid"), rows.toString());
+
+        // A refused run (missing manifest) leaves no report of an earlier run behind
+        Files.writeString(report, "stale\n");
+        try {
+            capture(new String[] {"run", "--manifest", temp.resolve("missing.tsv").toString(), "--tests", "a.B#c",
+                    "--reconcile-out", report.toString(), "--build-status", temp.resolve("no-stamp").toString()});
+        } catch (RuntimeException expected) {
+            // whatever the refusal, the old report is gone
+        }
+        assertFalse(Files.exists(report));
     }
 
     // ---- The account of a whole request ----------------------------------------------------
