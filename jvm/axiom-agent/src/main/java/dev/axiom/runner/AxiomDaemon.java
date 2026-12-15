@@ -53,8 +53,12 @@ public final class AxiomDaemon {
                 int notRun = AxiomRunner.LAST_UNMATCHED.get();
                 long totalMs = (System.nanoTime() - t0) / 1_000_000L;
                 StringBuilder out = new StringBuilder();
-                out.append(String.format("[axiom-daemon] %d tests (%d passed, %d failed) | exec=%d ms | rpc=%d ms%n",
-                        summary.passed() + summary.failed(), summary.passed(), summary.failed(), summary.execMs(), totalMs));
+                out.append(String.format("[axiom-daemon] %d tests (%d passed, %d failed)%s | exec=%d ms | rpc=%d ms%n",
+                        summary.passed() + summary.failed(), summary.passed(), summary.failed(),
+                        summary.skipped() > 0 ? ", " + summary.skipped() + " skipped" : "", summary.execMs(), totalMs));
+                if (summary.reconciliation() != null && summary.reconciliation().requested() > 0) {
+                    out.append("[axiom-daemon] ").append(summary.reconciliation().describe()).append('\n');
+                }
                 for (String n : summary.notes()) {
                     out.append("  NOTE: ").append(n).append('\n');
                 }

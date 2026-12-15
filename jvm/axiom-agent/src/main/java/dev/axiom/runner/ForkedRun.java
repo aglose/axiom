@@ -126,6 +126,9 @@ final class ForkedRun {
     private final AtomicInteger governorTickets = new AtomicInteger();
     private final AtomicInteger passedCount = new AtomicInteger();
     private final AtomicInteger failedCount = new AtomicInteger();
+    private final AtomicInteger skippedCount = new AtomicInteger();
+    /** What became of each requested id; every count above is also recorded here, per id. */
+    private final Reconciliation reconciliation;
     /** Classes that may still be run again alone; set when the run knows how many classes it has. */
     private int isolatedRetries;
     private final AtomicInteger isolatedRetriesLeft = new AtomicInteger();
@@ -151,11 +154,22 @@ final class ForkedRun {
             int threads,
             ExecutorService executor,
             WorkerLauncher launcher) {
+        this(classpaths, classIndex, threads, executor, launcher, null);
+    }
+
+    ForkedRun(
+            Map<String, ModuleClasspath> classpaths,
+            Map<String, List<ClassLocation>> classIndex,
+            int threads,
+            ExecutorService executor,
+            WorkerLauncher launcher,
+            Reconciliation reconciliation) {
         this.classpaths = classpaths;
         this.classIndex = classIndex;
         this.threads = threads;
         this.executor = executor;
         this.launcher = launcher;
+        this.reconciliation = reconciliation == null ? new Reconciliation() : reconciliation;
     }
 
     /** A semaphore whose permits can be taken away without waiting for them. */
@@ -264,7 +278,7 @@ final class ForkedRun {
         return new RunSummary(
                 totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs,
                 new ArrayList<>(failures), new ArrayList<>(notes),
-                timeline.snapshot(launcher.stats.snapshot().minus(jvmsBefore)));
+                timeline.snapshot(launcher.stats.snapshot().minus(jvmsBefore)), skippedCount.get(), null);
     }
 
     /** Classes per chunk for a row: Gradle's {@code forkEvery} when the task sets it. */
@@ -447,6 +461,7 @@ final class ForkedRun {
 
     private void failChunk(ModuleChunk chunk, String tag, String reason) {
         failedCount.addAndGet(chunk.specs().size());
+        reportAll(chunk.specs(), "did not run: " + reason);
         addFailure(tag, chunk.moduleId() + " -> " + chunk.specs().size() + " tests of "
                 + String.join(", ", chunk.classNames()) + " did not run: " + reason);
     }
@@ -615,6 +630,7 @@ final class ForkedRun {
         heavyRuns.add(new HeavyRun(chunk.moduleId(), className, heap, wallMs, stats, recordedUs(chunk)));
         if (reply == null) {
             failedCount.addAndGet(chunk.specs().size());
+            reportAll(chunk.specs(), "its worker died: " + why);
             addFailure(WORKER_DIED, chunk.moduleId() + " -> forked worker terminated unexpectedly on "
                     + className + " (" + chunk.specs().size()
                     + " tests), run alone with -Xmx" + heap + ": " + why
@@ -686,14 +702,66 @@ final class ForkedRun {
         }
     }
 
+    /** Every spec failed without an outcome of its own (its chunk did not run, or its worker died). */
+    private void reportAll(List<TestSpec> specs, String why) {
+        for (TestSpec spec : specs) reconciliation.reported(spec.id(), TestExecution.FAILED, 0, why);
+    }
+
+    /**
+     * Records what each requested test of a class came to. A reply without outcomes (it cannot
+     * happen with this worker) is read from the class's counts; a requested test the reply has
+     * no outcome for fails, as a test that cannot be shown to have run must.
+     */
+    private void reportOutcomes(ClassOutcome o, List<TestSpec> specs) {
+        if (o.outcomes() == null) {
+            // Never a pass on the strength of counts alone: only what the class's counts can cover passes
+            String kind = o.failed() > 0 || o.passed() < specs.size() ? TestExecution.FAILED : TestExecution.PASSED;
+            if (TestExecution.FAILED.equals(kind)) {
+                // record() already counted the reply's own numbers: every requested test now counts once, as failed
+                passedCount.addAndGet(-o.passed());
+                skippedCount.addAndGet(-o.skipped());
+                failedCount.addAndGet(specs.size() - o.failed());
+            }
+            if (TestExecution.FAILED.equals(kind) && o.failed() == 0) {
+                addFailure(NO_RESULT, o.className() + " -> the worker sent no readable outcome for its "
+                        + specs.size() + " requested test(s)");
+            }
+            for (TestSpec spec : specs) reconciliation.reported(spec.id(), kind, 1, null);
+            return;
+        }
+        List<String> missing = new ArrayList<>();
+        for (TestSpec spec : specs) {
+            TestExecution.Outcome outcome = o.outcomes().get(spec.id());
+            if (outcome == null) {
+                missing.add(spec.id());
+                reconciliation.reported(spec.id(), TestExecution.FAILED, 0, "the worker sent no outcome for it");
+            } else {
+                reconciliation.reported(spec.id(), outcome.kind(), outcome.invocations(), null);
+            }
+        }
+        if (!missing.isEmpty()) {
+            failedCount.addAndGet(missing.size());
+            addFailure(NO_RESULT, o.className() + " -> the worker sent no outcome for " + missing.size()
+                    + " requested test(s), e.g. " + missing.subList(0, Math.min(3, missing.size())));
+        }
+    }
+
     /**
      * What a worker reported for one class of a chunk.
      *
      * @param stats what the class cost, or null in a reply without the stats column
+     * @param outcomes what each requested test came to, by id, or null in a reply without them
+     * @param skipped requested tests that were skipped or aborted
      */
-    record ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats) {
+    record ClassOutcome(
+            String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats,
+            Map<String, TestExecution.Outcome> outcomes, int skipped) {
         ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes) {
-            this(className, passed, failed, failures, notes, null);
+            this(className, passed, failed, failures, notes, null, null, 0);
+        }
+
+        ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats) {
+            this(className, passed, failed, failures, notes, stats, null, 0);
         }
     }
 
@@ -704,11 +772,45 @@ final class ForkedRun {
             if (line.isBlank()) continue;
             String[] p = line.split("\t", -1);
             if (p.length < 3) continue;
+            Map<String, TestExecution.Outcome> outcomes = p.length > 6 ? parseOutcomes(p[6]) : null;
+            int skipped = 0;
+            if (p.length > 7) {
+                try {
+                    skipped = Integer.parseInt(p[7].trim());
+                } catch (NumberFormatException e) {
+                    // a column of a newer worker this coordinator does not read
+                }
+            }
             out.add(new ClassOutcome(
                     p[0], Integer.parseInt(p[1]), Integer.parseInt(p[2]),
                     p.length > 3 ? lines(AxiomWorkerMain.unb64(p[3])) : List.of(),
                     p.length > 4 ? lines(AxiomWorkerMain.unb64(p[4])) : List.of(),
-                    p.length > 5 && !p[5].isBlank() ? ClassStats.parse(p[5]) : null));
+                    p.length > 5 && !p[5].isBlank() ? ClassStats.parse(p[5]) : null,
+                    outcomes, skipped));
+        }
+        return out;
+    }
+
+    /** The outcomes column: {@code kind \t invocations \t id} per line; null if it is not one. */
+    static Map<String, TestExecution.Outcome> parseOutcomes(String column) {
+        String text;
+        try {
+            text = AxiomWorkerMain.unb64(column);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        Map<String, TestExecution.Outcome> out = new LinkedHashMap<>();
+        for (String l : text.split("\n")) {
+            if (l.isEmpty()) continue;
+            String[] f = l.split("\t", 3);
+            if (f.length < 3) return null;
+            int invocations;
+            try {
+                invocations = Integer.parseInt(f[1]);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            out.put(f[2], new TestExecution.Outcome(f[0], invocations));
         }
         return out;
     }
@@ -747,6 +849,8 @@ final class ForkedRun {
             }
             passedCount.addAndGet(o.passed());
             failedCount.addAndGet(o.failed());
+            skippedCount.addAndGet(o.skipped());
+            reportOutcomes(o, specs);
             String tag;
             if (firstAttemptFailure.containsKey(retryKey)) {
                 tag = FAILED_AGAIN_ALONE;
@@ -776,6 +880,7 @@ final class ForkedRun {
         // A class the worker did not report on was not run: that is never a pass
         for (Map.Entry<String, List<TestSpec>> missing : specsByClass.entrySet()) {
             failedCount.addAndGet(missing.getValue().size());
+            reportAll(missing.getValue(), "the worker returned no result for its class");
             addFailure(NO_RESULT, missing.getKey() + " -> the worker returned no result for "
                     + missing.getValue().size() + " requested test(s)");
         }

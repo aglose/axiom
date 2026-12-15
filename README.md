@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.4.3/axiom-v0.4.3-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.5.0/axiom-v0.5.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -97,7 +97,7 @@ jobs:
           path: .axiom/golden.axb
           key: axiom-golden-${{ github.sha }}
           restore-keys: axiom-golden-
-      - uses: aglose/axiom@v0.4.3
+      - uses: aglose/axiom@v0.5.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # ... checkout, setup-java and cache restore as above ...
-      - uses: aglose/axiom@v0.4.3
+      - uses: aglose/axiom@v0.5.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -142,6 +142,8 @@ axiom phase report          # or --format markdown >> "$GITHUB_STEP_SUMMARY"
 ```
 
 `axiom run` prints each failure when it is final and, after its summary, a timeline: when the first failure was known, when the normal workers were done, when the last heavy (ArchUnit) class was done, and what the worker JVMs cost. `--metrics-out` writes the same numbers as `key=value` lines. One `--lane all` run therefore says what a fast-lane job and a heavy-lane job would each wait for. The GitHub Action records its steps this way and writes the table to the job summary. See [Measuring a job](https://axiom-ci.web.app/ci-and-merge-queue/) and `scripts/bench/phases.sh`, which measures all of it on a generated project.
+
+Every requested id is accounted for: after its summary `axiom run` prints how many of the ids passed, failed, were skipped, were covered by their class, were duplicates or are on no classpath, so the number of selected tests can be squared with the number that ran. `--reconcile-out <file>` writes the outcome of each id as TSV, and `--strict-reconcile` fails the run if any id has none.
 
 ## At a glance
 

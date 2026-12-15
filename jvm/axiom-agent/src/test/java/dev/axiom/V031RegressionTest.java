@@ -60,7 +60,9 @@ class V031RegressionTest {
 
         AxiomRunner.RunSummary s = AxiomRunner.run(manifest, List.of("fixture.JupiterParamsTest#accepts"), null, 1);
         assertEquals(0, s.failed(), s.failures().toString());
-        assertEquals(2, s.passed(), "both invocations of the parameterized method run");
+        // One requested test, counted once (#23); both of its invocations ran
+        assertEquals(1, s.passed());
+        assertEquals(2, s.reconciliation().lines().get(0).invocations(), "both invocations of the parameterized method run");
     }
 
     @Test

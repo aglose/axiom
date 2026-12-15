@@ -29,8 +29,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * <pre>
  * coordinator: RUN_CHUNK \t base64(test ids, one per line) [\t PEAK_HEAP]
  * worker:      AXIOM_DONE \t base64(one line per class:
- *                  class \t passed \t failed \t base64(failures) \t base64(notes) \t stats)
+ *                  class \t passed \t failed \t base64(failures) \t base64(notes) \t stats
+ *                  \t base64(outcomes) \t skipped)
  * </pre>
+ * {@code outcomes} has one line per requested test of the class, {@code kind \t invocations \t id}
+ * (see {@link TestExecution.Outcome}); the id comes last because a test name may hold a tab.
  * {@code stats} is {@code key=value} pairs separated by commas: {@code wallMs}, {@code gcMs}
  * and {@code gcCount} (what the class cost, collector pauses included), {@code maxHeap} and,
  * when the coordinator sent {@code PEAK_HEAP}, {@code peakHeap} (the most heap the class had
@@ -97,7 +100,9 @@ public final class AxiomWorkerMain {
                         .append(b64(String.join("\n", flatten(r.failures())))).append('\t')
                         .append(b64(String.join("\n", flatten(r.notes())))).append('\t')
                         .append(stats(wallMs, gcAfter[0] - gcBefore[0], gcAfter[1] - gcBefore[1],
-                                wantPeak ? HeapPeak.peak() : -1L, Runtime.getRuntime().maxMemory()));
+                                wantPeak ? HeapPeak.peak() : -1L, Runtime.getRuntime().maxMemory())).append('\t')
+                        .append(b64(outcomeLines(ce.getValue(), r.outcomes()))).append('\t')
+                        .append(r.skipped());
             }
             // Leading newline prevents native/JNI output lacking a trailing '\n' from prefixing the reply
             protoOut.println();
@@ -105,6 +110,16 @@ public final class AxiomWorkerMain {
             protoOut.flush();
         }
         exit();
+    }
+
+    /** The outcomes column of a reply: {@code kind \t invocations \t id} per requested test, in order. */
+    static String outcomeLines(List<TestExecution.Requested> specs, List<TestExecution.Outcome> outcomes) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < specs.size() && i < outcomes.size(); i++) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(outcomes.get(i).encode()).append('\t').append(specs.get(i).id());
+        }
+        return sb.toString();
     }
 
     /** The stats column of a reply; a negative peak is left out. */

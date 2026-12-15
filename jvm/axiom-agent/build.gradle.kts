@@ -30,8 +30,19 @@ dependencies {
     testImplementation(gradleTestKit())
 }
 
+// The JUnit Vintage engine, for runner tests on a class path that has it; not on this module's own
+val vintageEngine: Configuration by configurations.creating
+dependencies {
+    vintageEngine("org.junit.vintage:junit-vintage-engine:5.11.3") { isTransitive = false }
+}
+
 tasks.test {
     useJUnitPlatform()
+    val vintageFiles: FileCollection = vintageEngine
+    inputs.files(vintageFiles).withPropertyName("vintageEngine").withNormalizer(ClasspathNormalizer::class)
+    jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Daxiom.test.vintageEngine=" + vintageFiles.asPath) })
+    // Fixtures that fail, abort or are disabled on purpose; the runner tests run them
+    filter { excludeTestsMatching("dev.axiom.fixtures.reconcile.*") }
     // The witness listener is on this module's own class path. Tests here open witness windows
     // of their own (AxiomProbes.beginTest), which must not overlap with windows for themselves.
     systemProperty("junit.platform.execution.listeners.deactivate", "dev.axiom.agent.AxiomJUnit5Listener")
