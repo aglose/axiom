@@ -6,7 +6,9 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -35,14 +37,54 @@ public final class TestExecution {
         }
     }
 
+    /** The requested test ran and passed. */
+    public static final String PASSED = "passed";
+    /** The requested test failed, or something it depends on (its class, a fixture, the engine) did. */
+    public static final String FAILED = "failed";
+    /** The requested test was not run on purpose: {@code @Ignore}, {@code @Disabled} or an execution condition. */
+    public static final String SKIPPED = "skipped";
+    /** The requested test started and stopped on a failed assumption. */
+    public static final String ABORTED = "aborted";
+    /**
+     * The requested name is not in its class any more (or names nothing the engine finds), so
+     * the rest of the class ran in its place and nothing failed.
+     */
+    public static final String CLASS = "class";
+
+    /**
+     * What happened to one requested test.
+     *
+     * @param kind {@link #PASSED}, {@link #FAILED}, {@link #SKIPPED}, {@link #ABORTED} or {@link #CLASS}
+     * @param invocations how many test executions the request stood for: more than one for the
+     *     invocations of a parameterized test or the tests of a {@code @TestFactory}, the tests
+     *     of the class for {@link #CLASS}, none for a skipped test
+     */
+    public record Outcome(String kind, int invocations) {
+        /** {@code kind \t invocations}, as a worker sends it. */
+        public String encode() {
+            return kind + "\t" + invocations;
+        }
+    }
+
     /**
      * What running the requested tests of one class gave.
+     *
+     * <p>{@code passed}, {@code failed} and {@code skipped} count requested tests, one each, so
+     * that they add up to the number requested: a parameterized test is one test however many
+     * invocations it has. {@code failed} can be larger by failures that belong to no requested
+     * test (an engine that fails on its own), which must still fail the run.
      *
      * @param failures one {@code id -> reason} line per failure
      * @param notes things that are not failures but must not go unseen, for example a requested
      *     name that no longer exists and was covered by running the whole class
+     * @param outcomes one per requested test, in the order they were requested
      */
-    public record ClassResult(int passed, int failed, List<String> failures, List<String> notes) {}
+    public record ClassResult(
+            int passed, int failed, int skipped, List<String> failures, List<String> notes, List<Outcome> outcomes) {
+        public ClassResult(int passed, int failed, List<String> failures, List<String> notes) {
+            this(passed, failed, 0, failures, notes, List.of());
+        }
+    }
 
     /** Parses either {@code fqcn#method} or a JUnit Platform unique id ({@code [engine:...]}); null if neither. */
     public static Requested parse(String rawId) {
@@ -69,7 +111,7 @@ public final class TestExecution {
      * Never throws: a class that cannot be loaded or run fails all of its requested tests.
      */
     public static ClassResult runClass(ClassLoader cl, String className, List<Requested> specs) {
-        Tally tally = new Tally();
+        Tally tally = new Tally(specs.size());
         try {
             Class<?> testClass = cl.loadClass(className);
             boolean hasUniqueIds = specs.stream().anyMatch(s -> s.uniqueId() != null);
@@ -90,18 +132,58 @@ public final class TestExecution {
             }
         } catch (Throwable t) {
             // Whatever was counted before the engine gave up is not trustworthy
-            tally = new Tally();
-            tally.failed = specs.size();
-            tally.failures.add(className + " -> " + t);
+            tally = new Tally(specs.size());
+            for (int i = 0; i < specs.size(); i++) tally.outcomes[i] = new Outcome(FAILED, 0);
+            // A reflective call wraps what the engine threw; the wrapper says nothing
+            Throwable cause = t;
+            while (cause instanceof java.lang.reflect.InvocationTargetException && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            Throwable root = cause;
+            while (root.getCause() != null && root.getCause() != root) root = root.getCause();
+            tally.failures.add(className + " -> " + cause + (root == cause ? "" : " (caused by " + root + ")"));
         }
-        return new ClassResult(tally.passed, tally.failed, tally.failures, tally.notes);
+        return tally.result(className, specs);
     }
 
     private static final class Tally {
-        int passed;
-        int failed;
+        /** Failures that belong to no requested test; they still count. */
+        int unattributedFailures;
+        final Outcome[] outcomes;
         final List<String> failures = new ArrayList<>();
         final List<String> notes = new ArrayList<>();
+
+        Tally(int requested) {
+            this.outcomes = new Outcome[requested];
+        }
+
+        /**
+         * Counts the outcomes. A requested test that got none was not accounted for by the
+         * engine, so it fails: a test that should have run and cannot be shown to have run
+         * must not pass.
+         */
+        ClassResult result(String className, List<Requested> specs) {
+            int passed = 0;
+            int failed = unattributedFailures;
+            int skipped = 0;
+            List<String> missing = new ArrayList<>();
+            for (int i = 0; i < outcomes.length; i++) {
+                if (outcomes[i] == null) {
+                    outcomes[i] = new Outcome(FAILED, 0);
+                    missing.add(specs.get(i).id());
+                }
+                switch (outcomes[i].kind()) {
+                    case PASSED, CLASS -> passed++;
+                    case SKIPPED, ABORTED -> skipped++;
+                    default -> failed++;
+                }
+            }
+            if (!missing.isEmpty()) {
+                failures.add(className + " -> " + missing.size() + " requested test(s) have no result from the test"
+                        + " engine, e.g. " + missing.subList(0, Math.min(3, missing.size())));
+            }
+            return new ClassResult(passed, failed, skipped, failures, notes, Arrays.asList(outcomes));
+        }
     }
 
     /**
@@ -121,15 +203,34 @@ public final class TestExecution {
             throw e.getCause() instanceof Exception cause ? cause : e;
         }
         String[] results = out[0];
+        // The helper's third array says what each request came to; one without it (it cannot
+        // happen with this helper) is read from the failures alone
+        String[] kinds = out.length > 2 ? out[2] : new String[0];
         for (int i = 0; i < results.length; i++) {
-            if (results[i] == null) {
-                tally.passed++;
-            } else {
-                tally.failed++;
+            if (results[i] != null) {
+                tally.outcomes[i] = new Outcome(FAILED, Math.max(1, decodeOutcome(kinds, i).invocations()));
                 tally.failures.add(specs.get(i).id() + " -> " + results[i]);
+            } else {
+                Outcome o = decodeOutcome(kinds, i);
+                // Without a failure the request did not fail, whatever the helper says
+                tally.outcomes[i] = FAILED.equals(o.kind()) ? new Outcome(PASSED, o.invocations()) : o;
             }
         }
         tally.notes.addAll(Arrays.asList(out[1]));
+    }
+
+    /** Entry {@code i} of the JUnit 4 helper's outcomes ({@code kind \t invocations}); passed once if absent. */
+    private static Outcome decodeOutcome(String[] kinds, int i) {
+        if (i >= kinds.length || kinds[i] == null) return new Outcome(PASSED, 1);
+        int tab = kinds[i].indexOf('\t');
+        if (tab < 0) return new Outcome(kinds[i], 1);
+        int n;
+        try {
+            n = Integer.parseInt(kinds[i].substring(tab + 1));
+        } catch (NumberFormatException e) {
+            n = 1;
+        }
+        return new Outcome(kinds[i].substring(0, tab), n);
     }
 
     /**
@@ -184,116 +285,584 @@ public final class TestExecution {
         }
     }
 
-    /** Runs Jupiter, ArchUnit ({@code @ArchTest} fields) and {@code [engine:...]} unique ids through the JUnit Platform launcher. */
+    /**
+     * Runs Jupiter, ArchUnit ({@code @ArchTest} fields) and {@code [engine:...]} unique ids through
+     * the JUnit Platform launcher, and works out what each requested test came to.
+     *
+     * <p>The request is discovered first. A requested test that the discovered plan has nothing
+     * for is treated like a name that is not in the class any more: a method that exists but is
+     * no test (its {@code @Test} was removed), a unique id that names nothing now, a method the
+     * engine does not take. The whole class then runs in its place, so nothing that was asked
+     * for is dropped without a word.
+     *
+     * <p>Each requested test is matched to the tests of the run by unique id (and everything
+     * under it) or by its method; it fails if one of them fails or if a container above it does
+     * ({@code @BeforeAll}, {@code @AfterAll}, class initialization), and it is skipped or aborted
+     * if that is all that happened to it.
+     */
     private static void viaJUnitPlatform(
             ClassLoader cl, Class<?> testClass, List<Requested> specs, boolean isArchUnit, Tally tally)
             throws Exception {
-        // Every reflective call below goes through a PUBLIC type. The objects the launcher hands
-        // back (SessionPerRequestLauncher, MutableTestExecutionSummary, its Failure) are
-        // package-private classes, so looking methods up on getClass() fails with
-        // IllegalAccessException even though the methods themselves are public.
-        Class<?> launcherFactoryCls = cl.loadClass("org.junit.platform.launcher.core.LauncherFactory");
-        Class<?> launcherIface = cl.loadClass("org.junit.platform.launcher.Launcher");
-        Class<?> reqBuilderCls = cl.loadClass("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder");
-        Class<?> selectorsCls = cl.loadClass("org.junit.platform.engine.discovery.DiscoverySelectors");
-        Class<?> selectorIface = cl.loadClass("org.junit.platform.engine.DiscoverySelector");
-        Class<?> summaryListenerCls = cl.loadClass("org.junit.platform.launcher.listeners.SummaryGeneratingListener");
-        Class<?> summaryIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary");
-        Class<?> failureIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary$Failure");
-        Class<?> testIdentifierCls = cl.loadClass("org.junit.platform.launcher.TestIdentifier");
-        Class<?> execListenerIface = cl.loadClass("org.junit.platform.launcher.TestExecutionListener");
-        Class<?> discoveryReqIface = cl.loadClass("org.junit.platform.launcher.LauncherDiscoveryRequest");
-
-        List<Object> selectors = new ArrayList<>();
+        Platform p = new Platform(cl);
+        int n = specs.size();
         // Requested names that are no method of the class any more (renamed or removed since
         // the ids were recorded): the whole class runs instead, which covers whatever replaced them
-        List<String> gone = new ArrayList<>();
+        boolean[] gone = new boolean[n];
         Set<String> uniqueIds = new java.util.LinkedHashSet<>();
-        Method selectClass = selectorsCls.getMethod("selectClass", Class.class);
-        if (isArchUnit) {
-            // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
-            selectors.add(selectClass.invoke(null, testClass));
-        } else {
-            Method selectUniqueId = selectorsCls.getMethod("selectUniqueId", String.class);
-            Method selectByMethod = selectorsCls.getMethod("selectMethod", Class.class, Method.class);
-            for (Requested spec : specs) {
-                if (spec.uniqueId() != null) {
-                    String id = staticUniqueId(spec.uniqueId());
-                    if (uniqueIds.add(id)) selectors.add(selectUniqueId.invoke(null, id));
-                    continue;
-                }
-                // Recorded ids carry the method name only (MethodSource.getMethodName()), so select
-                // the reflected Method: a by-name selector only finds methods without parameters.
-                List<Method> named = methodsNamed(testClass, spec.methodName());
-                if (named.isEmpty()) {
-                    int bracket = spec.methodName().indexOf('[');
-                    if (bracket > 0) named = methodsNamed(testClass, spec.methodName().substring(0, bracket));
-                }
-                if (named.isEmpty()) {
-                    gone.add(spec.methodName());
-                } else {
-                    for (Method m : named) selectors.add(selectByMethod.invoke(null, testClass, m));
-                }
+        Set<Method> methods = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < n; i++) {
+            Requested spec = specs.get(i);
+            if (spec.uniqueId() != null) {
+                uniqueIds.add(staticUniqueId(spec.uniqueId()));
+                continue;
             }
-            if (!gone.isEmpty()) {
-                selectors.clear();
-                selectors.add(selectClass.invoke(null, testClass));
-                for (String id : uniqueIds) selectors.add(selectUniqueId.invoke(null, id));
-            }
+            if (isArchUnit) continue;
+            // Recorded ids carry the method name only (MethodSource.getMethodName()), so select
+            // the reflected Method: a by-name selector only finds methods without parameters.
+            List<Method> named = methodsNamed(testClass, spec.methodName());
+            if (named.isEmpty()) named = methodsNamed(testClass, bareName(spec.methodName()));
+            if (named.isEmpty()) gone[i] = true;
+            else methods.addAll(named);
         }
+        // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
+        boolean wholeClass = isArchUnit || anyOf(gone);
 
-        Object launcher = launcherFactoryCls.getMethod("create").invoke(null);
-        Object request = discoveryRequest(reqBuilderCls, selectorIface, selectors);
-        if (!uniqueIds.isEmpty()) {
-            // A unique id that names nothing any more is dropped by the engines without a word
-            // (or, by the vintage engine, turned into a failing initializationError). Ask what
-            // the ids resolve to first; for those that are gone, the whole class runs instead.
-            Set<String> discovered = discoveredUniqueIds(cl, launcherIface, discoveryReqIface, testIdentifierCls, launcher, request);
+        Object launcher = p.createLauncher();
+        Object request = p.request(wholeClass ? p.classAnd(testClass, uniqueIds) : p.selectors(testClass, uniqueIds, methods));
+        Object plan;
+        try {
+            plan = p.discover(launcher, request);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            // Jupiter 5.11 fails the whole discovery on a unique id whose method is gone. Find
+            // the ids that resolve no more, one at a time, and run the class in their place.
+            Set<String> unresolved = p.unresolvable(launcher, uniqueIds);
+            if (unresolved.isEmpty()) throw e;
+            for (int i = 0; i < n; i++) {
+                Requested spec = specs.get(i);
+                if (spec.uniqueId() != null && unresolved.contains(staticUniqueId(spec.uniqueId()))) gone[i] = true;
+            }
+            uniqueIds.removeAll(unresolved);
+            wholeClass = true;
+            request = p.request(p.classAnd(testClass, uniqueIds));
+            plan = p.discover(launcher, request);
+        }
+        if (!isArchUnit) {
+            Index discovered = p.index(plan);
             List<String> stale = new ArrayList<>();
-            for (String id : uniqueIds) {
-                if (!discovered.contains(id)) stale.add(id);
+            boolean undiscovered = false;
+            for (int i = 0; i < n; i++) {
+                if (gone[i] || !discovered.match(specs.get(i), testClass, false).isEmpty()) continue;
+                gone[i] = true;
+                undiscovered = true;
+                if (specs.get(i).uniqueId() != null) stale.add(staticUniqueId(specs.get(i).uniqueId()));
             }
-            if (!stale.isEmpty()) {
-                gone.addAll(stale);
-                List<Object> again = new ArrayList<>();
-                again.add(selectClass.invoke(null, testClass));
-                Method selectUniqueId = selectorsCls.getMethod("selectUniqueId", String.class);
-                for (String id : uniqueIds) {
-                    if (!stale.contains(id)) again.add(selectUniqueId.invoke(null, id));
-                }
-                request = discoveryRequest(reqBuilderCls, selectorIface, again);
+            // A class that already runs whole needs no second discovery unless a stale id leaves its selectors
+            if (undiscovered && (!wholeClass || !stale.isEmpty())) {
+                // A unique id that names nothing any more is dropped by the engines without a
+                // word (or, by the vintage engine, turned into a failing initializationError),
+                // and so is a method that is no test: run the class for them
+                Set<String> live = new java.util.LinkedHashSet<>(uniqueIds);
+                live.removeAll(stale);
+                request = p.request(p.classAnd(testClass, live));
+                plan = p.discover(launcher, request);
             }
         }
-        Object listener = summaryListenerCls.getDeclaredConstructor().newInstance();
-        Object listenerArray = java.lang.reflect.Array.newInstance(execListenerIface, 1);
-        java.lang.reflect.Array.set(listenerArray, 0, listener);
-        launcherIface.getMethod("execute", discoveryReqIface, listenerArray.getClass())
-                .invoke(launcher, request, listenerArray);
 
-        Object summary = summaryListenerCls.getMethod("getSummary").invoke(listener);
-        long found = (long) summaryIface.getMethod("getTestsFoundCount").invoke(summary);
-        long succeeded = (long) summaryIface.getMethod("getTestsSucceededCount").invoke(summary);
-        long failed = (long) summaryIface.getMethod("getTestsFailedCount").invoke(summary);
-        // A container that fails (@BeforeAll, class init, engine error) fails no *test*, so count
-        // it explicitly; otherwise the run would report 0 failed and exit 0.
-        long containersFailed = (long) summaryIface.getMethod("getContainersFailedCount").invoke(summary);
-        tally.passed += (int) succeeded;
-        tally.failed += (int) (failed + containersFailed);
-        List<?> failList = (List<?>) summaryIface.getMethod("getFailures").invoke(summary);
-        Method getTestIdentifier = failureIface.getMethod("getTestIdentifier");
-        Method getException = failureIface.getMethod("getException");
-        Method getDisplayName = testIdentifierCls.getMethod("getDisplayName");
-        for (Object f : failList) {
-            String display = String.valueOf(getDisplayName.invoke(getTestIdentifier.invoke(f)));
-            tally.failures.add(testClass.getName() + "#" + display + " -> " + getException.invoke(f));
-        }
+        Platform.Recorder recorder = p.recorder();
+        Object summaryListener = p.summaryListener();
+        p.execute(launcher, plan, request, recorder, summaryListener);
+        Index ran = recorder.snapshot();
+
+        long found = p.testsFound(summaryListener);
+        long containersFailed = p.containersFailed(summaryListener);
+        tally.failures.addAll(p.failures(summaryListener, testClass.getName()));
         if (found == 0L && containersFailed == 0L) {
             // Fail closed: nothing at all was discovered for what was requested
-            tally.failed += specs.size();
+            for (int i = 0; i < n; i++) tally.outcomes[i] = new Outcome(FAILED, 0);
             tally.failures.add(testClass.getName() + " -> JUnit Platform discovered 0 tests for "
-                    + specs.size() + " requested id(s), first: " + specs.get(0).id());
-        } else if (!gone.isEmpty()) {
-            tally.notes.add(goneNote(testClass.getName(), gone, (int) found));
+                    + n + " requested id(s), first: " + specs.get(0).id());
+            return;
+        }
+
+        // What each request came to; the tests no request claims stand in for the names that are gone
+        Set<String> claimed = new HashSet<>();
+        List<String> goneNames = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            if (gone[i]) continue;
+            Set<String> matched = ran.match(specs.get(i), testClass, isArchUnit);
+            if (matched.isEmpty()) {
+                // Only an ArchUnit class gets here: its whole class ran, which covers the rule
+                gone[i] = true;
+                continue;
+            }
+            Set<String> covered = ran.withDescendants(matched);
+            claimed.addAll(covered);
+            tally.outcomes[i] = ran.outcome(covered, matched);
+        }
+        if (anyOf(gone)) {
+            Outcome standIn = ran.standInOutcome(claimed);
+            for (int i = 0; i < n; i++) {
+                if (!gone[i]) continue;
+                tally.outcomes[i] = standIn;
+                if (!isArchUnit) goneNames.add(specs.get(i).uniqueId() != null ? specs.get(i).uniqueId() : specs.get(i).methodName());
+            }
+            if (!goneNames.isEmpty() && CLASS.equals(standIn.kind())) {
+                tally.notes.add(goneNote(testClass.getName(), goneNames, (int) found));
+            }
+        } else {
+            // A failure that no requested test accounts for (an engine that failed on its own) still fails the class
+            tally.unattributedFailures += ran.failuresOutside(claimed);
+        }
+    }
+
+    private static boolean anyOf(boolean[] flags) {
+        for (boolean f : flags) {
+            if (f) return true;
+        }
+        return false;
+    }
+
+    /** {@code adds[1]} / {@code adds(int)[1]} -> {@code adds}. */
+    static String bareName(String name) {
+        for (int i = 1; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '(' || c == '[') return name.substring(0, i);
+        }
+        return name;
+    }
+
+    /**
+     * The JUnit Platform launcher, reached by reflection through PUBLIC types only. The objects
+     * the launcher hands back (SessionPerRequestLauncher, MutableTestExecutionSummary, its
+     * Failure) are package-private classes, so looking methods up on getClass() fails with
+     * IllegalAccessException even though the methods themselves are public.
+     */
+    private static final class Platform {
+        final ClassLoader cl;
+        final Class<?> launcherIface;
+        final Class<?> reqBuilderCls;
+        final Class<?> selectorsCls;
+        final Class<?> selectorIface;
+        final Class<?> summaryListenerCls;
+        final Class<?> summaryIface;
+        final Class<?> failureIface;
+        final Class<?> testIdentifierCls;
+        final Class<?> execListenerIface;
+        final Class<?> discoveryReqIface;
+        final Class<?> testPlanCls;
+        final Class<?> methodSourceCls;
+        final Method getUniqueId;
+        final Method getParentId;
+        final Method isTest;
+        final Method getSource;
+        final Method getDisplayName;
+
+        Platform(ClassLoader cl) throws Exception {
+            this.cl = cl;
+            launcherIface = cl.loadClass("org.junit.platform.launcher.Launcher");
+            reqBuilderCls = cl.loadClass("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder");
+            selectorsCls = cl.loadClass("org.junit.platform.engine.discovery.DiscoverySelectors");
+            selectorIface = cl.loadClass("org.junit.platform.engine.DiscoverySelector");
+            summaryListenerCls = cl.loadClass("org.junit.platform.launcher.listeners.SummaryGeneratingListener");
+            summaryIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary");
+            failureIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary$Failure");
+            testIdentifierCls = cl.loadClass("org.junit.platform.launcher.TestIdentifier");
+            execListenerIface = cl.loadClass("org.junit.platform.launcher.TestExecutionListener");
+            discoveryReqIface = cl.loadClass("org.junit.platform.launcher.LauncherDiscoveryRequest");
+            testPlanCls = cl.loadClass("org.junit.platform.launcher.TestPlan");
+            methodSourceCls = cl.loadClass("org.junit.platform.engine.support.descriptor.MethodSource");
+            getUniqueId = testIdentifierCls.getMethod("getUniqueId");
+            getParentId = testIdentifierCls.getMethod("getParentId");
+            isTest = testIdentifierCls.getMethod("isTest");
+            getSource = testIdentifierCls.getMethod("getSource");
+            getDisplayName = testIdentifierCls.getMethod("getDisplayName");
+        }
+
+        Object createLauncher() throws Exception {
+            return cl.loadClass("org.junit.platform.launcher.core.LauncherFactory").getMethod("create").invoke(null);
+        }
+
+        List<Object> selectors(Class<?> testClass, Set<String> uniqueIds, Set<Method> methods) throws Exception {
+            List<Object> out = new ArrayList<>();
+            Method selectByMethod = selectorsCls.getMethod("selectMethod", Class.class, Method.class);
+            for (Method m : methods) out.add(selectByMethod.invoke(null, testClass, m));
+            out.addAll(uniqueIdSelectors(uniqueIds));
+            return out;
+        }
+
+        List<Object> classAnd(Class<?> testClass, Set<String> uniqueIds) throws Exception {
+            List<Object> out = new ArrayList<>();
+            out.add(selectorsCls.getMethod("selectClass", Class.class).invoke(null, testClass));
+            out.addAll(uniqueIdSelectors(uniqueIds));
+            return out;
+        }
+
+        private List<Object> uniqueIdSelectors(Set<String> uniqueIds) throws Exception {
+            List<Object> out = new ArrayList<>();
+            Method selectUniqueId = selectorsCls.getMethod("selectUniqueId", String.class);
+            for (String id : uniqueIds) out.add(selectUniqueId.invoke(null, id));
+            return out;
+        }
+
+        Object request(List<Object> selectors) throws Exception {
+            return discoveryRequest(reqBuilderCls, selectorIface, selectors);
+        }
+
+        Object discover(Object launcher, Object request) throws Exception {
+            return launcherIface.getMethod("discover", discoveryReqIface).invoke(launcher, request);
+        }
+
+        /** The unique ids that a discovery of their own fails on or finds nothing for. */
+        Set<String> unresolvable(Object launcher, Set<String> uniqueIds) throws Exception {
+            Set<String> out = new java.util.LinkedHashSet<>();
+            for (String id : uniqueIds) {
+                try {
+                    Object plan = discover(launcher, request(uniqueIdSelectors(Set.of(id))));
+                    if (!index(plan).nodes.containsKey(id)) out.add(id);
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    out.add(id);
+                }
+            }
+            return out;
+        }
+
+        Object summaryListener() throws Exception {
+            return summaryListenerCls.getDeclaredConstructor().newInstance();
+        }
+
+        /**
+         * Runs the plan that was discovered, so the classes are not discovered a second time.
+         * A launcher without {@code execute(TestPlan, ...)} runs the request instead.
+         */
+        void execute(Object launcher, Object plan, Object request, Recorder recorder, Object summaryListener)
+                throws Exception {
+            Object listeners = java.lang.reflect.Array.newInstance(execListenerIface, 2);
+            java.lang.reflect.Array.set(listeners, 0, summaryListener);
+            java.lang.reflect.Array.set(listeners, 1, recorder.proxy);
+            Method byPlan;
+            try {
+                byPlan = launcherIface.getMethod("execute", testPlanCls, listeners.getClass());
+            } catch (NoSuchMethodException older) {
+                byPlan = null;
+            }
+            if (byPlan != null) {
+                try {
+                    byPlan.invoke(launcher, plan, listeners);
+                    return;
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    // A launcher that will not run a plan it discovered refuses before anything runs
+                    if (recorder.started) throw e;
+                }
+            }
+            launcherIface.getMethod("execute", discoveryReqIface, listeners.getClass()).invoke(launcher, request, listeners);
+        }
+
+        long testsFound(Object summaryListener) throws Exception {
+            return (long) summaryIface.getMethod("getTestsFoundCount").invoke(summary(summaryListener));
+        }
+
+        long containersFailed(Object summaryListener) throws Exception {
+            return (long) summaryIface.getMethod("getContainersFailedCount").invoke(summary(summaryListener));
+        }
+
+        List<String> failures(Object summaryListener, String className) throws Exception {
+            List<String> out = new ArrayList<>();
+            List<?> failList = (List<?>) summaryIface.getMethod("getFailures").invoke(summary(summaryListener));
+            Method getTestIdentifier = failureIface.getMethod("getTestIdentifier");
+            Method getException = failureIface.getMethod("getException");
+            for (Object f : failList) {
+                String display = String.valueOf(getDisplayName.invoke(getTestIdentifier.invoke(f)));
+                out.add(className + "#" + display + " -> " + getException.invoke(f));
+            }
+            return out;
+        }
+
+        private Object summary(Object summaryListener) throws Exception {
+            return summaryListenerCls.getMethod("getSummary").invoke(summaryListener);
+        }
+
+        /** What a plan holds, before anything ran. */
+        Index index(Object plan) throws Exception {
+            Index idx = new Index();
+            Method getDescendants = testPlanCls.getMethod("getDescendants", testIdentifierCls);
+            for (Object root : (Iterable<?>) testPlanCls.getMethod("getRoots").invoke(plan)) {
+                idx.add(node(root));
+                for (Object d : (Iterable<?>) getDescendants.invoke(plan, root)) idx.add(node(d));
+            }
+            return idx;
+        }
+
+        Node node(Object identifier) throws Exception {
+            String uid = String.valueOf(getUniqueId.invoke(identifier));
+            Object parent = ((java.util.Optional<?>) getParentId.invoke(identifier)).orElse(null);
+            boolean test = (boolean) isTest.invoke(identifier);
+            Object source = ((java.util.Optional<?>) getSource.invoke(identifier)).orElse(null);
+            String sourceClass = null;
+            String sourceName = null;
+            if (source != null && methodSourceCls.isInstance(source)) {
+                sourceClass = (String) methodSourceCls.getMethod("getClassName").invoke(source);
+                sourceName = (String) methodSourceCls.getMethod("getMethodName").invoke(source);
+            } else if (source != null) {
+                // ArchUnit's FieldSource; any other source names no member
+                sourceName = memberName(source, "getFieldName");
+                sourceClass = memberName(source, "getClassName");
+            }
+            return new Node(uid, parent == null ? null : String.valueOf(parent), test, sourceClass, sourceName);
+        }
+
+        private static String memberName(Object source, String getter) {
+            try {
+                Method m = source.getClass().getMethod(getter);
+                m.setAccessible(true);
+                Object v = m.invoke(source);
+                return v == null ? null : String.valueOf(v);
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        Recorder recorder() {
+            return new Recorder();
+        }
+
+        /** A {@code TestExecutionListener} that keeps what happened to every test and container. */
+        final class Recorder implements java.lang.reflect.InvocationHandler {
+            final Object proxy;
+            private final Index seen = new Index();
+            volatile boolean started;
+
+            Recorder() {
+                this.proxy = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[] {execListenerIface}, this);
+            }
+
+            @Override
+            public Object invoke(Object self, Method method, Object[] args) throws Throwable {
+                switch (method.getName()) {
+                    case "equals":
+                        return args != null && args.length == 1 && self == args[0];
+                    case "hashCode":
+                        return System.identityHashCode(self);
+                    case "toString":
+                        return "axiom outcome recorder";
+                    default:
+                        break;
+                }
+                try {
+                    record(method.getName(), args);
+                } catch (Throwable ignored) {
+                    // What a listener throws is reported as the test's failure; never interfere
+                }
+                return null;
+            }
+
+            private synchronized void record(String event, Object[] args) throws Exception {
+                switch (event) {
+                    case "testPlanExecutionStarted" -> {
+                        started = true;
+                        Index planned = index(args[0]);
+                        for (Node node : planned.nodes.values()) seen.add(node);
+                    }
+                    case "dynamicTestRegistered" -> seen.add(node(args[0]));
+                    case "executionStarted" -> {
+                        started = true;
+                        Node node = seen.addIfAbsent(node(args[0]));
+                        node.started = true;
+                    }
+                    case "executionSkipped" -> seen.addIfAbsent(node(args[0])).skipped = true;
+                    case "executionFinished" -> {
+                        Node node = seen.addIfAbsent(node(args[0]));
+                        Object status = args[1].getClass().getMethod("getStatus").invoke(args[1]);
+                        node.status = String.valueOf(status);
+                    }
+                    default -> {
+                        // reporting entries, file entries, plan finished
+                    }
+                }
+            }
+
+            synchronized Index snapshot() {
+                return seen;
+            }
+        }
+    }
+
+    /** One test or container of a plan, with what happened to it if it ran. */
+    private static final class Node {
+        final String uid;
+        final String parent;
+        final boolean test;
+        final String sourceClass;
+        final String sourceName;
+        boolean started;
+        boolean skipped;
+        /** SUCCESSFUL, ABORTED or FAILED once it finished. */
+        String status;
+
+        Node(String uid, String parent, boolean test, String sourceClass, String sourceName) {
+            this.uid = uid;
+            this.parent = parent;
+            this.test = test;
+            this.sourceClass = sourceClass;
+            this.sourceName = sourceName;
+        }
+
+        boolean failed() {
+            return "FAILED".equals(status);
+        }
+    }
+
+    /** The tests and containers of a plan (and, after a run, the dynamic ones), by unique id. */
+    private static final class Index {
+        final Map<String, Node> nodes = new java.util.LinkedHashMap<>();
+        /** Children by parent unique id, built on first use once nothing is added any more. */
+        private Map<String, List<String>> children;
+
+        void add(Node node) {
+            addIfAbsent(node);
+        }
+
+        Node addIfAbsent(Node node) {
+            Node old = nodes.get(node.uid);
+            if (old != null) return old;
+            nodes.put(node.uid, node);
+            children = null;
+            return node;
+        }
+
+        /**
+         * The nodes a requested test stands for: the node its unique id names and, for a
+         * dynamic id, the node that produces it; or every node whose method is the requested
+         * method of this class (or of a class it extends). A name of a parameterized test
+         * ({@code adds[1]}) is matched by its method.
+         *
+         * @param anyClass match a member name in any class (ArchUnit rules can live in other classes)
+         */
+        Set<String> match(Requested spec, Class<?> testClass, boolean anyClass) {
+            Set<String> out = new java.util.LinkedHashSet<>();
+            if (spec.uniqueId() != null) {
+                String id = staticUniqueId(spec.uniqueId());
+                if (nodes.containsKey(id)) out.add(id);
+                return out;
+            }
+            String name = spec.methodName();
+            String bare = bareName(name);
+            for (Node node : nodes.values()) {
+                if (node.sourceName == null) continue;
+                if (!node.sourceName.equals(name) && !node.sourceName.equals(bare)) continue;
+                if (anyClass || inHierarchy(testClass, node.sourceClass)) out.add(node.uid);
+            }
+            return out;
+        }
+
+        private static boolean inHierarchy(Class<?> testClass, String className) {
+            if (className == null) return false;
+            for (Class<?> c = testClass; c != null; c = c.getSuperclass()) {
+                if (c.getName().equals(className)) return true;
+            }
+            for (Class<?> i : testClass.getInterfaces()) {
+                if (i.getName().equals(className)) return true;
+            }
+            return false;
+        }
+
+        /** The nodes and every node under them, dynamic ones included. */
+        Set<String> withDescendants(Set<String> uids) {
+            if (children == null) {
+                children = new HashMap<>();
+                for (Node node : nodes.values()) {
+                    if (node.parent != null) children.computeIfAbsent(node.parent, k -> new ArrayList<>()).add(node.uid);
+                }
+            }
+            Set<String> out = new java.util.LinkedHashSet<>();
+            java.util.ArrayDeque<String> todo = new java.util.ArrayDeque<>(uids);
+            while (!todo.isEmpty()) {
+                String uid = todo.poll();
+                if (!out.add(uid)) continue;
+                todo.addAll(children.getOrDefault(uid, List.of()));
+            }
+            return out;
+        }
+
+        private List<Node> ancestors(Set<String> uids) {
+            List<Node> out = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (String uid : uids) {
+                Node node = nodes.get(uid);
+                String parent = node == null ? null : node.parent;
+                while (parent != null && seen.add(parent)) {
+                    Node p = nodes.get(parent);
+                    if (p == null) break;
+                    out.add(p);
+                    parent = p.parent;
+                }
+            }
+            return out;
+        }
+
+        /** What the requested test came to, from the nodes it covers and the containers above them. */
+        Outcome outcome(Set<String> covered, Set<String> matched) {
+            int invocations = 0;
+            boolean failed = false;
+            boolean passed = false;
+            boolean aborted = false;
+            boolean skipped = false;
+            boolean containerDone = false;
+            for (String uid : covered) {
+                Node node = nodes.get(uid);
+                if (node == null) continue;
+                if (node.test && node.started) invocations++;
+                failed |= node.failed();
+                passed |= node.test && "SUCCESSFUL".equals(node.status);
+                aborted |= "ABORTED".equals(node.status);
+                skipped |= node.skipped;
+                containerDone |= !node.test && matched.contains(uid) && "SUCCESSFUL".equals(node.status);
+            }
+            for (Node up : ancestors(matched)) {
+                // @BeforeAll / @AfterAll / class initialization: the tests under it fail with it
+                failed |= up.failed();
+                aborted |= "ABORTED".equals(up.status);
+                skipped |= up.skipped;
+            }
+            if (failed) return new Outcome(FAILED, invocations);
+            if (passed) return new Outcome(PASSED, invocations);
+            if (aborted) return new Outcome(ABORTED, invocations);
+            if (skipped) return new Outcome(SKIPPED, invocations);
+            // A @TestFactory or parameterized test that produced nothing, and did so successfully
+            if (containerDone) return new Outcome(PASSED, invocations);
+            // Discovered, yet nothing says it ran: never a pass
+            return null;
+        }
+
+        /**
+         * What the tests that no request claims came to, for the names that are gone: they
+         * fail if one of those tests (or a container) failed, and are covered by the class if
+         * at least one ran.
+         */
+        Outcome standInOutcome(Set<String> claimed) {
+            int ran = 0;
+            boolean failed = false;
+            boolean skipped = false;
+            for (Node node : nodes.values()) {
+                if (node.test && node.started) ran++;
+                if (claimed.contains(node.uid) && node.test) continue;
+                failed |= node.failed();
+                skipped |= node.skipped;
+            }
+            if (failed) return new Outcome(FAILED, ran);
+            if (ran > 0) return new Outcome(CLASS, ran);
+            if (skipped) return new Outcome(SKIPPED, 0);
+            return null;
+        }
+
+        /** Failed tests and containers that are neither claimed nor above anything claimed. */
+        int failuresOutside(Set<String> claimed) {
+            Set<String> above = new HashSet<>();
+            for (Node up : ancestors(claimed)) above.add(up.uid);
+            int n = 0;
+            for (Node node : nodes.values()) {
+                if (node.failed() && !claimed.contains(node.uid) && !above.contains(node.uid)) n++;
+            }
+            return n;
         }
     }
 
@@ -306,24 +875,6 @@ public final class TestExecution {
         }
         reqBuilderCls.getMethod("selectors", selArray.getClass()).invoke(builder, selArray);
         return reqBuilderCls.getMethod("build").invoke(builder);
-    }
-
-    /** The unique ids of everything a request resolves to before anything runs. */
-    private static Set<String> discoveredUniqueIds(
-            ClassLoader cl, Class<?> launcherIface, Class<?> discoveryReqIface, Class<?> testIdentifierCls,
-            Object launcher, Object request) throws Exception {
-        Class<?> planCls = cl.loadClass("org.junit.platform.launcher.TestPlan");
-        Object plan = launcherIface.getMethod("discover", discoveryReqIface).invoke(launcher, request);
-        Method getUniqueId = testIdentifierCls.getMethod("getUniqueId");
-        Method getDescendants = planCls.getMethod("getDescendants", testIdentifierCls);
-        Set<String> ids = new HashSet<>();
-        for (Object root : (Iterable<?>) planCls.getMethod("getRoots").invoke(plan)) {
-            ids.add(String.valueOf(getUniqueId.invoke(root)));
-            for (Object d : (Iterable<?>) getDescendants.invoke(plan, root)) {
-                ids.add(String.valueOf(getUniqueId.invoke(d)));
-            }
-        }
-        return ids;
     }
 
     /**
@@ -452,7 +1003,8 @@ public final class TestExecution {
                 if ("org.junit.jupiter.api.AfterEach".equals(n)) { m.setAccessible(true); afterEach.add(m); }
             }
         }
-        for (Requested spec : specs) {
+        for (int i = 0; i < specs.size(); i++) {
+            Requested spec = specs.get(i);
             try {
                 Object inst = testClass.getDeclaredConstructor().newInstance();
                 for (Method b : beforeEach) b.invoke(inst);
@@ -463,9 +1015,9 @@ public final class TestExecution {
                 } finally {
                     for (Method a : afterEach) a.invoke(inst);
                 }
-                tally.passed++;
+                tally.outcomes[i] = new Outcome(PASSED, 1);
             } catch (Throwable t) {
-                tally.failed++;
+                tally.outcomes[i] = new Outcome(FAILED, 1);
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 tally.failures.add(spec.id() + " -> " + cause);
             }

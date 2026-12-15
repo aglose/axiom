@@ -161,7 +161,7 @@ class RunTimelineTest {
         AxiomRunner.CgroupMemory end = new AxiomRunner.CgroupMemory("v2", 8L << 30, 6L << 30, 1L, 1L, 1L);
         List<String> lines = AxiomMain.runMetrics(s, AxiomRunner.Lane.ALL, 4, 7L << 30, 2L << 30, start, end);
         assertEquals(List.of(
-                "axiom-run-metrics 1", "lane=all", "threads=4", "requested=10", "passed=9", "failed=1",
+                "axiom-run-metrics 1", "lane=all", "threads=4", "requested=10", "passed=9", "failed=1", "skipped=0",
                 "setupMs=120", "execMs=5000", "totalMs=5120",
                 "firstFailureMs=700", "normalDoneMs=2000", "heavyDoneMs=4900", "normalJvms=3", "heavyJvms=1",
                 "jvmAliveMs=9000", "jvmCpuMs=8000",

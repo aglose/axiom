@@ -327,7 +327,7 @@ public final class MockitoMisuse {
                 + " not the one that made it. Gradle fails the same way unless it retries the failed test alone");
         return new AxiomRunner.RunSummary(
                 s.totalRequested(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), failures, notes,
-                s.timeline());
+                s.timeline(), s.skipped(), s.reconciliation());
     }
 
     /** Where the text after {@code from} continues past one of ForkedRun's path tags, if one starts there. */

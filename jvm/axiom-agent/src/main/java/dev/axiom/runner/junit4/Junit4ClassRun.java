@@ -54,21 +54,25 @@ public final class Junit4ClassRun {
      * </ol>
      *
      * @param methodNames requested tests, exactly as {@code Description.getMethodName()} names them
-     * @return two arrays: one entry per requested name ({@code null} if it passed or was skipped
-     *     by {@code @Ignore} / an assumption, otherwise the failure text), then the notes
+     * @return three arrays: one entry per requested name ({@code null} if it passed or was
+     *     skipped by {@code @Ignore} / an assumption, otherwise the failure text); the notes; and
+     *     one entry per requested name saying what it came to, {@code kind \t invocations} with
+     *     kind {@code passed}, {@code failed}, {@code skipped} ({@code @Ignore}), {@code aborted}
+     *     (a failed assumption) or {@code class} (the name is gone, the rest of the class ran)
      */
     public static String[][] runDetailed(Class<?> testClass, String[] methodNames) {
         List<String> notes = new ArrayList<>();
-        String[] results = run(testClass, methodNames, notes);
-        return new String[][] {results, notes.toArray(new String[0])};
+        String[] outcomes = new String[methodNames.length];
+        String[] results = run(testClass, methodNames, notes, outcomes);
+        return new String[][] {results, notes.toArray(new String[0]), outcomes};
     }
 
     /** {@link #runDetailed} without the notes. */
     public static String[] run(Class<?> testClass, String[] methodNames) {
-        return run(testClass, methodNames, new ArrayList<>());
+        return run(testClass, methodNames, new ArrayList<>(), new String[methodNames.length]);
     }
 
-    private static String[] run(Class<?> testClass, String[] methodNames, List<String> notes) {
+    private static String[] run(Class<?> testClass, String[] methodNames, List<String> notes, String[] outcomes) {
         final Set<String> wanted = new HashSet<>();
         // Names the filter lets through. Tests that run without having been requested are
         // simply not reported.
@@ -104,6 +108,13 @@ public final class Junit4ClassRun {
         // Tests that ran in place of a requested name that no longer exists, by method name
         final Set<String> stoodIn = Collections.synchronizedSet(new HashSet<>());
         final Map<String, String> stoodInFailed = Collections.synchronizedMap(new HashMap<>());
+        // How often each test name started (a test that is only ignored never starts), what
+        // ran in place of each requested method that is gone, and which names were ignored or
+        // stopped on an assumption
+        final Map<String, Integer> startedCount = Collections.synchronizedMap(new HashMap<>());
+        final Map<String, Integer> stoodInCount = Collections.synchronizedMap(new HashMap<>());
+        final Set<String> ignored = Collections.synchronizedSet(new HashSet<>());
+        final Set<String> assumptionFailed = Collections.synchronizedSet(new HashSet<>());
         final List<String> classLevelFailures = Collections.synchronizedList(new ArrayList<>());
         final boolean[] classSkipped = {false};
         // Tests the first pass let through, as the runner described them before the run
@@ -148,20 +159,33 @@ public final class Junit4ClassRun {
 
                 @Override
                 public void testStarted(Description d) {
-                    if (d.getMethodName() != null) started(d.getMethodName());
+                    String name = d.getMethodName();
+                    if (name != null) {
+                        started(name);
+                        startedCount.merge(name, 1, Integer::sum);
+                        if (!wanted.contains(name)) stoodInCount.merge(bareMethodName(name), 1, Integer::sum);
+                    }
                 }
 
                 @Override
                 public void testIgnored(Description d) {
-                    if (d.getMethodName() != null) started(d.getMethodName());
-                    else classSkipped[0] = true;
+                    if (d.getMethodName() != null) {
+                        started(d.getMethodName());
+                        ignored.add(d.getMethodName());
+                    } else {
+                        classSkipped[0] = true;
+                    }
                 }
 
                 @Override
                 public void testAssumptionFailure(Failure f) {
                     String name = f.getDescription().getMethodName();
-                    if (name != null) started(name);
-                    else classSkipped[0] = true;
+                    if (name != null) {
+                        started(name);
+                        assumptionFailed.add(name);
+                    } else {
+                        classSkipped[0] = true;
+                    }
                 }
 
                 @Override
@@ -193,16 +217,31 @@ public final class Junit4ClassRun {
         for (int i = 0; i < methodNames.length; i++) {
             String n = methodNames[i];
             String failure = failed.get(n);
+            int started = startedCount.getOrDefault(n, 0);
             if (failure != null) {
                 out[i] = failure;
+                outcomes[i] = outcome("failed", Math.max(1, started));
             } else if (!classLevelFailures.isEmpty()) {
                 out[i] = classLevelFailures.get(0);
-            } else if (!seen.contains(n) && !classSkipped[0]) {
+                outcomes[i] = outcome("failed", started);
+            } else if (seen.contains(n)) {
+                // An assumption fails after the test started; @Ignore never starts it
+                if (assumptionFailed.contains(n) && started <= 1) outcomes[i] = outcome("aborted", started);
+                else if (ignored.contains(n) && started == 0) outcomes[i] = outcome("skipped", 0);
+                else outcomes[i] = outcome("passed", started);
+            } else if (classSkipped[0]) {
+                // @Ignore on the class, or an assumption in @BeforeClass: nothing of it ran
+                outcomes[i] = outcome("skipped", 0);
+            } else {
                 String method = bareMethodName(n);
                 if (stoodInFailed.containsKey(method)) {
                     out[i] = stoodInFailed.get(method);
+                    outcomes[i] = outcome("failed", stoodInCount.getOrDefault(method, 1));
                 } else if (!stoodIn.contains(method)) {
                     gone.add(i);
+                } else {
+                    // Another name of the same method ran in its place (a parameter row that was edited)
+                    outcomes[i] = outcome("passed", stoodInCount.getOrDefault(method, 0));
                 }
             }
         }
@@ -231,6 +270,7 @@ public final class Junit4ClassRun {
         for (int i : gone) {
             goneNames.add(methodNames[i]);
             out[i] = verdict == null ? null : verdict.replace("%s", methodNames[i]);
+            outcomes[i] = outcome(verdict == null ? "class" : "failed", rest.started);
         }
         if (verdict == null) {
             int shown = Math.min(3, goneNames.size());
@@ -330,6 +370,10 @@ public final class Junit4ClassRun {
         Collections.sort(sorted);
         int shown = Math.min(3, sorted.size());
         return " (it has " + sorted.size() + " test(s), e.g. " + sorted.subList(0, shown) + ")";
+    }
+
+    private static String outcome(String kind, int invocations) {
+        return kind + "\t" + invocations;
     }
 
     /** {@code adds(1, 2, 3) [0]} / {@code adds[0]} -> {@code adds}. */

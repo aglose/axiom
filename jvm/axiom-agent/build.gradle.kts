@@ -32,6 +32,8 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // Fixtures that fail, abort or are disabled on purpose; the runner tests run them
+    filter { excludeTestsMatching("dev.axiom.fixtures.reconcile.*") }
     // The witness listener is on this module's own class path. Tests here open witness windows
     // of their own (AxiomProbes.beginTest), which must not overlap with windows for themselves.
     systemProperty("junit.platform.execution.listeners.deactivate", "dev.axiom.agent.AxiomJUnit5Listener")

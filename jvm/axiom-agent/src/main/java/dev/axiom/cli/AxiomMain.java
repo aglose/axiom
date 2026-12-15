@@ -8,6 +8,7 @@ import dev.axiom.merge.MergeQueueVerifier;
 import dev.axiom.replay.CommitReplayOracle;
 import dev.axiom.runner.AxiomDaemon;
 import dev.axiom.runner.AxiomRunner;
+import dev.axiom.runner.Reconciliation;
 import dev.axiom.select.Stage1Selector;
 import dev.axiom.store.AxiomBinaryStore;
 import java.io.BufferedReader;
@@ -210,6 +211,9 @@ public final class AxiomMain {
             stopBuildDaemons();
         }
         AxiomRunner.LAST_UNMATCHED.set(0);
+        Path reconcileOut = flags.containsKey("reconcile-out") ? Path.of(flags.get("reconcile-out")) : null;
+        // A report of an earlier run must not pass for this one's if it ends without writing one
+        if (reconcileOut != null) Files.deleteIfExists(reconcileOut);
         AxiomRunner.RunSummary summary = runDirect(
                 manifest,
                 flags.getOrDefault("tests", "ALL"),
@@ -217,7 +221,23 @@ public final class AxiomMain {
                 resolveThreads(flags, budget),
                 lane,
                 flags.containsKey("metrics-out") ? Path.of(flags.get("metrics-out")) : null);
+        Reconciliation.Report report = summary.reconciliation();
+        if (reconcileOut != null && report != null) {
+            report.write(reconcileOut);
+            System.out.println("[axiom-runner] Wrote the outcome of every requested id to " + reconcileOut);
+        }
         int notRun = AxiomRunner.LAST_UNMATCHED.get();
+        boolean strict = flags.containsKey("strict-reconcile");
+        if (strict && report != null && !report.notAccountedFor().isEmpty()) {
+            List<Reconciliation.Line> missing = report.notAccountedFor();
+            List<String> shown = new ArrayList<>();
+            for (Reconciliation.Line l : missing.subList(0, Math.min(5, missing.size()))) {
+                shown.add(l.id() + " (" + l.outcome() + (l.detail().isEmpty() ? "" : ": " + l.detail()) + ")");
+            }
+            System.err.printf("[axiom] ERROR: --strict-reconcile: %d of %d requested id(s) have no outcome that accounts"
+                    + " for them, e.g. %s. Exit code 1.%n", missing.size(), report.requested(), String.join("; ", shown));
+            return 1;
+        }
         if (notRun > 0 && !flags.containsKey("allow-unmatched")) {
             System.err.printf("[axiom] ERROR: %d requested test(s) are on no module classpath of %s and did not run. A test"
                     + " that must run and did not cannot pass: export every test task from the commit under test (axiom"
@@ -1013,8 +1033,13 @@ public final class AxiomMain {
                 else System.out.println("[axiom-runner] " + cgroupLine);
             }
         }
-        System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed) | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
-                s.passed() + s.failed(), s.passed(), s.failed(), s.setupMs(), s.execMs(), s.totalMs(), threads);
+        System.out.printf("[axiom-runner] %d tests executed (%d passed, %d failed)%s | setup=%d ms | exec=%d ms | total=%d ms (threads=%d)%n",
+                s.passed() + s.failed(), s.passed(), s.failed(), s.skipped() > 0 ? ", " + s.skipped() + " skipped" : "",
+                s.setupMs(), s.execMs(), s.totalMs(), threads);
+        if (s.reconciliation() != null && s.reconciliation().requested() > 0) {
+            // Squares the ids asked for with what ran: a test that does not show up above is listed here
+            System.out.println("[axiom-runner] " + s.reconciliation().describe());
+        }
         if (s.timeline() != null) {
             System.out.println("[axiom-runner] Timeline: " + s.timeline().describe());
         }
@@ -1054,6 +1079,13 @@ public final class AxiomMain {
         out.add("requested=" + s.totalRequested());
         out.add("passed=" + s.passed());
         out.add("failed=" + s.failed());
+        out.add("skipped=" + s.skipped());
+        Reconciliation.Report r = s.reconciliation();
+        if (r != null) {
+            // ids.<outcome>: requested lines per outcome; they add up to requested
+            for (Map.Entry<String, Integer> c : r.counts().entrySet()) out.add("ids." + c.getKey() + "=" + c.getValue());
+            out.add("invocations=" + r.invocations());
+        }
         out.add("setupMs=" + s.setupMs());
         out.add("execMs=" + s.execMs());
         out.add("totalMs=" + s.totalMs());
@@ -1706,6 +1738,11 @@ public final class AxiomMain {
             "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
             "      --in-process                run inside this JVM instead of forked workers (--forked is the default)",
             "      --allow-unmatched           exit 0 even if requested tests are on no module classpath (they do not run)",
+            "      --reconcile-out <file>      write what became of every requested id (TSV, one row per --tests line):",
+            "                                  passed, failed, skipped, aborted, covered_by_class, duplicate, other_lane,",
+            "                                  filtered_out, unmatched, invalid or unaccounted",
+            "      --strict-reconcile          exit 1 if a requested id is unmatched, invalid or unaccounted, even with",
+            "                                  --allow-unmatched",
             "      --trace                     log every worker start, chunk and exit",
             "      --metrics-out <file>        write the run's numbers as key=value lines: time to the first failure,",
             "                                  when the normal workers and the heavy classes were done, worker JVM cost",

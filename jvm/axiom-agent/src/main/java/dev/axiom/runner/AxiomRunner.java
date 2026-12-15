@@ -313,6 +313,16 @@ public final class AxiomRunner {
     /** Requested tests of the last run that no module classpath has (they did not run). */
     public static final java.util.concurrent.atomic.AtomicInteger LAST_UNMATCHED = new java.util.concurrent.atomic.AtomicInteger();
 
+    /**
+     * {@code passed}, {@code failed} and {@code skipped} count requested tests once per test
+     * task they ran in, whatever number of invocations each had; {@code failed} also counts
+     * failures that belong to no requested test.
+     *
+     * @param skipped requested tests that were skipped ({@code @Ignore}, {@code @Disabled}) or
+     *     stopped on a failed assumption
+     * @param reconciliation what became of every requested id, or null when the summary does
+     *     not come from a run of ids
+     */
     public record RunSummary(
             int totalRequested,
             int passed,
@@ -322,7 +332,9 @@ public final class AxiomRunner {
             long totalMs,
             List<String> failures,
             List<String> notes,
-            RunTimeline.Snapshot timeline) {
+            RunTimeline.Snapshot timeline,
+            int skipped,
+            Reconciliation.Report reconciliation) {
         public RunSummary(
                 int totalRequested, int passed, int failed, long setupMs, long execMs, long totalMs, List<String> failures) {
             this(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, List.of(), null);
@@ -332,6 +344,18 @@ public final class AxiomRunner {
                 int totalRequested, int passed, int failed, long setupMs, long execMs, long totalMs,
                 List<String> failures, List<String> notes) {
             this(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, notes, null);
+        }
+
+        public RunSummary(
+                int totalRequested, int passed, int failed, long setupMs, long execMs, long totalMs,
+                List<String> failures, List<String> notes, RunTimeline.Snapshot timeline) {
+            this(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, notes, timeline, 0, null);
+        }
+
+        /** The same summary with the account of every requested id. */
+        public RunSummary withReconciliation(Reconciliation.Report report) {
+            return new RunSummary(totalRequested, passed, failed, setupMs, execMs, totalMs, failures, notes, timeline,
+                    skipped, report);
         }
     }
 
@@ -1661,7 +1685,9 @@ public final class AxiomRunner {
                     (tEnd - t0) / 1_000_000L,
                     inner.failures(),
                     inner.notes(),
-                    inner.timeline());
+                    inner.timeline(),
+                    inner.skipped(),
+                    inner.reconciliation());
         }
     }
 
@@ -1953,8 +1979,9 @@ public final class AxiomRunner {
                 }
                 testIds = allGoldenTests;
             }
+            Reconciliation rec = new Reconciliation();
             if (testIds.isEmpty()) {
-                return new RunSummary(0, 0, 0, 0L, 0L, 0L, List.of());
+                return new RunSummary(0, 0, 0, 0L, 0L, 0L, List.of()).withReconciliation(rec.report());
             }
 
             Map<String, List<TestSpec>> byModule = new TreeMap<>();
@@ -1964,14 +1991,21 @@ public final class AxiomRunner {
             List<String> leftOutByPatterns = new ArrayList<>();
             LAST_UNMATCHED.set(0);
             for (String rawId : testIds) {
+                // An id listed twice runs once: the second line is accounted for as a duplicate
+                if (!rec.add(rawId)) continue;
                 TestSpec spec = parseTestSpec(rawId, durations.getOrDefault(rawId, 1_000L));
                 List<ClassLocation> rows = spec == null ? List.of() : locateAll(classIndex, spec.className());
                 if (rows.isEmpty()) {
                     if (spec != null && filteredOut.contains(spec.className())) {
                         // The test task's include/exclude patterns leave the class out: Gradle does not run it
                         leftOutByPatterns.add(rawId);
+                        rec.notRun(rawId, Reconciliation.FILTERED_OUT,
+                                "the include/exclude patterns of every test task with the class leave it out");
                     } else {
                         unmatched.add(rawId);
+                        rec.notRun(rawId, spec == null ? Reconciliation.INVALID : Reconciliation.UNMATCHED,
+                                spec == null ? "neither fqcn#method nor a JUnit Platform unique id"
+                                        : "the class is on no module classpath of " + manifestFile.getFileName());
                     }
                     continue;
                 }
@@ -1990,7 +2024,7 @@ public final class AxiomRunner {
                         leftOutByPatterns.size(), testIds.size(), leftOutByPatterns.subList(0, Math.min(3, leftOutByPatterns.size())));
                 if (matchedCount == 0 && unmatched.isEmpty()) {
                     long ms = (System.nanoTime() - tStart) / 1_000_000L;
-                    return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of());
+                    return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of()).withReconciliation(rec.report());
                 }
             }
             if (!unmatched.isEmpty() && matchedCount > 0) {
@@ -2035,7 +2069,8 @@ public final class AxiomRunner {
                                 testIds.size(), sampleOf(split.heavyClasses(), 10));
                     }
                     long ms = (System.nanoTime() - tStart) / 1_000_000L;
-                    return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of());
+                    rec.markUndispatched(Reconciliation.OTHER_LANE, "the " + (heavyLane ? "fast" : "heavy") + " lane runs it");
+                    return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of()).withReconciliation(rec.report());
                 }
                 if (heavyLane) {
                     System.err.printf(
@@ -2052,6 +2087,11 @@ public final class AxiomRunner {
                 }
                 byModule = new TreeMap<>(mine);
             }
+            for (List<TestSpec> specs : byModule.values()) {
+                for (TestSpec spec : specs) rec.dispatched(spec.id());
+            }
+            rec.markUndispatched(Reconciliation.OTHER_LANE,
+                    "the " + (lane == Lane.HEAVY ? "fast" : "heavy") + " lane runs it");
 
             int totalClasses = 0;
             boolean hasSysProps = false;
@@ -2078,15 +2118,15 @@ public final class AxiomRunner {
                     && (forceForked || (launchedLikeGradle && !warm) || byModule.size() > 2 || totalClasses > 25
                             || (hasSysProps && threads > 1));
 
-            if (useForkedPool) {
-                return new ForkedRun(classpaths, classIndex, threads, executor, launcher)
-                        .run(byModule, testIds.size(), tStart);
-            }
-            return executeInProcess(byModule, testIds.size(), tStart);
+            RunSummary s = useForkedPool
+                    ? new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec)
+                            .run(byModule, testIds.size(), tStart)
+                    : executeInProcess(byModule, testIds.size(), tStart, rec);
+            return s.withReconciliation(rec.report());
         }
 
         private RunSummary executeInProcess(
-                Map<String, List<TestSpec>> byModule, int totalRequested, long tStart) throws Exception {
+                Map<String, List<TestSpec>> byModule, int totalRequested, long tStart, Reconciliation rec) throws Exception {
             record ClassBatch(String moduleId, String className, List<TestSpec> specs, long totalUs) {}
             List<ClassBatch> batches = new ArrayList<>();
             for (Map.Entry<String, List<TestSpec>> modEntry : byModule.entrySet()) {
@@ -2106,6 +2146,7 @@ public final class AxiomRunner {
 
             AtomicInteger passedCount = new AtomicInteger();
             AtomicInteger failedCount = new AtomicInteger();
+            AtomicInteger skippedCount = new AtomicInteger();
             List<String> failures = Collections.synchronizedList(new ArrayList<>());
             List<String> notes = Collections.synchronizedList(new ArrayList<>());
             java.util.concurrent.atomic.AtomicLong firstFailureNanos = new java.util.concurrent.atomic.AtomicLong(-1L);
@@ -2115,7 +2156,15 @@ public final class AxiomRunner {
             List<Callable<Void>> tasks = new ArrayList<>(batches.size());
             for (ClassBatch batch : batches) {
                 ModuleClasspath mcp = classpaths.get(batch.moduleId());
-                if (mcp == null) continue;
+                if (mcp == null) {
+                    // Never a silent skip: a test that was handed to a task and did not run fails
+                    String why = "the manifest has no classpath for " + batch.moduleId();
+                    failedCount.addAndGet(batch.specs().size());
+                    failures.add(batch.moduleId() + " -> " + batch.specs().size() + " tests of " + batch.className()
+                            + " did not run: " + why);
+                    for (TestSpec spec : batch.specs()) rec.reported(spec.id(), TestExecution.FAILED, 0, why);
+                    continue;
+                }
                 tasks.add(() -> {
                     URLClassLoader cl = localLoaders.get().computeIfAbsent(batch.moduleId(), k -> {
                         URLClassLoader created = new URLClassLoader(mcp.urls().toArray(new URL[0]), parent);
@@ -2125,8 +2174,13 @@ public final class AxiomRunner {
                     TestExecution.ClassResult r = executeClassBatchInProcess(cl, mcp, batch.className(), batch.specs());
                     passedCount.addAndGet(r.passed());
                     failedCount.addAndGet(r.failed());
+                    skippedCount.addAndGet(r.skipped());
                     failures.addAll(r.failures());
                     notes.addAll(r.notes());
+                    for (int i = 0; i < batch.specs().size(); i++) {
+                        TestExecution.Outcome o = i < r.outcomes().size() ? r.outcomes().get(i) : null;
+                        if (o != null) rec.reported(batch.specs().get(i).id(), o.kind(), o.invocations(), null);
+                    }
                     if (r.failed() > 0) firstFailureNanos.compareAndSet(-1L, System.nanoTime());
                     return null;
                 });
@@ -2141,7 +2195,8 @@ public final class AxiomRunner {
             long firstFailure = firstFailureNanos.get();
             return new RunSummary(
                     totalRequested, passedCount.get(), failedCount.get(), 0L, execMs, execMs, failures, notes,
-                    RunTimeline.Snapshot.inProcess(firstFailure < 0L ? -1L : (firstFailure - tStart) / 1_000_000L, execMs));
+                    RunTimeline.Snapshot.inProcess(firstFailure < 0L ? -1L : (firstFailure - tStart) / 1_000_000L, execMs),
+                    skippedCount.get(), null);
         }
 
         private void closeAllLoaders() {
