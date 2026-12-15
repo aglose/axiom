@@ -159,6 +159,46 @@ class ReconciliationTest {
         assertEquals(0, r.failed());
     }
 
+    // ---- What the second review found ----------------------------------------------------
+
+    @Test
+    void aGoneNameWhoseOnlyStandInAbortedIsAbortedNotCovered() {
+        TestExecution.ClassResult r = runClass(PKG + "AbortingStandInFixture", "renamedFrom");
+        assertEquals(List.of(TestExecution.ABORTED), kinds(r), r.notes().toString());
+        assertEquals(0, r.passed());
+        assertEquals(1, r.skipped());
+    }
+
+    @Test
+    void aFailedFactoryThatWasAskedForDoesNotAlsoFailAGoneName() {
+        TestExecution.ClassResult r = runClass(PKG + "FactoryThrowsFixture", "factory", "goneName");
+        assertEquals(List.of(TestExecution.FAILED, TestExecution.CLASS), kinds(r), r.failures().toString());
+        assertEquals(1, r.failed());
+        // Not asked for, the failed factory stands in for the gone name and fails it
+        TestExecution.ClassResult standIn = runClass(PKG + "FactoryThrowsFixture", "other", "goneName");
+        assertEquals(List.of(TestExecution.PASSED, TestExecution.FAILED), kinds(standIn), standIn.failures().toString());
+    }
+
+    @Test
+    void withoutTheLauncherAFailedTestStaysFailedWhenAfterEachAborts() {
+        // A loader that hides the JUnit Platform launcher and JUnit 4 takes the direct Jupiter path
+        ClassLoader noLauncher = new ClassLoader(loader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (name.startsWith("org.junit.platform.launcher.") || name.startsWith("org.junit.runner.")) {
+                    throw new ClassNotFoundException(name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        String cls = PKG + "AfterEachAbortsFixture";
+        TestExecution.ClassResult r = TestExecution.runClass(noLauncher, cls, List.of(TestExecution.parse(cls + "#fails")));
+        assertEquals(List.of(TestExecution.FAILED), kinds(r), r.failures().toString());
+        assertTrue(r.failures().toString().contains("the real failure"), r.failures().toString());
+        // Through the Platform the same class fails the same way
+        assertEquals(List.of(TestExecution.FAILED), kinds(runClass(cls, "fails")));
+    }
+
     @Test
     void aDuplicateOfAnIdThatDidNotRunDoesNotSayItRan() {
         Reconciliation rec = new Reconciliation();

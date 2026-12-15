@@ -942,22 +942,26 @@ public final class TestExecution {
         Outcome standInOutcome(Set<String> claimed) {
             int ran = 0;
             int standIns = 0;
+            boolean passed = false;
             boolean failed = false;
             boolean skipped = false;
             boolean aborted = false;
             for (Node node : nodes.values()) {
                 if (node.test && node.started) ran++;
-                if (claimed.contains(node.uid) && node.test) continue;
+                // A claimed node (a requested test, or a requested factory and what it made) has its own outcome
+                if (claimed.contains(node.uid)) continue;
                 if (node.test && node.started) standIns++;
+                passed |= node.test && "SUCCESSFUL".equals(node.status);
                 failed |= node.failed();
                 skipped |= node.skipped;
                 aborted |= "ABORTED".equals(node.status);
             }
             if (failed) return new Outcome(FAILED, standIns);
-            if (standIns > 0) return new Outcome(CLASS, standIns);
-            // Nothing ran in its place: what replaced it is disabled, or an assumption in @BeforeAll stopped the class
-            if (aborted) return new Outcome(ABORTED, 0);
-            if (skipped) return new Outcome(SKIPPED, 0);
+            // Covered only if a test that stands in for it passed: one that only aborted proves nothing
+            if (passed) return new Outcome(CLASS, standIns);
+            // Nothing passed in its place: what replaced it aborted or is disabled, or an assumption in @BeforeAll stopped the class
+            if (aborted) return new Outcome(ABORTED, standIns);
+            if (skipped) return new Outcome(SKIPPED, standIns);
             // Every test of the class was asked for by name and ran (a rename whose new name is selected too)
             if (ran > 0) return new Outcome(CLASS, 0);
             return null;
@@ -1126,18 +1130,30 @@ public final class TestExecution {
                 tally.outcomes[i] = new Outcome(SKIPPED, 0);
                 continue;
             }
+            // The test's own failure (or @BeforeEach's) comes first; one from @AfterEach only counts without it
+            Throwable thrown = null;
+            Object inst = null;
             try {
-                Object inst = testClass.getDeclaredConstructor().newInstance();
+                inst = testClass.getDeclaredConstructor().newInstance();
                 for (Method b : beforeEach) b.invoke(inst);
-                try {
-                    Method tm = testClass.getDeclaredMethod(spec.methodName());
-                    tm.setAccessible(true);
-                    tm.invoke(inst);
-                } finally {
-                    for (Method a : afterEach) a.invoke(inst);
-                }
-                tally.outcomes[i] = new Outcome(PASSED, 1);
+                Method tm = testClass.getDeclaredMethod(spec.methodName());
+                tm.setAccessible(true);
+                tm.invoke(inst);
             } catch (Throwable t) {
+                thrown = t;
+            }
+            if (inst != null) {
+                try {
+                    for (Method a : afterEach) a.invoke(inst);
+                } catch (Throwable t) {
+                    if (thrown == null) thrown = t;
+                    else thrown.addSuppressed(t);
+                }
+            }
+            if (thrown == null) {
+                tally.outcomes[i] = new Outcome(PASSED, 1);
+            } else {
+                Throwable t = thrown;
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 if (isA(cause.getClass(), "org.opentest4j.TestAbortedException")) {
                     // A failed assumption stops the test; it is no failure

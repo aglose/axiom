@@ -716,8 +716,13 @@ final class ForkedRun {
         if (o.outcomes() == null) {
             // Never a pass on the strength of counts alone: only what the class's counts can cover passes
             String kind = o.failed() > 0 || o.passed() < specs.size() ? TestExecution.FAILED : TestExecution.PASSED;
+            if (TestExecution.FAILED.equals(kind)) {
+                // record() already counted the reply's own numbers: every requested test now counts once, as failed
+                passedCount.addAndGet(-o.passed());
+                skippedCount.addAndGet(-o.skipped());
+                failedCount.addAndGet(specs.size() - o.failed());
+            }
             if (TestExecution.FAILED.equals(kind) && o.failed() == 0) {
-                failedCount.addAndGet(specs.size());
                 addFailure(NO_RESULT, o.className() + " -> the worker sent no readable outcome for its "
                         + specs.size() + " requested test(s)");
             }
