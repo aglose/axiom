@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -194,12 +195,13 @@ class ReconciliationTest {
                 JUPITER + "#factory", JUPITER + "#passes", PARTLY + "#first", PARTLY + "#wasATest",
                 JUNIT4 + "#passes", JUNIT4 + "#ignored", "not an id", "com.gone.NoSuchTest#t");
         for (String mode : List.of("axiom.runner.inprocess", "axiom.runner.forked")) {
+            Properties saved = (Properties) System.getProperties().clone();
             System.setProperty(mode, "true");
             AxiomRunner.RunSummary s;
             try {
                 s = AxiomRunner.run(manifest, ids, null, 2);
             } finally {
-                System.clearProperty(mode);
+                System.setProperties(saved);
             }
             Reconciliation.Report r = s.reconciliation();
             assertNotNull(r, mode);
@@ -299,7 +301,9 @@ class ReconciliationTest {
 
     private record Captured(int exit, String out, String err) {}
 
+    /** Runs the CLI; `axiom run` sets system properties (worker sizes, budget), so they are all put back. */
     private static Captured capture(String[] args) throws Exception {
+        Properties saved = (Properties) System.getProperties().clone();
         PrintStream out = System.out;
         PrintStream err = System.err;
         ByteArrayOutputStream o = new ByteArrayOutputStream();
@@ -312,8 +316,7 @@ class ReconciliationTest {
         } finally {
             System.setOut(out);
             System.setErr(err);
-            System.clearProperty("axiom.runner.inprocess");
-            System.clearProperty("axiom.runner.forked");
+            System.setProperties(saved);
         }
         return new Captured(exit, o.toString(StandardCharsets.UTF_8), e.toString(StandardCharsets.UTF_8));
     }

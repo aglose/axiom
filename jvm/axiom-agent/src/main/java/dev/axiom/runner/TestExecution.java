@@ -274,14 +274,19 @@ public final class TestExecution {
     }
 
     /**
-     * Drops this thread's JUnit 4 helper if it belongs to {@code moduleLoader}. The helper's
-     * class loader is a child of the module's, so while a thread holds the helper the module's
-     * loader and every class it defined cannot be collected.
+     * Drops this thread's JUnit 4 helper and JUnit Platform handles if they belong to
+     * {@code moduleLoader}. The helper's class loader is a child of the module's, and the
+     * handles are its classes, so while a thread holds them the module's loader and every class
+     * it defined cannot be collected.
      */
     static void forget(ClassLoader moduleLoader) {
         Object[] cached = JUNIT4_HELPER.get();
         if (cached != null && cached[0] == moduleLoader) {
             JUNIT4_HELPER.remove();
+        }
+        Platform platform = PLATFORM.get();
+        if (platform != null && platform.cl == moduleLoader) {
+            PLATFORM.remove();
         }
     }
 
@@ -303,7 +308,18 @@ public final class TestExecution {
     private static void viaJUnitPlatform(
             ClassLoader cl, Class<?> testClass, List<Requested> specs, boolean isArchUnit, Tally tally)
             throws Exception {
-        Platform p = new Platform(cl);
+        Platform p = platform(cl);
+        Object session = p.openSession();
+        try {
+            runOnPlatform(p, p.launcher(session), testClass, specs, isArchUnit, tally);
+        } finally {
+            Platform.close(session);
+        }
+    }
+
+    private static void runOnPlatform(
+            Platform p, Object launcher, Class<?> testClass, List<Requested> specs, boolean isArchUnit, Tally tally)
+            throws Exception {
         int n = specs.size();
         // Requested names that are no method of the class any more (renamed or removed since
         // the ids were recorded): the whole class runs instead, which covers whatever replaced them
@@ -327,7 +343,6 @@ public final class TestExecution {
         // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
         boolean wholeClass = isArchUnit || anyOf(gone);
 
-        Object launcher = p.createLauncher();
         Object request = p.request(wholeClass ? p.classAnd(testClass, uniqueIds) : p.selectors(testClass, uniqueIds, methods));
         Object plan;
         try {
@@ -346,8 +361,10 @@ public final class TestExecution {
             request = p.request(p.classAnd(testClass, uniqueIds));
             plan = p.discover(launcher, request);
         }
+        Index planIndex = null;
         if (!isArchUnit) {
             Index discovered = p.index(plan);
+            planIndex = discovered;
             List<String> stale = new ArrayList<>();
             boolean undiscovered = false;
             for (int i = 0; i < n; i++) {
@@ -365,10 +382,13 @@ public final class TestExecution {
                 live.removeAll(stale);
                 request = p.request(p.classAnd(testClass, live));
                 plan = p.discover(launcher, request);
+                planIndex = p.index(plan);
             }
         }
+        if (planIndex == null) planIndex = p.index(plan);
 
-        Platform.Recorder recorder = p.recorder();
+        // The recorder starts from the plan that runs, so it only reads what each event adds
+        Platform.Recorder recorder = p.recorder(planIndex);
         Object summaryListener = p.summaryListener();
         p.execute(launcher, plan, request, recorder, summaryListener);
         Index ran = recorder.snapshot();
@@ -431,85 +451,177 @@ public final class TestExecution {
         return name;
     }
 
+    /** Last JUnit Platform handles used by this thread, for the class loader they were resolved in. */
+    private static final ThreadLocal<Platform> PLATFORM = new ThreadLocal<>();
+
+    /** The JUnit Platform handles of a module's class loader, resolved once per thread and loader. */
+    private static Platform platform(ClassLoader cl) throws Exception {
+        Platform cached = PLATFORM.get();
+        if (cached != null && cached.cl == cl) return cached;
+        Platform p = new Platform(cl);
+        PLATFORM.set(p);
+        return p;
+    }
+
     /**
      * The JUnit Platform launcher, reached by reflection through PUBLIC types only. The objects
      * the launcher hands back (SessionPerRequestLauncher, MutableTestExecutionSummary, its
      * Failure) are package-private classes, so looking methods up on getClass() fails with
-     * IllegalAccessException even though the methods themselves are public.
+     * IllegalAccessException even though the methods themselves are public. Every handle is
+     * looked up once: a class run costs no reflective lookups.
      */
     private static final class Platform {
         final ClassLoader cl;
-        final Class<?> launcherIface;
-        final Class<?> reqBuilderCls;
-        final Class<?> selectorsCls;
-        final Class<?> selectorIface;
-        final Class<?> summaryListenerCls;
-        final Class<?> summaryIface;
-        final Class<?> failureIface;
-        final Class<?> testIdentifierCls;
         final Class<?> execListenerIface;
-        final Class<?> discoveryReqIface;
-        final Class<?> testPlanCls;
-        final Class<?> methodSourceCls;
+        final Class<?> selectorIface;
         final Method getUniqueId;
         final Method getParentId;
         final Method isTest;
         final Method getSource;
         final Method getDisplayName;
+        final Class<?> methodSourceCls;
+        final Method methodSourceClassName;
+        final Method methodSourceMethodName;
+        final Method resultStatus;
+        final Method create;
+        /** {@code LauncherFactory.openSession()} and {@code LauncherSession.getLauncher()}; null before JUnit Platform 1.8. */
+        final Method openSession;
+        final Method sessionLauncher;
+        final Method selectMethod;
+        final Method selectClass;
+        final Method selectUniqueId;
+        final Method newRequest;
+        final Method requestSelectors;
+        final Method buildRequest;
+        final Method discover;
+        /** {@code Launcher.execute(TestPlan, TestExecutionListener...)}; null if the launcher has none. */
+        final Method executePlan;
+        final Method executeRequest;
+        final Class<?> summaryListenerCls;
+        final Method getSummary;
+        final Method testsFound;
+        final Method containersFailed;
+        final Method getFailures;
+        final Method failureIdentifier;
+        final Method failureException;
+        final Method planRoots;
+        final Method planDescendants;
 
         Platform(ClassLoader cl) throws Exception {
             this.cl = cl;
-            launcherIface = cl.loadClass("org.junit.platform.launcher.Launcher");
-            reqBuilderCls = cl.loadClass("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder");
-            selectorsCls = cl.loadClass("org.junit.platform.engine.discovery.DiscoverySelectors");
+            Class<?> launcherIface = cl.loadClass("org.junit.platform.launcher.Launcher");
+            Class<?> reqBuilderCls = cl.loadClass("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder");
+            Class<?> selectorsCls = cl.loadClass("org.junit.platform.engine.discovery.DiscoverySelectors");
             selectorIface = cl.loadClass("org.junit.platform.engine.DiscoverySelector");
             summaryListenerCls = cl.loadClass("org.junit.platform.launcher.listeners.SummaryGeneratingListener");
-            summaryIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary");
-            failureIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary$Failure");
-            testIdentifierCls = cl.loadClass("org.junit.platform.launcher.TestIdentifier");
+            Class<?> summaryIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary");
+            Class<?> failureIface = cl.loadClass("org.junit.platform.launcher.listeners.TestExecutionSummary$Failure");
+            Class<?> testIdentifierCls = cl.loadClass("org.junit.platform.launcher.TestIdentifier");
             execListenerIface = cl.loadClass("org.junit.platform.launcher.TestExecutionListener");
-            discoveryReqIface = cl.loadClass("org.junit.platform.launcher.LauncherDiscoveryRequest");
-            testPlanCls = cl.loadClass("org.junit.platform.launcher.TestPlan");
+            Class<?> discoveryReqIface = cl.loadClass("org.junit.platform.launcher.LauncherDiscoveryRequest");
+            Class<?> testPlanCls = cl.loadClass("org.junit.platform.launcher.TestPlan");
+            Class<?> factory = cl.loadClass("org.junit.platform.launcher.core.LauncherFactory");
+            Class<?> listenerArray = java.lang.reflect.Array.newInstance(execListenerIface, 0).getClass();
             methodSourceCls = cl.loadClass("org.junit.platform.engine.support.descriptor.MethodSource");
             getUniqueId = testIdentifierCls.getMethod("getUniqueId");
             getParentId = testIdentifierCls.getMethod("getParentId");
             isTest = testIdentifierCls.getMethod("isTest");
             getSource = testIdentifierCls.getMethod("getSource");
             getDisplayName = testIdentifierCls.getMethod("getDisplayName");
+            methodSourceClassName = methodSourceCls.getMethod("getClassName");
+            methodSourceMethodName = methodSourceCls.getMethod("getMethodName");
+            resultStatus = cl.loadClass("org.junit.platform.engine.TestExecutionResult").getMethod("getStatus");
+            create = factory.getMethod("create");
+            Method open = null;
+            Method sessionGet = null;
+            try {
+                open = factory.getMethod("openSession");
+                sessionGet = cl.loadClass("org.junit.platform.launcher.LauncherSession").getMethod("getLauncher");
+            } catch (NoSuchMethodException | ClassNotFoundException older) {
+                open = null;
+            }
+            openSession = open;
+            sessionLauncher = sessionGet;
+            selectMethod = selectorsCls.getMethod("selectMethod", Class.class, Method.class);
+            selectClass = selectorsCls.getMethod("selectClass", Class.class);
+            selectUniqueId = selectorsCls.getMethod("selectUniqueId", String.class);
+            newRequest = reqBuilderCls.getMethod("request");
+            requestSelectors = reqBuilderCls.getMethod("selectors",
+                    java.lang.reflect.Array.newInstance(selectorIface, 0).getClass());
+            buildRequest = reqBuilderCls.getMethod("build");
+            discover = launcherIface.getMethod("discover", discoveryReqIface);
+            Method byPlan;
+            try {
+                byPlan = launcherIface.getMethod("execute", testPlanCls, listenerArray);
+            } catch (NoSuchMethodException older) {
+                byPlan = null;
+            }
+            executePlan = byPlan;
+            executeRequest = launcherIface.getMethod("execute", discoveryReqIface, listenerArray);
+            getSummary = summaryListenerCls.getMethod("getSummary");
+            testsFound = summaryIface.getMethod("getTestsFoundCount");
+            containersFailed = summaryIface.getMethod("getContainersFailedCount");
+            getFailures = summaryIface.getMethod("getFailures");
+            failureIdentifier = failureIface.getMethod("getTestIdentifier");
+            failureException = failureIface.getMethod("getException");
+            planRoots = testPlanCls.getMethod("getRoots");
+            planDescendants = testPlanCls.getMethod("getDescendants", testIdentifierCls);
         }
 
-        Object createLauncher() throws Exception {
-            return cl.loadClass("org.junit.platform.launcher.core.LauncherFactory").getMethod("create").invoke(null);
+        /**
+         * One launcher session for the discovery and the run of a class, or null before JUnit
+         * Platform 1.8. A launcher from {@code LauncherFactory.create()} opens a session for
+         * every call, and a session is not free (it loads the session and execution listeners
+         * of the classpath).
+         */
+        Object openSession() throws Exception {
+            return openSession == null ? null : openSession.invoke(null);
+        }
+
+        Object launcher(Object session) throws Exception {
+            return session != null ? sessionLauncher.invoke(session) : create.invoke(null);
+        }
+
+        static void close(Object session) {
+            if (session instanceof AutoCloseable c) {
+                try {
+                    c.close();
+                } catch (Exception ignored) {
+                    // a session listener that fails on close changes no outcome
+                }
+            }
         }
 
         List<Object> selectors(Class<?> testClass, Set<String> uniqueIds, Set<Method> methods) throws Exception {
             List<Object> out = new ArrayList<>();
-            Method selectByMethod = selectorsCls.getMethod("selectMethod", Class.class, Method.class);
-            for (Method m : methods) out.add(selectByMethod.invoke(null, testClass, m));
+            for (Method m : methods) out.add(selectMethod.invoke(null, testClass, m));
             out.addAll(uniqueIdSelectors(uniqueIds));
             return out;
         }
 
         List<Object> classAnd(Class<?> testClass, Set<String> uniqueIds) throws Exception {
             List<Object> out = new ArrayList<>();
-            out.add(selectorsCls.getMethod("selectClass", Class.class).invoke(null, testClass));
+            out.add(selectClass.invoke(null, testClass));
             out.addAll(uniqueIdSelectors(uniqueIds));
             return out;
         }
 
         private List<Object> uniqueIdSelectors(Set<String> uniqueIds) throws Exception {
             List<Object> out = new ArrayList<>();
-            Method selectUniqueId = selectorsCls.getMethod("selectUniqueId", String.class);
             for (String id : uniqueIds) out.add(selectUniqueId.invoke(null, id));
             return out;
         }
 
         Object request(List<Object> selectors) throws Exception {
-            return discoveryRequest(reqBuilderCls, selectorIface, selectors);
+            Object builder = newRequest.invoke(null);
+            Object selArray = java.lang.reflect.Array.newInstance(selectorIface, selectors.size());
+            for (int i = 0; i < selectors.size(); i++) java.lang.reflect.Array.set(selArray, i, selectors.get(i));
+            requestSelectors.invoke(builder, selArray);
+            return buildRequest.invoke(builder);
         }
 
         Object discover(Object launcher, Object request) throws Exception {
-            return launcherIface.getMethod("discover", discoveryReqIface).invoke(launcher, request);
+            return discover.invoke(launcher, request);
         }
 
         /** The unique ids that a discovery of their own fails on or finds nothing for. */
@@ -539,55 +651,41 @@ public final class TestExecution {
             Object listeners = java.lang.reflect.Array.newInstance(execListenerIface, 2);
             java.lang.reflect.Array.set(listeners, 0, summaryListener);
             java.lang.reflect.Array.set(listeners, 1, recorder.proxy);
-            Method byPlan;
-            try {
-                byPlan = launcherIface.getMethod("execute", testPlanCls, listeners.getClass());
-            } catch (NoSuchMethodException older) {
-                byPlan = null;
-            }
-            if (byPlan != null) {
+            if (executePlan != null) {
                 try {
-                    byPlan.invoke(launcher, plan, listeners);
+                    executePlan.invoke(launcher, plan, listeners);
                     return;
                 } catch (java.lang.reflect.InvocationTargetException e) {
                     // A launcher that will not run a plan it discovered refuses before anything runs
                     if (recorder.started) throw e;
                 }
             }
-            launcherIface.getMethod("execute", discoveryReqIface, listeners.getClass()).invoke(launcher, request, listeners);
+            executeRequest.invoke(launcher, request, listeners);
         }
 
         long testsFound(Object summaryListener) throws Exception {
-            return (long) summaryIface.getMethod("getTestsFoundCount").invoke(summary(summaryListener));
+            return (long) testsFound.invoke(getSummary.invoke(summaryListener));
         }
 
         long containersFailed(Object summaryListener) throws Exception {
-            return (long) summaryIface.getMethod("getContainersFailedCount").invoke(summary(summaryListener));
+            return (long) containersFailed.invoke(getSummary.invoke(summaryListener));
         }
 
         List<String> failures(Object summaryListener, String className) throws Exception {
             List<String> out = new ArrayList<>();
-            List<?> failList = (List<?>) summaryIface.getMethod("getFailures").invoke(summary(summaryListener));
-            Method getTestIdentifier = failureIface.getMethod("getTestIdentifier");
-            Method getException = failureIface.getMethod("getException");
-            for (Object f : failList) {
-                String display = String.valueOf(getDisplayName.invoke(getTestIdentifier.invoke(f)));
-                out.add(className + "#" + display + " -> " + getException.invoke(f));
+            for (Object f : (List<?>) getFailures.invoke(getSummary.invoke(summaryListener))) {
+                String display = String.valueOf(getDisplayName.invoke(failureIdentifier.invoke(f)));
+                out.add(className + "#" + display + " -> " + failureException.invoke(f));
             }
             return out;
-        }
-
-        private Object summary(Object summaryListener) throws Exception {
-            return summaryListenerCls.getMethod("getSummary").invoke(summaryListener);
         }
 
         /** What a plan holds, before anything ran. */
         Index index(Object plan) throws Exception {
             Index idx = new Index();
-            Method getDescendants = testPlanCls.getMethod("getDescendants", testIdentifierCls);
-            for (Object root : (Iterable<?>) testPlanCls.getMethod("getRoots").invoke(plan)) {
+            for (Object root : (Iterable<?>) planRoots.invoke(plan)) {
                 idx.add(node(root));
-                for (Object d : (Iterable<?>) getDescendants.invoke(plan, root)) idx.add(node(d));
+                for (Object d : (Iterable<?>) planDescendants.invoke(plan, root)) idx.add(node(d));
             }
             return idx;
         }
@@ -600,8 +698,8 @@ public final class TestExecution {
             String sourceClass = null;
             String sourceName = null;
             if (source != null && methodSourceCls.isInstance(source)) {
-                sourceClass = (String) methodSourceCls.getMethod("getClassName").invoke(source);
-                sourceName = (String) methodSourceCls.getMethod("getMethodName").invoke(source);
+                sourceClass = (String) methodSourceClassName.invoke(source);
+                sourceName = (String) methodSourceMethodName.invoke(source);
             } else if (source != null) {
                 // ArchUnit's FieldSource; any other source names no member
                 sourceName = memberName(source, "getFieldName");
@@ -621,17 +719,24 @@ public final class TestExecution {
             }
         }
 
-        Recorder recorder() {
-            return new Recorder();
+        Recorder recorder(Index plan) {
+            return new Recorder(plan);
+        }
+
+        /** The node of an identifier the index has, or a new one for it. */
+        private Node nodeIn(Index index, Object identifier) throws Exception {
+            Node known = index.nodes.get(String.valueOf(getUniqueId.invoke(identifier)));
+            return known != null ? known : index.addIfAbsent(node(identifier));
         }
 
         /** A {@code TestExecutionListener} that keeps what happened to every test and container. */
         final class Recorder implements java.lang.reflect.InvocationHandler {
             final Object proxy;
-            private final Index seen = new Index();
+            private final Index seen;
             volatile boolean started;
 
-            Recorder() {
+            Recorder(Index plan) {
+                this.seen = plan;
                 this.proxy = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[] {execListenerIface}, this);
             }
 
@@ -657,23 +762,14 @@ public final class TestExecution {
 
             private synchronized void record(String event, Object[] args) throws Exception {
                 switch (event) {
-                    case "testPlanExecutionStarted" -> {
-                        started = true;
-                        Index planned = index(args[0]);
-                        for (Node node : planned.nodes.values()) seen.add(node);
-                    }
-                    case "dynamicTestRegistered" -> seen.add(node(args[0]));
+                    case "testPlanExecutionStarted" -> started = true;
+                    case "dynamicTestRegistered" -> nodeIn(seen, args[0]);
                     case "executionStarted" -> {
                         started = true;
-                        Node node = seen.addIfAbsent(node(args[0]));
-                        node.started = true;
+                        nodeIn(seen, args[0]).started = true;
                     }
-                    case "executionSkipped" -> seen.addIfAbsent(node(args[0])).skipped = true;
-                    case "executionFinished" -> {
-                        Node node = seen.addIfAbsent(node(args[0]));
-                        Object status = args[1].getClass().getMethod("getStatus").invoke(args[1]);
-                        node.status = String.valueOf(status);
-                    }
+                    case "executionSkipped" -> nodeIn(seen, args[0]).skipped = true;
+                    case "executionFinished" -> nodeIn(seen, args[0]).status = String.valueOf(resultStatus.invoke(args[1]));
                     default -> {
                         // reporting entries, file entries, plan finished
                     }
@@ -864,17 +960,6 @@ public final class TestExecution {
             }
             return n;
         }
-    }
-
-    private static Object discoveryRequest(Class<?> reqBuilderCls, Class<?> selectorIface, List<Object> selectors)
-            throws Exception {
-        Object builder = reqBuilderCls.getMethod("request").invoke(null);
-        Object selArray = java.lang.reflect.Array.newInstance(selectorIface, selectors.size());
-        for (int i = 0; i < selectors.size(); i++) {
-            java.lang.reflect.Array.set(selArray, i, selectors.get(i));
-        }
-        reqBuilderCls.getMethod("selectors", selArray.getClass()).invoke(builder, selArray);
-        return reqBuilderCls.getMethod("build").invoke(builder);
     }
 
     /**
