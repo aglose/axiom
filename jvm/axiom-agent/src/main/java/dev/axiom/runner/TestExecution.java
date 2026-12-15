@@ -154,6 +154,8 @@ public final class TestExecution {
 
     private static final int ON_JUNIT4 = 1;
     private static final int ON_PLATFORM = 2;
+    /** On the JUnit Platform only for what may stand in there: a Platform that finds nothing in the class proves nothing. */
+    private static final int STAND_IN = 4;
 
     /**
      * For a class that has JUnit 4 tests and Jupiter tests too, the engines each request runs
@@ -174,7 +176,7 @@ public final class TestExecution {
                 if (isTestable(m.getAnnotations(), new HashSet<>())) on |= ON_PLATFORM;
                 if (hasAnnotation(m.getAnnotations(), "org.junit.Test") || (junit3 && m.getName().startsWith("test"))) on |= ON_JUNIT4;
             }
-            out[i] = on == 0 ? ON_JUNIT4 | ON_PLATFORM : on;
+            out[i] = on == 0 ? ON_JUNIT4 | ON_PLATFORM | STAND_IN : on;
         }
         return out;
     }
@@ -237,9 +239,16 @@ public final class TestExecution {
             } else {
                 viaJUnit4(cl, testClass, part, sub);
             }
+            // A Platform that found nothing in the class (Jupiter skips the method, or only the
+            // vintage engine is there) says nothing about names that are gone or no test
+            boolean nothingFound = engine == ON_PLATFORM && sub.discoveredNothing;
+            boolean anyJupiterRequest = false;
+            for (int i : index) anyJupiterRequest |= (engines[i] & STAND_IN) == 0;
+            if (nothingFound && !anyJupiterRequest) continue;
             for (int k = 0; k < part.size(); k++) {
                 int i = index.get(k);
-                boolean both = engines[i] == (ON_JUNIT4 | ON_PLATFORM);
+                if (nothingFound && (engines[i] & STAND_IN) != 0) continue;
+                boolean both = (engines[i] & (ON_JUNIT4 | ON_PLATFORM)) == (ON_JUNIT4 | ON_PLATFORM);
                 // A request that one engine gave no outcome fails (fail closed), even if the other ran it
                 Outcome got = sub.outcomes[k] != null ? sub.outcomes[k] : new Outcome(FAILED, 0);
                 tally.outcomes[i] = both && tally.outcomes[i] != null ? worse(tally.outcomes[i], got) : got;
@@ -265,6 +274,8 @@ public final class TestExecution {
     private static final class Tally {
         /** Failures that belong to no requested test; they still count. */
         int unattributedFailures;
+        /** The JUnit Platform discovered no test at all for the request. */
+        boolean discoveredNothing;
         final Outcome[] outcomes;
         final List<String> failures = new ArrayList<>();
         final List<String> notes = new ArrayList<>();
@@ -548,6 +559,7 @@ public final class TestExecution {
             // Fail closed: nothing at all was discovered for what was requested (a skipped
             // container or an empty @TestFactory that was asked for has an outcome already)
             for (int i = 0; i < n; i++) tally.outcomes[i] = new Outcome(FAILED, 0);
+            tally.discoveredNothing = true;
             tally.failures.add(testClass.getName() + " -> JUnit Platform discovered 0 tests for "
                     + n + " requested id(s), first: " + specs.get(0).id());
         }

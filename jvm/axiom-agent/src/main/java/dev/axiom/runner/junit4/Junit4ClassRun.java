@@ -275,7 +275,7 @@ public final class Junit4ClassRun {
         if (rest.failure != null) {
             verdict = "the requested name is not in " + testClass.getName()
                     + " any more; its other tests were run instead and one failed: " + rest.failure;
-        } else if (!ranInFirstPass && rest.started == 0) {
+        } else if (!ranInFirstPass && rest.started == 0 && rest.aborted == 0) {
             // Fail closed: a class that runs no test at all proves nothing
             verdict = "No tests found matching %s in " + testClass.getName() + sample(ancestorsOfTest.keySet());
         } else if (rest.passed > 0) {
@@ -344,8 +344,9 @@ public final class Junit4ClassRun {
         // Tests that started or were ignored; tests that started; tests (or classes) stopped by an
         // assumption; tests that failed. Counted per test, since a class-level event pairs with no start
         final int[] started = {0};
-        final Set<Description> ran = Collections.synchronizedSet(new HashSet<>());
-        final Set<Description> stopped = Collections.synchronizedSet(new HashSet<>());
+        // Counted per event: parameterized rows may have equal Descriptions
+        final Map<Description, Integer> ran = Collections.synchronizedMap(new HashMap<>());
+        final Map<Description, Integer> stopped = Collections.synchronizedMap(new HashMap<>());
         final Set<Description> failedTests = Collections.synchronizedSet(new HashSet<>());
         final String[] failure = {null};
         try {
@@ -372,7 +373,7 @@ public final class Junit4ClassRun {
                     synchronized (started) {
                         started[0]++;
                     }
-                    ran.add(d);
+                    ran.merge(d, 1, Integer::sum);
                 }
 
                 @Override
@@ -384,7 +385,7 @@ public final class Junit4ClassRun {
 
                 @Override
                 public void testAssumptionFailure(Failure f) {
-                    stopped.add(f.getDescription());
+                    stopped.merge(f.getDescription(), 1, Integer::sum);
                 }
 
                 @Override
@@ -402,12 +403,16 @@ public final class Junit4ClassRun {
             if (failure[0] == null) failure[0] = String.valueOf(t);
         }
         int passed = 0;
+        int aborted = 0;
         synchronized (ran) {
-            for (Description d : ran) {
-                if (!stopped.contains(d) && !failedTests.contains(d)) passed++;
+            for (Map.Entry<Description, Integer> e : ran.entrySet()) {
+                if (!failedTests.contains(e.getKey())) passed += Math.max(0, e.getValue() - stopped.getOrDefault(e.getKey(), 0));
             }
         }
-        return new RestOfClass(started[0], passed, stopped.size(), failure[0]);
+        synchronized (stopped) {
+            for (int n : stopped.values()) aborted += n;
+        }
+        return new RestOfClass(started[0], passed, aborted, failure[0]);
     }
 
     /** Every test under {@code d}, mapped to the display and method names of its ancestors. */

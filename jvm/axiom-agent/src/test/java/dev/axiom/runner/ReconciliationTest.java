@@ -306,6 +306,54 @@ class ReconciliationTest {
         assertEquals(0, nothing.passed());
     }
 
+    // ---- What the fifth review found -----------------------------------------------------
+
+    @Test
+    void aGoneNameIsNotFailedByAJupiterHalfThatFindsNothing() {
+        // Jupiter does not run a private @Test method: the Platform finds nothing in the class
+        TestExecution.ClassResult r = runClass(PKG + "HiddenJupiterInJunit4Fixture", "old");
+        assertEquals(List.of(TestExecution.CLASS), kinds(r), r.failures().toString());
+        assertEquals(0, r.failed(), r.failures().toString());
+    }
+
+    @Test
+    void aGoneNameIsNotFailedWhenOnlyTheVintageEngineIsThere() throws Exception {
+        String vintage = System.getProperty("axiom.test.vintageEngine");
+        List<java.net.URL> urls = new ArrayList<>();
+        for (String entry : (fixtureClasspath() + File.pathSeparator + vintage).split(File.pathSeparator)) {
+            if (!entry.isBlank() && !entry.contains("junit-jupiter-engine")) urls.add(new File(entry).toURI().toURL());
+        }
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        try (java.net.URLClassLoader vintageOnly = new java.net.URLClassLoader(
+                urls.toArray(new java.net.URL[0]), ClassLoader.getPlatformClassLoader())) {
+            Thread.currentThread().setContextClassLoader(vintageOnly);
+            String cls = PKG + "MixedEnginesPassFixture";
+            TestExecution.ClassResult r = TestExecution.runClass(vintageOnly, cls, List.of(TestExecution.parse(cls + "#old")));
+            assertEquals(List.of(TestExecution.CLASS), kinds(r), r.failures().toString());
+            assertEquals(0, r.failed(), r.failures().toString());
+            // A requested Jupiter test that nothing can run still fails
+            TestExecution.ClassResult modern = TestExecution.runClass(vintageOnly, cls, List.of(TestExecution.parse(cls + "#modern")));
+            assertEquals(List.of(TestExecution.FAILED), kinds(modern), modern.failures().toString());
+        } finally {
+            TestExecution.forget(null);
+            Thread.currentThread().setContextClassLoader(previous);
+        }
+    }
+
+    @Test
+    void parameterizedRowsWithTheSameNameAreCountedOneByOne() {
+        TestExecution.ClassResult r = runClass(PKG + "SameNameRowsFixture", "old");
+        assertEquals(List.of(TestExecution.CLASS), kinds(r), r.notes().toString());
+        assertEquals(1, r.passed());
+    }
+
+    @Test
+    void aGoneNameOfAJunit4ClassStoppedInBeforeClassIsAbortedNotFailed() {
+        TestExecution.ClassResult r = runClass(PKG + "Junit4BeforeClassAssumeFixture", "old");
+        assertEquals(List.of(TestExecution.ABORTED), kinds(r), r.failures().toString());
+        assertEquals(0, r.failed());
+    }
+
     @Test
     void aDuplicateOfAnIdThatDidNotRunDoesNotSayItRan() {
         Reconciliation rec = new Reconciliation();
