@@ -24,9 +24,10 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.RecursiveAction;
 import java.util.function.BiConsumer;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -35,6 +36,11 @@ import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NamedNodeMap;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 
 /**
  * Computes canonical, semantic SHA-256 (128-bit hex) atom hashes from compiled JVM {@code .class}
@@ -51,9 +57,35 @@ import org.objectweb.asm.Opcodes;
  */
 public final class AxiomCanonicalHasher {
 
-    private static final Pattern XML_RESOURCE_ENTRY = Pattern.compile(
-            "<(string|plurals|string-array)\\b[^>]*\\bname\\s*=\\s*\"([^\"]+)\"[^>]*>(.*?)</\\1>",
-            Pattern.DOTALL);
+    private static final java.util.Set<String> XML_RESOURCE_TAGS = java.util.Set.of(
+            "string", "plurals", "string-array", "integer-array", "array",
+            "bool", "integer", "color", "dimen", "fraction", "style",
+            "attr", "declare-styleable", "id");
+
+    private static final ThreadLocal<DocumentBuilder> XML_BUILDER = ThreadLocal.withInitial(() -> {
+        try {
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            dbf.setNamespaceAware(false);
+            dbf.setXIncludeAware(false);
+            dbf.setExpandEntityReferences(false);
+            dbf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            try {
+                dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            } catch (Exception ignored) {
+            }
+            DocumentBuilder db = dbf.newDocumentBuilder();
+            db.setErrorHandler(new org.xml.sax.ErrorHandler() {
+                @Override public void warning(org.xml.sax.SAXParseException e) {}
+                @Override public void error(org.xml.sax.SAXParseException e) {}
+                @Override public void fatalError(org.xml.sax.SAXParseException e) throws org.xml.sax.SAXException {
+                    throw e;
+                }
+            });
+            return db;
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to initialize XML DocumentBuilder", e);
+        }
+    });
 
     private AxiomCanonicalHasher() {}
 
@@ -89,7 +121,8 @@ public final class AxiomCanonicalHasher {
             Map<String, String> atoms,
             List<Path> serviceFiles,
             DynamicAtoms.SourceFiles sourceFiles,
-            Enclosures enclosures) {
+            Enclosures enclosures,
+            Map<String, java.util.Set<String>> looseClassByteHashes) {
 
         public HashStats(
                 int classFileCount,
@@ -97,7 +130,7 @@ public final class AxiomCanonicalHasher {
                 int manifestAndAssetCount,
                 Map<String, String> atoms,
                 List<Path> serviceFiles) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null, null);
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null, null, Map.of());
         }
 
         public HashStats(
@@ -107,7 +140,18 @@ public final class AxiomCanonicalHasher {
                 Map<String, String> atoms,
                 List<Path> serviceFiles,
                 DynamicAtoms.SourceFiles sourceFiles) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, null);
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, null, Map.of());
+        }
+
+        public HashStats(
+                int classFileCount,
+                int xmlResourceCount,
+                int manifestAndAssetCount,
+                Map<String, String> atoms,
+                List<Path> serviceFiles,
+                DynamicAtoms.SourceFiles sourceFiles,
+                Enclosures enclosures) {
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, Map.of());
         }
     }
 
@@ -307,6 +351,11 @@ public final class AxiomCanonicalHasher {
                     && (pathStr.contains("/composeResources/values") || pathStr.contains("/res/values"))
                     && !pathStr.contains("/build/")) {
                 xmlResourceFiles.add(file);
+            } else if (pathStr.endsWith(".xml")
+                    && pathStr.contains("/build/generated/res/resValues/")
+                    && pathStr.contains("/values")
+                    && (targetFilter == null || targetFilter.isBlank() || matchesTarget(pathStr, targetFilter))) {
+                xmlResourceFiles.add(file);
             } else if (pathStr.endsWith("/AndroidManifest.xml") && !pathStr.contains("/build/")) {
                 manifestFiles.add(file);
             } else if (!pathStr.contains("/build/")
@@ -432,6 +481,8 @@ public final class AxiomCanonicalHasher {
         int size;
         /** Of the class the {@code H:} atom is for; null when the file has none (not a readable class file). */
         String className;
+        /** SHA-256 (128-bit hex) of the raw loose {@code .class} file bytes, for proving jar-entry equivalence. */
+        String rawByteHash;
         /** Once sorted: where the atoms end whose key starts with a character up to F, up to H, up to M. */
         final int[] kindEnd = new int[3];
         /** Pairs: the {@code M:} atom of a method, then {@code C:<class>} or an {@code M:} atom it creates. */
@@ -461,7 +512,9 @@ public final class AxiomCanonicalHasher {
     private static AtomList hashClassFile(Path file) {
         AtomList atoms = new AtomList(file);
         try {
-            hashClass(Files.readAllBytes(file), atoms, atoms::created);
+            byte[] raw = Files.readAllBytes(file);
+            atoms.rawByteHash = SCRATCH.get().hash(raw);
+            hashClass(raw, atoms, atoms::created);
         } catch (Throwable ignored) {
         }
         // Sorted here, while the atoms are in this thread's cache. Stable: atoms of one class with
@@ -520,14 +573,47 @@ public final class AxiomCanonicalHasher {
         int unique = count;
         if (!strictlyAscending) {
             Arrays.parallelSort(all, BY_KEY_THEN_ORIGIN);
-            // Of atoms with the same key, the last one wins
-            boolean[] superseded = new boolean[count];
-            java.util.stream.IntStream.range(0, count - 1).parallel().forEach(i -> {
-                if (all[i].key.equals(all[i + 1].key)) superseded[i] = true;
-            });
+            // Within a single class file (e.g. overloaded test methods sharing a TDECL: key), keep
+            // the last entry from that file; across DIFFERENT class files (e.g. product flavors or
+            // debug/release variants) defining the same atom key, aggregate all distinct hashes
+            // deterministically in file-path order so an edit in an earlier variant can never be
+            // masked by an unchanged later variant.
             unique = 0;
-            for (int i = 0; i < count; i++) {
-                if (!superseded[i]) all[unique++] = all[i];
+            int i = 0;
+            while (i < count) {
+                int j = i + 1;
+                while (j < count && all[j].key.equals(all[i].key)) j++;
+                if (j == i + 1) {
+                    all[unique++] = all[i];
+                } else {
+                    List<String> perFileHashes = new ArrayList<>(j - i);
+                    for (int k = i; k < j; k++) {
+                        // Last entry per distinct file wins (matches per-file Map.put semantics)
+                        if (k + 1 == j || all[k].file != all[k + 1].file) {
+                            perFileHashes.add(all[k].hash);
+                        }
+                    }
+                    String firstHash = perFileHashes.get(0);
+                    boolean allSame = true;
+                    for (int k = 1; k < perFileHashes.size(); k++) {
+                        if (!perFileHashes.get(k).equals(firstHash)) {
+                            allSame = false;
+                            break;
+                        }
+                    }
+                    if (allSame) {
+                        all[unique++] = all[j - 1];
+                    } else {
+                        StringBuilder combined = new StringBuilder("DUP:");
+                        for (int k = 0; k < perFileHashes.size(); k++) {
+                            if (k > 0) combined.append('|');
+                            combined.append(perFileHashes.get(k));
+                        }
+                        String mergedHash = sha256Hex16(combined.toString().getBytes(StandardCharsets.UTF_8));
+                        all[unique++] = new AtomEntry(all[i].key, mergedHash, all[j - 1].file);
+                    }
+                }
+                i = j;
             }
         }
         // Ascending and unique: the tree is built in linear time, without comparing keys again
@@ -552,6 +638,16 @@ public final class AxiomCanonicalHasher {
         Map<String, String> atoms = mergeAtoms(classFiles);
         atoms.putAll(resources.join());
         Enclosures enclosures = withStats ? new Enclosures(classFiles, atoms) : null;
+        Map<String, java.util.Set<String>> looseByteHashes = Map.of();
+        if (withStats) {
+            Map<String, java.util.Set<String>> byClass = new HashMap<>(classFiles.length * 2);
+            for (AtomList cf : classFiles) {
+                if (cf.className != null && cf.rawByteHash != null) {
+                    byClass.computeIfAbsent(cf.className, k -> new java.util.HashSet<>(2)).add(cf.rawByteHash);
+                }
+            }
+            looseByteHashes = byClass;
+        }
 
         return new HashStats(
                 classFiles.length,
@@ -562,7 +658,8 @@ public final class AxiomCanonicalHasher {
                 withStats && walkedAsDirectory
                         ? new DynamicAtoms.SourceFiles(repoRoot, new ArrayList<>(walk.sourceFiles))
                         : null,
-                enclosures);
+                enclosures,
+                looseByteHashes);
     }
 
     /** The {@code R:} atoms of the XML resource files and {@code ENV:robolectric}; each list sorted. */
@@ -571,27 +668,9 @@ public final class AxiomCanonicalHasher {
         Map<String, String> atoms = new TreeMap<>();
 
         // Deterministic per-key XML resource hashing (aggregates across locales sorted by relative path).
-        // The files are read and matched in parallel, their entries appended file after file.
+        // The files are read and parsed in parallel via DOM, their entries appended file after file.
         List<List<String[]>> xmlEntries = xmlResourceFiles.parallelStream()
-                .map(xml -> {
-                    List<String[]> entries = new ArrayList<>();
-                    try {
-                        String rel = repoRoot.relativize(xml).toString();
-                        boolean isCompose = rel.contains("composeResources");
-                        String content = Files.readString(xml, StandardCharsets.UTF_8);
-                        Matcher m = XML_RESOURCE_ENTRY.matcher(content);
-                        while (m.find()) {
-                            String tag = m.group(1);
-                            String key = m.group(2);
-                            String body = m.group(3).trim();
-                            String androidType = "string-array".equals(tag) ? "array" : tag;
-                            String atomKey = isCompose ? ("R:compose:" + key) : ("R:android:" + androidType + ":" + key);
-                            entries.add(new String[] {atomKey, rel, tag, body});
-                        }
-                    } catch (IOException ignored) {
-                    }
-                    return entries;
-                })
+                .map(xml -> parseXmlResourceEntries(repoRoot, xml))
                 .collect(Collectors.toList());
         Map<String, StringBuilder> resourceValues = new TreeMap<>();
         for (List<String[]> entries : xmlEntries) {
@@ -647,6 +726,97 @@ public final class AxiomCanonicalHasher {
             atoms.put("ENV:robolectric", sha256Hex16(envDigest.toString().getBytes(StandardCharsets.UTF_8)));
         }
         return atoms;
+    }
+
+    /**
+     * Parses an Android/Compose {@code values/*.xml} resource file using a real XML DOM parser,
+     * preserving all opening-tag attributes (e.g. {@code parent} on {@code <style>},
+     * {@code formatted}, {@code translatable}) and nested child elements without regex pitfalls.
+     */
+    public static List<String[]> parseXmlResourceEntries(Path repoRoot, Path xml) {
+        List<String[]> entries = new ArrayList<>();
+        try {
+            String rel = repoRoot.relativize(xml).toString();
+            boolean isCompose = rel.contains("composeResources");
+            DocumentBuilder db = XML_BUILDER.get();
+            db.reset();
+            Document doc;
+            try (java.io.InputStream in = Files.newInputStream(xml)) {
+                doc = db.parse(in);
+            }
+            Element root = doc.getDocumentElement();
+            if (root == null || !"resources".equals(root.getTagName())) {
+                return entries;
+            }
+            NodeList children = root.getChildNodes();
+            for (int i = 0; i < children.getLength(); i++) {
+                Node child = children.item(i);
+                if (child.getNodeType() != Node.ELEMENT_NODE) continue;
+                Element el = (Element) child;
+                String tag = el.getTagName();
+                if (XML_RESOURCE_TAGS.contains(tag)) {
+                    String key = el.getAttribute("name").trim();
+                    if (key.isEmpty()) continue;
+                    String androidType = ("string-array".equals(tag) || "integer-array".equals(tag)) ? "array" : tag;
+                    String atomKey = isCompose ? ("R:compose:" + key) : ("R:android:" + androidType + ":" + key);
+                    entries.add(new String[] {atomKey, rel, tag, canonicalizeXmlElement(el)});
+                } else if (!isCompose && "item".equals(tag)) {
+                    String type = el.getAttribute("type").trim();
+                    String key = el.getAttribute("name").trim();
+                    if (!type.isEmpty() && !key.isEmpty()) {
+                        entries.add(new String[] {"R:android:" + type + ":" + key, rel, "item:" + type, canonicalizeXmlElement(el)});
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return entries;
+    }
+
+    private static String canonicalizeXmlElement(Element el) {
+        StringBuilder sb = new StringBuilder();
+        appendCanonicalXml(el, sb);
+        return sb.toString();
+    }
+
+    private static final java.util.Set<String> XML_CONTAINER_TAGS = java.util.Set.of(
+            "plurals", "string-array", "integer-array", "array", "style", "declare-styleable");
+
+    private static void appendCanonicalXml(Element el, StringBuilder sb) {
+        String tag = el.getTagName();
+        sb.append('<').append(tag);
+        NamedNodeMap attrs = el.getAttributes();
+        if (attrs != null && attrs.getLength() > 0) {
+            TreeMap<String, String> sorted = new TreeMap<>();
+            for (int i = 0; i < attrs.getLength(); i++) {
+                Node a = attrs.item(i);
+                sorted.put(a.getNodeName(), a.getNodeValue());
+            }
+            for (Map.Entry<String, String> e : sorted.entrySet()) {
+                sb.append(' ').append(e.getKey()).append("=\"")
+                        .append(e.getValue().replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;"))
+                        .append('"');
+            }
+        }
+        sb.append('>');
+        NodeList children = el.getChildNodes();
+        boolean isContainer = XML_CONTAINER_TAGS.contains(tag);
+        for (int i = 0; i < children.getLength(); i++) {
+            Node c = children.item(i);
+            short type = c.getNodeType();
+            if (type == Node.ELEMENT_NODE) {
+                appendCanonicalXml((Element) c, sb);
+            } else if (type == Node.TEXT_NODE || type == Node.CDATA_SECTION_NODE) {
+                String txt = c.getNodeValue();
+                if (txt != null) {
+                    if (isContainer && txt.isBlank()) continue;
+                    // Preserve exact whitespace and escape XML entities so `a <b>b</b>`, `a<b>b</b>`,
+                    // and `a&lt;b&gt;b&lt;/b&gt;` never collide.
+                    sb.append(txt.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"));
+                }
+            }
+        }
+        sb.append("</").append(tag).append('>');
     }
 
     private static boolean matchesTarget(String pathStr, String targetFilter) {
@@ -843,6 +1013,7 @@ public final class AxiomCanonicalHasher {
         ClassReader cr = new ClassReader(bytecode);
         List<String> vtableEntries = new ArrayList<>();
         List<String> staticFieldEntries = new ArrayList<>();
+        List<String> classAnnotations = new ArrayList<>();
         String[] clinitHash = new String[1];
         String[] meta = new String[3]; // [0]=name, [1]=superName, [2]=access+interfaces
         boolean[] isAbstractOrInterface = new boolean[1];
@@ -859,6 +1030,19 @@ public final class AxiomCanonicalHasher {
                 String[] sortedIfaces = interfaces == null ? new String[0] : interfaces.clone();
                 Arrays.sort(sortedIfaces);
                 meta[2] = access + "|" + String.join(",", sortedIfaces) + "|" + (signature == null ? "" : signature);
+            }
+
+            @Override
+            public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                if ("Lkotlin/Metadata;".equals(desc)) return null;
+                out.reset();
+                out.writeUTF("CANN:" + desc + ":" + visible);
+                return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(out)) {
+                    @Override
+                    public void visitEnd() {
+                        classAnnotations.add(desc + ":" + visible + ":" + out.hashWritten());
+                    }
+                };
             }
 
             @Override
@@ -924,10 +1108,7 @@ public final class AxiomCanonicalHasher {
                             isTestMethod = true;
                         }
                         writeStr("ANN:" + desc + ":" + visible);
-                        return new AnnotationVisitor(Opcodes.ASM9) {
-                            @Override public void visit(String n, Object v) { writeStr("AV:" + n + "=" + v); }
-                            @Override public void visitEnum(String n, String d, String v) { writeStr("AE:" + n + ":" + d + "=" + v); }
-                        };
+                        return deterministicAnnotationVisitor(out);
                     }
 
                     @Override public void visitInsn(int opcode) { writeInt(opcode); }
@@ -1021,11 +1202,64 @@ public final class AxiomCanonicalHasher {
                     + "|" + String.join(";", vtableEntries)
                     + "|CLINIT:" + (clinitHash[0] == null ? "" : clinitHash[0])
                     + "|SFIELDS:" + String.join(";", staticFieldEntries);
+            if (!classAnnotations.isEmpty()) {
+                Collections.sort(classAnnotations);
+                hierarchyPayload += "|CANN:" + String.join(";", classAnnotations);
+            }
             outAtoms.accept("H:" + meta[0], out.hash(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
         }
     }
 
-    private static boolean isTestAnnotation(String desc) {
+    private static AnnotationVisitor deterministicAnnotationVisitor(Scratch out) {
+        return new AnnotationVisitor(Opcodes.ASM9) {
+            @Override
+            public void visit(String n, Object v) {
+                out.writeUTF("AV:" + n + "=" + formatAnnotationValue(v));
+            }
+
+            @Override
+            public void visitEnum(String n, String d, String v) {
+                out.writeUTF("AE:" + n + ":" + d + "=" + v);
+            }
+
+            @Override
+            public AnnotationVisitor visitAnnotation(String n, String d) {
+                out.writeUTF("AA:" + n + ":" + d);
+                return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(out)) {
+                    @Override
+                    public void visitEnd() {
+                        out.writeUTF("AA_END");
+                    }
+                };
+            }
+
+            @Override
+            public AnnotationVisitor visitArray(String n) {
+                out.writeUTF("AARR:" + n);
+                return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(out)) {
+                    @Override
+                    public void visitEnd() {
+                        out.writeUTF("AARR_END");
+                    }
+                };
+            }
+        };
+    }
+
+    private static String formatAnnotationValue(Object v) {
+        if (v == null) return "null";
+        if (v instanceof byte[] a) return "B" + Arrays.toString(a);
+        if (v instanceof boolean[] a) return "Z" + Arrays.toString(a);
+        if (v instanceof short[] a) return "S" + Arrays.toString(a);
+        if (v instanceof char[] a) return "C" + Arrays.toString(a);
+        if (v instanceof int[] a) return "I" + Arrays.toString(a);
+        if (v instanceof long[] a) return "J" + Arrays.toString(a);
+        if (v instanceof float[] a) return "F" + Arrays.toString(a);
+        if (v instanceof double[] a) return "D" + Arrays.toString(a);
+        return String.valueOf(v);
+    }
+
+    public static boolean isTestAnnotation(String desc) {
         return "Lorg/junit/Test;".equals(desc)
                 || "Lorg/junit/jupiter/api/Test;".equals(desc)
                 || "Lorg/junit/jupiter/params/ParameterizedTest;".equals(desc)

@@ -119,14 +119,66 @@ public final class AxiomRunner {
             long forkEvery,
             Path tmpDir,
             List<String> excludes,
-            Map<String, List<String>> otherTaskExcludes) {
+            Map<String, List<String>> otherTaskExcludes,
+            String testFramework,
+            List<String> includes,
+            List<String> includeTags,
+            List<String> excludeTags,
+            List<String> includeEngines,
+            List<String> excludeEngines,
+            List<String> incompleteFields,
+            List<String> filterIncludes,
+            List<String> filterExcludes,
+            String filterFailOnNoMatching,
+            List<String> includeCategories,
+            List<String> excludeCategories,
+            List<String> includeGroups,
+            List<String> excludeGroups,
+            String envOverridesHash) {
         public static final Launch NONE = new Launch(null, null, List.of(), List.of(), 0L, null);
 
         /** A launch without include or exclude patterns. */
         public Launch(
                 Path workingDir, String javaExecutable, List<String> jvmArgs, List<Path> testClassesDirs, long forkEvery,
                 Path tmpDir) {
-            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, List.of(), Map.of());
+            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, List.of(), Map.of(), null);
+        }
+
+        public Launch(
+                Path workingDir, String javaExecutable, List<String> jvmArgs, List<Path> testClassesDirs, long forkEvery,
+                Path tmpDir, List<String> excludes, Map<String, List<String>> otherTaskExcludes) {
+            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes, null);
+        }
+
+        public Launch(
+                Path workingDir, String javaExecutable, List<String> jvmArgs, List<Path> testClassesDirs, long forkEvery,
+                Path tmpDir, List<String> excludes, Map<String, List<String>> otherTaskExcludes, String testFramework) {
+            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
+                    testFramework, List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+        }
+
+        public Launch(
+                Path workingDir, String javaExecutable, List<String> jvmArgs, List<Path> testClassesDirs, long forkEvery,
+                Path tmpDir, List<String> excludes, Map<String, List<String>> otherTaskExcludes, String testFramework,
+                List<String> includes, List<String> includeTags, List<String> excludeTags,
+                List<String> includeEngines, List<String> excludeEngines, List<String> incompleteFields) {
+            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
+                    testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
+                    List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null);
+        }
+
+        public Launch(
+                Path workingDir, String javaExecutable, List<String> jvmArgs, List<Path> testClassesDirs, long forkEvery,
+                Path tmpDir, List<String> excludes, Map<String, List<String>> otherTaskExcludes, String testFramework,
+                List<String> includes, List<String> includeTags, List<String> excludeTags,
+                List<String> includeEngines, List<String> excludeEngines, List<String> incompleteFields,
+                List<String> filterIncludes, List<String> filterExcludes, String filterFailOnNoMatching,
+                List<String> includeCategories, List<String> excludeCategories,
+                List<String> includeGroups, List<String> excludeGroups) {
+            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
+                    testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
+                    filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
+                    includeGroups, excludeGroups, null);
         }
 
         /**
@@ -137,6 +189,20 @@ public final class AxiomRunner {
          */
         public boolean patternsAllow(String relativePath) {
             return !excludedBy(excludes, relativePath);
+        }
+
+        /**
+         * Whether both the task's {@code include} and {@code exclude} patterns allow the class file
+         * at {@code relativePath}. Used for task-membership discovery ({@code TMEM:}) so a class
+         * suppressed by {@code includes} at baseline is not recorded as runnable until included.
+         */
+        public boolean patternsAllowIncludeAndExclude(String relativePath) {
+            if (excludedBy(excludes, relativePath)) return false;
+            if (includes == null || includes.isEmpty()) return true;
+            for (String p : includes) {
+                if (antMatches(p, relativePath)) return true;
+            }
+            return false;
         }
 
         /**
@@ -182,6 +248,21 @@ public final class AxiomRunner {
             Path tmpDir = null;
             List<String> excludes = new ArrayList<>();
             Map<String, List<String>> otherTaskExcludes = new TreeMap<>();
+            String testFramework = null;
+            List<String> includes = new ArrayList<>();
+            List<String> includeTags = new ArrayList<>();
+            List<String> excludeTags = new ArrayList<>();
+            List<String> includeEngines = new ArrayList<>();
+            List<String> excludeEngines = new ArrayList<>();
+            List<String> incompleteFields = new ArrayList<>();
+            List<String> filterIncludes = new ArrayList<>();
+            List<String> filterExcludes = new ArrayList<>();
+            String filterFailOnNoMatching = null;
+            List<String> includeCategories = new ArrayList<>();
+            List<String> excludeCategories = new ArrayList<>();
+            List<String> includeGroups = new ArrayList<>();
+            List<String> excludeGroups = new ArrayList<>();
+            String envOverridesHash = null;
             for (String line : text.split("\n")) {
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
@@ -199,8 +280,47 @@ public final class AxiomRunner {
                         }
                         case "forkEvery" -> forkEvery = Math.max(0L, parseLongOr(value, 0L));
                         case "tmpDir" -> tmpDir = value.isBlank() ? null : Path.of(value);
+                        case "testFramework" -> testFramework = value.isBlank() ? null : value;
+                        case "include" -> {
+                            if (!value.isBlank()) includes.add(value);
+                        }
                         case "exclude" -> {
                             if (!value.isBlank()) excludes.add(value);
+                        }
+                        case "includeTag" -> {
+                            if (!value.isBlank()) includeTags.add(value);
+                        }
+                        case "excludeTag" -> {
+                            if (!value.isBlank()) excludeTags.add(value);
+                        }
+                        case "includeEngine" -> {
+                            if (!value.isBlank()) includeEngines.add(value);
+                        }
+                        case "excludeEngine" -> {
+                            if (!value.isBlank()) excludeEngines.add(value);
+                        }
+                        case "filterInclude" -> {
+                            if (!value.isBlank()) filterIncludes.add(value);
+                        }
+                        case "filterExclude" -> {
+                            if (!value.isBlank()) filterExcludes.add(value);
+                        }
+                        case "filterFailOnNoMatching" -> filterFailOnNoMatching = value.isBlank() ? null : value;
+                        case "includeCategory" -> {
+                            if (!value.isBlank()) includeCategories.add(value);
+                        }
+                        case "excludeCategory" -> {
+                            if (!value.isBlank()) excludeCategories.add(value);
+                        }
+                        case "includeGroup" -> {
+                            if (!value.isBlank()) includeGroups.add(value);
+                        }
+                        case "excludeGroup" -> {
+                            if (!value.isBlank()) excludeGroups.add(value);
+                        }
+                        case "envOverridesHash" -> envOverridesHash = value.isBlank() ? null : value;
+                        case "incomplete" -> {
+                            if (!value.isBlank()) incompleteFields.add(value);
                         }
                         case "otherTask" -> {
                             if (!value.isBlank()) otherTaskExcludes.computeIfAbsent(value, k -> new ArrayList<>());
@@ -224,7 +344,12 @@ public final class AxiomRunner {
             Map<String, List<String>> others = new TreeMap<>();
             otherTaskExcludes.forEach((k, v) -> others.put(k, List.copyOf(v)));
             return new Launch(workingDir, java, List.copyOf(jvmArgs), List.copyOf(classesDirs), forkEvery, tmpDir,
-                    List.copyOf(excludes), Collections.unmodifiableMap(others));
+                    List.copyOf(excludes), Collections.unmodifiableMap(others), testFramework,
+                    List.copyOf(includes), List.copyOf(includeTags), List.copyOf(excludeTags),
+                    List.copyOf(includeEngines), List.copyOf(excludeEngines), List.copyOf(incompleteFields),
+                    List.copyOf(filterIncludes), List.copyOf(filterExcludes), filterFailOnNoMatching,
+                    List.copyOf(includeCategories), List.copyOf(excludeCategories),
+                    List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash);
         }
 
         /** The manifest column for this launch (what the export script writes). */
@@ -235,6 +360,25 @@ public final class AxiomRunner {
             for (Path d : testClassesDirs) sb.append("testClassesDir=").append(d).append('\n');
             sb.append("forkEvery=").append(forkEvery).append('\n');
             if (tmpDir != null) sb.append("tmpDir=").append(tmpDir).append('\n');
+            if (testFramework != null && !testFramework.isBlank()) sb.append("testFramework=").append(testFramework).append('\n');
+            for (String p : includes) sb.append("include=").append(p).append('\n');
+            for (String t : includeTags) sb.append("includeTag=").append(t).append('\n');
+            for (String t : excludeTags) sb.append("excludeTag=").append(t).append('\n');
+            for (String e : includeEngines) sb.append("includeEngine=").append(e).append('\n');
+            for (String e : excludeEngines) sb.append("excludeEngine=").append(e).append('\n');
+            for (String p : filterIncludes) sb.append("filterInclude=").append(p).append('\n');
+            for (String p : filterExcludes) sb.append("filterExclude=").append(p).append('\n');
+            if (filterFailOnNoMatching != null && !filterFailOnNoMatching.isBlank()) {
+                sb.append("filterFailOnNoMatching=").append(filterFailOnNoMatching).append('\n');
+            }
+            for (String c : includeCategories) sb.append("includeCategory=").append(c).append('\n');
+            for (String c : excludeCategories) sb.append("excludeCategory=").append(c).append('\n');
+            for (String g : includeGroups) sb.append("includeGroup=").append(g).append('\n');
+            for (String g : excludeGroups) sb.append("excludeGroup=").append(g).append('\n');
+            if (envOverridesHash != null && !envOverridesHash.isBlank()) {
+                sb.append("envOverridesHash=").append(envOverridesHash).append('\n');
+            }
+            for (String f : incompleteFields) sb.append("incomplete=").append(f).append('\n');
             for (String a : jvmArgs) sb.append("jvmArg=").append(a).append('\n');
             for (String p : excludes) sb.append("exclude=").append(p).append('\n');
             otherTaskExcludes.forEach((task, patterns) -> {
@@ -243,6 +387,15 @@ public final class AxiomRunner {
             });
             return Base64.getEncoder().encodeToString(sb.toString().getBytes(StandardCharsets.UTF_8));
         }
+    }
+
+    /**
+     * Task-configured environment variable overrides loaded from the owner-only {@code <manifest>.env}
+     * sidecar and hash-verified against {@link Launch#envOverridesHash()}.
+     */
+    public record EnvOverrides(Map<String, String> set, Set<String> unset, boolean missing) {
+        public static final EnvOverrides NONE = new EnvOverrides(Map.of(), Set.of(), false);
+        public static final EnvOverrides MISSING = new EnvOverrides(Map.of(), Set.of(), true);
     }
 
     /**
@@ -261,21 +414,41 @@ public final class AxiomRunner {
             Map<String, String> systemProperties,
             String maxHeap,
             Launch launch,
-            String key) {
+            String key,
+            List<String> missingEntries,
+            EnvOverrides envOverrides) {
+        public ModuleClasspath(
+                String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries,
+                Map<String, String> systemProperties, String maxHeap, Launch launch, String key,
+                List<String> missingEntries) {
+            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap, launch, key,
+                    missingEntries, EnvOverrides.NONE);
+        }
+
+        public ModuleClasspath(
+                String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries,
+                Map<String, String> systemProperties, String maxHeap, Launch launch, String key) {
+            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap, launch, key,
+                    List.of(), EnvOverrides.NONE);
+        }
+
         public ModuleClasspath(String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries) {
-            this(moduleId, taskName, moduleDir, urls, rawEntries, Map.of(), "", Launch.NONE, moduleId);
+            this(moduleId, taskName, moduleDir, urls, rawEntries, Map.of(), "", Launch.NONE, moduleId,
+                    List.of(), EnvOverrides.NONE);
         }
 
         public ModuleClasspath(
                 String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries,
                 Map<String, String> systemProperties) {
-            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, "", Launch.NONE, moduleId);
+            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, "", Launch.NONE, moduleId,
+                    List.of(), EnvOverrides.NONE);
         }
 
         public ModuleClasspath(
                 String moduleId, String taskName, Path moduleDir, List<URL> urls, List<String> rawEntries,
                 Map<String, String> systemProperties, String maxHeap) {
-            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap, Launch.NONE, moduleId);
+            this(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap, Launch.NONE, moduleId,
+                    List.of(), EnvOverrides.NONE);
         }
 
         /** The Gradle path of the test task, for example {@code :feature:foo:testDebugUnitTest}. */
@@ -289,7 +462,8 @@ public final class AxiomRunner {
         }
 
         ModuleClasspath withKey(String newKey) {
-            return new ModuleClasspath(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap, launch, newKey);
+            return new ModuleClasspath(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap,
+                    launch, newKey, missingEntries, envOverrides);
         }
     }
 
@@ -1250,6 +1424,7 @@ public final class AxiomRunner {
      */
     public static Map<String, ModuleClasspath> readManifest(Path manifestFile) throws IOException {
         // The export task appends, so a manifest that was not deleted first repeats its rows: the last one is current
+        Map<String, ParsedEnvSidecar> envSidecars = readEnvSidecar(Path.of(manifestFile.toString() + ".env"));
         Map<String, ModuleClasspath> rowsByTask = new LinkedHashMap<>();
         for (String line : Files.readAllLines(manifestFile, StandardCharsets.UTF_8)) {
             if (line.isBlank() || line.startsWith("#")) continue;
@@ -1267,19 +1442,37 @@ public final class AxiomRunner {
             String[] entries = cpRaw.split(Pattern.quote(File.pathSeparator));
             List<URL> urls = new ArrayList<>(entries.length);
             List<String> raw = new ArrayList<>(entries.length);
+            List<String> missing = new ArrayList<>();
             for (String e : entries) {
                 if (e.isBlank()) continue;
                 File f = new File(e);
                 if (f.exists()) {
                     urls.add(f.toURI().toURL());
                     raw.add(e);
+                } else if (e.endsWith(".jar") || e.endsWith(".zip") || e.endsWith(".aar")) {
+                    missing.add(e);
                 }
             }
             String maxHeap = parts.length >= 6 ? parts[5].trim() : "";
             Launch launch = parts.length >= 7 ? Launch.decode(parts[6]) : Launch.NONE;
-            if (raw.isEmpty()) continue;
+            String rowId = mod + "\t" + task + "\t" + modDir;
+            if (raw.isEmpty()) {
+                // Never let a stale earlier row for the same task survive an appended empty export
+                rowsByTask.remove(rowId);
+                continue;
+            }
+            EnvOverrides envOverrides = EnvOverrides.NONE;
+            if (launch.envOverridesHash() != null && !launch.envOverridesHash().isBlank()) {
+                ParsedEnvSidecar sc = envSidecars.get(rowId);
+                if (sc != null && launch.envOverridesHash().equals(sc.computedDigest())) {
+                    envOverrides = new EnvOverrides(sc.set(), sc.unset(), false);
+                } else {
+                    envOverrides = EnvOverrides.MISSING;
+                }
+            }
             // The same project path in two builds of a composite is two rows; the same row twice is an appended export
-            rowsByTask.put(mod + "\t" + task + "\t" + modDir, new ModuleClasspath(mod, task, modDir, urls, raw, sysProps, maxHeap, launch, mod));
+            rowsByTask.put(rowId, new ModuleClasspath(
+                    mod, task, modDir, urls, raw, sysProps, maxHeap, launch, mod, List.copyOf(missing), envOverrides));
         }
         Map<String, Integer> tasksPerProject = new HashMap<>();
         Map<String, Set<String>> dirsPerPath = new HashMap<>();
@@ -1295,6 +1488,93 @@ public final class AxiomRunner {
             map.put(key, row.withKey(key));
         }
         return map;
+    }
+
+    private record ParsedEnvSidecar(String computedDigest, Map<String, String> set, Set<String> unset) {}
+
+    private static Map<String, ParsedEnvSidecar> readEnvSidecar(Path sidecar) {
+        if (!Files.isRegularFile(sidecar)) return Map.of();
+        Map<String, ParsedEnvSidecar> out = new HashMap<>();
+        try {
+            Base64.Decoder dec = Base64.getDecoder();
+            for (String line : Files.readAllLines(sidecar, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) continue;
+                String[] parts = line.split("\t", -1);
+                if (parts.length < 5) continue;
+                String mod = parts[0];
+                String task = parts[1];
+                Path modDir = parts[2].isBlank() ? null : Path.of(parts[2]);
+                String rowId = mod + "\t" + task + "\t" + modDir;
+                String payload = new String(dec.decode(parts[4].trim()), StandardCharsets.UTF_8);
+                Map<String, String> setMap = new TreeMap<>();
+                Set<String> unsetSet = new java.util.TreeSet<>();
+                boolean conflict = false;
+                for (String entry : payload.split("\n")) {
+                    if (entry.isBlank()) continue;
+                    String[] ep = entry.split("\t", -1);
+                    if ("SET".equals(ep[0]) && ep.length >= 3) {
+                        String k = new String(dec.decode(ep[1]), StandardCharsets.UTF_8);
+                        String v = new String(dec.decode(ep[2]), StandardCharsets.UTF_8);
+                        if (unsetSet.contains(k) || setMap.containsKey(k)) {
+                            conflict = true;
+                            break;
+                        }
+                        setMap.put(k, v);
+                    } else if ("UNSET".equals(ep[0]) && ep.length >= 2) {
+                        String k = new String(dec.decode(ep[1]), StandardCharsets.UTF_8);
+                        if (setMap.containsKey(k) || !unsetSet.add(k)) {
+                            conflict = true;
+                            break;
+                        }
+                    } else {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (conflict) {
+                    out.remove(rowId);
+                    continue;
+                }
+                String computed = computeEnvOverridesDigest(setMap, unsetSet);
+                out.put(rowId, new ParsedEnvSidecar(computed, Collections.unmodifiableMap(setMap), Collections.unmodifiableSet(unsetSet)));
+            }
+        } catch (IOException | IllegalArgumentException ignored) {
+        }
+        return out;
+    }
+
+    /** Computes the exact 32-hex SHA-256 digest matching {@code axiom-export.init.gradle.kts}. */
+    public static String computeEnvOverridesDigest(Map<String, String> setMap, Set<String> unsetSet) {
+        TreeMap<String, String> all = new TreeMap<>();
+        for (Map.Entry<String, String> e : setMap.entrySet()) {
+            all.put(e.getKey(), "SET:" + (e.getValue() == null ? "" : e.getValue()));
+        }
+        for (String k : unsetSet) {
+            all.put(k, "UNSET");
+        }
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            for (Map.Entry<String, String> e : all.entrySet()) {
+                byte[] kb = e.getKey().getBytes(StandardCharsets.UTF_8);
+                byte[] vb = e.getValue().getBytes(StandardCharsets.UTF_8);
+                md.update(Integer.toString(kb.length).getBytes(StandardCharsets.UTF_8));
+                md.update((byte) ':');
+                md.update(kb);
+                md.update((byte) '=');
+                md.update(Integer.toString(vb.length).getBytes(StandardCharsets.UTF_8));
+                md.update((byte) ':');
+                md.update(vb);
+                md.update((byte) '\n');
+            }
+            byte[] d = md.digest();
+            StringBuilder hex = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
+                hex.append(String.format("%02x", d[i]));
+            }
+            return hex.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** Not allowed in a Gradle project name, so it cannot be part of a project or task path. */
@@ -1415,12 +1695,30 @@ public final class AxiomRunner {
      */
     public static Map<String, List<ClassLocation>> indexTestClassRows(
             Map<String, ModuleClasspath> classpaths, Set<String> filteredOut) {
+        return indexTestClassRowsInternal(classpaths, filteredOut, false);
+    }
+
+    /**
+     * Like {@link #indexTestClassRows(Map)}, but also enforces each task's {@code include}
+     * patterns so baseline task-membership discovery ({@code TMEM:}) does not treat a class
+     * suppressed by {@code Test.include} as already runnable.
+     */
+    public static Map<String, List<ClassLocation>> indexTestClassRowsForMembership(
+            Map<String, ModuleClasspath> classpaths) {
+        return indexTestClassRowsInternal(classpaths, null, true);
+    }
+
+    private static Map<String, List<ClassLocation>> indexTestClassRowsInternal(
+            Map<String, ModuleClasspath> classpaths, Set<String> filteredOut, boolean enforceIncludes) {
         List<ModuleClasspath> rows = new ArrayList<>(classpaths.values());
         // Each row is scanned on its own and the results are merged in manifest order, so the
         // outcome does not depend on which scan finishes first
         Map<ModuleClasspath, Set<String>> filteredPerRow = new java.util.concurrent.ConcurrentHashMap<>();
         List<Map<String, Path>> perRow = rows.parallelStream()
-                .map(row -> testClassesOf(row, filteredPerRow.computeIfAbsent(row, r -> java.util.concurrent.ConcurrentHashMap.newKeySet())))
+                .map(row -> testClassesOf(
+                        row,
+                        filteredPerRow.computeIfAbsent(row, r -> java.util.concurrent.ConcurrentHashMap.newKeySet()),
+                        enforceIncludes))
                 .toList();
         Map<String, List<ClassLocation>> index = new HashMap<>();
         for (int i = 0; i < rows.size(); i++) {
@@ -1438,7 +1736,8 @@ public final class AxiomRunner {
         return index;
     }
 
-    private static Map<String, Path> testClassesOf(ModuleClasspath row, Set<String> filteredOut) {
+    private static Map<String, Path> testClassesOf(
+            ModuleClasspath row, Set<String> filteredOut, boolean enforceIncludes) {
         List<Path> roots = new ArrayList<>();
         for (Path dir : row.launch().testClassesDirs()) {
             if (Files.isDirectory(dir)) roots.add(dir);
@@ -1476,13 +1775,25 @@ public final class AxiomRunner {
             relByName.forEach((fqcn, rel) -> {
                 String outer = outerClassName(fqcn);
                 boolean nested = !outer.equals(fqcn);
-                if (launch.patternsAllow(rel)) {
-                    // A nested class is found next to its outer class, unless the outer one is left out
-                    String outerRel = relByName.get(outer);
-                    if (!nested || (outerRel != null && !launch.patternsAllow(outerRel))) {
+                String outerRel = relByName.get(outer);
+                boolean outerAllowed = outerRel != null
+                        && (enforceIncludes ? launch.patternsAllowIncludeAndExclude(outerRel) : launch.patternsAllow(outerRel));
+                boolean allowed = enforceIncludes ? launch.patternsAllowIncludeAndExclude(rel) : launch.patternsAllow(rel);
+                if (enforceIncludes && nested && !allowed && outerAllowed) {
+                    // JUnit Jupiter (@Nested) and JUnit 4 (Enclosed) discover nested test classes
+                    // reflectively from their allowed outer class even when Gradle's file include/exclude
+                    // patterns (such as exclude '**/*$*.class' or include '**/OuterTest.class') do not
+                    // match the nested class file directly.
+                    allowed = true;
+                }
+                if (allowed) {
+                    // For runner lookup, a nested class is found next to its outer class unless the
+                    // outer one is left out; for membership indexing (enforceIncludes), keep every
+                    // allowed nested class (e.g. Jupiter @Nested, JUnit 4 Enclosed) explicitly.
+                    if (enforceIncludes || !nested || (outerRel != null && !outerAllowed)) {
                         classes.putIfAbsent(fqcn, fileByName.get(fqcn));
                     }
-                } else if (launch.noTaskOfTheProjectRuns(rel)) {
+                } else if (!enforceIncludes && launch.noTaskOfTheProjectRuns(rel)) {
                     filteredOut.add(fqcn);
                 }
                 // Otherwise another test task of the project may run it: it stays unknown, and a
@@ -2111,6 +2422,7 @@ public final class AxiomRunner {
             int totalClasses = 0;
             boolean hasSysProps = false;
             boolean launchedLikeGradle = false;
+            boolean hasEnvOverrides = false;
             for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
                 Set<String> clsSet = new LinkedHashSet<>();
                 for (TestSpec s : e.getValue()) clsSet.add(s.className());
@@ -2125,13 +2437,17 @@ public final class AxiomRunner {
                 if (mcp != null && mcp.launch() != Launch.NONE) {
                     launchedLikeGradle = true;
                 }
+                if (mcp != null && mcp.launch().envOverridesHash() != null) {
+                    hasEnvOverrides = true;
+                }
             }
 
             boolean forceInProcess = Boolean.getBoolean("axiom.runner.inprocess");
             boolean forceForked = Boolean.getBoolean("axiom.runner.forked");
-            boolean useForkedPool = !forceInProcess
-                    && (forceForked || (launchedLikeGradle && !warm) || byModule.size() > 2 || totalClasses > 25
-                            || (hasSysProps && threads > 1));
+            boolean useForkedPool = hasEnvOverrides
+                    || (!forceInProcess
+                            && (forceForked || (launchedLikeGradle && !warm) || byModule.size() > 2 || totalClasses > 25
+                                    || (hasSysProps && threads > 1)));
 
             RunSummary s = useForkedPool
                     ? new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec)
@@ -2245,7 +2561,8 @@ public final class AxiomRunner {
         ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
         Thread.currentThread().setContextClassLoader(cl);
         try {
-            boolean needsSysPropLock = !mcp.systemProperties().isEmpty();
+            Map<String, String> filterProps = taskFilterSystemProperties(mcp.launch());
+            boolean needsSysPropLock = !mcp.systemProperties().isEmpty() || !filterProps.isEmpty();
             if (!needsSysPropLock) {
                 try {
                     needsSysPropLock = TestExecution.isRobolectricClass(cl.loadClass(className));
@@ -2255,7 +2572,9 @@ public final class AxiomRunner {
             }
             if (needsSysPropLock) {
                 synchronized (SYSPROP_LOCK) {
-                    Map<String, String> previous = applySystemProperties(mcp.systemProperties());
+                    Map<String, String> combined = new LinkedHashMap<>(mcp.systemProperties());
+                    combined.putAll(filterProps);
+                    Map<String, String> previous = applySystemProperties(combined);
                     try {
                         return TestExecution.runClass(cl, className, requested);
                     } finally {
@@ -2267,6 +2586,29 @@ public final class AxiomRunner {
         } finally {
             Thread.currentThread().setContextClassLoader(prevTccl);
         }
+    }
+
+    /** Encodes JUnit Platform tag/engine filters from {@link Launch} as worker system properties. */
+    static Map<String, String> taskFilterSystemProperties(Launch launch) {
+        if (launch == null) return Map.of();
+        Map<String, String> props = new LinkedHashMap<>();
+        if (!launch.includeTags().isEmpty()) {
+            props.put(TestExecution.PROP_INCLUDE_TAGS, encodeListProp(launch.includeTags()));
+        }
+        if (!launch.excludeTags().isEmpty()) {
+            props.put(TestExecution.PROP_EXCLUDE_TAGS, encodeListProp(launch.excludeTags()));
+        }
+        if (!launch.includeEngines().isEmpty()) {
+            props.put(TestExecution.PROP_INCLUDE_ENGINES, encodeListProp(launch.includeEngines()));
+        }
+        if (!launch.excludeEngines().isEmpty()) {
+            props.put(TestExecution.PROP_EXCLUDE_ENGINES, encodeListProp(launch.excludeEngines()));
+        }
+        return props;
+    }
+
+    private static String encodeListProp(List<String> values) {
+        return Base64.getEncoder().encodeToString(String.join("\n", values).getBytes(StandardCharsets.UTF_8));
     }
 
     private static Map<String, String> applySystemProperties(Map<String, String> props) {

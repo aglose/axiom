@@ -195,11 +195,28 @@ public final class MergeQueueVerifier {
                 continue;
             }
 
+            // A test whose baseline golden witness does NOT cover its new behavior at HEAD (brand-new
+            // test, newly added task membership, modified unwitnessed test, or changed TASK: runtime
+            // environment) can exercise helpers absent from goldenRec.atoms(), so another PR or main
+            // drift could interfere with it.
+            boolean taskEnvChangedForTest = false;
+            if (goldenRec != null) {
+                for (String a : goldenRec.atoms()) {
+                    if ((a.startsWith("TASK:") || a.startsWith("TASK_RES:")) && pr.deltaAtoms().contains(a)) {
+                        taskEnvChangedForTest = true;
+                        break;
+                    }
+                }
+            }
+            boolean hasUncoveredNewBehavior =
+                    (goldenRec == null) || pr.addedOrModifiedTests().contains(testId) || taskEnvChangedForTest;
+
             // Case C: Check if main drifted (B_i -> M) on ANY atom in this test's witness!
             Set<String> drift = mainDriftByBase.getOrDefault(pr.baseCommit(), Set.of());
             if (!drift.isEmpty()) {
-                if (goldenRec == null) {
-                    // Brand-new test added on PR while main drifted -> conservatively run to prove safe on M!
+                if (hasUncoveredNewBehavior) {
+                    // New test, newly established task membership, or changed task env while main
+                    // drifted -> conservatively run to prove safe on M!
                     mustRun.add(testId);
                     reasons.computeIfAbsent(testId, k -> new ArrayList<>())
                             .add("NEW_TEST_WITH_MAIN_DRIFT:" + pr.baseCommit());
@@ -217,8 +234,9 @@ public final class MergeQueueVerifier {
                 }
             }
 
-            // Case D: Check if a brand-new PR test could be affected by another PR's delta atoms
-            if (goldenRec == null && batch.size() > 1) {
+            // Case D: A new test, newly established task membership, or changed task env in a
+            // multi-PR batch could touch helpers mutated by another PR in the batch!
+            if (hasUncoveredNewBehavior && batch.size() > 1) {
                 mustRun.add(testId);
                 reasons.computeIfAbsent(testId, k -> new ArrayList<>())
                         .add("NEW_TEST_IN_MULTI_PR_BATCH:" + solePrId);

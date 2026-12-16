@@ -281,6 +281,7 @@ public final class ReferenceV032 {
 
     private static final class RawWitness {
         boolean passed = true;
+        boolean hasEmptyExecution = false;
         long durationUs;
         final TreeSet<String> atoms = new TreeSet<>();
         final TreeSet<String> taints = new TreeSet<>();
@@ -309,9 +310,14 @@ public final class ReferenceV032 {
                         RawWitness raw = raws.computeIfAbsent(testId, k -> new RawWitness());
                         raw.passed &= line.contains("\"passed\":true");
                         raw.durationUs = Math.max(raw.durationUs, extractJsonLong(line, "\"duration_us\":"));
-                        raw.atoms.addAll(extractJsonStringArray(line, "\"atoms\":["));
+                        List<String> lineAtoms = extractJsonStringArray(line, "\"atoms\":[");
+                        List<String> lineLookups = extractJsonStringArray(line, "\"lookups\":[");
+                        if (lineAtoms.isEmpty() && lineLookups.isEmpty()) {
+                            raw.hasEmptyExecution = true;
+                        }
+                        raw.atoms.addAll(lineAtoms);
                         raw.taints.addAll(extractJsonStringArray(line, "\"taints\":["));
-                        raw.lookups.addAll(extractJsonStringArray(line, "\"lookups\":["));
+                        raw.lookups.addAll(lineLookups);
                         if (!line.contains("\"sealed\":true") && !line.contains("\"taints\":[\"")) {
                             raw.taints.add("UNSEALED_BY_RECORDER"); // witness from an agent that gives no reason
                         }
@@ -355,6 +361,9 @@ public final class ReferenceV032 {
                         if (DynamicAtoms.isDynamic(atom)) dynamicAtoms.add(atom);
                     }
                 }
+            }
+            if (raw.hasEmptyExecution && !raw.atoms.isEmpty()) {
+                reasons.add("EMPTY_WITNESS");
             }
             boolean sealed = reasons.isEmpty();
             if (!sealed) {

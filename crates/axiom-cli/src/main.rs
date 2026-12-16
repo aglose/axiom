@@ -8,7 +8,7 @@ use std::time::Instant;
 mod phase;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.6.0";
 
 /// Init scripts `axiom path <name>` can locate, with the file each one names.
 const INIT_SCRIPTS: [(&str, &str); 5] = [
@@ -454,13 +454,13 @@ fn parse_settings(sf: &Path, label: &str, composites: &mut BTreeSet<String>, mod
     }
 }
 
-fn run_select(golden_path: &Path, current_atoms_path: &Path) {
-    let start = Instant::now();
-    let (golden_atoms, tests) = parse_axg(golden_path);
-    let (current_atoms, _) = parse_axg(current_atoms_path);
-
+fn select_tests<'a>(
+    golden_atoms: &BTreeMap<String, String>,
+    tests: &'a BTreeMap<String, TestRec>,
+    current_atoms: &'a BTreeMap<String, String>,
+) -> (BTreeSet<String>, BTreeSet<&'a str>) {
     let mut changed = BTreeSet::new();
-    for (k, v) in &golden_atoms {
+    for (k, v) in golden_atoms {
         if current_atoms.get(k) != Some(v) { changed.insert(k.clone()); }
     }
     for k in current_atoms.keys() {
@@ -468,9 +468,13 @@ fn run_select(golden_path: &Path, current_atoms_path: &Path) {
     }
 
     let mut inverted: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (test_id, rec) in &tests {
+    let mut tests_by_class: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (test_id, rec) in tests {
         for atom in &rec.atoms {
             inverted.entry(atom.as_str()).or_default().push(test_id.as_str());
+        }
+        if let Some((cls, _)) = test_id.split_once('#') {
+            tests_by_class.entry(cls).or_default().push(test_id.as_str());
         }
     }
 
@@ -480,22 +484,84 @@ fn run_select(golden_path: &Path, current_atoms_path: &Path) {
             for t in impacted { to_run.insert(*t); }
         }
     }
-    for (test_id, rec) in &tests {
-        if !rec.passed || !rec.sealed || rec.atoms.is_empty() {
+    for (test_id, rec) in tests {
+        let has_non_task_atom = rec.atoms.iter().any(|a| {
+            !a.starts_with("TASK:") && !a.starts_with("TASK_RES:") && !a.starts_with("TMEM:")
+        });
+        if !rec.passed || !rec.sealed || !has_non_task_atom {
             to_run.insert(test_id.as_str());
         }
     }
-    let mut new_tests: Vec<&str> = Vec::new();
-    for k in current_atoms.keys() {
-        if let Some(new_id) = k.strip_prefix("TDECL:") {
-            if !golden_atoms.contains_key(k) && !tests.contains_key(new_id) {
-                new_tests.push(new_id);
+    for (k, cur_hash) in current_atoms {
+        if let Some(tid) = k.strip_prefix("TDECL:") {
+            if let Some((cls, _)) = tid.split_once('#') {
+                tests_by_class.entry(cls).or_default().push(tid);
+            }
+            if !tests.contains_key(tid) {
+                let gold_hash = golden_atoms.get(k);
+                let decl_changed = gold_hash != Some(cur_hash);
+                let class_or_outer_changed = tid.split_once('#').map(|(cls, _)| {
+                    let mut cur = cls;
+                    loop {
+                        let h_key = format!("H:{}", cur.replace('.', "/"));
+                        if changed.contains(&h_key) {
+                            return true;
+                        }
+                        match cur.rfind('$') {
+                            Some(pos) if pos > 0 => cur = &cur[..pos],
+                            _ => return false,
+                        }
+                    }
+                }).unwrap_or(false);
+                if decl_changed || class_or_outer_changed {
+                    to_run.insert(tid);
+                }
             }
         }
     }
-    for nt in &new_tests {
-        to_run.insert(nt);
+    for (k, cur_hash) in current_atoms {
+        if let Some(rest) = k.strip_prefix("TMEM:") {
+            if let Some((task_id, tid)) = rest.split_once('|') {
+                // Per-method TMEM:<taskId>|<testId> -> <discoveryHash>
+                let task_atom = format!("TASK:{task_id}");
+                let gold_hash = golden_atoms.get(k);
+                let is_new_member = gold_hash.is_none();
+                let tmem_changed = gold_hash != Some(cur_hash);
+                let env_conditional = cur_hash.starts_with("COND:");
+                let task_changed = changed.contains(&task_atom) || !golden_atoms.contains_key(&task_atom);
+                if is_new_member {
+                    to_run.insert(tid);
+                } else if tmem_changed || task_changed || env_conditional {
+                    let witnessed_in_task = tests.get(tid)
+                        .map(|r| r.atoms.iter().any(|a| a == &task_atom))
+                        .unwrap_or(false);
+                    if !witnessed_in_task {
+                        to_run.insert(tid);
+                    }
+                }
+            } else if let Some((task_id, cls)) = rest.split_once('#') {
+                // Legacy class-level TMEM:<taskId>#<className>
+                let task_atom = format!("TASK:{task_id}");
+                let is_new_member = !golden_atoms.contains_key(k);
+                let task_changed = changed.contains(&task_atom) || !golden_atoms.contains_key(&task_atom);
+                if let Some(class_tests) = tests_by_class.get(cls) {
+                    for t in class_tests {
+                        if is_new_member || (task_changed && !tests.get(*t).map(|r| r.atoms.iter().any(|a| a == &task_atom)).unwrap_or(false)) {
+                            to_run.insert(*t);
+                        }
+                    }
+                }
+            }
+        }
     }
+    (changed, to_run)
+}
+
+fn run_select(golden_path: &Path, current_atoms_path: &Path) {
+    let start = Instant::now();
+    let (golden_atoms, tests) = parse_axg(golden_path);
+    let (current_atoms, _) = parse_axg(current_atoms_path);
+    let (changed, to_run) = select_tests(&golden_atoms, &tests, &current_atoms);
 
     let total = tests.len();
     let skip_count = total.saturating_sub(to_run.len());
@@ -651,5 +717,45 @@ mod tests {
 
         let atoms = hash_class_bytes(&class_bytes).expect("valid classfile");
         assert!(atoms.contains_key("H:com/demo/Foo"));
+    }
+
+    #[test]
+    fn native_select_schedules_task_only_empty_witness_and_new_tmem_members() {
+        let mut golden_atoms = BTreeMap::new();
+        golden_atoms.insert("TASK:app:testDebug".to_string(), "aaaa".to_string());
+        golden_atoms.insert("TMEM:app:testDebug|com.ex.A#ok".to_string(), "d1".to_string());
+        golden_atoms.insert("TMEM:app:testDebug|com.ex.Jup#enabled".to_string(), "d2".to_string());
+        golden_atoms.insert("TMEM:app:testDebug|com.ex.Tagged#slow".to_string(), "d3".to_string());
+        golden_atoms.insert("H:com/ex/A".to_string(), "1111".to_string());
+
+        let mut tests = BTreeMap::new();
+        tests.insert("com.ex.A#ok".to_string(), TestRec {
+            passed: true,
+            sealed: true,
+            atoms: vec!["H:com/ex/A".to_string(), "TASK:app:testDebug".to_string()],
+        });
+        tests.insert("com.ex.Empty#t".to_string(), TestRec {
+            passed: true,
+            sealed: true,
+            atoms: vec!["TASK:app:testDebug".to_string()],
+        });
+
+        let mut current_atoms = golden_atoms.clone();
+        // 1. Second task added for existing witnessed test
+        current_atoms.insert("TASK:app:testSecond".to_string(), "bbbb".to_string());
+        current_atoms.insert("TMEM:app:testSecond|com.ex.A#ok".to_string(), "d1".to_string());
+        // 2. Existing task config changed (e.g. re-enabling Jupiter engine) with unchanged TMEM key
+        current_atoms.insert("TASK:app:testDebug".to_string(), "aaaa2".to_string());
+        // 3. Source-level discovery annotation change on unwitnessed test
+        current_atoms.insert("TMEM:app:testDebug|com.ex.Tagged#slow".to_string(), "d3_changed".to_string());
+        // 4. Newly added inherited test method (no TDECL:)
+        current_atoms.insert("TMEM:app:testDebug|com.ex.Sub#newInherited".to_string(), "d4".to_string());
+
+        let (_, to_run) = select_tests(&golden_atoms, &tests, &current_atoms);
+        assert!(to_run.contains("com.ex.Empty#t"), "task-only empty witness must run");
+        assert!(to_run.contains("com.ex.A#ok"), "new TMEM: membership must schedule existing test");
+        assert!(to_run.contains("com.ex.Jup#enabled"), "TASK: change must schedule unwitnessed TMEM: test");
+        assert!(to_run.contains("com.ex.Tagged#slow"), "TMEM: hash change must schedule unwitnessed test");
+        assert!(to_run.contains("com.ex.Sub#newInherited"), "new inherited TMEM: test must run");
     }
 }

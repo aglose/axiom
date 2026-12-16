@@ -8,7 +8,7 @@ inputs:
   version:
     description: 'Axiom release tag (e.g. v0.3.5). Mode pr needs v0.3.4 or newer.'
     required: false
-    default: 'v0.5.0'
+    default: 'v0.6.0'
   mode:
     description: 'Execution mode: install | pr | shadow | select | update-golden | merge-check'
     required: false
@@ -54,7 +54,7 @@ inputs:
     required: false
     default: ''
   manifest:
-    description: 'Classpath manifest TSV written by the export init script. pr mode: defaults to .axiom/classpaths.tsv. select mode: passed to axiom select when set.'
+    description: 'Classpath manifest TSV written by the export init script. pr mode: defaults to .axiom/classpaths.tsv. select, shadow, and update-golden modes: passed to axiom select / verify / snapshot when set so per-task runtime environments (classpaths, R jars, dependencies, JVM flags) are tracked.'
     required: false
     default: ''
   export-manifest:
@@ -273,11 +273,10 @@ runs:
               echo "[axiom-action] No baseline golden store at $IN_GOLDEN; skipping shadow verify."
               exit 0
             fi
-            run_phase verify axiom verify \
-              --repo "$IN_REPO" \
-              --golden "$IN_GOLDEN" \
-              --actual-witness-dir "$IN_WITNESS_DIR" \
-              ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
+            VERIFY=(axiom verify --repo "$IN_REPO" --golden "$IN_GOLDEN" --actual-witness-dir "$IN_WITNESS_DIR")
+            if [ -n "$IN_MANIFEST" ]; then VERIFY+=(--manifest "$IN_MANIFEST"); fi
+            VERIFY+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
+            run_phase verify "${VERIFY[@]}"
             ;;
           select)
             SELECT=(axiom select --repo "$IN_REPO" --golden "$IN_GOLDEN" --out "$IN_OUT")
@@ -400,11 +399,10 @@ runs:
             ;;
           update-golden)
             TMP_AXG="$(mktemp -t axiom-golden.XXXXXX.axg)"
-            run_phase snapshot axiom snapshot \
-              --repo "$IN_REPO" \
-              --witness-dir "$IN_WITNESS_DIR" \
-              --out "$TMP_AXG" \
-              ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
+            SNAP=(axiom snapshot --repo "$IN_REPO" --witness-dir "$IN_WITNESS_DIR" --out "$TMP_AXG")
+            if [ -n "$IN_MANIFEST" ]; then SNAP+=(--manifest "$IN_MANIFEST"); fi
+            SNAP+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
+            run_phase snapshot "${SNAP[@]}"
             run_phase pack axiom pack --golden "$TMP_AXG" --out "$IN_GOLDEN"
             rm -f "$TMP_AXG"
             ;;
