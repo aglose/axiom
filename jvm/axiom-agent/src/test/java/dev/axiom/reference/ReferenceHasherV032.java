@@ -167,30 +167,29 @@ public final class ReferenceHasherV032 {
                 })
                 .toList();
 
-        Map<String, String> atoms = new TreeMap<>();
+        Map<String, List<String>> grouped = new TreeMap<>();
         for (Map<String, String> local : perFileResults) {
-            atoms.putAll(local);
+            for (Map.Entry<String, String> e : local.entrySet()) {
+                grouped.computeIfAbsent(e.getKey(), k -> new ArrayList<>(1)).add(e.getValue());
+            }
+        }
+        Map<String, String> atoms = new TreeMap<>();
+        for (Map.Entry<String, List<String>> e : grouped.entrySet()) {
+            List<String> vals = e.getValue();
+            if (vals.size() == 1 || vals.stream().allMatch(vals.get(0)::equals)) {
+                atoms.put(e.getKey(), vals.get(vals.size() - 1));
+            } else {
+                atoms.put(e.getKey(), sha256Hex16(("DUP:" + String.join("|", vals)).getBytes(StandardCharsets.UTF_8)));
+            }
         }
 
         // Deterministic per-key XML resource hashing (aggregates across locales sorted by relative path)
         Collections.sort(xmlResourceFiles);
         Map<String, StringBuilder> resourceValues = new TreeMap<>();
         for (Path xml : xmlResourceFiles) {
-            try {
-                String rel = repoRoot.relativize(xml).toString();
-                boolean isCompose = rel.contains("composeResources");
-                String content = Files.readString(xml, StandardCharsets.UTF_8);
-                Matcher m = XML_RESOURCE_ENTRY.matcher(content);
-                while (m.find()) {
-                    String tag = m.group(1);
-                    String key = m.group(2);
-                    String body = m.group(3).trim();
-                    String androidType = "string-array".equals(tag) ? "array" : tag;
-                    String atomKey = isCompose ? ("R:compose:" + key) : ("R:android:" + androidType + ":" + key);
-                    resourceValues.computeIfAbsent(atomKey, k -> new StringBuilder())
-                            .append(rel).append('|').append(tag).append('|').append(body).append('\n');
-                }
-            } catch (IOException ignored) {
+            for (String[] e : dev.axiom.hash.AxiomCanonicalHasher.parseXmlResourceEntries(repoRoot, xml)) {
+                resourceValues.computeIfAbsent(e[0], k -> new StringBuilder())
+                        .append(e[1]).append('|').append(e[2]).append('|').append(e[3]).append('\n');
             }
         }
         for (Map.Entry<String, StringBuilder> e : resourceValues.entrySet()) {
@@ -258,6 +257,7 @@ public final class ReferenceHasherV032 {
         ClassReader cr = new ClassReader(bytecode);
         List<String> vtableEntries = new ArrayList<>();
         List<String> staticFieldEntries = new ArrayList<>();
+        List<String> classAnnotations = new ArrayList<>();
         String[] clinitHash = new String[1];
         String[] meta = new String[3]; // [0]=name, [1]=superName, [2]=access+interfaces
         boolean[] isAbstractOrInterface = new boolean[1];
@@ -274,6 +274,23 @@ public final class ReferenceHasherV032 {
                 String[] sortedIfaces = interfaces == null ? new String[0] : interfaces.clone();
                 Arrays.sort(sortedIfaces);
                 meta[2] = access + "|" + String.join(",", sortedIfaces) + "|" + (signature == null ? "" : signature);
+            }
+
+            @Override
+            public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                if ("Lkotlin/Metadata;".equals(desc)) return null;
+                ByteArrayOutputStream annBaos = new ByteArrayOutputStream(64);
+                DataOutputStream annDos = new DataOutputStream(annBaos);
+                try {
+                    annDos.writeUTF("CANN:" + desc + ":" + visible);
+                } catch (IOException ignored) {
+                }
+                return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(annDos)) {
+                    @Override
+                    public void visitEnd() {
+                        classAnnotations.add(desc + ":" + visible + ":" + sha256Hex16(annBaos.toByteArray()));
+                    }
+                };
             }
 
             @Override
@@ -323,10 +340,7 @@ public final class ReferenceHasherV032 {
                             isTestMethod[0] = true;
                         }
                         writeStr("ANN:" + desc + ":" + visible);
-                        return new AnnotationVisitor(Opcodes.ASM9) {
-                            @Override public void visit(String n, Object v) { writeStr("AV:" + n + "=" + v); }
-                            @Override public void visitEnum(String n, String d, String v) { writeStr("AE:" + n + ":" + d + "=" + v); }
-                        };
+                        return deterministicAnnotationVisitor(dos);
                     }
 
                     @Override public void visitInsn(int opcode) { writeInt(opcode); }
@@ -390,8 +404,57 @@ public final class ReferenceHasherV032 {
                     + "|" + String.join(";", vtableEntries)
                     + "|CLINIT:" + (clinitHash[0] == null ? "" : clinitHash[0])
                     + "|SFIELDS:" + String.join(";", staticFieldEntries);
+            if (!classAnnotations.isEmpty()) {
+                Collections.sort(classAnnotations);
+                hierarchyPayload += "|CANN:" + String.join(";", classAnnotations);
+            }
             outAtoms.put("H:" + meta[0], sha256Hex16(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
         }
+    }
+
+    private static AnnotationVisitor deterministicAnnotationVisitor(DataOutputStream dos) {
+        return new AnnotationVisitor(Opcodes.ASM9) {
+            private void writeStr(String s) {
+                try { dos.writeUTF(s == null ? "" : s); } catch (IOException ignored) {}
+            }
+
+            @Override
+            public void visit(String n, Object v) {
+                String formatted;
+                if (v == null) formatted = "null";
+                else if (v instanceof byte[] a) formatted = "B" + Arrays.toString(a);
+                else if (v instanceof boolean[] a) formatted = "Z" + Arrays.toString(a);
+                else if (v instanceof short[] a) formatted = "S" + Arrays.toString(a);
+                else if (v instanceof char[] a) formatted = "C" + Arrays.toString(a);
+                else if (v instanceof int[] a) formatted = "I" + Arrays.toString(a);
+                else if (v instanceof long[] a) formatted = "J" + Arrays.toString(a);
+                else if (v instanceof float[] a) formatted = "F" + Arrays.toString(a);
+                else if (v instanceof double[] a) formatted = "D" + Arrays.toString(a);
+                else formatted = String.valueOf(v);
+                writeStr("AV:" + n + "=" + formatted);
+            }
+
+            @Override
+            public void visitEnum(String n, String d, String v) {
+                writeStr("AE:" + n + ":" + d + "=" + v);
+            }
+
+            @Override
+            public AnnotationVisitor visitAnnotation(String n, String d) {
+                writeStr("AA:" + n + ":" + d);
+                return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(dos)) {
+                    @Override public void visitEnd() { writeStr("AA_END"); }
+                };
+            }
+
+            @Override
+            public AnnotationVisitor visitArray(String n) {
+                writeStr("AARR:" + n);
+                return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(dos)) {
+                    @Override public void visitEnd() { writeStr("AARR_END"); }
+                };
+            }
+        };
     }
 
     private static boolean isTestAnnotation(String desc) {

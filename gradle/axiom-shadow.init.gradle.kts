@@ -38,9 +38,13 @@ gradle.lifecycle.beforeProject {
     ).map { java.io.File(it) }.firstOrNull { it.isFile }?.absolutePath
         ?: java.io.File("$axiomHome/libexec/axiom-agent-all.jar").absolutePath
     val safeModule = project.path.trim(':').replace(':', '_').ifEmpty { "root" }
+    val dirHash = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(project.projectDir.absolutePath.toByteArray(Charsets.UTF_8))
+        .take(4)
+        .joinToString("") { "%02x".format(it) }
 
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
-        val witnessFilePath = java.io.File("$axiomOut/${safeModule}_${name}.jsonl").absolutePath
+        val witnessFilePath = java.io.File("$axiomOut/${safeModule}_${dirHash}_${name}.jsonl").absolutePath
         val bPath = bootJarPath
         val aPath = agentJarPath
         doFirst {
@@ -61,6 +65,11 @@ gradle.lifecycle.beforeProject {
                 append(",debug=true")
             }
             append(",isolation=").append(axiomIsolation)
+            val taskPayload = "${project.projectDir.absolutePath}\n$name"
+            val taskB64 = java.util.Base64.getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(taskPayload.toByteArray(Charsets.UTF_8))
+            append(",taskB64=").append(taskB64)
         }
         if (axiomIsolation == "class") {
             // At execution, so that it wins over the build's own setting, and only while the

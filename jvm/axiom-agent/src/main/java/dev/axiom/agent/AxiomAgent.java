@@ -39,6 +39,21 @@ public final class AxiomAgent {
         String outPath = opts.getOrDefault("out", System.getProperty("axiom.witness.out", "axiom-witnesses.jsonl"));
         AxiomProbes.configureOutput(Path.of(outPath));
 
+        String taskB64 = opts.get("taskB64");
+        if (taskB64 != null && !taskB64.isBlank()) {
+            try {
+                String decoded = new String(
+                        java.util.Base64.getUrlDecoder().decode(taskB64),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                int nl = decoded.indexOf('\n');
+                if (nl > 0 && nl < decoded.length() - 1) {
+                    AxiomProbes.configureTask(decoded.substring(0, nl), decoded.substring(nl + 1));
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Ignore malformed optional task metadata; snapshot falls back to manifest class indexing.
+            }
+        }
+
         List<String> includePrefixes = new ArrayList<>();
         String pkgs = opts.getOrDefault("packages", System.getProperty("axiom.packages", ""));
         if (!pkgs.isBlank()) {

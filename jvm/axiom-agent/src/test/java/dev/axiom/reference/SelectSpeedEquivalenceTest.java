@@ -175,23 +175,24 @@ class SelectSpeedEquivalenceTest {
     }
 
     @Test
-    void theVariantThatSortsLastStillWins(@TempDir Path temp) throws Exception {
-        // the same class three times with different bodies: whichever path sorts last decides, as before
+    void allVariantsContributeToDuplicateAtomHash(@TempDir Path temp) throws Exception {
+        // The same class three times with different bodies: every variant contributes to the
+        // aggregate hash so editing an earlier-sorting variant (e.g. fdroid or debug) is never
+        // masked by an unchanged later-sorting variant (e.g. gplay or release).
         Path root = temp.resolve("repo");
         String name = "com/demo/Twice";
+        Path debugFile = root.resolve("a/build/tmp/kotlin-classes/debug/" + name + ".class");
         SyntheticRepo.write(root.resolve("a/build/tmp/kotlin-classes/release/" + name + ".class"), SyntheticRepo.mainClass(name, 1, 1));
-        SyntheticRepo.write(root.resolve("a/build/tmp/kotlin-classes/debug/" + name + ".class"), SyntheticRepo.mainClass(name, 1, 0));
+        SyntheticRepo.write(debugFile, SyntheticRepo.mainClass(name, 1, 0));
         SyntheticRepo.write(root.resolve("b/build/classes/java/main/" + name + ".class"), SyntheticRepo.mainClass(name, 1, 2));
-        Map<String, String> last = new TreeMap<>();
-        AxiomCanonicalHasher.hashClassBytes(SyntheticRepo.mainClass(name, 1, 2), last);
-        Map<String, String> first = new TreeMap<>();
-        AxiomCanonicalHasher.hashClassBytes(SyntheticRepo.mainClass(name, 1, 0), first);
-        assertNotEquals(first, last);
-        Map<String, String> actual = AxiomCanonicalHasher.hashRepository(root);
-        assertEquals(entries(ReferenceHasherV032.hashRepository(root)), entries(actual));
-        for (Map.Entry<String, String> e : last.entrySet()) {
-            assertEquals(e.getValue(), actual.get(e.getKey()), e.getKey());
-        }
+        Map<String, String> before = AxiomCanonicalHasher.hashRepository(root);
+        assertEquals(entries(ReferenceHasherV032.hashRepository(root)), entries(before));
+
+        // Mutating the earliest-sorting variant MUST change the merged atom hash
+        SyntheticRepo.write(debugFile, SyntheticRepo.mainClass(name, 1, 3));
+        Map<String, String> after = AxiomCanonicalHasher.hashRepository(root);
+        assertEquals(entries(ReferenceHasherV032.hashRepository(root)), entries(after));
+        assertNotEquals(before, after, "mutating a non-winning variant must change its atom hash");
     }
 
     @Test
@@ -219,13 +220,19 @@ class SelectSpeedEquivalenceTest {
         for (long seed = 20; seed < 26; seed++) {
             SyntheticRepo repo = SyntheticRepo.create(temp.resolve("s" + seed), seed);
             for (int run = 0; run < 3; run++) {
-                assertEquals(String.valueOf(ReferenceV032.readWitnesses(repo.witnessDir, repo.root)),
-                        String.valueOf(AxiomMain.readWitnesses(repo.witnessDir, repo.root)));
-                assertEquals(String.valueOf(ReferenceV032.readWitnesses(repo.witnessDir, null)),
-                        String.valueOf(AxiomMain.readWitnesses(repo.witnessDir, null)));
+                sameWitnessSet(ReferenceV032.readWitnesses(repo.witnessDir, repo.root),
+                        AxiomMain.readWitnesses(repo.witnessDir, repo.root));
+                sameWitnessSet(ReferenceV032.readWitnesses(repo.witnessDir, null),
+                        AxiomMain.readWitnesses(repo.witnessDir, null));
             }
-            assertEquals(ReferenceV032.readWitnesses(repo.witnessDir, repo.root), AxiomMain.readWitnesses(repo.witnessDir, repo.root));
         }
+    }
+
+    private static void sameWitnessSet(AxiomMain.WitnessSet expected, AxiomMain.WitnessSet actual) {
+        assertEquals(expected.records(), actual.records());
+        assertEquals(expected.unsealedTests(), actual.unsealedTests());
+        assertEquals(expected.dynamicAtoms(), actual.dynamicAtoms());
+        assertEquals(expected.testsWithTrackedLookups(), actual.testsWithTrackedLookups());
     }
 
     @Test

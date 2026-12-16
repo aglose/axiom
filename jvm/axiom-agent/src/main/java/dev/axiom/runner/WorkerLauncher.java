@@ -194,6 +194,9 @@ final class WorkerLauncher implements AutoCloseable {
         for (Map.Entry<String, String> e : row.systemProperties().entrySet()) {
             args.add("-D" + e.getKey() + "=" + e.getValue());
         }
+        for (Map.Entry<String, String> e : AxiomRunner.taskFilterSystemProperties(launch).entrySet()) {
+            args.add("-D" + e.getKey() + "=" + e.getValue());
+        }
         // Gradle numbers its test workers; builds use this to keep parallel forks apart (ports, temp dirs)
         if (!row.systemProperties().containsKey("org.gradle.test.worker")) {
             args.add("-Dorg.gradle.test.worker=" + workerId);
@@ -341,8 +344,19 @@ final class WorkerLauncher implements AutoCloseable {
         if (cwd != null && Files.isDirectory(cwd)) {
             pb.directory(cwd.toFile());
         }
-        // The environment is inherited as it is, as a Gradle test worker inherits the daemon's
+        // The environment is inherited as it is, as a Gradle test worker inherits the daemon's,
+        // plus any task-configured overrides verified against Launch.envOverridesHash().
         Map<String, String> env = pb.environment();
+        if (row.launch().envOverridesHash() != null && !row.launch().envOverridesHash().isBlank()) {
+            AxiomRunner.EnvOverrides ov = row.envOverrides();
+            if (ov == null || ov.missing()) {
+                throw new IOException("Task " + row.key() + " requires environment overrides (envOverridesHash="
+                        + row.launch().envOverridesHash()
+                        + "), but the <manifest>.env sidecar is missing or out of sync; re-export the manifest with axiomExportClasspath.");
+            }
+            for (String k : ov.unset()) env.remove(k);
+            env.putAll(ov.set());
+        }
         // glibc keeps one malloc arena per thread and never gives them back; two is the usual
         // cap for JVMs in containers and costs nothing measurable
         if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux")) {

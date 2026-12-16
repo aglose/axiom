@@ -22,7 +22,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.5.0/axiom-v0.5.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.6.0/axiom-v0.6.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -44,15 +44,18 @@ Capture baseline witnesses with **zero changes to `build.gradle.kts`** (100% Gra
   -Daxiom.export.file=/tmp/axiom/classpaths.tsv \
   :shared:testAndroidHostTest axiomExportClasspath
 
-axiom snapshot --repo . --witness-dir /tmp/axiom/witness --out /tmp/axiom/golden.axg --target android
+axiom snapshot --repo . --witness-dir /tmp/axiom/witness --manifest /tmp/axiom/classpaths.tsv --out /tmp/axiom/golden.axg --target android
 axiom pack --golden /tmp/axiom/golden.axg --out /tmp/axiom/golden.axb
 ```
 
-After any code edit, select and run only proven-impacted tests:
+After any code or build-logic edit, recompile and re-export a fresh manifest before selecting and running only proven-impacted tests:
 
 ```bash
-axiom select --repo . --golden /tmp/axiom/golden.axb --target android --out /tmp/axiom/selected.txt
-axiom run --manifest /tmp/axiom/classpaths.tsv --tests @/tmp/axiom/selected.txt
+rm -f /tmp/axiom/pr-classpaths.tsv
+./gradlew -I "$(axiom path export-init)" -Daxiom.manifest=/tmp/axiom/pr-classpaths.tsv \
+  :shared:compileAndroidHostTestKotlin axiomExportClasspath
+axiom select --repo . --golden /tmp/axiom/golden.axb --manifest /tmp/axiom/pr-classpaths.tsv --target android --out /tmp/axiom/selected.txt
+axiom run --manifest /tmp/axiom/pr-classpaths.tsv --tests @/tmp/axiom/selected.txt
 ```
 
 See the [Quick start](https://axiom-ci.web.app/quickstart/) and [CI & Merge Queue guide](https://axiom-ci.web.app/ci-and-merge-queue/) for Shadow Mode (`axiom verify`), warm daemon mode (`axiom daemon`), and merge-queue proof reuse (`axiom merge-check`).
@@ -97,7 +100,7 @@ jobs:
           path: .axiom/golden.axb
           key: axiom-golden-${{ github.sha }}
           restore-keys: axiom-golden-
-      - uses: aglose/axiom@v0.5.0
+      - uses: aglose/axiom@v0.6.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -107,7 +110,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # ... checkout, setup-java and cache restore as above ...
-      - uses: aglose/axiom@v0.5.0
+      - uses: aglose/axiom@v0.6.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin

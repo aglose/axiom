@@ -136,12 +136,28 @@ class ExportInitScriptTest {
             assertTrue(Files.isRegularFile(instrumented.resolve("fixture/app/ThingTest.class")));
             assertEquals(List.of(instrumented.toString()), launch(row, "testClassesDir"), mode);
             assertEquals(List.of(project.resolve("instrumented").toRealPath().toString()), launch(row, "workingDir"), mode);
+            assertEquals(1, launch(row, "testFramework").size(), mode);
 
             String[] plain = rows.get(":plain|test");
             assertEquals(List.of(project.resolve("plain/build/classes/java/test").toRealPath().toString()),
                     launch(plain, "testClassesDir"), mode);
             // Gradle runs only the class files the task's patterns let through, and so does axiom
             assertEquals(List.of("**/screenshot/**", "ui/*.class"), launch(plain, "exclude"), mode);
+            assertEquals(List.of("*.SlowTest"), launch(plain, "filterExclude"), mode);
+            List<String> envHash = launch(plain, "envOverridesHash");
+            assertEquals(1, envHash.size(), mode);
+            assertEquals(32, envHash.get(0).length(), mode);
+            String plainManifestText = Files.readString(manifest);
+            assertFalse(plainManifestText.contains("AXIOM_SECRET_TOKEN"), "must never leak env var names");
+            assertFalse(plainManifestText.contains("super-secret-value"), "must never leak env var values");
+            // Verified sidecar carries the task override with matching digest and owner-only 0600 permissions
+            Path envSidecar = Path.of(manifest.toString() + ".env");
+            assertEquals("rw-------",
+                    java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(envSidecar)),
+                    mode);
+            var parsed = dev.axiom.runner.AxiomRunner.readManifest(manifest).get(":plain");
+            assertFalse(parsed.envOverrides().missing(), mode);
+            assertEquals("super-secret-value", parsed.envOverrides().set().get("AXIOM_SECRET_TOKEN"), mode);
             assertEquals(List.of(), launch(row, "exclude"), mode);
             // The other test task of :plain, with its own patterns
             assertEquals(List.of("integrationTest"), launch(plain, "otherTask"), mode);
@@ -208,6 +224,8 @@ class ExportInitScriptTest {
                 tasks.named('test') {
                     exclude 'ui/*.class'
                     exclude '**/screenshot/**'
+                    filter { excludeTestsMatching '*.SlowTest' }
+                    environment 'AXIOM_SECRET_TOKEN', 'super-secret-value'
                 }
                 tasks.register('integrationTest', Test) {
                     testClassesDirs = sourceSets.test.output.classesDirs

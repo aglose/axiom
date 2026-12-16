@@ -54,7 +54,12 @@ public final class Stage1Selector {
 
     public record WorkspaceGraph(
             Map<String, ModuleNode> modules,
-            Set<String> composites) {}
+            Set<String> composites,
+            Set<String> pluginComposites) {
+        public WorkspaceGraph(Map<String, ModuleNode> modules, Set<String> composites) {
+            this(modules, composites, Set.of());
+        }
+    }
 
     public enum ChangeKind {
         NO_OP_NON_CODE,
@@ -93,9 +98,10 @@ public final class Stage1Selector {
     public static WorkspaceGraph parseWorkspace(Path repoRoot, Path exportedGraphFile) throws IOException {
         Map<String, ModuleNode> modules = new TreeMap<>();
         Set<String> composites = new TreeSet<>();
+        Set<String> pluginComposites = new TreeSet<>();
 
         if (findSettingsFile(repoRoot) != null) {
-            parseBuildRoot(repoRoot, repoRoot, ".", modules, composites);
+            parseBuildRoot(repoRoot, repoRoot, ".", modules, composites, pluginComposites);
         } else {
             // Rootless multi-composite monorepo: discover all peer settings.gradle(.kts) roots (depth <= 2)
             try (var stream = Files.walk(repoRoot, 2)) {
@@ -110,7 +116,7 @@ public final class Stage1Selector {
                     Path compDir = sf.getParent();
                     String label = repoRoot.relativize(compDir).toString();
                     if (!composites.contains(label)) {
-                        parseBuildRoot(repoRoot, compDir, label, modules, composites);
+                        parseBuildRoot(repoRoot, compDir, label, modules, composites, pluginComposites);
                     }
                 }
             }
@@ -146,7 +152,7 @@ public final class Stage1Selector {
         if (exportedGraphFile != null && Files.isRegularFile(exportedGraphFile)) {
             mergeExportedGraph(repoRoot, exportedGraphFile, modules, composites);
         }
-        return new WorkspaceGraph(modules, composites);
+        return new WorkspaceGraph(modules, composites, pluginComposites);
     }
 
     private static void mergeExportedGraph(
@@ -229,7 +235,8 @@ public final class Stage1Selector {
             Path rootDir,
             String compositeLabel,
             Map<String, ModuleNode> modules,
-            Set<String> composites) throws IOException {
+            Set<String> composites,
+            Set<String> pluginComposites) throws IOException {
         Path settings = findSettingsFile(rootDir);
         if (settings == null) {
             return;
@@ -238,6 +245,7 @@ public final class Stage1Selector {
         String rawContent = Files.readString(settings, StandardCharsets.UTF_8);
         // Strip single-line comments so commented-out `//include(":foo")` entries are ignored
         String content = rawContent.replaceAll("(?m)^\\s*//.*$", "");
+        Set<String> pluginMgmtIncludeBuilds = extractPluginManagementIncludeBuilds(content);
 
         // 1. Direct include(":a", ":b", ...) blocks (single-line or multi-line) + Groovy `include ':a', ':b'`
         Matcher blockMatcher = INCLUDE_BLOCK.matcher(content);
@@ -304,15 +312,19 @@ public final class Stage1Selector {
         }
 
         // 4. Composite includeBuild("subproject") or includeBuild("../mono-build-logic")
+        Path absRepoRoot = repoRoot.toAbsolutePath().normalize();
         Matcher compMatcher = INCLUDE_BUILD.matcher(content);
         while (compMatcher.find()) {
             String rel = compMatcher.group(1);
-            Path subRoot = rootDir.resolve(rel).normalize();
-            if (Files.isDirectory(subRoot) && subRoot.startsWith(repoRoot.normalize())) {
-                String subLabel = repoRoot.normalize().relativize(subRoot).toString();
+            Path subRoot = rootDir.toAbsolutePath().normalize().resolve(rel).normalize();
+            if (Files.isDirectory(subRoot) && subRoot.startsWith(absRepoRoot)) {
+                String subLabel = absRepoRoot.relativize(subRoot).toString().replace('\\', '/');
                 if (subLabel.isEmpty()) subLabel = ".";
+                if (pluginMgmtIncludeBuilds.contains(rel) || isGradlePluginBuild(subRoot)) {
+                    pluginComposites.add(subLabel);
+                }
                 if (!composites.contains(subLabel)) {
-                    parseBuildRoot(repoRoot, subRoot, subLabel, modules, composites);
+                    parseBuildRoot(repoRoot, subRoot, subLabel, modules, composites, pluginComposites);
                 }
             }
         }
@@ -387,13 +399,13 @@ public final class Stage1Selector {
             List<String> modIds = locateModules(repoRoot, graph, relPath);
             String primaryModId = modIds.isEmpty() ? null : String.join(",", modIds);
 
-            if (isNonCodeFile(relPath)) {
-                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "docs/meta"));
-                continue;
-            }
-            if (isGlobalBuildConfig(relPath, modIds)) {
+            if (isGlobalBuildConfig(relPath, modIds, graph)) {
                 classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.BUILD_CONFIG_GLOBAL, "global build config"));
                 globalInvalidation = true;
+                continue;
+            }
+            if (isNonCodeFile(relPath)) {
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "docs/meta"));
                 continue;
             }
             if (isModuleBuildScript(relPath)) {
@@ -638,7 +650,7 @@ public final class Stage1Selector {
         return relPath.endsWith("build.gradle.kts") || relPath.endsWith("build.gradle");
     }
 
-    private static boolean isGlobalBuildConfig(String relPath, List<String> owningModules) {
+    private static boolean isGlobalBuildConfig(String relPath, List<String> owningModules, WorkspaceGraph graph) {
         String norm = relPath.replace('\\', '/');
         if (norm.endsWith("settings.gradle.kts")
                 || norm.endsWith("settings.gradle")
@@ -650,6 +662,23 @@ public final class Stage1Selector {
                 || norm.contains("/buildSrc/")) {
             return true;
         }
+        // Any included build declared in pluginManagement (e.g. `plugins/`) or providing Gradle plugins
+        if (graph != null && graph.pluginComposites() != null && !graph.pluginComposites().isEmpty()) {
+            for (String pc : graph.pluginComposites()) {
+                String prefix = pc.replace('\\', '/');
+                if (!".".equals(prefix) && (norm.equals(prefix) || norm.startsWith(prefix + "/"))) {
+                    return true;
+                }
+            }
+            if (owningModules != null) {
+                for (String modId : owningModules) {
+                    ModuleNode node = graph.modules().get(modId);
+                    if (node != null && graph.pluginComposites().contains(node.compositeRoot())) {
+                        return true;
+                    }
+                }
+            }
+        }
         // Only root/composite-root build.gradle(.kts) (not owned by a specific module) is global
         if (isModuleBuildScript(norm)) {
             if (owningModules != null && !owningModules.isEmpty()) {
@@ -658,6 +687,51 @@ public final class Stage1Selector {
             return true;
         }
         return false;
+    }
+
+    /** Extracts {@code includeBuild("...")} paths inside any {@code pluginManagement { ... }} block. */
+    private static Set<String> extractPluginManagementIncludeBuilds(String settingsContent) {
+        Set<String> out = new TreeSet<>();
+        int idx = 0;
+        while ((idx = settingsContent.indexOf("pluginManagement", idx)) >= 0) {
+            int brace = settingsContent.indexOf('{', idx + "pluginManagement".length());
+            if (brace < 0) break;
+            int depth = 0;
+            int end = -1;
+            for (int i = brace; i < settingsContent.length(); i++) {
+                char c = settingsContent.charAt(i);
+                if (c == '{') depth++;
+                else if (c == '}') {
+                    if (--depth == 0) {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+            if (end < 0) break;
+            String block = settingsContent.substring(brace + 1, end);
+            Matcher m = INCLUDE_BUILD.matcher(block);
+            while (m.find()) {
+                out.add(m.group(1));
+            }
+            idx = end + 1;
+        }
+        return out;
+    }
+
+    /** Heuristic: whether a composite build root defines Gradle convention plugins. */
+    private static boolean isGradlePluginBuild(Path subRoot) {
+        Path buildFile = findBuildFile(subRoot);
+        if (buildFile == null) return false;
+        try {
+            String text = Files.readString(buildFile, StandardCharsets.UTF_8);
+            return text.contains("java-gradle-plugin")
+                    || text.contains("kotlin-dsl")
+                    || text.contains("groovy-gradle-plugin")
+                    || text.contains("gradlePlugin");
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static String qualifyModule(String compositeRoot, String modPath) {

@@ -37,6 +37,12 @@ public final class TestExecution {
         }
     }
 
+    /** System properties carrying a Gradle Test task's JUnit Platform tag/engine filters to workers. */
+    static final String PROP_INCLUDE_TAGS = "axiom.run.includeTags";
+    static final String PROP_EXCLUDE_TAGS = "axiom.run.excludeTags";
+    static final String PROP_INCLUDE_ENGINES = "axiom.run.includeEngines";
+    static final String PROP_EXCLUDE_ENGINES = "axiom.run.excludeEngines";
+
     /** The requested test ran and passed. */
     public static final String PASSED = "passed";
     /** The requested test failed, or something it depends on (its class, a fixture, the engine) did. */
@@ -123,16 +129,24 @@ public final class TestExecution {
                     && (hasJunit4Tests(testClass) || runWith || isJunit3Class(testClass));
             boolean hasJunitPlatform = hasClass(cl, "org.junit.platform.launcher.core.LauncherFactory");
 
-            // A class with JUnit 4 tests may have Jupiter tests too (a class half migrated, or one that
-            // extends a JUnit 4 base class): those run on the JUnit Platform, as Gradle runs them
-            int[] engines = hasJunitPlatform && hasJunit4 && !runWith && !hasUniqueIds && !isArchUnit
+            // A class with JUnit 4 tests (even with @RunWith) may have Jupiter tests too (a class
+            // half migrated, or one that extends a JUnit 4 base class): those run on the JUnit
+            // Platform, as Gradle runs them. Pure JUnit 4 / @RunWith classes return null here.
+            int[] engines = hasJunitPlatform && hasJunit4 && !hasUniqueIds && !isArchUnit
                     ? engines(testClass, specs) : null;
             if (engines != null) {
                 splitBetweenEngines(cl, testClass, specs, engines, tally);
             } else if (hasJunitPlatform && (hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
                 viaJUnitPlatform(cl, testClass, specs, isArchUnit, tally);
             } else if (hasJunit4) {
-                viaJUnit4(cl, testClass, specs, tally);
+                if (Platform.isVintageExcluded()) {
+                    for (int i = 0; i < specs.size(); i++) tally.outcomes[i] = new Outcome(SKIPPED, 0);
+                } else if (hasJunitPlatform && Platform.hasTaskTagOrEngineFilters()
+                        && hasClass(cl, "org.junit.vintage.engine.VintageTestEngine")) {
+                    viaJUnitPlatform(cl, testClass, specs, isArchUnit, tally);
+                } else {
+                    viaJUnit4(cl, testClass, specs, tally);
+                }
             } else {
                 jupiterDirect(testClass, specs, tally);
             }
@@ -237,6 +251,17 @@ public final class TestExecution {
                     viaJUnitPlatform(cl, testClass, part, false, sub);
                 } finally {
                     p.withoutVintage = false;
+                }
+            } else if (Platform.isVintageExcluded()) {
+                for (int k = 0; k < part.size(); k++) sub.outcomes[k] = new Outcome(SKIPPED, 0);
+            } else if (Platform.hasTaskTagOrEngineFilters()
+                    && hasClass(cl, "org.junit.vintage.engine.VintageTestEngine")) {
+                Platform p = platform(cl);
+                p.onlyVintage = true;
+                try {
+                    viaJUnitPlatform(cl, testClass, part, false, sub);
+                } finally {
+                    p.onlyVintage = false;
                 }
             } else {
                 viaJUnit4(cl, testClass, part, sub);
@@ -478,8 +503,9 @@ public final class TestExecution {
         }
         // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
         boolean wholeClass = isArchUnit || anyOf(gone);
+        List<Object> baseSelectors = wholeClass ? p.classAnd(testClass, uniqueIds) : p.selectors(testClass, uniqueIds, methods);
 
-        Object request = p.request(wholeClass ? p.classAnd(testClass, uniqueIds) : p.selectors(testClass, uniqueIds, methods));
+        Object request = p.request(baseSelectors);
         Object plan;
         try {
             plan = p.discover(launcher, request);
@@ -494,17 +520,31 @@ public final class TestExecution {
             }
             uniqueIds.removeAll(unresolved);
             wholeClass = true;
-            request = p.request(p.classAnd(testClass, uniqueIds));
+            baseSelectors = p.classAnd(testClass, uniqueIds);
+            request = p.request(baseSelectors);
             plan = p.discover(launcher, request);
         }
+        boolean[] filteredByTask = new boolean[n];
         Index planIndex = null;
         if (!isArchUnit) {
             Index discovered = p.index(plan);
             planIndex = discovered;
             List<String> stale = new ArrayList<>();
             boolean undiscovered = false;
+            Index unfiltered = null;
             for (int i = 0; i < n; i++) {
                 if (gone[i] || !discovered.match(specs.get(i), testClass, false).isEmpty()) continue;
+                if (p.hasTaskDiscoveryFilters()) {
+                    if (unfiltered == null) {
+                        unfiltered = p.index(p.discover(launcher, p.request(baseSelectors, false)));
+                    }
+                    if (!unfiltered.match(specs.get(i), testClass, false).isEmpty()) {
+                        // Excluded by the Gradle task's JUnit Platform tag/engine filters: skip cleanly
+                        filteredByTask[i] = true;
+                        tally.outcomes[i] = new Outcome(SKIPPED, 0);
+                        continue;
+                    }
+                }
                 gone[i] = true;
                 undiscovered = true;
                 if (specs.get(i).uniqueId() != null) stale.add(staticUniqueId(specs.get(i).uniqueId()));
@@ -538,6 +578,7 @@ public final class TestExecution {
         // tests no request claims stand in for the names that are really gone.
         Set<String> claimed = new HashSet<>();
         for (int i = 0; i < n; i++) {
+            if (filteredByTask[i]) continue;
             Set<String> matched = ran.match(specs.get(i), testClass, isArchUnit);
             if (matched.isEmpty()) {
                 // A name that is gone, or a rule of an ArchUnit class, which ran as a whole
@@ -753,26 +794,110 @@ public final class TestExecution {
 
         /** Set while the Jupiter half of a class that has JUnit 4 tests too runs. */
         boolean withoutVintage;
-        private Object noVintageFilters;
+        /** Set while the Vintage half of a mixed class runs through JUnit Platform for tag filtering. */
+        boolean onlyVintage;
         private Method requestFilters;
 
+        boolean hasTaskDiscoveryFilters() {
+            return hasTaskTagOrEngineFilters();
+        }
+
+        static boolean hasTaskTagOrEngineFilters() {
+            return hasProp(PROP_INCLUDE_TAGS)
+                    || hasProp(PROP_EXCLUDE_TAGS)
+                    || hasProp(PROP_INCLUDE_ENGINES)
+                    || hasProp(PROP_EXCLUDE_ENGINES);
+        }
+
+        static boolean isVintageExcluded() {
+            for (String e : decodePropList(PROP_EXCLUDE_ENGINES)) {
+                if ("junit-vintage".equals(e)) return true;
+            }
+            String[] inc = decodePropList(PROP_INCLUDE_ENGINES);
+            if (inc.length > 0) {
+                for (String e : inc) {
+                    if ("junit-vintage".equals(e)) return false;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private static boolean hasProp(String name) {
+            String v = System.getProperty(name);
+            return v != null && !v.isBlank();
+        }
+
+        private static String[] decodePropList(String name) {
+            String v = System.getProperty(name);
+            if (v == null || v.isBlank()) return new String[0];
+            try {
+                String decoded = new String(
+                        java.util.Base64.getDecoder().decode(v.trim()), java.nio.charset.StandardCharsets.UTF_8);
+                List<String> out = new ArrayList<>();
+                for (String line : decoded.split("\n")) {
+                    if (!line.isBlank()) out.add(line);
+                }
+                return out.toArray(new String[0]);
+            } catch (IllegalArgumentException e) {
+                return new String[0];
+            }
+        }
+
         Object request(List<Object> selectors) throws Exception {
+            return request(selectors, true);
+        }
+
+        Object request(List<Object> selectors, boolean applyTaskFilters) throws Exception {
             Object builder = newRequest.invoke(null);
             Object selArray = java.lang.reflect.Array.newInstance(selectorIface, selectors.size());
             for (int i = 0; i < selectors.size(); i++) java.lang.reflect.Array.set(selArray, i, selectors.get(i));
             requestSelectors.invoke(builder, selArray);
+            List<Object> filterList = new ArrayList<>();
             if (withoutVintage) {
-                if (noVintageFilters == null) {
-                    Class<?> filterIface = cl.loadClass("org.junit.platform.engine.Filter");
-                    Object exclude = cl.loadClass("org.junit.platform.launcher.EngineFilter")
-                            .getMethod("excludeEngines", String[].class)
-                            .invoke(null, (Object) new String[] {"junit-vintage"});
-                    Object filters = java.lang.reflect.Array.newInstance(filterIface, 1);
-                    java.lang.reflect.Array.set(filters, 0, exclude);
-                    requestFilters = newRequest.getReturnType().getMethod("filters", filters.getClass());
-                    noVintageFilters = filters;
+                filterList.add(cl.loadClass("org.junit.platform.launcher.EngineFilter")
+                        .getMethod("excludeEngines", String[].class)
+                        .invoke(null, (Object) new String[] {"junit-vintage"}));
+            }
+            if (onlyVintage) {
+                filterList.add(cl.loadClass("org.junit.platform.launcher.EngineFilter")
+                        .getMethod("includeEngines", String[].class)
+                        .invoke(null, (Object) new String[] {"junit-vintage"}));
+            }
+            if (applyTaskFilters) {
+                String[] incTags = decodePropList(PROP_INCLUDE_TAGS);
+                if (incTags.length > 0) {
+                    filterList.add(cl.loadClass("org.junit.platform.launcher.TagFilter")
+                            .getMethod("includeTags", String[].class)
+                            .invoke(null, (Object) incTags));
                 }
-                requestFilters.invoke(builder, noVintageFilters);
+                String[] excTags = decodePropList(PROP_EXCLUDE_TAGS);
+                if (excTags.length > 0) {
+                    filterList.add(cl.loadClass("org.junit.platform.launcher.TagFilter")
+                            .getMethod("excludeTags", String[].class)
+                            .invoke(null, (Object) excTags));
+                }
+                String[] incEng = decodePropList(PROP_INCLUDE_ENGINES);
+                if (incEng.length > 0) {
+                    filterList.add(cl.loadClass("org.junit.platform.launcher.EngineFilter")
+                            .getMethod("includeEngines", String[].class)
+                            .invoke(null, (Object) incEng));
+                }
+                String[] excEng = decodePropList(PROP_EXCLUDE_ENGINES);
+                if (excEng.length > 0) {
+                    filterList.add(cl.loadClass("org.junit.platform.launcher.EngineFilter")
+                            .getMethod("excludeEngines", String[].class)
+                            .invoke(null, (Object) excEng));
+                }
+            }
+            if (!filterList.isEmpty()) {
+                Class<?> filterIface = cl.loadClass("org.junit.platform.engine.Filter");
+                Object filters = java.lang.reflect.Array.newInstance(filterIface, filterList.size());
+                for (int i = 0; i < filterList.size(); i++) java.lang.reflect.Array.set(filters, i, filterList.get(i));
+                if (requestFilters == null) {
+                    requestFilters = newRequest.getReturnType().getMethod("filters", filters.getClass());
+                }
+                requestFilters.invoke(builder, filters);
             }
             return buildRequest.invoke(builder);
         }

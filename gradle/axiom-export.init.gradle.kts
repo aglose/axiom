@@ -80,6 +80,10 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.Input
     abstract val launches: org.gradle.api.provider.ListProperty<String>
 
+    /** Optional sidecar lines (empty string if a task has no custom environment overrides). */
+    @get:org.gradle.api.tasks.Input
+    abstract val envOverrideLines: org.gradle.api.provider.ListProperty<String>
+
     /** The Test task's classpath, resolved only in the task action. */
     @get:org.gradle.api.tasks.Internal
     abstract val classpaths: org.gradle.api.provider.ListProperty<org.gradle.api.file.FileCollection>
@@ -100,12 +104,14 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
         val heads = heads.get()
         val tails = tails.get()
         val launches = launches.get()
+        val envLines = envOverrideLines.get()
         val classpaths = classpaths.get()
         val testClassesDirs = testClassesDirs.get()
-        check(listOf(heads.size, tails.size, launches.size, classpaths.size, testClassesDirs.size).all { it == paths.size }) {
+        check(listOf(heads.size, tails.size, launches.size, envLines.size, classpaths.size, testClassesDirs.size).all { it == paths.size }) {
             "[axiom] axiomExportClasspath: internal error, the lists of ${paths.size} test tasks differ in size"
         }
         val out = ArrayList<String>()
+        val envOut = ArrayList<String>()
         val unresolved = ArrayList<String>()
         for (i in paths.indices) {
             val cpFiles = try {
@@ -134,12 +140,38 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
             val launchB64 = java.util.Base64.getEncoder()
                 .encodeToString(launch.toString().toByteArray(Charsets.UTF_8))
             out.add("${heads[i]}\t${cpFiles.joinToString(java.io.File.pathSeparator)}\t${tails[i]}\t$launchB64")
+            if (envLines[i].isNotEmpty()) {
+                envOut.add(envLines[i])
+            }
         }
         if (out.isNotEmpty()) {
             val outFile = java.io.File(outFilePath.get())
             outFile.parentFile?.mkdirs()
             synchronized(System.out) {
                 outFile.appendText(out.joinToString("\n") + "\n")
+                if (envOut.isNotEmpty()) {
+                    val envFile = java.io.File(outFile.path + ".env")
+                    val envPath = envFile.toPath()
+                    // Enforce owner-only 0600 permissions BEFORE writing payload, including on pre-existing files
+                    try {
+                        val perms = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
+                        if (!java.nio.file.Files.exists(envPath)) {
+                            java.nio.file.Files.createFile(
+                                envPath,
+                                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms)
+                            )
+                        } else {
+                            java.nio.file.Files.setPosixFilePermissions(envPath, perms)
+                        }
+                    } catch (_: Throwable) {
+                        if (!envFile.exists()) envFile.createNewFile()
+                        envFile.setReadable(false, false)
+                        envFile.setWritable(false, false)
+                        envFile.setReadable(true, true)
+                        envFile.setWritable(true, true)
+                    }
+                    envFile.appendText(envOut.joinToString("\n") + "\n")
+                }
             }
         }
         if (unresolved.isNotEmpty()) {
@@ -199,6 +231,59 @@ gradle.lifecycle.beforeProject {
 
         taskPaths.set(project.provider { matched.map { it.path } })
         heads.set(project.provider { matched.map { t -> "$modPath\t${t.name}\t$modDir" } })
+        envOverrideLines.set(
+            project.provider {
+                val hostEnv = System.getenv()
+                val enc = java.util.Base64.getEncoder()
+                matched.map { t ->
+                    try {
+                        val taskEnv = t.environment
+                        val overrides = java.util.TreeMap<String, String?>()
+                        for ((k, v) in taskEnv) {
+                            val vs = v?.toString() ?: ""
+                            if (vs != hostEnv[k]) {
+                                overrides[k] = vs
+                            }
+                        }
+                        for (k in hostEnv.keys) {
+                            if (!taskEnv.containsKey(k)) {
+                                overrides[k] = null
+                            }
+                        }
+                        if (overrides.isEmpty()) {
+                            ""
+                        } else {
+                            val md = java.security.MessageDigest.getInstance("SHA-256")
+                            val rows = ArrayList<String>(overrides.size)
+                            for ((k, v) in overrides) {
+                                val encVal = if (v != null) "SET:$v" else "UNSET"
+                                val kb = k.toByteArray(Charsets.UTF_8)
+                                val vb = encVal.toByteArray(Charsets.UTF_8)
+                                md.update(kb.size.toString().toByteArray(Charsets.UTF_8))
+                                md.update(':'.code.toByte())
+                                md.update(kb)
+                                md.update('='.code.toByte())
+                                md.update(vb.size.toString().toByteArray(Charsets.UTF_8))
+                                md.update(':'.code.toByte())
+                                md.update(vb)
+                                md.update('\n'.code.toByte())
+                                val kB64 = enc.encodeToString(kb)
+                                if (v != null) {
+                                    rows.add("SET\t$kB64\t${enc.encodeToString(v.toByteArray(Charsets.UTF_8))}")
+                                } else {
+                                    rows.add("UNSET\t$kB64")
+                                }
+                            }
+                            val digest = md.digest().take(16).joinToString("") { "%02x".format(it) }
+                            val payloadB64 = enc.encodeToString(rows.joinToString("\n").toByteArray(Charsets.UTF_8))
+                            "$modPath\t${t.name}\t$modDir\t$digest\t$payloadB64"
+                        }
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                }
+            }
+        )
         classpaths.set(project.provider { matched.map { it.classpath } })
         testClassesDirs.set(project.provider { matched.map { it.testClassesDirs } })
         tails.set(
@@ -264,11 +349,85 @@ gradle.lifecycle.beforeProject {
                         warn(t, "temporaryDir", e)
                     }
                     try {
-                        // Gradle runs no class file these patterns match. Include patterns and
-                        // specs are left out: without them axiom runs more than Gradle, never less.
+                        val fw = t.testFramework
+                        put("testFramework", fw?.javaClass?.name)
+                        val opts = fw?.options
+                        if (opts is org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions) {
+                            for (tag in opts.includeTags.sorted()) put("includeTag", tag)
+                            for (tag in opts.excludeTags.sorted()) put("excludeTag", tag)
+                            for (eng in opts.includeEngines.sorted()) put("includeEngine", eng)
+                            for (eng in opts.excludeEngines.sorted()) put("excludeEngine", eng)
+                        } else if (opts is org.gradle.api.tasks.testing.junit.JUnitOptions) {
+                            for (cat in opts.includeCategories.sorted()) put("includeCategory", cat)
+                            for (cat in opts.excludeCategories.sorted()) put("excludeCategory", cat)
+                        } else if (opts is org.gradle.api.tasks.testing.testng.TestNGOptions) {
+                            for (grp in opts.includeGroups.sorted()) put("includeGroup", grp)
+                            for (grp in opts.excludeGroups.sorted()) put("excludeGroup", grp)
+                        }
+                    } catch (e: Throwable) {
+                        put("incomplete", "testFramework")
+                        warn(t, "testFramework", e)
+                    }
+                    try {
+                        val f = t.filter
+                        for (p in f.includePatterns.sorted()) put("filterInclude", p)
+                        for (p in f.excludePatterns.sorted()) put("filterExclude", p)
+                        put("filterFailOnNoMatching", f.isFailOnNoMatchingTests.toString())
+                    } catch (e: Throwable) {
+                        launch.removeAll {
+                            it.startsWith("filterInclude=") ||
+                                it.startsWith("filterExclude=") ||
+                                it.startsWith("filterFailOnNoMatching=")
+                        }
+                        put("incomplete", "filter")
+                        warn(t, "test filter", e)
+                    }
+                    try {
+                        // Hash only task-configured environment overrides (diff vs process env)
+                        // using an opaque SHA-256 digest so CI secrets are never written to the manifest.
+                        val hostEnv = System.getenv()
+                        val taskEnv = t.environment
+                        val overrides = java.util.TreeMap<String, String>()
+                        for ((k, v) in taskEnv) {
+                            val vs = v?.toString()
+                            if (vs != hostEnv[k]) {
+                                overrides[k] = "SET:${vs ?: ""}"
+                            }
+                        }
+                        for (k in hostEnv.keys) {
+                            if (!taskEnv.containsKey(k)) {
+                                overrides[k] = "UNSET"
+                            }
+                        }
+                        if (overrides.isNotEmpty()) {
+                            val md = java.security.MessageDigest.getInstance("SHA-256")
+                            for ((k, v) in overrides) {
+                                val kb = k.toByteArray(Charsets.UTF_8)
+                                val vb = v.toByteArray(Charsets.UTF_8)
+                                md.update(kb.size.toString().toByteArray(Charsets.UTF_8))
+                                md.update(':'.code.toByte())
+                                md.update(kb)
+                                md.update('='.code.toByte())
+                                md.update(vb.size.toString().toByteArray(Charsets.UTF_8))
+                                md.update(':'.code.toByte())
+                                md.update(vb)
+                                md.update('\n'.code.toByte())
+                            }
+                            val digest = md.digest().take(16).joinToString("") { "%02x".format(it) }
+                            put("envOverridesHash", digest)
+                        }
+                    } catch (e: Throwable) {
+                        put("incomplete", "environment")
+                        warn(t, "environment", e)
+                    }
+                    try {
+                        // Gradle runs no class file these patterns match. Include patterns are
+                        // exported for task environment fingerprinting; runner filtering stays on excludes.
+                        val ownIncludes = t.includes.sorted()
                         val own = t.excludes.sorted()
                         // Every other test task of the project: a class this one leaves out may run there
                         val others = allTests.filter { it !== t }.map { o -> o.name to o.excludes.sorted() }
+                        for (p in ownIncludes) put("include", p)
                         for (p in own) put("exclude", p)
                         for ((name, patterns) in others) {
                             put("otherTask", name)
@@ -276,7 +435,8 @@ gradle.lifecycle.beforeProject {
                         }
                     } catch (e: Throwable) {
                         // Without the patterns, every class file of the task is one it runs
-                        launch.removeAll { it.startsWith("exclude=") || it.startsWith("otherTask=") || it.startsWith("otherExclude=") }
+                        launch.removeAll { it.startsWith("include=") || it.startsWith("exclude=") || it.startsWith("otherTask=") || it.startsWith("otherExclude=") }
+                        put("incomplete", "patterns")
                         warn(t, "the exclude patterns", e)
                     }
                     try {

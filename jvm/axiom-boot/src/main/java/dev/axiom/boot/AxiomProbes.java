@@ -139,6 +139,8 @@ public final class AxiomProbes {
     private static final AtomicInteger NEXT_LAZY_SITE = new AtomicInteger(0);
 
     private static volatile Path outputFile = null;
+    private static volatile String taskDir = null;
+    private static volatile String taskName = null;
     private static final Object IO_LOCK = new Object();
 
     static {
@@ -356,6 +358,12 @@ public final class AxiomProbes {
         } catch (IOException ignored) {
             // Will fail noisily on write if unwritable.
         }
+    }
+
+    /** Records which Gradle test task this JVM is running for exact task-environment attribution. */
+    public static void configureTask(String moduleDir, String gradleTaskName) {
+        taskDir = (moduleDir != null && !moduleDir.isBlank()) ? moduleDir : null;
+        taskName = (gradleTaskName != null && !gradleTaskName.isBlank()) ? gradleTaskName : null;
     }
 
     /**
@@ -1319,8 +1327,14 @@ public final class AxiomProbes {
             return;
         }
         StringBuilder sb = new StringBuilder(256 + atoms.size() * 48);
-        sb.append("{\"test\":\"").append(escapeJson(testId))
-                .append("\",\"passed\":").append(passed)
+        sb.append("{\"test\":\"").append(escapeJson(testId));
+        String tDir = taskDir;
+        String tName = taskName;
+        if (tDir != null && tName != null) {
+            sb.append("\",\"task_dir\":\"").append(escapeJson(tDir))
+                    .append("\",\"task_name\":\"").append(escapeJson(tName));
+        }
+        sb.append("\",\"passed\":").append(passed)
                 .append(",\"duration_us\":").append(durationUs)
                 .append(",\"sealed\":").append(taints.isEmpty())
                 .append(",\"taints\":[");
@@ -1346,13 +1360,18 @@ public final class AxiomProbes {
         }
         sb.append("]}\n");
 
+        byte[] payload = sb.toString().getBytes(StandardCharsets.UTF_8);
         synchronized (IO_LOCK) {
-            try (BufferedWriter w = Files.newBufferedWriter(
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
                     out,
-                    StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE,
-                    StandardOpenOption.APPEND)) {
-                w.write(sb.toString());
+                    StandardOpenOption.WRITE,
+                    StandardOpenOption.APPEND);
+                    java.nio.channels.FileLock ignoredLock = ch.lock()) {
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(payload);
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
             } catch (IOException e) {
                 System.err.println("[axiom] Failed writing witness for " + testId + ": " + e.getMessage());
             }
