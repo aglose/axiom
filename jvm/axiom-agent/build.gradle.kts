@@ -10,6 +10,10 @@ java {
 
 dependencies {
     implementation(project(":jvm:axiom-boot"))
+    implementation("com.google.code.gson:gson:2.13.2") {
+        // Keep compile-time annotations off the target application's class path.
+        exclude(group = "com.google.errorprone", module = "error_prone_annotations")
+    }
     implementation("org.ow2.asm:asm:9.7.1")
     implementation("org.ow2.asm:asm-commons:9.7.1")
 
@@ -66,6 +70,8 @@ tasks.test {
 tasks.shadowJar {
     archiveFileName.set("axiom-agent-all.jar")
     archiveClassifier.set("")
+    exclude("META-INF/versions/*/module-info.class")
+    relocate("com.google.gson", "dev.axiom.shadow.gson")
     relocate("org.objectweb.asm", "dev.axiom.shadow.asm")
     manifest {
         attributes(

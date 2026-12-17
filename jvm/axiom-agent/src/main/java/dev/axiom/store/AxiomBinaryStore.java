@@ -260,6 +260,43 @@ public final class AxiomBinaryStore {
         return read(inFile).toGoldenStore();
     }
 
+    /** APKSim needs only the dictionary. Validate the remaining stream without retaining witnesses. */
+    public static Map<String, String> readAtomHashes(Path file) throws IOException {
+        try (InputStream gzip = new GZIPInputStream(Files.newInputStream(file), 65536)) {
+            StoreInput in = new StoreInput(gzip);
+            if (in.readInt() != MAGIC_STORE) throw new IOException("Invalid AXB magic header in " + file);
+            int atoms = in.readInt();
+            if (atoms < 0) throw new IOException("Invalid AXB atom count");
+            Map<String, String> hashes = new HashMap<>();
+            for (int i = 0; i < atoms; i++) {
+                String key = in.readUTF();
+                String hash = in.readUTF();
+                // A witness can reference an external atom with no hash.
+                if (!hash.isEmpty() && hashes.put(key, hash) != null) throw new IOException("Duplicate AXB atom " + key);
+            }
+            int tests = in.readInt();
+            if (tests < 0) throw new IOException("Invalid AXB test count");
+            for (int i = 0; i < tests; i++) {
+                in.skipUTF();
+                in.readUnsignedByte();
+                readVarLong(in);
+            }
+            for (int i = 0; i < atoms; i++) {
+                int size = readVarInt(in);
+                if (size < 0) throw new IOException("Invalid AXB posting count");
+                long test = 0;
+                for (int j = 0; j < size; j++) {
+                    int delta = readVarInt(in);
+                    test += delta;
+                    if (delta < 0 || test >= tests) throw new IOException("Invalid AXB test index");
+                }
+            }
+            // A final read also checks the gzip trailer.
+            if (in.pos != in.limit || gzip.read() != -1) throw new IOException("Trailing AXB data in " + file);
+            return hashes;
+        }
+    }
+
     /**
      * The tests of a store and how long each took, in the order the store has them.
      *

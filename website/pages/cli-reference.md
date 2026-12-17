@@ -202,12 +202,63 @@ axiom attest --repo <dir> --golden <base.axb> --witness-dir <pr-witness> --pr <i
 axiom merge-check --golden <golden.axb> --attestations <pr1.axp,pr2.axp> [--main-drift <atomCsv>]
 ```
 
-### `axiom apksim-select`
-Intersects an `apksim` `deps.json.gz` UI test recording with Axiom's canonical bytecode & resource diff to output `-e class` arguments for `apksim` `instrument.py` (skipping comment-only edits and unrelated classes in shared files):
+### APKSim baseline, selection and verification
+
+Use a clean build of one variant for both artifacts. At the base revision, compile the app and instrumentation APKs, run the full APKSim suite with probes, and snapshot the **same compiled classes**. Use a fresh empty witness directory for an APKSim-only snapshot. APKSim supplies the test dependencies.
 
 ```bash
-axiom apksim-select --repo <dir> --golden <golden.axb> --deps <deps.json.gz> [--target android] [--out <classes.txt>]
+set -eu
+base=$(git rev-parse HEAD)
+./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+python3 "$APKSIM/scripts/instrument.py" "$APP_APK" "$TEST_APK" --record-deps deps.json.gz
+mkdir -p .axiom
+witness=$(mktemp -d)
+axiom snapshot --repo . --target android --witness-dir "$witness" --out .axiom/base.axg
+axiom pack --golden .axiom/base.axg --out .axiom/base.axb
+axiom apksim-baseline --golden .axiom/base.axb --deps deps.json.gz \
+  --base-revision "$base" --target android --variant debug --out .axiom/baseline.json
 ```
+
+Archive the two inputs and the version 1 manifest together. The manifest stores SHA-256 of the exact artifact bytes, base revision, target and variant without local paths. Keep the expected base revision in trusted CI metadata. The manifest checks pairing after restore. Its creator is responsible for building both artifacts together.
+
+At the target revision, compile the same variant and export the full current test listing to `inventory.txt`. Use one exact `package.Class#method` per line, retaining parameter suffixes and spaces. For example, use the class and method from APKSim's `-e log true` listing. Include ignored tests if the full run will report them. Avoid using the base recording as the inventory because it cannot list new tests.
+
+```bash
+head=$(git rev-parse HEAD)
+./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+git diff "$base" "$head" > changes.patch
+axiom apksim-select --repo . --golden .axiom/base.axb --deps deps.json.gz \
+  --baseline .axiom/baseline.json --base-revision "$base" --target android --variant debug \
+  --inventory inventory.txt --strict-build-files --diff-file changes.patch \
+  --report selection.json --target-revision "$head" --out classes.txt
+```
+
+Selection runs offline. `--out` writes the APKSim `-e class` filter. An empty file means there are no planned tests. Do not pass an empty filter to a runner that interprets it as the full suite. The optional version 1 JSON report includes the baseline identity, target revision, selection time in milliseconds, changed classes, full-suite fallback and reason, selected and skipped IDs, unrecorded tests and the optional execution plan. Without planning flags, `plan` is null. The current inventory replaces retired IDs and includes tests absent from the recording, even during a fallback. Tests with no recorded dependencies always run.
+
+The selector reads plain or gzipped JSON. It checks version 1, the class and test tables, and class indexes. The legacy command without `--baseline` remains available, including for versionless recordings, and reports `UNVERIFIED`. Only a matching manifest and versioned recording produce `VALIDATED`. Treat a nonzero exit as a failed selection. Discard any previous filter and run the current full suite or rebuild the inputs. Never infer zero impact from missing output.
+
+#### Optional execution budgets
+
+Add any of these options to a selection with `--report` and `--target-revision`.
+
+- `--required smoke.txt` adds mandatory IDs in inventory format. With an inventory, a missing required ID is an error.
+- `--max-cases 100` sets a case cap. `--max-time-ms 90000` sets an estimated total test-time cap. Both accept zero.
+- `--durations history.tsv` supplies one exact ID, a tab and nonnegative integer milliseconds per line.
+
+`selected` and `skipped` describe impact alone. `plan.tests` and the filter contain the full deduplicated union of selected and required tests. `plan.notPlanned` lists all other IDs with `notPlannedReason` set to `NO_RECORDED_IMPACT`. Nothing is dropped for a budget. Inspect `budgetStatus` (`UNLIMITED`, `FITS`, `OVER` or `UNKNOWN`), `excessCases`, `knownTimeMs`, `minimumExcessMs` and `unknownDurations`. If known time already exceeds the cap, the status is `OVER` even with missing history. Otherwise missing estimates prevent a time budget from being certified. CI owns sharding, deferral and hard timeouts. The plan makes no claim that tests ran.
+
+#### Shadow verification
+
+For evaluation, leave the full-suite job unchanged and collect all its JUnit XML shards in a fresh directory. Verify the selection offline, supplying the revision from the XML job's build metadata. APKSim XML does not itself identify the Git commit.
+
+```bash
+axiom apksim-verify --report selection.json --target-revision "$head" \
+  --xml full-suite-results/ --out verification.json --strict
+```
+
+`--xml` accepts one XML file or a directory of XML shards, recursively. Verification matches exact `classname#name` IDs against the original impact decision, before smoke additions. It reports missed and caught failures, missing, ignored, ambiguous and unexpected IDs, and inconsistent suite counts separately. Duplicate IDs and conflicting retries, including an APKSim shared failure followed by a pass, are ambiguous. A current inventory and complete evidence are required for `safe: true`. A failure caught by the selector does not make the selection unsafe. The full-suite job still owns its test verdict.
+
+`--report-only` is the default. It returns zero for evaluated reports even with misses or incomplete evidence. `--strict` exits 2 for missed failures and 1 for incomplete evidence. Invalid inputs or a revision mismatch are errors in either mode. Omit `--out` for JSON on stdout. `--compare other.txt` adds overlap, unique IDs and failures unique to each selector. Use exact IDs, one per line, without class collapsing. `observedMs`, `summedTestMs` and `summedSelectedMs` sum available testcase times. Repeated IDs are excluded to avoid double counting duplicated shards. `missingDurations` names untimed cases. Parallel execution can make summed time exceed wall time. Supply measured elapsed time with `--wall-ms` or leave `wallMs` null.
 
 ### `axiom graph` & `axiom hash-class`
 Inspects Kotlin inline/const reverse dependency graphs (`axiom graph --repo <dir>`) or hashes a single `.class` file natively in Rust (`axiom hash-class --file <Foo.class>`).
