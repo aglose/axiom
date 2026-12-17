@@ -1426,6 +1426,8 @@ public final class AxiomRunner {
         // The export task appends, so a manifest that was not deleted first repeats its rows: the last one is current
         Map<String, ParsedEnvSidecar> envSidecars = readEnvSidecar(Path.of(manifestFile.toString() + ".env"));
         Map<String, ModuleClasspath> rowsByTask = new LinkedHashMap<>();
+        // Shared classpath entries repeat across every module row: stat each unique path once.
+        Map<String, URL> entryUrlCache = new HashMap<>(2048);
         for (String line : Files.readAllLines(manifestFile, StandardCharsets.UTF_8)) {
             if (line.isBlank() || line.startsWith("#")) continue;
             // Columns beyond the seventh belong to a newer export and are ignored
@@ -1445,9 +1447,16 @@ public final class AxiomRunner {
             List<String> missing = new ArrayList<>();
             for (String e : entries) {
                 if (e.isBlank()) continue;
-                File f = new File(e);
-                if (f.exists()) {
-                    urls.add(f.toURI().toURL());
+                URL cachedUrl;
+                if (entryUrlCache.containsKey(e)) {
+                    cachedUrl = entryUrlCache.get(e);
+                } else {
+                    File f = new File(e);
+                    cachedUrl = f.exists() ? f.toURI().toURL() : null;
+                    entryUrlCache.put(e, cachedUrl);
+                }
+                if (cachedUrl != null) {
+                    urls.add(cachedUrl);
                     raw.add(e);
                 } else if (e.endsWith(".jar") || e.endsWith(".zip") || e.endsWith(".aar")) {
                     missing.add(e);
@@ -1741,8 +1750,104 @@ public final class AxiomRunner {
         return testClassesOf(row, null, true);
     }
 
-    private static Map<String, Path> testClassesOf(
-            ModuleClasspath row, Set<String> filteredOut, boolean enforceIncludes) {
+    /**
+     * Combined test-class indices produced by a single parallel walk of every manifest row's
+     * {@code testClassesDirs}: runner lookup index, membership discovery index, and excluded set.
+     */
+    public record TestClassIndexes(
+            Map<String, List<ClassLocation>> runnerIndex,
+            Map<String, List<ClassLocation>> membershipIndex,
+            Set<String> filteredOut) {
+        public static final TestClassIndexes EMPTY = new TestClassIndexes(Map.of(), Map.of(), Set.of());
+    }
+
+    /**
+     * Builds {@link #indexTestClassRows(Map, Set)} and {@link #indexTestClassRowsForMembership(Map)}
+     * together in one directory walk per manifest row.
+     */
+    public static TestClassIndexes indexTestClassRowsCombined(Map<String, ModuleClasspath> classpaths) {
+        if (classpaths == null || classpaths.isEmpty()) return TestClassIndexes.EMPTY;
+        List<ModuleClasspath> rows = new ArrayList<>(classpaths.values());
+        record RowScan(Map<String, Path> runnerClasses, Map<String, Path> membershipClasses, Set<String> filtered) {}
+        List<RowScan> perRow = rows.parallelStream()
+                .map(row -> {
+                    Map<String, Path> runClasses = new HashMap<>();
+                    Map<String, Path> memClasses = new HashMap<>();
+                    Set<String> filtered = new HashSet<>();
+                    scanTestClassesOf(row, runClasses, memClasses, filtered);
+                    return new RowScan(runClasses, memClasses, filtered);
+                })
+                .toList();
+        Map<String, List<ClassLocation>> runnerIndex = new HashMap<>();
+        Map<String, List<ClassLocation>> membershipIndex = new HashMap<>();
+        for (int i = 0; i < rows.size(); i++) {
+            String key = rows.get(i).key();
+            RowScan scan = perRow.get(i);
+            scan.runnerClasses().forEach((cls, file) ->
+                    runnerIndex.computeIfAbsent(cls, k -> new ArrayList<>(1)).add(new ClassLocation(key, file)));
+            scan.membershipClasses().forEach((cls, file) ->
+                    membershipIndex.computeIfAbsent(cls, k -> new ArrayList<>(1)).add(new ClassLocation(key, file)));
+        }
+        Set<String> filteredOut = new java.util.TreeSet<>();
+        for (RowScan scan : perRow) {
+            for (String cls : scan.filtered()) {
+                if (!runnerIndex.containsKey(cls)) filteredOut.add(cls);
+            }
+        }
+        return new TestClassIndexes(runnerIndex, membershipIndex, filteredOut);
+    }
+
+    private static void scanTestClassesOf(
+            ModuleClasspath row,
+            Map<String, Path> runnerClasses,
+            Map<String, Path> membershipClasses,
+            Set<String> filteredOut) {
+        List<Path> roots = testClassRootsOf(row);
+        Launch launch = row.launch();
+        for (Path root : roots) {
+            Map<String, String> relByName = new java.util.LinkedHashMap<>();
+            Map<String, Path> fileByName = new HashMap<>();
+            try (var stream = Files.walk(root)) {
+                stream.filter(p -> p.toString().endsWith(".class")).forEach(p -> {
+                    String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
+                    String fqcn = rel.substring(0, rel.length() - 6).replace('/', '.');
+                    relByName.put(fqcn, rel);
+                    fileByName.put(fqcn, p);
+                });
+            } catch (IOException | RuntimeException ignored) {
+                continue;
+            }
+            relByName.forEach((fqcn, rel) -> {
+                String outer = outerClassName(fqcn);
+                boolean nested = !outer.equals(fqcn);
+                String outerRel = relByName.get(outer);
+                Path file = fileByName.get(fqcn);
+
+                // Runner index (excludes only)
+                boolean outerAllowedRun = outerRel != null && launch.patternsAllow(outerRel);
+                boolean allowedRun = launch.patternsAllow(rel);
+                if (allowedRun) {
+                    if (!nested || (outerRel != null && !outerAllowedRun)) {
+                        runnerClasses.putIfAbsent(fqcn, file);
+                    }
+                } else if (launch.noTaskOfTheProjectRuns(rel)) {
+                    filteredOut.add(fqcn);
+                }
+
+                // Membership index (includes + excludes, keeping nested classes of allowed outers)
+                boolean outerAllowedMem = outerRel != null && launch.patternsAllowIncludeAndExclude(outerRel);
+                boolean allowedMem = launch.patternsAllowIncludeAndExclude(rel);
+                if (nested && !allowedMem && outerAllowedMem) {
+                    allowedMem = true;
+                }
+                if (allowedMem) {
+                    membershipClasses.putIfAbsent(fqcn, file);
+                }
+            });
+        }
+    }
+
+    private static List<Path> testClassRootsOf(ModuleClasspath row) {
         List<Path> roots = new ArrayList<>();
         for (Path dir : row.launch().testClassesDirs()) {
             if (Files.isDirectory(dir)) roots.add(dir);
@@ -1759,6 +1864,12 @@ public final class AxiomRunner {
                 if (Files.isDirectory(dir)) roots.add(dir);
             }
         }
+        return roots;
+    }
+
+    private static Map<String, Path> testClassesOf(
+            ModuleClasspath row, Set<String> filteredOut, boolean enforceIncludes) {
+        List<Path> roots = testClassRootsOf(row);
         Map<String, Path> classes = new HashMap<>();
         Launch launch = row.launch();
         for (Path root : roots) {

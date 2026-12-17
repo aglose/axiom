@@ -2,6 +2,7 @@ package dev.axiom.hash;
 
 import dev.axiom.boot.AxiomProbes;
 import dev.axiom.runner.AxiomRunner;
+import dev.axiom.store.AxiomBinaryStore;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -27,6 +28,7 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
 import java.util.zip.DataFormatException;
@@ -276,11 +278,8 @@ public final class TaskEnvironmentAnalysis {
             this.sorted = atoms instanceof SortedMap && ((SortedMap<String, String>) atoms).comparator() == null;
         }
 
-        Map<String, String> chunksForPrefix(String prefix) {
-            if (sorted) {
-                return AscendingMaps.keysWithPrefixMap(atoms, prefix);
-            }
-            if (groupedByPrefix == null) {
+        void prepareForParallelReads() {
+            if (!sorted && groupedByPrefix == null) {
                 groupedByPrefix = new HashMap<>();
                 for (Map.Entry<String, String> e : atoms.entrySet()) {
                     String k = e.getKey();
@@ -291,6 +290,13 @@ public final class TaskEnvironmentAnalysis {
                     groupedByPrefix.computeIfAbsent(pfx, x -> new TreeMap<>()).put(k, e.getValue());
                 }
             }
+        }
+
+        Map<String, String> chunksForPrefix(String prefix) {
+            if (sorted) {
+                return AscendingMaps.keysWithPrefixMap(atoms, prefix);
+            }
+            prepareForParallelReads();
             Map<String, String> found = groupedByPrefix.get(prefix);
             return found != null ? found : Map.of();
         }
@@ -584,6 +590,23 @@ public final class TaskEnvironmentAnalysis {
             Map<String, List<String>> looseClassPaths,
             Map<String, String> looseFileByteHashes,
             Iterable<List<String>> witnessAtoms) {
+        return analyzeTaskChanges(repoRoot, goldenAtoms, currentAtoms, semanticChangedAtoms, manifestRows,
+                curTaskEnv, looseClassByteHashes, looseClassPaths, looseFileByteHashes, witnessAtoms, null, null);
+    }
+
+    public static AnalysisResult analyzeTaskChanges(
+            Path repoRoot,
+            Map<String, String> goldenAtoms,
+            Map<String, String> currentAtoms,
+            Set<String> semanticChangedAtoms,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            TaskEnvironments.Computed curTaskEnv,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, List<String>> looseClassPaths,
+            Map<String, String> looseFileByteHashes,
+            Iterable<List<String>> witnessAtoms,
+            AxiomBinaryStore.IndexedStore indexedGolden,
+            TaskEnvironments.ManifestContext manifestContext) {
         Set<String> changedTaskAtoms = new TreeSet<>();
         Set<String> changedTaskResParents = new TreeSet<>();
         for (String key : semanticChangedAtoms) {
@@ -619,10 +642,27 @@ public final class TaskEnvironmentAnalysis {
 
         LookupIndex lookups = null;
         Map<String, Set<String>> retainedLookups = new HashMap<>();
-        ShadowAndScannerCache sharedCache = new ShadowAndScannerCache(curTaskEnv, currentEntryCache);
+        ShadowAndScannerCache sharedCache = new ShadowAndScannerCache(curTaskEnv, currentEntryCache, manifestContext);
 
         Set<String> narrowedTasks = new TreeSet<>();
         Map<String, TaskChangeDetail> details = new TreeMap<>();
+        List<CandidateTask> candidates = new ArrayList<>();
+
+        // Pre-decode baseline task snapshots in parallel when many tasks changed (e.g. shared core JAR edit)
+        Map<String, DecodeResult<TaskSnapshot>> predecodedTasks = Map.of();
+        if (allAffectedTasks.size() > 4) {
+            metaIndex.prepareForParallelReads();
+            ConcurrentHashMap<String, DecodeResult<TaskSnapshot>> decoded = new ConcurrentHashMap<>(allAffectedTasks.size() * 2);
+            allAffectedTasks.parallelStream().forEach(taskAtomKey -> {
+                if (!changedTaskAtoms.contains(taskAtomKey)) return;
+                String gHash = goldenAtoms.get(taskAtomKey);
+                String cHash = currentAtoms.get(taskAtomKey);
+                if (gHash != null && cHash != null && curTaskEnv.taskSnapshots().get(taskAtomKey) != null) {
+                    decoded.put(taskAtomKey, metaIndex.decodeTask(taskAtomKey, gHash));
+                }
+            });
+            predecodedTasks = decoded;
+        }
 
         for (String taskAtomKey : allAffectedTasks) {
             boolean rawTaskChanged = changedTaskAtoms.contains(taskAtomKey);
@@ -658,7 +698,9 @@ public final class TaskEnvironmentAnalysis {
                 continue;
             }
 
-            DecodeResult<TaskSnapshot> baseDec = metaIndex.decodeTask(taskAtomKey, goldenTaskHash);
+            DecodeResult<TaskSnapshot> baseDec = predecodedTasks.getOrDefault(
+                    taskAtomKey, null);
+            if (baseDec == null) baseDec = metaIndex.decodeTask(taskAtomKey, goldenTaskHash);
             if (baseDec.state() == DecodeState.MISSING) {
                 List<EntryChange> cs = new ArrayList<>();
                 cs.add(EntryChange.simple(
@@ -729,8 +771,6 @@ public final class TaskEnvironmentAnalysis {
                 }
             }
 
-            record JarInventoryDelta(String relPath, List<String> addedClasses, List<String> removedClasses,
-                    EntrySnapshot baseline) {}
             List<JarInventoryDelta> jarCandidates = new ArrayList<>();
 
             if (structureChanged) {
@@ -890,168 +930,229 @@ public final class TaskEnvironmentAnalysis {
                 continue;
             }
 
-            if (lookups == null) lookups = LookupIndex.build(goldenAtoms, witnessAtoms);
-            List<String> decodedResLookups = lookups.unattributedResources();
-            // Only an isolated capture can establish that a service observer did not
-            // affect other tests through shared state. Keep the legacy task-wide veto.
-            if (lookups.unattributedService() || (!baseSnap.archUnitAbsent()
-                    && lookups.byTask().getOrDefault(taskAtomKey, Set.of()).stream()
-                            .anyMatch(k -> k.startsWith(DynamicAtoms.SVC_PREFIX)))) {
-                details.put(taskAtomKey, new TaskChangeDetail(
-                        taskAtomKey, false,
-                        "conservative: ServiceLoader lookup without complete isolation evidence",
-                        changes));
-                continue;
-            }
-
             AxiomRunner.ModuleClasspath row = taskAtomToRow.get(taskAtomKey);
             if (row == null) {
                 details.put(taskAtomKey, new TaskChangeDetail(
                         taskAtomKey, false, "conservative: missing manifest row for task", changes));
                 continue;
             }
+            candidates.add(new CandidateTask(taskAtomKey, taskResChanged, baseSnap, row, changes, jarCandidates));
+        }
 
-            // Task-level classpath scanner & heavy-test guard (fail closed on unreadable files/archives)
-            String scannerBlock = sharedCache.checkTaskForClasspathScanners(row, baseSnap.archUnitAbsent());
-            if (scannerBlock != null) {
-                details.put(taskAtomKey, new TaskChangeDetail(
-                        taskAtomKey, false, "conservative: " + scannerBlock, changes));
-                continue;
+        if (!candidates.isEmpty()) {
+            lookups = (indexedGolden != null && indexedGolden.atomsStrictlyAscending)
+                    ? LookupIndex.buildFromIndexed(indexedGolden)
+                    : LookupIndex.build(goldenAtoms, witnessAtoms);
+            List<String> decodedResLookups = lookups.unattributedResources();
+
+            // Filter out ServiceLoader-vetoed tasks before prewarming so we don't do needless I/O
+            List<CandidateTask> scannerCandidates = new ArrayList<>(candidates.size());
+            Set<String> allChangedClasses = new HashSet<>();
+            List<AxiomRunner.ModuleClasspath> candidateRows = new ArrayList<>(candidates.size());
+            for (CandidateTask candTask : candidates) {
+                if (lookups.unattributedService() || (!candTask.baseSnap().archUnitAbsent()
+                        && lookups.byTask().getOrDefault(candTask.taskAtomKey(), Set.of()).stream()
+                                .anyMatch(k -> k.startsWith(DynamicAtoms.SVC_PREFIX)))) {
+                    details.put(candTask.taskAtomKey(), new TaskChangeDetail(
+                            candTask.taskAtomKey(), false,
+                            "conservative: ServiceLoader lookup without complete isolation evidence",
+                            candTask.changes()));
+                    continue;
+                }
+                scannerCandidates.add(candTask);
+                candidateRows.add(candTask.row());
+                for (JarInventoryDelta jd : candTask.jarCandidates()) {
+                    allChangedClasses.addAll(jd.addedClasses());
+                    allChangedClasses.addAll(jd.removedClasses());
+                }
             }
 
-            // A removed class can expose another definition. Check both directions for shadowing.
-            Set<String> narrowedKinds = new LinkedHashSet<>();
-            int removedCount = 0;
-            Map<String, String> changedClassToSourceRel = new HashMap<>();
-            List<String> inventoryChanges = new ArrayList<>();
-            String gateFailure = null;
-            for (JarInventoryDelta cand : jarCandidates) {
-                Path jarPath = curTaskEnv.relPathToRealPath().get(cand.relPath());
-                if (jarPath == null || !Files.isRegularFile(jarPath)) {
-                    gateFailure = "cannot read module JAR " + cand.relPath();
-                    break;
-                }
-                Set<String> removedInJar = Set.copyOf(cand.removedClasses());
-                for (String cls : cand.removedClasses()) {
-                    String evidence = cand.baseline().removalEvidence().get(cls);
-                    if (evidence == null || cand.baseline().classInventory().get(cls) != 1) {
-                        gateFailure = "class removed without verified Kotlin bytecode: " + cls;
-                        break;
-                    }
-                    if (PRIVATE_FACADE.equals(evidence)) {
-                        narrowedKinds.add("removed private-only Kotlin file facade");
-                    } else {
-                        // A nested lambda may disappear with its parent. Every removed parent must
-                        // pass this same loop, and the decoder requires a strictly shorter owner name.
-                        String owner = evidence.substring(2, evidence.indexOf('#'));
-                        String header = "H:" + owner;
-                        if (cand.baseline().classInventory().getOrDefault(owner, 0) != 1
-                                || !goldenAtoms.containsKey(header) || !goldenAtoms.containsKey(evidence)
-                                || !(currentAtoms.containsKey(header) || removedInJar.contains(owner))
-                                || !(semanticChangedAtoms.contains(header) || semanticChangedAtoms.contains(evidence))) {
-                            gateFailure = "missing or unchanged enclosing owner for removed class " + cls;
-                            break;
-                        }
-                        narrowedKinds.add("removed enclosed Kotlin coroutine/lambda");
-                    }
-                    if (!goldenAtoms.containsKey("H:" + cls) || currentAtoms.containsKey("H:" + cls)
-                            || safeLooseHashes.containsKey(cls) || !semanticChangedAtoms.contains("H:" + cls)) {
-                        gateFailure = "packaging-only or untracked removal of " + cls;
-                        break;
-                    }
-                    if (changedClassToSourceRel.put(cls, cand.relPath()) != null
-                            || findResourceLookupCollision(cls, decodedResLookups) != null) {
-                        gateFailure = "ambiguous source or resource lookup for removed class " + cls;
-                        break;
-                    }
-                    inventoryChanges.add(cls);
-                    removedCount++;
-                }
-                if (gateFailure != null) break;
-                for (String cls : cand.addedClasses()) {
-                    String prevSrc = changedClassToSourceRel.put(cls, cand.relPath());
-                    if (prevSrc != null && !prevSrc.equals(cand.relPath())) {
-                        gateFailure = "shadowing: " + cls + " added in multiple JARs (" + prevSrc + ", " + cand.relPath() + ")";
-                        break;
-                    }
-                    inventoryChanges.add(cls);
-                    // Gate A: genuinely new in repo (blocks packaging-only addition of existing loose class)
-                    if (goldenAtoms.containsKey("H:" + cls)) {
-                        gateFailure = "packaging-only addition (baseline already tracked H:" + cls + ")";
-                        break;
-                    }
-                    // Gate B: unique loose match
-                    Set<String> loose = looseClassByteHashes == null ? null : looseClassByteHashes.get(cls);
-                    if (loose == null || loose.size() != 1) {
-                        gateFailure = "added class has no unique loose definition: " + cls;
-                        break;
-                    }
-                    // Gate C: RES: lookup exposure
-                    String resCollision = findResourceLookupCollision(cls, decodedResLookups);
-                    if (resCollision != null) {
-                        gateFailure = "resource lookup collision (" + resCollision + ") for " + cls;
-                        break;
-                    }
-                }
-                if (gateFailure != null) break;
+            if (!scannerCandidates.isEmpty()) {
+                sharedCache.prewarmForNarrowing(candidateRows, allChangedClasses);
             }
 
-            // Gate D: Batched shadowing check across JDK, source JAR manifests/versioned entries,
-            // and ALL other classpath entries of this task.
-            if (gateFailure == null) {
-                gateFailure = sharedCache.checkShadowingBatched(row, changedClassToSourceRel, inventoryChanges);
-            }
+            Map<String, GateEResult> gateECache = new HashMap<>();
 
-            // Gate E: Strict Tier-1 Kotlin bytecode shape + owner/change verification (close each JAR promptly)
-            if (gateFailure == null) {
+            for (CandidateTask candTask : scannerCandidates) {
+                String taskAtomKey = candTask.taskAtomKey();
+                boolean taskResChanged = candTask.taskResChanged();
+                TaskSnapshot baseSnap = candTask.baseSnap();
+                AxiomRunner.ModuleClasspath row = candTask.row();
+                List<EntryChange> changes = candTask.changes();
+                List<JarInventoryDelta> jarCandidates = candTask.jarCandidates();
+
+                // Task-level classpath scanner & heavy-test guard (fail closed on unreadable files/archives)
+                String scannerBlock = sharedCache.checkTaskForClasspathScanners(row, baseSnap.archUnitAbsent());
+                if (scannerBlock != null) {
+                    details.put(taskAtomKey, new TaskChangeDetail(
+                            taskAtomKey, false, "conservative: " + scannerBlock, changes));
+                    continue;
+                }
+
+                // A removed class can expose another definition. Check both directions for shadowing.
+                Set<String> narrowedKinds = new LinkedHashSet<>();
+                int removedCount = 0;
+                Map<String, String> changedClassToSourceRel = new HashMap<>();
+                List<String> inventoryChanges = new ArrayList<>();
+                String gateFailure = null;
                 for (JarInventoryDelta cand : jarCandidates) {
                     Path jarPath = curTaskEnv.relPathToRealPath().get(cand.relPath());
-                    try (JarBytecodeInspector inspector = new JarBytecodeInspector(jarPath, looseClassByteHashes)) {
-                        Set<String> removed = Set.copyOf(cand.removedClasses());
-                        for (String cls : removed) {
-                            String method = cand.baseline().removalEvidence().get(cls);
-                            if (PRIVATE_FACADE.equals(method)) continue;
-                            String owner = method.substring(2, method.indexOf('#'));
-                            if (removed.contains(owner)) continue; // Verified independently in the same delta.
-                            ParsedClassShape surviving = inspector.parseFromJar(owner);
-                            if (surviving == null || !owner.equals(surviving.internalName())) {
-                                gateFailure = "unverified enclosing class after removal: " + owner;
-                                break;
-                            }
+                    if (jarPath == null || !sharedCache.stat(jarPath).isRegularFile()) {
+                        gateFailure = "cannot read module JAR " + cand.relPath();
+                        break;
+                    }
+                    Set<String> removedInJar = Set.copyOf(cand.removedClasses());
+                    for (String cls : cand.removedClasses()) {
+                        String evidence = cand.baseline().removalEvidence().get(cls);
+                        if (evidence == null || cand.baseline().classInventory().get(cls) != 1) {
+                            gateFailure = "class removed without verified Kotlin bytecode: " + cls;
+                            break;
                         }
-                        if (gateFailure != null) break;
-                        Set<String> addedSet = new HashSet<>(cand.addedClasses());
-                        for (String cls : cand.addedClasses()) {
-                            ClassQualification q = inspector.qualify(
-                                    cls, addedSet, cand.baseline().classInventory(), semanticChangedAtoms);
-                            if (!q.qualified()) {
-                                gateFailure = q.reason();
+                        if (PRIVATE_FACADE.equals(evidence)) {
+                            narrowedKinds.add("removed private-only Kotlin file facade");
+                        } else {
+                            // A nested lambda may disappear with its parent. Every removed parent must
+                            // pass this same loop, and the decoder requires a strictly shorter owner name.
+                            String owner = evidence.substring(2, evidence.indexOf('#'));
+                            String header = "H:" + owner;
+                            if (cand.baseline().classInventory().getOrDefault(owner, 0) != 1
+                                    || !goldenAtoms.containsKey(header) || !goldenAtoms.containsKey(evidence)
+                                    || !(currentAtoms.containsKey(header) || removedInJar.contains(owner))
+                                    || !(semanticChangedAtoms.contains(header) || semanticChangedAtoms.contains(evidence))) {
+                                gateFailure = "missing or unchanged enclosing owner for removed class " + cls;
                                 break;
                             }
-                            narrowedKinds.add(q.kindLabel());
+                            narrowedKinds.add("removed enclosed Kotlin coroutine/lambda");
+                        }
+                        if (!goldenAtoms.containsKey("H:" + cls) || currentAtoms.containsKey("H:" + cls)
+                                || safeLooseHashes.containsKey(cls) || !semanticChangedAtoms.contains("H:" + cls)) {
+                            gateFailure = "packaging-only or untracked removal of " + cls;
+                            break;
+                        }
+                        if (changedClassToSourceRel.put(cls, cand.relPath()) != null
+                                || findResourceLookupCollision(cls, decodedResLookups) != null) {
+                            gateFailure = "ambiguous source or resource lookup for removed class " + cls;
+                            break;
+                        }
+                        inventoryChanges.add(cls);
+                        removedCount++;
+                    }
+                    if (gateFailure != null) break;
+                    for (String cls : cand.addedClasses()) {
+                        String prevSrc = changedClassToSourceRel.put(cls, cand.relPath());
+                        if (prevSrc != null && !prevSrc.equals(cand.relPath())) {
+                            gateFailure = "shadowing: " + cls + " added in multiple JARs (" + prevSrc + ", " + cand.relPath() + ")";
+                            break;
+                        }
+                        inventoryChanges.add(cls);
+                        // Gate A: genuinely new in repo (blocks packaging-only addition of existing loose class)
+                        if (goldenAtoms.containsKey("H:" + cls)) {
+                            gateFailure = "packaging-only addition (baseline already tracked H:" + cls + ")";
+                            break;
+                        }
+                        // Gate B: unique loose match
+                        Set<String> loose = looseClassByteHashes == null ? null : looseClassByteHashes.get(cls);
+                        if (loose == null || loose.size() != 1) {
+                            gateFailure = "added class has no unique loose definition: " + cls;
+                            break;
+                        }
+                        // Gate C: RES: lookup exposure
+                        String resCollision = findResourceLookupCollision(cls, decodedResLookups);
+                        if (resCollision != null) {
+                            gateFailure = "resource lookup collision (" + resCollision + ") for " + cls;
+                            break;
                         }
                     }
                     if (gateFailure != null) break;
                 }
-            }
 
-            if (gateFailure != null) {
-                details.put(taskAtomKey, new TaskChangeDetail(
-                        taskAtomKey, false, "conservative: " + gateFailure, changes));
-            } else {
-                narrowedTasks.add(taskAtomKey);
-                Set<String> retained = lookups.affectedKeys(taskAtomKey, inventoryChanges);
-                if (!retained.isEmpty()) retainedLookups.put(taskAtomKey, retained);
-                String status = "narrowed (" + String.join(", ", narrowedKinds) + "; "
-                        + (inventoryChanges.size() - removedCount) + " added class(es)"
-                        + (removedCount == 0 ? "" : ", " + removedCount + " removed class(es)") + ")"
-                        + (retained.isEmpty() ? "" : "; retaining witnesses with ServiceLoader or colliding resource lookups")
-                        + (taskResChanged ? "; TASK_RES: still invalidates Robolectric witnesses" : "");
-                details.put(taskAtomKey, new TaskChangeDetail(taskAtomKey, true, status, changes));
+                // Gate D: Batched shadowing check across JDK, source JAR manifests/versioned entries,
+                // and ALL other classpath entries of this task.
+                if (gateFailure == null) {
+                    gateFailure = sharedCache.checkShadowingBatched(row, changedClassToSourceRel, inventoryChanges);
+                }
+
+                // Gate E: Strict Tier-1 Kotlin bytecode shape + owner/change verification (memoized per JAR delta)
+                if (gateFailure == null) {
+                    for (JarInventoryDelta cand : jarCandidates) {
+                        String gateKey = cand.relPath() + "\0" + cand.baseline().inventoryDigest();
+                        GateEResult ge = gateECache.computeIfAbsent(gateKey, k -> {
+                            Path jarPath = curTaskEnv.relPathToRealPath().get(cand.relPath());
+                            Set<String> kinds = new LinkedHashSet<>();
+                            try (JarBytecodeInspector inspector = new JarBytecodeInspector(jarPath, looseClassByteHashes)) {
+                                Set<String> removed = Set.copyOf(cand.removedClasses());
+                                for (String cls : removed) {
+                                    String method = cand.baseline().removalEvidence().get(cls);
+                                    if (PRIVATE_FACADE.equals(method)) continue;
+                                    String owner = method.substring(2, method.indexOf('#'));
+                                    if (removed.contains(owner)) continue; // Verified independently in the same delta.
+                                    ParsedClassShape surviving = inspector.parseFromJar(owner);
+                                    if (surviving == null || !owner.equals(surviving.internalName())) {
+                                        return new GateEResult("unverified enclosing class after removal: " + owner, Set.of());
+                                    }
+                                }
+                                Set<String> addedSet = new HashSet<>(cand.addedClasses());
+                                for (String cls : cand.addedClasses()) {
+                                    ClassQualification q = inspector.qualify(
+                                            cls, addedSet, cand.baseline().classInventory(), semanticChangedAtoms);
+                                    if (!q.qualified()) {
+                                        return new GateEResult(q.reason(), Set.of());
+                                    }
+                                    kinds.add(q.kindLabel());
+                                }
+                                return new GateEResult(null, kinds);
+                            }
+                        });
+                        if (ge.failure() != null) {
+                            gateFailure = ge.failure();
+                            break;
+                        }
+                        narrowedKinds.addAll(ge.kinds());
+                    }
+                }
+
+                if (gateFailure != null) {
+                    details.put(taskAtomKey, new TaskChangeDetail(
+                            taskAtomKey, false, "conservative: " + gateFailure, changes));
+                } else {
+                    narrowedTasks.add(taskAtomKey);
+                    Set<String> retained = lookups.affectedKeys(taskAtomKey, inventoryChanges);
+                    if (!retained.isEmpty()) retainedLookups.put(taskAtomKey, retained);
+                    String status = "narrowed (" + String.join(", ", narrowedKinds) + "; "
+                            + (inventoryChanges.size() - removedCount) + " added class(es)"
+                            + (removedCount == 0 ? "" : ", " + removedCount + " removed class(es)") + ")"
+                            + (retained.isEmpty() ? "" : "; retaining witnesses with ServiceLoader or colliding resource lookups")
+                            + (taskResChanged ? "; TASK_RES: still invalidates Robolectric witnesses" : "");
+                    details.put(taskAtomKey, new TaskChangeDetail(taskAtomKey, true, status, changes));
+                }
             }
         }
 
         return new AnalysisResult(narrowedTasks, details, retainedLookups);
+    }
+
+    private record JarInventoryDelta(String relPath, List<String> addedClasses, List<String> removedClasses,
+            EntrySnapshot baseline) {}
+
+    private record CandidateTask(
+            String taskAtomKey,
+            boolean taskResChanged,
+            TaskSnapshot baseSnap,
+            AxiomRunner.ModuleClasspath row,
+            List<EntryChange> changes,
+            List<JarInventoryDelta> jarCandidates) {}
+
+    private record GateEResult(String failure, Set<String> kinds) {}
+
+    private record PathStat(boolean exists, boolean isDirectory, boolean isRegularFile, boolean isReadable) {
+        static PathStat of(Path p) {
+            boolean ex = Files.exists(p);
+            if (!ex) return new PathStat(false, false, false, false);
+            boolean dir = Files.isDirectory(p);
+            boolean reg = !dir && Files.isRegularFile(p);
+            boolean rd = Files.isReadable(p);
+            return new PathStat(true, dir, reg, rd);
+        }
     }
 
     private record UnverifiedBytesDiagnostic(String detail, String blockReason) {}
@@ -1310,6 +1411,73 @@ public final class TaskEnvironmentAnalysis {
     private record LookupIndex(Map<String, Set<String>> byTask, List<String> unattributedResources,
             boolean unattributedService) {
 
+        static LookupIndex buildFromIndexed(AxiomBinaryStore.IndexedStore store) {
+            int[] svcRange = store.prefixRange(DynamicAtoms.SVC_PREFIX);
+            int[] resRange = store.prefixRange(DynamicAtoms.RES_PREFIX);
+            boolean anyHashed = false;
+            for (int a = svcRange[0]; a < svcRange[1]; a++) {
+                if (!store.atomHashes[a].isEmpty()) { anyHashed = true; break; }
+            }
+            if (!anyHashed) {
+                for (int a = resRange[0]; a < resRange[1]; a++) {
+                    if (!store.atomHashes[a].isEmpty()) { anyHashed = true; break; }
+                }
+            }
+            if (!anyHashed) return new LookupIndex(Map.of(), List.of(), false);
+
+            int[] taskRange = store.prefixRange(TaskEnvironments.TASK_PREFIX);
+            @SuppressWarnings("unchecked")
+            List<String>[] tasksByTest = new List[store.testIds.length];
+            for (int a = taskRange[0]; a < taskRange[1]; a++) {
+                String taskAtom = store.atomKeys[a];
+                for (int t : store.invertedIndex[a]) {
+                    List<String> list = tasksByTest[t];
+                    if (list == null) {
+                        list = new ArrayList<>(2);
+                        tasksByTest[t] = list;
+                    }
+                    list.add(taskAtom);
+                }
+            }
+
+            Map<String, Set<String>> byTask = new HashMap<>();
+            Set<String> attributed = new HashSet<>();
+            Set<String> unassigned = new HashSet<>();
+            int[][] ranges = {svcRange, resRange};
+            for (int[] r : ranges) {
+                for (int a = r[0]; a < r[1]; a++) {
+                    String atom = store.atomKeys[a];
+                    for (int t : store.invertedIndex[a]) {
+                        List<String> tasks = tasksByTest[t];
+                        if (tasks == null || tasks.isEmpty()) {
+                            unassigned.add(atom);
+                        } else {
+                            for (String task : tasks) {
+                                byTask.computeIfAbsent(task, k -> new HashSet<>()).add(atom);
+                                attributed.add(atom);
+                            }
+                        }
+                    }
+                }
+            }
+
+            List<String> resources = new ArrayList<>();
+            boolean service = false;
+            for (int a = svcRange[0]; a < svcRange[1]; a++) {
+                if (store.atomHashes[a].isEmpty()) continue;
+                String key = store.atomKeys[a];
+                if (attributed.contains(key) && !unassigned.contains(key)) continue;
+                service = true;
+            }
+            for (int a = resRange[0]; a < resRange[1]; a++) {
+                if (store.atomHashes[a].isEmpty()) continue;
+                String key = store.atomKeys[a];
+                if (attributed.contains(key) && !unassigned.contains(key)) continue;
+                resources.add(decodeResource(key));
+            }
+            return new LookupIndex(byTask, resources, service);
+        }
+
         static LookupIndex build(Map<String, String> golden, Iterable<List<String>> witnesses) {
             List<String> dynamicKeys = DynamicAtoms.dynamicKeys(golden);
             if (dynamicKeys.isEmpty()) return new LookupIndex(Map.of(), List.of(), false);
@@ -1388,14 +1556,139 @@ public final class TaskEnvironmentAnalysis {
     private static final class ShadowAndScannerCache {
         private final TaskEnvironments.Computed curTaskEnv;
         private final Map<String, EntrySnapshot> currentEntryCache;
-        private final Map<Path, ArchiveInfo> archiveCache = new HashMap<>();
-        private final Map<Path, String> scannerEntryCache = new HashMap<>();
-        private final Map<Path, String> testClassCheckCache = new HashMap<>();
+        private final TaskEnvironments.ManifestContext manifestContext;
+        private final ConcurrentHashMap<Path, ArchiveInfo> archiveCache = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Path, String> scannerEntryCache = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Path, String> dormantScannerEntryCache = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Path, String> testClassCheckCache = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Path, String> testRootScannerCache = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Path, PathStat> pathStatCache = new ConcurrentHashMap<>();
         private final Map<String, String> taskScannerCache = new HashMap<>();
 
-        ShadowAndScannerCache(TaskEnvironments.Computed curTaskEnv, Map<String, EntrySnapshot> currentEntryCache) {
+        ShadowAndScannerCache(
+                TaskEnvironments.Computed curTaskEnv,
+                Map<String, EntrySnapshot> currentEntryCache,
+                TaskEnvironments.ManifestContext manifestContext) {
             this.curTaskEnv = curTaskEnv;
             this.currentEntryCache = currentEntryCache;
+            this.manifestContext = manifestContext;
+        }
+
+        private Path resolveReal(String rawEntry) {
+            return manifestContext != null
+                    ? manifestContext.resolveRealPath(rawEntry)
+                    : TaskEnvironments.realPath(Path.of(rawEntry));
+        }
+
+        PathStat stat(Path p) {
+            return pathStatCache.computeIfAbsent(p, PathStat::of);
+        }
+
+        /**
+         * Pre-populates scanner, archive manifest, and class-shadowing caches in parallel across
+         * all unique test class roots and classpath entries of narrowing-candidate tasks, opening
+         * each unique JAR at most once instead of up to 3-4 times single-threaded.
+         */
+        void prewarmForNarrowing(
+                List<AxiomRunner.ModuleClasspath> candidateRows,
+                Set<String> allChangedInternalNames) {
+            Set<Path> uniqueTestRoots = new LinkedHashSet<>();
+            Set<Path> uniqueEntries = new LinkedHashSet<>();
+            for (AxiomRunner.ModuleClasspath row : candidateRows) {
+                boolean hasExplicit = false;
+                for (Path dir : row.launch().testClassesDirs()) {
+                    PathStat st = stat(dir);
+                    if (st.exists()) {
+                        hasExplicit = true;
+                        if (st.isDirectory() && st.isReadable()) uniqueTestRoots.add(dir);
+                    }
+                }
+                if (!hasExplicit) {
+                    for (String entry : row.rawEntries()) {
+                        String lower = entry.replace('\\', '/').toLowerCase(Locale.ROOT);
+                        if (!entry.contains("Test") && !lower.substring(lower.lastIndexOf('/') + 1).contains("test")
+                                && !lower.contains("/test/")) {
+                            continue;
+                        }
+                        Path dir = Path.of(entry);
+                        PathStat st = stat(dir);
+                        if (st.isDirectory() && st.isReadable()) uniqueTestRoots.add(dir);
+                    }
+                }
+                for (String rawEntry : row.rawEntries()) {
+                    uniqueEntries.add(resolveReal(rawEntry));
+                }
+            }
+
+            if (!uniqueTestRoots.isEmpty()) {
+                uniqueTestRoots.parallelStream().forEach(this::scanTestRootForArchUnit);
+            }
+            if (!uniqueEntries.isEmpty()) {
+                List<String> probeClasses = new ArrayList<>(allChangedInternalNames);
+                uniqueEntries.parallelStream().forEach(entryPath -> prewarmClasspathEntry(entryPath, probeClasses));
+            }
+        }
+
+        private String scanTestRootForArchUnit(Path root) {
+            return testRootScannerCache.computeIfAbsent(root, r -> {
+                try (java.util.stream.Stream<Path> walk = Files.walk(r)) {
+                    List<Path> classFiles = walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".class"))
+                            .toList();
+                    for (Path cf : classFiles) {
+                        String check = testClassCheckCache.computeIfAbsent(
+                                cf, ShadowAndScannerCache::checkTestClassForArchUnit);
+                        if (!check.isEmpty()) {
+                            return check + " (" + cf.getFileName() + ")";
+                        }
+                    }
+                    return "";
+                } catch (IOException | RuntimeException e) {
+                    return "unreadable test classes root blocks scanner check: " + r.getFileName();
+                }
+            });
+        }
+
+        private void prewarmClasspathEntry(Path entryPath, List<String> probeClasses) {
+            PathStat st = stat(entryPath);
+            if (!st.exists()) return;
+            if (st.isDirectory()) {
+                scannerEntryCache.computeIfAbsent(entryPath, p -> scanDirectoryForScannerFramework(p, st));
+                return;
+            }
+            if (!st.isRegularFile()) {
+                scannerEntryCache.putIfAbsent(entryPath,
+                        "unsupported classpath entry blocks scanner check: " + entryPath.getFileName());
+                return;
+            }
+            try {
+                if (!TaskEnvironments.looksLikeZip(entryPath)) {
+                    scannerEntryCache.putIfAbsent(entryPath, "");
+                    dormantScannerEntryCache.putIfAbsent(entryPath, "invalid ArchUnit archive");
+                    archiveCache.putIfAbsent(entryPath, ArchiveInfo.UNREADABLE);
+                    return;
+                }
+            } catch (IOException e) {
+                String msg = "unreadable classpath archive blocks scanner check: " + entryPath.getFileName();
+                scannerEntryCache.putIfAbsent(entryPath, msg);
+                dormantScannerEntryCache.putIfAbsent(entryPath, msg);
+                archiveCache.putIfAbsent(entryPath, ArchiveInfo.UNREADABLE);
+                return;
+            }
+            // Single ZipFile open extracts scanner markers (normal + dormant), manifest Class-Path /
+            // Multi-Release flags, AND probes all changed internal names for shadowing!
+            try (ZipFile zip = new ZipFile(entryPath.toFile())) {
+                String normalBlock = scanZipForScannerFramework(zip, entryPath, false);
+                String dormantBlock = scanZipForScannerFramework(zip, entryPath, true);
+                scannerEntryCache.putIfAbsent(entryPath, normalBlock);
+                dormantScannerEntryCache.putIfAbsent(entryPath, dormantBlock);
+                ArchiveInfo info = ArchiveInfo.loadFromOpenZip(zip, probeClasses);
+                archiveCache.putIfAbsent(entryPath, info);
+            } catch (IOException e) {
+                String msg = "unreadable classpath archive blocks scanner check: " + entryPath.getFileName();
+                scannerEntryCache.putIfAbsent(entryPath, msg);
+                dormantScannerEntryCache.putIfAbsent(entryPath, msg);
+                archiveCache.putIfAbsent(entryPath, ArchiveInfo.UNREADABLE);
+            }
         }
 
         String checkTaskForClasspathScanners(AxiomRunner.ModuleClasspath row, boolean archUnitAbsent) {
@@ -1410,8 +1703,9 @@ public final class TaskEnvironmentAnalysis {
             // 1. Walk effective test roots directly (do NOT drop traversal failures silently!)
             List<Path> testRoots = new ArrayList<>();
             for (Path dir : row.launch().testClassesDirs()) {
-                if (Files.exists(dir)) {
-                    if (!Files.isDirectory(dir) || !Files.isReadable(dir)) {
+                PathStat st = stat(dir);
+                if (st.exists()) {
+                    if (!st.isDirectory() || !st.isReadable()) {
                         return "unreadable test classes root blocks scanner check: " + dir.getFileName();
                     }
                     testRoots.add(dir);
@@ -1425,8 +1719,9 @@ public final class TaskEnvironmentAnalysis {
                         continue;
                     }
                     Path dir = Path.of(entry);
-                    if (Files.isDirectory(dir)) {
-                        if (!Files.isReadable(dir)) {
+                    PathStat st = stat(dir);
+                    if (st.isDirectory()) {
+                        if (!st.isReadable()) {
                             return "unreadable test classes root blocks scanner check: " + dir.getFileName();
                         }
                         testRoots.add(dir);
@@ -1434,33 +1729,25 @@ public final class TaskEnvironmentAnalysis {
                 }
             }
             for (Path root : testRoots) {
-                try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
-                    List<Path> classFiles = walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".class"))
-                            .toList();
-                    for (Path cf : classFiles) {
-                        String check = testClassCheckCache.computeIfAbsent(
-                                cf, ShadowAndScannerCache::checkTestClassForArchUnit);
-                        if (!check.isEmpty()) {
-                            return check + " (" + cf.getFileName() + ")";
-                        }
-                    }
-                } catch (IOException | RuntimeException e) {
-                    return "unreadable test classes root blocks scanner check: " + root.getFileName();
-                }
+                String rootBlock = scanTestRootForArchUnit(root);
+                if (!rootBlock.isEmpty()) return rootBlock;
             }
             // 2. Check ALL runtime classpath entries (exploded directories AND any ZIP/JAR archive)
             for (String rawEntry : row.rawEntries()) {
-                Path entryPath = TaskEnvironments.realPath(Path.of(rawEntry));
-                if (!Files.exists(entryPath)) {
+                Path entryPath = resolveReal(rawEntry);
+                PathStat st = stat(entryPath);
+                if (!st.exists()) {
                     return "missing classpath entry blocks scanner check: " + entryPath.getFileName();
                 }
                 String lower = entryPath.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
                 // Only consider ordinary ArchUnit artifacts when the entire task positively
                 // attested absence. Test bytecode, other scanners and unreadable inputs still veto.
-                boolean dormant = archUnitAbsent && Files.isRegularFile(entryPath)
-                        && entryPath.getFileName().toString().matches("archunit(?:-junit4)?-[0-9.]+[.]jar");
+                boolean dormant = archUnitAbsent && st.isRegularFile()
+                        && entryPath.getFileName().toString()
+                                .matches("archunit(?:-junit(?:4|5(?:-(?:api|engine(?:-api)?))?))?-[0-9.]+[.]jar");
                 if (dormant) {
-                    String block = scanEntryForScannerFramework(entryPath, true);
+                    String block = dormantScannerEntryCache.computeIfAbsent(
+                            entryPath, p -> scanEntryForScannerFramework(p, true));
                     if (!block.isEmpty()) return block;
                     continue;
                 }
@@ -1498,26 +1785,46 @@ public final class TaskEnvironmentAnalysis {
             return -1;
         }
 
+        private static String scanDirectoryForScannerFramework(Path entryPath, PathStat st) {
+            if (!st.isReadable()) {
+                return "unreadable classpath directory blocks scanner check: " + entryPath.getFileName();
+            }
+            for (String dirMarker : SCANNER_DIR_MARKERS) {
+                if (Files.exists(entryPath.resolve(dirMarker))) {
+                    return "classpath scanner package in directory " + entryPath.getFileName() + " (" + dirMarker + ")";
+                }
+            }
+            for (String clsMarker : SCANNER_CLASS_MARKERS) {
+                if (Files.exists(entryPath.resolve(clsMarker))) {
+                    return "classpath scanner class in directory " + entryPath.getFileName() + " (" + clsMarker + ")";
+                }
+            }
+            return "";
+        }
+
+        private static String scanZipForScannerFramework(ZipFile zip, Path entryPath, boolean dormant) {
+            for (String dirMarker : SCANNER_DIR_MARKERS) {
+                if (dormant && dirMarker.equals("com/tngtech/archunit")) continue;
+                if (zip.getEntry(dirMarker + "/") != null) {
+                    return "classpath scanner framework in " + entryPath.getFileName() + " (" + dirMarker + "/)";
+                }
+            }
+            for (String clsMarker : SCANNER_CLASS_MARKERS) {
+                if (dormant && clsMarker.startsWith("com/tngtech/archunit/")) continue;
+                if (zip.getEntry(clsMarker) != null) {
+                    return "classpath scanner framework in " + entryPath.getFileName() + " (" + clsMarker + ")";
+                }
+            }
+            return "";
+        }
+
         private static String scanEntryForScannerFramework(Path entryPath) {
             return scanEntryForScannerFramework(entryPath, false);
         }
 
         private static String scanEntryForScannerFramework(Path entryPath, boolean dormant) {
             if (Files.isDirectory(entryPath)) {
-                if (!Files.isReadable(entryPath)) {
-                    return "unreadable classpath directory blocks scanner check: " + entryPath.getFileName();
-                }
-                for (String dirMarker : SCANNER_DIR_MARKERS) {
-                    if (Files.exists(entryPath.resolve(dirMarker))) {
-                        return "classpath scanner package in directory " + entryPath.getFileName() + " (" + dirMarker + ")";
-                    }
-                }
-                for (String clsMarker : SCANNER_CLASS_MARKERS) {
-                    if (Files.exists(entryPath.resolve(clsMarker))) {
-                        return "classpath scanner class in directory " + entryPath.getFileName() + " (" + clsMarker + ")";
-                    }
-                }
-                return "";
+                return scanDirectoryForScannerFramework(entryPath, PathStat.of(entryPath));
             }
             if (!Files.isRegularFile(entryPath)) {
                 return "unsupported classpath entry blocks scanner check: " + entryPath.getFileName();
@@ -1530,19 +1837,7 @@ public final class TaskEnvironmentAnalysis {
                 return "unreadable classpath archive blocks scanner check: " + entryPath.getFileName();
             }
             try (ZipFile zip = new ZipFile(entryPath.toFile())) {
-                for (String dirMarker : SCANNER_DIR_MARKERS) {
-                    if (dormant && dirMarker.equals("com/tngtech/archunit")) continue;
-                    if (zip.getEntry(dirMarker + "/") != null) {
-                        return "classpath scanner framework in " + entryPath.getFileName() + " (" + dirMarker + "/)";
-                    }
-                }
-                for (String clsMarker : SCANNER_CLASS_MARKERS) {
-                    if (dormant && clsMarker.startsWith("com/tngtech/archunit/")) continue;
-                    if (zip.getEntry(clsMarker) != null) {
-                        return "classpath scanner framework in " + entryPath.getFileName() + " (" + clsMarker + ")";
-                    }
-                }
-                return "";
+                return scanZipForScannerFramework(zip, entryPath, dormant);
             } catch (IOException e) {
                 return "unreadable classpath archive blocks scanner check: " + entryPath.getFileName();
             }
@@ -1579,8 +1874,9 @@ public final class TaskEnvironmentAnalysis {
 
             // 2. Check every runtime classpath entry of this task (batched per entry!)
             for (String rawEntry : row.rawEntries()) {
-                Path entryReal = TaskEnvironments.realPath(Path.of(rawEntry));
-                if (!Files.exists(entryReal)) {
+                Path entryReal = resolveReal(rawEntry);
+                PathStat st = stat(entryReal);
+                if (!st.exists()) {
                     return "unreadable/missing classpath entry blocks shadowing check: " + entryReal.getFileName();
                 }
 
@@ -1617,8 +1913,8 @@ public final class TaskEnvironmentAnalysis {
                     continue;
                 }
 
-                if (Files.isDirectory(entryReal)) {
-                    if (!Files.isReadable(entryReal)) {
+                if (st.isDirectory()) {
+                    if (!st.isReadable()) {
                         return "unreadable classpath directory blocks shadowing check: " + entryReal.getFileName();
                     }
                     String otherRel = curTaskEnv.realPathToRelPath().get(entryReal);
@@ -1681,12 +1977,13 @@ public final class TaskEnvironmentAnalysis {
     }
 
     private static final class ArchiveInfo {
+        static final ArchiveInfo UNREADABLE = new ArchiveInfo(true, false, false, Set.of(), Set.of());
         private final boolean unreadable;
         private final boolean hasManifestClassPath;
         private final boolean multiRelease;
         private final Set<String> versionedClasses;
         private final Set<String> allMultiReleaseClasses;
-        private final Map<String, Boolean> lookupCache = new HashMap<>();
+        private final ConcurrentHashMap<String, Boolean> lookupCache = new ConcurrentHashMap<>();
 
         private ArchiveInfo(
                 boolean unreadable,
@@ -1709,51 +2006,62 @@ public final class TaskEnvironmentAnalysis {
 
         static ArchiveInfo load(Path archive) {
             try (ZipFile zip = new ZipFile(archive.toFile())) {
-                boolean hasCp = false;
-                boolean mr = false;
-                // Check META-INF/MANIFEST.MF case-insensitively (JDK JarFile accepts META-INF/manifest.mf!)
-                List<ZipEntry> allEntries = new ArrayList<>();
-                Enumeration<? extends ZipEntry> en = zip.entries();
-                while (en.hasMoreElements()) {
-                    ZipEntry e = en.nextElement();
-                    if (e.isDirectory()) continue;
-                    allEntries.add(e);
-                    if ("META-INF/MANIFEST.MF".equalsIgnoreCase(e.getName())) {
-                        try (InputStream in = zip.getInputStream(e)) {
-                            Manifest mf = new Manifest(in);
-                            Attributes main = mf.getMainAttributes();
-                            String cp = main.getValue(Attributes.Name.CLASS_PATH);
-                            if (cp != null && !cp.isBlank()) hasCp = true;
-                            String mrVal = main.getValue("Multi-Release");
-                            if ("true".equalsIgnoreCase(mrVal == null ? null : mrVal.trim())) mr = true;
-                        } catch (IOException badMf) {
-                            return new ArchiveInfo(true, false, false, Set.of(), Set.of());
-                        }
-                    }
-                }
-                if (!mr) {
-                    return new ArchiveInfo(false, hasCp, false, Set.of(), Set.of());
-                }
-                Set<String> versioned = new HashSet<>();
-                Set<String> allClasses = new HashSet<>();
-                for (ZipEntry e : allEntries) {
-                    String name = e.getName();
-                    if (!name.endsWith(".class")) continue;
-                    if (name.startsWith("META-INF/versions/")) {
-                        int slash = name.indexOf('/', "META-INF/versions/".length());
-                        if (slash > 0 && slash + 1 < name.length() - 6) {
-                            String cls = name.substring(slash + 1, name.length() - 6);
-                            versioned.add(cls);
-                            allClasses.add(cls);
-                        }
-                    } else {
-                        allClasses.add(name.substring(0, name.length() - 6));
-                    }
-                }
-                return new ArchiveInfo(false, hasCp, true, versioned, allClasses);
+                return loadFromOpenZip(zip, List.of());
             } catch (IOException e) {
-                return new ArchiveInfo(true, false, false, Set.of(), Set.of());
+                return UNREADABLE;
             }
+        }
+
+        static ArchiveInfo loadFromOpenZip(ZipFile zip, List<String> probeClasses) {
+            boolean hasCp = false;
+            boolean mr = false;
+            // Check META-INF/MANIFEST.MF case-insensitively (JDK JarFile accepts META-INF/manifest.mf!)
+            Enumeration<? extends ZipEntry> en = zip.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry e = en.nextElement();
+                if (e.isDirectory()) continue;
+                String ename = e.getName();
+                if (ename.length() == 20 && "META-INF/MANIFEST.MF".equalsIgnoreCase(ename)) {
+                    try (InputStream in = zip.getInputStream(e)) {
+                        Manifest mf = new Manifest(in);
+                        Attributes main = mf.getMainAttributes();
+                        String cp = main.getValue(Attributes.Name.CLASS_PATH);
+                        if (cp != null && !cp.isBlank()) hasCp = true;
+                        String mrVal = main.getValue("Multi-Release");
+                        if ("true".equalsIgnoreCase(mrVal == null ? null : mrVal.trim())) mr = true;
+                    } catch (IOException badMf) {
+                        return UNREADABLE;
+                    }
+                }
+            }
+            if (!mr) {
+                ArchiveInfo info = new ArchiveInfo(false, hasCp, false, Set.of(), Set.of());
+                for (String cls : probeClasses) {
+                    info.lookupCache.put(cls, zip.getEntry(cls + ".class") != null);
+                }
+                return info;
+            }
+            // Re-scan entries for Multi-Release JARs (rare) so we capture entries seen before MANIFEST.MF too
+            Set<String> versioned = new HashSet<>();
+            Set<String> allClasses = new HashSet<>();
+            Enumeration<? extends ZipEntry> mrEn = zip.entries();
+            while (mrEn.hasMoreElements()) {
+                ZipEntry e = mrEn.nextElement();
+                if (e.isDirectory()) continue;
+                String name = e.getName();
+                if (!name.endsWith(".class")) continue;
+                if (name.startsWith("META-INF/versions/")) {
+                    int slash = name.indexOf('/', "META-INF/versions/".length());
+                    if (slash > 0 && slash + 1 < name.length() - 6) {
+                        String cls = name.substring(slash + 1, name.length() - 6);
+                        versioned.add(cls);
+                        allClasses.add(cls);
+                    }
+                } else {
+                    allClasses.add(name.substring(0, name.length() - 6));
+                }
+            }
+            return new ArchiveInfo(false, hasCp, true, versioned, allClasses);
         }
 
         /** Batches uncached class-entry probes into a single ZipFile open. */
