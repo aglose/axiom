@@ -621,14 +621,16 @@ public final class AxiomMain {
         Set<String> toRun = new TreeSet<>();
         Map<String, List<String>> reasons = new TreeMap<>();
 
-        // A test is impacted by each changed atom its witness holds (excluding narrowed TASK: atoms).
+        // A narrowed task still affects witnesses with service or colliding resource lookups.
         Set<String> changedLookup = new HashSet<>(changedAtoms);
         changedLookup.removeAll(taskAnalysis.narrowedTasks());
-        if (!changedLookup.isEmpty()) {
+        boolean checkLookups = !taskAnalysis.retainedLookups().isEmpty();
+        if (!changedLookup.isEmpty() || checkLookups) {
             for (WitnessRecord rec : golden.tests.values()) {
                 Set<String> impactedBy = null;
                 for (String atom : rec.atoms) {
-                    if (changedLookup.contains(atom)) {
+                    if (changedLookup.contains(atom)
+                            || (checkLookups && TaskEnvironments.isTaskAtom(atom) && taskAnalysis.retainsTask(atom, rec.atoms))) {
                         if (impactedBy == null) impactedBy = new TreeSet<>();
                         impactedBy.add(atom);
                     }

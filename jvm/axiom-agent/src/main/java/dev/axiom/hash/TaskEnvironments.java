@@ -447,7 +447,7 @@ public final class TaskEnvironments {
                         if (b != null) {
                             if (retainInventories && b.classInventory() != null) {
                                 entrySnapshots.putIfAbsent(classified.relPath(),
-                                        new TaskEnvironmentAnalysis.EntrySnapshot(b.inventoryDigest(), b.classInventory(), b.enclosingMethods()));
+                                        new TaskEnvironmentAnalysis.EntrySnapshot(b.inventoryDigest(), b.classInventory(), b.removalEvidence()));
                             }
                             entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
                                     EntryKind.REPO_CLASSES_DIR, classified.relPath(),
@@ -476,7 +476,7 @@ public final class TaskEnvironments {
                         if (b != null) {
                             if (retainInventories && b.classInventory() != null) {
                                 entrySnapshots.putIfAbsent(classified.relPath(),
-                                        new TaskEnvironmentAnalysis.EntrySnapshot(b.inventoryDigest(), b.classInventory(), b.enclosingMethods()));
+                                        new TaskEnvironmentAnalysis.EntrySnapshot(b.inventoryDigest(), b.classInventory(), b.removalEvidence()));
                             }
                             entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
                                     EntryKind.REPO_MOD_JAR, classified.relPath(),
@@ -733,7 +733,7 @@ public final class TaskEnvironments {
             MessageDigest resourcesMd = sha256();
             MessageDigest cbytesMd = sha256();
             TreeMap<String, Integer> inventory = retainInventory ? new TreeMap<>() : null;
-            Map<String, String> enclosingMethods = new HashMap<>();
+            Map<String, String> removalEvidence = new HashMap<>();
             List<String> flatNames = retainInventory ? null : new ArrayList<>(Math.min(entries.size(), 1024));
             byte[] buf = new byte[16384];
             int occurrence = 0;
@@ -770,8 +770,8 @@ public final class TaskEnvironments {
                         updateField(md, "CBYTES", rawHash);
                     }
                     if (retainInventory && !unverified && occurrence == 0) {
-                        String method = TaskEnvironmentAnalysis.generatedEnclosingMethod(internalName, bytes);
-                        if (method != null) enclosingMethods.put(internalName, method);
+                        String evidence = TaskEnvironmentAnalysis.generatedClassEvidence(internalName, bytes);
+                        if (evidence != null) removalEvidence.put(internalName, evidence);
                     }
                     if (unverified || occurrence > 0) {
                         updateField(cbytesMd, "CNAME", name);
@@ -796,7 +796,7 @@ public final class TaskEnvironments {
                     hex16(cbytesMd.digest()),
                     invDigest,
                     inventory,
-                    enclosingMethods);
+                    removalEvidence);
         } catch (IOException e) {
             String fallback = hashPathContent(jarFile, new boolean[1]);
             return new TaskEnvironmentAnalysis.EntryBreakdown(

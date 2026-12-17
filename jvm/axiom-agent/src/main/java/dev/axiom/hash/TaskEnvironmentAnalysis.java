@@ -54,7 +54,7 @@ import org.objectweb.asm.TypePath;
  *       {@code TASK_RES:} invalidation (including added/removed class counts and example names).</li>
  *   <li>Narrow witnessed-test selection strictly when a {@code TASK:} change consists solely of
  *       non-shadowing, unique-loose-matched Kotlin compiler-generated classes in a repo module
- *       JAR (new private-only file facades or added/removed enclosed coroutine/lambda classes),
+ *       JAR (private-only file facades or enclosed coroutine/lambda classes),
  *       provided all sealed baseline witnesses in that task were captured by a v2+ recorder with
  *       full class-availability probes.</li>
  * </ol>
@@ -142,7 +142,17 @@ public final class TaskEnvironmentAnalysis {
     /** Result of analyzing all changed {@code TASK:} and {@code TASK_RES:} atoms during {@code select}. */
     public record AnalysisResult(
             Set<String> narrowedTasks,
-            Map<String, TaskChangeDetail> taskChanges) {
+            Map<String, TaskChangeDetail> taskChanges,
+            Map<String, Set<String>> retainedLookups) {
+        public AnalysisResult(Set<String> narrowedTasks, Map<String, TaskChangeDetail> taskChanges) {
+            this(narrowedTasks, taskChanges, Map.of());
+        }
+
+        public boolean retainsTask(String task, List<String> witness) {
+            Set<String> keys = retainedLookups.get(task);
+            return keys != null && !Collections.disjoint(keys, witness);
+        }
+
         public static final AnalysisResult EMPTY = new AnalysisResult(Set.of(), Map.of());
     }
 
@@ -154,7 +164,7 @@ public final class TaskEnvironmentAnalysis {
             String cbytesDigest,
             String inventoryDigest,
             TreeMap<String, Integer> classInventory,
-            Map<String, String> enclosingMethods) {
+            Map<String, String> removalEvidence) {
         EntryBreakdown(String full, String primary, String secondary, String bytes,
                 String inventoryDigest, TreeMap<String, Integer> inventory) {
             this(full, primary, secondary, bytes, inventoryDigest, inventory, Map.of());
@@ -188,19 +198,23 @@ public final class TaskEnvironmentAnalysis {
     record EntrySnapshot(
             String inventoryDigest,
             TreeMap<String, Integer> classInventory,
-            Map<String, String> enclosingMethods) {
+            Map<String, String> removalEvidence) {
         EntrySnapshot(String inventoryDigest, TreeMap<String, Integer> inventory) {
             this(inventoryDigest, inventory, Map.of());
         }
     }
 
+    private static final String PRIVATE_FACADE = "private-const-facade";
+
     // Only the recording still has the old bytecode. Record a positive proof, never infer
     // Kotlin provenance from a dollar sign or an anonymous class name at selection time.
-    static String generatedEnclosingMethod(String name, byte[] bytes) {
-        if (name.indexOf('$') < 0) return null;
+    static String generatedClassEvidence(String name, byte[] bytes) {
+        if (name.indexOf('$') < 0 && !name.endsWith("Kt")) return null;
         try {
             ParsedClassShape shape = JarBytecodeInspector.parseClassShape(bytes);
-            if (!name.equals(shape.internalName()) || !JarBytecodeInspector.isKotlinEnclosedLambdaShape(shape)
+            if (!name.equals(shape.internalName())) return null;
+            if (JarBytecodeInspector.isPrivateOnlyKotlinFileFacade(shape)) return PRIVATE_FACADE;
+            if (!JarBytecodeInspector.isKotlinEnclosedLambdaShape(shape)
                     || (shape.access() & (Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED)) != 0
                     || !name.startsWith(shape.outerOwner() + "$")) return null;
             return "M:" + shape.outerOwner() + "#" + shape.outerMethodName() + shape.outerMethodDesc();
@@ -457,8 +471,8 @@ public final class TaskEnvironmentAnalysis {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(256, snap.classInventory().size() * 24));
             DataOutputStream dos = new DataOutputStream(baos);
-            boolean withOwners = !snap.enclosingMethods().isEmpty();
-            dos.writeByte(withOwners ? 2 : 1);
+            boolean withEvidence = !snap.removalEvidence().isEmpty();
+            dos.writeByte(withEvidence ? 2 : 1);
             writeString(dos, snap.inventoryDigest());
             writeVarInt(dos, snap.classInventory().size());
             String prev = "";
@@ -468,7 +482,7 @@ public final class TaskEnvironmentAnalysis {
                 writeVarInt(dos, prefix);
                 writeString(dos, name.substring(prefix));
                 writeVarInt(dos, e.getValue());
-                if (withOwners) writeString(dos, snap.enclosingMethods().getOrDefault(name, ""));
+                if (withEvidence) writeString(dos, snap.removalEvidence().getOrDefault(name, ""));
                 prev = name;
             }
             dos.flush();
@@ -482,7 +496,7 @@ public final class TaskEnvironmentAnalysis {
         DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bytes));
         int ver = dis.readUnsignedByte();
         if (ver != 1 && ver != 2) throw new IOException("unsupported entry record version " + ver);
-        Map<String, String> owners = new HashMap<>();
+        Map<String, String> evidence = new HashMap<>();
         String invDigest = readString(dis);
         int count = readVarInt(dis);
         if (count < 0 || count > MAX_DECODED_INVENTORY_ENTRIES) {
@@ -510,19 +524,19 @@ public final class TaskEnvironmentAnalysis {
             inv.put(full, mult);
             if (ver == 2) {
                 String method = readString(dis);
-                if (!method.isEmpty()) {
+                if (!method.isEmpty() && !PRIVATE_FACADE.equals(method)) {
                     int sep = method.indexOf('#');
                     if (!method.startsWith("M:") || sep <= 2 || !full.startsWith(method.substring(2, sep) + "$")
                             || method.indexOf('(', sep) <= sep + 1) {
                         throw new IOException("invalid enclosing method in inventory");
                     }
-                    owners.put(full, method);
                 }
+                if (!method.isEmpty()) evidence.put(full, method);
             }
             prev = full;
         }
         if (dis.read() != -1) throw new IOException("trailing bytes in entry metadata");
-        return new EntrySnapshot(invDigest, inv, owners);
+        return new EntrySnapshot(invDigest, inv, evidence);
     }
 
     // ---- Analysis & Strict Tier-1 Narrowing -------------------------------------------------
@@ -604,6 +618,7 @@ public final class TaskEnvironmentAnalysis {
         }
 
         LookupIndex lookups = null;
+        Map<String, Set<String>> retainedLookups = new HashMap<>();
         ShadowAndScannerCache sharedCache = new ShadowAndScannerCache(curTaskEnv, currentEntryCache);
 
         Set<String> narrowedTasks = new TreeSet<>();
@@ -876,11 +891,11 @@ public final class TaskEnvironmentAnalysis {
             }
 
             if (lookups == null) lookups = LookupIndex.build(goldenAtoms, witnessAtoms);
-            List<String> decodedResLookups = lookups.resources(taskAtomKey);
-            if (lookups.hasServices(taskAtomKey)) {
+            List<String> decodedResLookups = lookups.unattributedResources();
+            if (lookups.unattributedService()) {
                 details.put(taskAtomKey, new TaskChangeDetail(
                         taskAtomKey, false,
-                        "conservative: baseline tracks ServiceLoader (SVC:) lookups",
+                        "conservative: unattributed ServiceLoader (SVC:) lookup",
                         changes));
                 continue;
             }
@@ -901,6 +916,7 @@ public final class TaskEnvironmentAnalysis {
             }
 
             // A removed class can expose another definition. Check both directions for shadowing.
+            Set<String> narrowedKinds = new LinkedHashSet<>();
             int removedCount = 0;
             Map<String, String> changedClassToSourceRel = new HashMap<>();
             List<String> inventoryChanges = new ArrayList<>();
@@ -911,20 +927,28 @@ public final class TaskEnvironmentAnalysis {
                     gateFailure = "cannot read module JAR " + cand.relPath();
                     break;
                 }
+                Set<String> removedInJar = Set.copyOf(cand.removedClasses());
                 for (String cls : cand.removedClasses()) {
-                    String method = cand.baseline().enclosingMethods().get(cls);
-                    if (method == null || cand.baseline().classInventory().get(cls) != 1) {
-                        gateFailure = "class removed without verified Kotlin enclosure: " + cls;
+                    String evidence = cand.baseline().removalEvidence().get(cls);
+                    if (evidence == null || cand.baseline().classInventory().get(cls) != 1) {
+                        gateFailure = "class removed without verified Kotlin bytecode: " + cls;
                         break;
                     }
-                    String owner = method.substring(2, method.indexOf('#'));
-                    String header = "H:" + owner;
-                    if (cand.baseline().classInventory().getOrDefault(owner, 0) != 1
-                            || !goldenAtoms.containsKey(header) || !currentAtoms.containsKey(header)
-                            || !goldenAtoms.containsKey(method)
-                            || !(semanticChangedAtoms.contains(header) || semanticChangedAtoms.contains(method))) {
-                        gateFailure = "missing or unchanged enclosing owner for removed class " + cls;
-                        break;
+                    if (PRIVATE_FACADE.equals(evidence)) {
+                        narrowedKinds.add("removed private-only Kotlin file facade");
+                    } else {
+                        // A nested lambda may disappear with its parent. Every removed parent must
+                        // pass this same loop, and the decoder requires a strictly shorter owner name.
+                        String owner = evidence.substring(2, evidence.indexOf('#'));
+                        String header = "H:" + owner;
+                        if (cand.baseline().classInventory().getOrDefault(owner, 0) != 1
+                                || !goldenAtoms.containsKey(header) || !goldenAtoms.containsKey(evidence)
+                                || !(currentAtoms.containsKey(header) || removedInJar.contains(owner))
+                                || !(semanticChangedAtoms.contains(header) || semanticChangedAtoms.contains(evidence))) {
+                            gateFailure = "missing or unchanged enclosing owner for removed class " + cls;
+                            break;
+                        }
+                        narrowedKinds.add("removed enclosed Kotlin coroutine/lambda");
                     }
                     if (!goldenAtoms.containsKey("H:" + cls) || currentAtoms.containsKey("H:" + cls)
                             || safeLooseHashes.containsKey(cls) || !semanticChangedAtoms.contains("H:" + cls)) {
@@ -975,8 +999,6 @@ public final class TaskEnvironmentAnalysis {
             }
 
             // Gate E: Strict Tier-1 Kotlin bytecode shape + owner/change verification (close each JAR promptly)
-            Set<String> narrowedKinds = new LinkedHashSet<>();
-            if (removedCount > 0) narrowedKinds.add("removed enclosed Kotlin coroutine/lambda");
             if (gateFailure == null) {
                 for (JarInventoryDelta cand : jarCandidates) {
                     Path jarPath = curTaskEnv.relPathToRealPath().get(cand.relPath());
@@ -1001,15 +1023,18 @@ public final class TaskEnvironmentAnalysis {
                         taskAtomKey, false, "conservative: " + gateFailure, changes));
             } else {
                 narrowedTasks.add(taskAtomKey);
+                Set<String> retained = lookups.affectedKeys(taskAtomKey, inventoryChanges);
+                if (!retained.isEmpty()) retainedLookups.put(taskAtomKey, retained);
                 String status = "narrowed (" + String.join(", ", narrowedKinds) + "; "
                         + (inventoryChanges.size() - removedCount) + " added class(es)"
                         + (removedCount == 0 ? "" : ", " + removedCount + " removed class(es)") + ")"
+                        + (retained.isEmpty() ? "" : "; retaining witnesses with ServiceLoader or colliding resource lookups")
                         + (taskResChanged ? "; TASK_RES: still invalidates Robolectric witnesses" : "");
                 details.put(taskAtomKey, new TaskChangeDetail(taskAtomKey, true, status, changes));
             }
         }
 
-        return new AnalysisResult(narrowedTasks, details);
+        return new AnalysisResult(narrowedTasks, details, retainedLookups);
     }
 
     private record UnverifiedBytesDiagnostic(String detail, String blockReason) {}
@@ -1265,72 +1290,79 @@ public final class TaskEnvironmentAnalysis {
 
     // Witnesses are already unioned across every task that executed the test. A lookup
     // with missing attribution must still veto narrowing everywhere, including legacy callers.
-    private record LookupIndex(Map<String, List<String>> resourcesByTask, Set<String> serviceTasks) {
-        private static final String GLOBAL = "";
+    private record LookupIndex(Map<String, Set<String>> byTask, List<String> unattributedResources,
+            boolean unattributedService) {
 
         static LookupIndex build(Map<String, String> golden, Iterable<List<String>> witnesses) {
-            Map<String, Set<String>> owners = new HashMap<>();
+            List<String> dynamicKeys = DynamicAtoms.dynamicKeys(golden);
+            if (dynamicKeys.isEmpty()) return new LookupIndex(Map.of(), List.of(), false);
+            Map<String, Set<String>> byTask = new HashMap<>();
+            Set<String> attributed = new HashSet<>();
+            Set<String> unassigned = new HashSet<>();
             if (witnesses != null) {
                 for (List<String> atoms : witnesses) {
                     List<String> tasks = null;
                     for (String atom : atoms) {
                         if (!atom.startsWith(DynamicAtoms.SVC_PREFIX) && !atom.startsWith(DynamicAtoms.RES_PREFIX)) continue;
-                        if (tasks == null) {
-                            tasks = atoms.stream().filter(TaskEnvironments::isTaskAtom).toList();
-                            if (tasks.isEmpty()) tasks = List.of(GLOBAL);
+                        if (tasks == null) tasks = atoms.stream().filter(TaskEnvironments::isTaskAtom).toList();
+                        if (tasks.isEmpty()) unassigned.add(atom);
+                        for (String task : tasks) {
+                            byTask.computeIfAbsent(task, k -> new HashSet<>()).add(atom);
+                            attributed.add(atom);
                         }
-                        owners.computeIfAbsent(atom, k -> new HashSet<>()).addAll(tasks);
                     }
                 }
             }
-            Map<String, List<String>> resources = new HashMap<>();
-            Set<String> services = new HashSet<>();
-            for (String key : DynamicAtoms.dynamicKeys(golden)) {
-                Set<String> tasks = owners.getOrDefault(key, Set.of(GLOBAL));
+            List<String> resources = new ArrayList<>();
+            boolean service = false;
+            for (String key : dynamicKeys) {
+                if (attributed.contains(key) && !unassigned.contains(key)) continue;
+                if (key.startsWith(DynamicAtoms.SVC_PREFIX)) service = true;
+                if (key.startsWith(DynamicAtoms.RES_PREFIX)) resources.add(decodeResource(key));
+            }
+            return new LookupIndex(byTask, resources, service);
+        }
+
+        // Only after the entire inventory delta passes the task-wide safety checks can
+        // a lookup veto be restricted to witnesses that actually recorded that lookup.
+        Set<String> affectedKeys(String task, List<String> classes) {
+            Set<String> affected = new HashSet<>();
+            for (String key : byTask.getOrDefault(task, Set.of())) {
                 if (key.startsWith(DynamicAtoms.SVC_PREFIX)) {
-                    services.addAll(tasks);
-                } else if (key.startsWith(DynamicAtoms.RES_PREFIX)) {
-                    String path = AxiomProbes.decodeField(key.substring(DynamicAtoms.RES_PREFIX.length()));
-                    for (String task : tasks) resources.computeIfAbsent(task, k -> new ArrayList<>()).add(path);
+                    affected.add(key);
+                    continue;
+                }
+                String resource = decodeResource(key);
+                for (String cls : classes) {
+                    if (resourceCollision(cls, resource) != null) {
+                        affected.add(key);
+                        break;
+                    }
                 }
             }
-            return new LookupIndex(resources, services);
+            return affected;
         }
 
-        boolean hasServices(String task) {
-            return serviceTasks.contains(GLOBAL) || serviceTasks.contains(task);
-        }
-
-        List<String> resources(String task) {
-            List<String> local = resourcesByTask.getOrDefault(task, List.of());
-            if (!resourcesByTask.containsKey(GLOBAL)) return local;
-            List<String> result = new ArrayList<>(resourcesByTask.get(GLOBAL));
-            result.addAll(local);
-            return result;
+        private static String decodeResource(String key) {
+            return AxiomProbes.decodeField(key.substring(DynamicAtoms.RES_PREFIX.length()));
         }
     }
 
     private static String findResourceLookupCollision(String internalClassName, List<String> decodedResLookups) {
-        if (decodedResLookups == null || decodedResLookups.isEmpty()) return null;
-        String classRes = internalClassName + ".class";
         for (String res : decodedResLookups) {
-            if (res == null) continue;
-            String norm = res.replace('\\', '/');
-            while (norm.startsWith("/")) norm = norm.substring(1);
-            if (norm.isEmpty() || ".".equals(norm) || "/".equals(norm)) {
-                return "root resource lookup";
-            }
-            if (norm.equals(classRes)) {
-                return "RES:" + norm;
-            }
-            if (norm.endsWith(".kotlin_module")) {
-                return "RES:" + norm;
-            }
-            String dirPrefix = norm.endsWith("/") ? norm : (norm + "/");
-            if (internalClassName.startsWith(dirPrefix)) {
-                return "RES:" + norm;
-            }
+            String collision = resourceCollision(internalClassName, res);
+            if (collision != null) return collision;
         }
+        return null;
+    }
+
+    private static String resourceCollision(String internalClassName, String resource) {
+        String norm = resource.replace('\\', '/');
+        while (norm.startsWith("/")) norm = norm.substring(1);
+        if (norm.isEmpty() || ".".equals(norm)) return "root resource lookup";
+        String dirPrefix = norm.endsWith("/") ? norm : norm + "/";
+        if (norm.equals(internalClassName + ".class") || norm.endsWith(".kotlin_module")
+                || internalClassName.startsWith(dirPrefix)) return "RES:" + norm;
         return null;
     }
 
