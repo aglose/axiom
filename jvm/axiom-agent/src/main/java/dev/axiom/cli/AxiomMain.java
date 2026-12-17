@@ -621,30 +621,18 @@ public final class AxiomMain {
         Set<String> toRun = new TreeSet<>();
         Map<String, List<String>> reasons = new TreeMap<>();
 
-        // A test is impacted by each changed atom its witness holds (excluding narrowed TASK: atoms).
+        // A narrowed task still affects witnesses with service or colliding resource lookups.
         Set<String> changedLookup = new HashSet<>(changedAtoms);
         changedLookup.removeAll(taskAnalysis.narrowedTasks());
-        if (!changedLookup.isEmpty() || !taskAnalysis.narrowedTasks().isEmpty()) {
+        boolean checkLookups = !taskAnalysis.retainedLookups().isEmpty();
+        if (!changedLookup.isEmpty() || checkLookups) {
             for (WitnessRecord rec : golden.tests.values()) {
                 Set<String> impactedBy = null;
-                // Keep the raw task invalidation for every ServiceLoader observer. Only
-                // unrelated witnesses in fully observed class-isolated tasks can benefit.
-                boolean observedService = false;
-                boolean hasNarrowedTask = false;
                 for (String atom : rec.atoms) {
-                    if (atom.startsWith(DynamicAtoms.SVC_PREFIX)) observedService = true;
-                    if (TaskEnvironments.isTaskAtom(atom) && taskAnalysis.narrowedTasks().contains(atom)) {
-                        hasNarrowedTask = true;
-                    }
-                    if (changedLookup.contains(atom)) {
+                    if (changedLookup.contains(atom)
+                            || (checkLookups && TaskEnvironments.isTaskAtom(atom) && taskAnalysis.retainsTask(atom, rec.atoms))) {
                         if (impactedBy == null) impactedBy = new TreeSet<>();
                         impactedBy.add(atom);
-                    }
-                }
-                if (observedService && hasNarrowedTask) {
-                    if (impactedBy == null) impactedBy = new TreeSet<>();
-                    for (String atom : rec.atoms) {
-                        if (taskAnalysis.narrowedTasks().contains(atom)) impactedBy.add(atom);
                     }
                 }
                 if (impactedBy != null) {

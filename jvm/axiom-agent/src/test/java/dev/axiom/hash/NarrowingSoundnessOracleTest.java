@@ -22,6 +22,7 @@ class NarrowingSoundnessOracleTest {
         ADD_FACADE(FACADE, "demo.CoreKt"),
         ADD_SUSPEND(SUSPEND, "demo.Core$job$1"),
         ADD_LAMBDA(LAMBDA, "demo.Core$job$1"),
+        REMOVE_FACADE(BASE, "demo.CoreKt"),
         REMOVE_LAMBDA(BASE, "demo.Core$job$1"),
         REMOVE_SUSPEND(BASE, "demo.Core$job$1"),
         RENAME_JOB(SUSPEND.replace("job()", "later()"), "demo.Core$job$1"),
@@ -68,6 +69,7 @@ class NarrowingSoundnessOracleTest {
             throws Exception {
         var fixture = new SharedJarFixture(root);
         fixture.install(switch (edit) {
+            case REMOVE_FACADE -> FACADE;
             case REMOVE_LAMBDA -> LAMBDA;
             case REMOVE_SUSPEND, RENAME_JOB -> SUSPEND;
             default -> BASE;
@@ -86,7 +88,7 @@ class NarrowingSoundnessOracleTest {
         var before = fixture.snapshot(inputs);
         var entries = fixture.compileLooseOutputs(edit.source);
         boolean removes = edit == Mutation.REMOVE_LAMBDA || edit == Mutation.REMOVE_SUSPEND
-                || edit == Mutation.RENAME_JOB;
+                || edit == Mutation.REMOVE_FACADE || edit == Mutation.RENAME_JOB;
         if (removes) Files.delete(fixture.repo.resolve("core/build/classes/kotlin/debug").resolve(edit.entry()));
         if (edit == Mutation.ADD_RESOURCE) entries.put(RESOURCE, new byte[] {1, 2, 3});
         if (edit == Mutation.EDIT_MANIFEST) entries.put(MANIFEST, manifest(2026));
@@ -136,9 +138,9 @@ class NarrowingSoundnessOracleTest {
             }
         }
         if (edit == Mutation.SHADOW) {
-            // A tracked resource collision is checked before the classpath shadowing proof.
-            String guard = entry.equals(edit.entry()) ? "resource lookup collision" : "shadowing";
-            assertTrue(detail.narrowingStatus().contains(guard), diagnostic);
+            // Even a precisely attributed resource lookup must not bypass the task-wide shadow check.
+            assertTrue(detail.narrowingStatus().contains("shadowing"), diagnostic);
+            assertEquals(before.keySet(), selection.toRun(), diagnostic);
         }
     }
 }

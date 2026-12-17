@@ -4,6 +4,15 @@ title: Changelog
 
 # Changelog
 
+## v0.7.3
+
+### Reduce unnecessary test runs after Kotlin changes in shared JARs
+- **Skip unrelated tests after verified removals ([#39](https://github.com/aglose/axiom/pull/39)).** A fresh snapshot records bytecode evidence for private constant file facades, nested lambdas and coroutines. Removing the last private constant in a two-module fixture selected 0 of 6 tests. Stale outputs, shadowed classes and missing evidence still trigger a full task run.
+- **Keep lookup observers selected.** In a class-isolated fixture, a shared JAR edit selected the 2 tests with relevant service or resource lookups out of 9. Unattributed lookups retain the conservative fallback.
+- **Recognize unused ArchUnit dependencies.** Isolated captures can establish that ArchUnit never loaded. Active scanners and incomplete evidence still block narrowing.
+
+---
+
 ## v0.7.2
 
 ### Keep JaCoCo runtime coverage sealed and matched in either agent order

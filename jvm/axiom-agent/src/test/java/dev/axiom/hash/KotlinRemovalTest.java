@@ -86,6 +86,22 @@ class KotlinRemovalTest {
         assertTrue(result.taskChanges().get("TASK:feature:test").narrowingStatus().contains("ServiceLoader"));
     }
 
+    @Test void unattributedLookupStillProtectsAllConsumers() throws Exception {
+        var fixture = baseline();
+        var golden = AxiomMain.readGolden(fixture.golden);
+        removeLambda(fixture);
+        var rows = AxiomRunner.readManifest(fixture.manifest);
+        for (String key : Set.of("SVC:demo.Service", "RES:" + GENERATED)) {
+            var atoms = new TreeMap<>(golden.atoms());
+            atoms.put(key, "absent");
+            Path old = root.resolve("unattributed.axb");
+            AxiomBinaryStore.writeBinary(old, new AxiomMain.GoldenStore(atoms, golden.tests()));
+            var result = AxiomMain.computeSelection(fixture.repo, old, "android", rows);
+            assertFalse(result.taskChanges().get("TASK:app:test").narrowed(), key);
+            assertEquals(Set.of("demo.AppTest#pure"), result.toRun(), key);
+        }
+    }
+
     @Test void dormantArchUnitRequiresPositiveEvidenceFromEveryExecution() throws Exception {
         Path jar = writeJar(root.resolve("archunit-1.0.1.jar"), Map.of(
                 "com/tngtech/archunit/core/importer/ClassFileImporter.class", new byte[] {1}));
