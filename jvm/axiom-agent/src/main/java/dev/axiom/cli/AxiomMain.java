@@ -5,6 +5,7 @@ import dev.axiom.apksim.ApksimCli;
 import dev.axiom.hash.AxiomCanonicalHasher;
 import dev.axiom.hash.BytecodeSymbolGraph;
 import dev.axiom.hash.DynamicAtoms;
+import dev.axiom.hash.TaskEnvironmentAnalysis;
 import dev.axiom.hash.TaskEnvironments;
 import dev.axiom.merge.MergeQueueVerifier;
 import dev.axiom.replay.CommitReplayOracle;
@@ -453,11 +454,13 @@ public final class AxiomMain {
         atoms.putAll(DynamicAtoms.compute(sources, witnessSet.dynamicAtoms(), stats));
         int fingerprintedTasks = 0;
         if (manifestFile != null) {
-            TaskEnvironments.Computed taskEnv = TaskEnvironments.computeDetailed(repo, manifestRows, stats.looseClassByteHashes());
+            TaskEnvironments.Computed taskEnv = TaskEnvironments.computeDetailed(
+                    repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(), true);
             atoms.putAll(taskEnv.atoms());
             fingerprintedTasks = taskEnv.rowKeyToAtom().size();
             witnessSet = attachTaskEnvironments(witnessSet, taskEnv, manifestRows, atoms);
             witnesses = witnessSet.records();
+            atoms.putAll(taskEnv.encodeMetadataAtoms(computeTaskWitnessCapability(witnessSet)));
         }
         if (createdCode) witnesses = withCreatedCode(witnesses, stats.enclosures(), atoms);
 
@@ -553,11 +556,14 @@ public final class AxiomMain {
         boolean goldenHasTasks = TaskEnvironments.hasTaskAtoms(golden.atoms);
         Set<String> newTaskMemberTests = new TreeSet<>();
         Map<String, List<String>> newTaskMemberReasons = new TreeMap<>();
+        TaskEnvironments.Computed curTaskEnv = null;
         if (goldenHasTasks) {
             if (manifestRows != null && !manifestRows.isEmpty()) {
-                TaskEnvironments.Computed curTaskEnv =
-                        TaskEnvironments.computeDetailed(repo, manifestRows, stats.looseClassByteHashes());
+                curTaskEnv = TaskEnvironments.computeDetailed(
+                        repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(), false);
                 currentAtoms.putAll(curTaskEnv.atoms());
+                // Unwitnessed TMEM: members conservatively follow raw TASK: hashes even if
+                // witnessed tests are later narrowed for strict Kotlin compiler-generated additions.
                 collectNewTaskMembers(
                         golden, currentAtoms, manifestRows, curTaskEnv, newTaskMemberTests, newTaskMemberReasons);
             } else {
@@ -574,21 +580,41 @@ public final class AxiomMain {
 
         // Changed: another hash than in the baseline, gone since, or new
         dev.axiom.store.AtomDiff.Changed diff = dev.axiom.store.AtomDiff.between(golden.atoms, currentAtoms);
-        int missingFromCurrent = diff.missingFromCurrent();
+        int goldenMetaCount = countTaskMetadataAtoms(golden.atoms);
+        int missingMeta = 0;
         Set<String> changedAtoms = diff.atoms();
-        if (golden.atoms.size() >= 100 && missingFromCurrent > golden.atoms.size() / 2) {
+        if (goldenMetaCount > 0) {
+            for (java.util.Iterator<String> it = changedAtoms.iterator(); it.hasNext(); ) {
+                String k = it.next();
+                if (TaskEnvironments.isTaskMetadataAtom(k)) {
+                    it.remove();
+                    if (golden.atoms.containsKey(k)) missingMeta++;
+                }
+            }
+        }
+        int missingFromCurrent = Math.max(0, diff.missingFromCurrent() - missingMeta);
+        int goldenSemanticAtoms = Math.max(0, golden.atoms.size() - goldenMetaCount);
+        if (goldenSemanticAtoms >= 100 && missingFromCurrent > goldenSemanticAtoms / 2) {
             System.err.printf(
                     "[axiom] WARNING: %d / %d baseline atoms are missing under --repo %s (%d .class files hashed). "
                             + "Check that --repo matches the workspace root used for `snapshot` (including sibling composites) and that modules are compiled.%n",
-                    missingFromCurrent, golden.atoms.size(), repo.toAbsolutePath(), stats.classFileCount());
+                    missingFromCurrent, goldenSemanticAtoms, repo.toAbsolutePath(), stats.classFileCount());
         }
+
+        // Diagnose changed TASK: atoms and evaluate strict Tier-1 narrowing for witnessed tests.
+        // Raw TASK: atoms stay in changedAtoms so attestations and merge-queue drift stay conservative.
+        TaskEnvironmentAnalysis.AnalysisResult taskAnalysis = curTaskEnv != null
+                ? TaskEnvironmentAnalysis.analyzeTaskChanges(
+                        repo, golden.atoms, currentAtoms, changedAtoms,
+                        manifestRows, curTaskEnv, stats.looseClassByteHashes())
+                : TaskEnvironmentAnalysis.AnalysisResult.EMPTY;
 
         Set<String> toRun = new TreeSet<>();
         Map<String, List<String>> reasons = new TreeMap<>();
 
-        // A test is impacted by each changed atom its witness holds. Few atoms change, so the
-        // witnesses are scanned for them; an atom -> tests index of every atom is not needed.
+        // A test is impacted by each changed atom its witness holds (excluding narrowed TASK: atoms).
         Set<String> changedLookup = new HashSet<>(changedAtoms);
+        changedLookup.removeAll(taskAnalysis.narrowedTasks());
         if (!changedLookup.isEmpty()) {
             for (WitnessRecord rec : golden.tests.values()) {
                 Set<String> impactedBy = null;
@@ -656,7 +682,21 @@ public final class AxiomMain {
                 classesGone.add(spec.className());
             }
         }
-        return new SelectionResult(changedAtoms, toRun, toSkip, reasons, golden.tests.size(), classesGone);
+        return new SelectionResult(
+                changedAtoms, toRun, toSkip, reasons, golden.tests.size(), classesGone, taskAnalysis.taskChanges());
+    }
+
+    private static int countTaskMetadataAtoms(Map<String, String> atoms) {
+        if (atoms == null || atoms.isEmpty()) return 0;
+        if (atoms instanceof java.util.SortedMap && ((java.util.SortedMap<String, String>) atoms).comparator() == null) {
+            return dev.axiom.hash.AscendingMaps.keysWithPrefix(atoms, TaskEnvironments.TENV_TASK_PREFIX).size()
+                    + dev.axiom.hash.AscendingMaps.keysWithPrefix(atoms, TaskEnvironments.TENV_ENTRY_PREFIX).size();
+        }
+        int count = 0;
+        for (String k : atoms.keySet()) {
+            if (TaskEnvironments.isTaskMetadataAtom(k)) count++;
+        }
+        return count;
     }
 
     private static boolean isClassOrOuterHierarchyChanged(String testId, Set<String> changedLookup) {
@@ -1479,6 +1519,8 @@ public final class AxiomMain {
         System.out.printf("  RUN           : %d%n", res.toRun.size());
         System.out.printf("  SKIP (proven) : %d (%.1f%% skipped)%n", res.toSkip.size(), skipPct);
 
+        printTaskChangeDiagnostics(res, verbose);
+
         if (verbose || res.toRun.size() <= 30) {
             for (String test : res.toRun) {
                 List<String> why = res.reasons.getOrDefault(test, List.of());
@@ -1520,6 +1562,88 @@ public final class AxiomMain {
             return EXIT_UNRUNNABLE;
         }
         return 0;
+    }
+
+    /**
+     * Prints concise (default) or entry-level (verbose) diagnostics explaining changed {@code TASK:}
+     * environments and counts of tests selected solely by task fingerprints (computed over the
+     * final runnable {@code res.toRun} set).
+     */
+    private static void printTaskChangeDiagnostics(SelectionResult res, boolean verbose) {
+        Map<String, TaskEnvironmentAnalysis.TaskChangeDetail> taskChanges = res.taskChanges();
+        if (taskChanges == null || taskChanges.isEmpty()) return;
+
+        // Compute task-only counts over final runnable tests in res.toRun (excluding deleted/pattern-filtered).
+        int totalTaskOnly = 0;
+        int multiTaskOnly = 0;
+        Map<String, Integer> solelyBySingleTask = new HashMap<>();
+        Map<String, Integer> alsoByOtherReason = new HashMap<>();
+
+        for (String tid : res.toRun()) {
+            List<String> why = res.reasons().get(tid);
+            if (why == null || why.isEmpty()) continue;
+            Set<String> taskReasons = new java.util.LinkedHashSet<>();
+            boolean hasNonTaskReason = false;
+            for (String r : why) {
+                if (TaskEnvironments.isTaskAtom(r)) {
+                    taskReasons.add(r);
+                } else if (r.startsWith(TaskEnvironments.TASK_RES_PREFIX)) {
+                    taskReasons.add(TaskEnvironments.TASK_PREFIX + r.substring(TaskEnvironments.TASK_RES_PREFIX.length()));
+                } else {
+                    hasNonTaskReason = true;
+                }
+            }
+            if (taskReasons.isEmpty()) continue;
+            if (!hasNonTaskReason) {
+                totalTaskOnly++;
+                if (taskReasons.size() == 1) {
+                    String soleTask = taskReasons.iterator().next();
+                    solelyBySingleTask.merge(soleTask, 1, Integer::sum);
+                } else {
+                    multiTaskOnly++;
+                }
+            } else {
+                for (String ta : taskReasons) {
+                    alsoByOtherReason.merge(ta, 1, Integer::sum);
+                }
+            }
+        }
+
+        int invalidatedCount = 0;
+        int narrowedCount = 0;
+        for (TaskEnvironmentAnalysis.TaskChangeDetail d : taskChanges.values()) {
+            if (d.narrowed()) narrowedCount++;
+            else invalidatedCount++;
+        }
+
+        if (!verbose) {
+            if (totalTaskOnly > 0 || invalidatedCount > 0) {
+                System.out.printf(
+                        "[axiom] Task environments: %d changed (%d invalidated, %d narrowed); "
+                                + "%d test(s) selected solely by TASK:%s (pass --verbose for entry details)%n",
+                        taskChanges.size(), invalidatedCount, narrowedCount, totalTaskOnly,
+                        multiTaskOnly > 0 ? (" [" + multiTaskOnly + " across multiple tasks]") : "");
+            }
+            return;
+        }
+
+        System.out.printf(
+                "[axiom] Task environment changes: %d task(s) (%d invalidated, %d narrowed; "
+                        + "%d test(s) selected solely by TASK:%s)%n",
+                taskChanges.size(), invalidatedCount, narrowedCount, totalTaskOnly,
+                multiTaskOnly > 0 ? (", " + multiTaskOnly + " across multiple tasks") : "");
+        for (TaskEnvironmentAnalysis.TaskChangeDetail d : taskChanges.values()) {
+            int sole = solelyBySingleTask.getOrDefault(d.taskAtomKey(), 0);
+            int other = alsoByOtherReason.getOrDefault(d.taskAtomKey(), 0);
+            System.out.printf("  * %s [%s] — solely by TASK: %d, also matched other reasons: %d (%s)%n",
+                    d.taskAtomKey(),
+                    d.narrowed() ? "NARROWED" : "INVALIDATED",
+                    sole, other,
+                    d.narrowingStatus());
+            for (TaskEnvironmentAnalysis.EntryChange ec : d.changes()) {
+                System.out.println("      - " + TaskEnvironmentAnalysis.formatEntryChange(ec));
+            }
+        }
     }
 
     /** {@code axiom select --manifest}: a selected test that exists at HEAD has no test task in the manifest. */
@@ -2003,19 +2127,36 @@ public final class AxiomMain {
                         ? AxiomRunner.readManifest(manifestFile) : Map.of();
         SelectionResult sel = computeSelection(repo, goldenFile, target, rows);
         WitnessSet actualSet = readWitnesses(witnessDir, null);
-        TaskEnvironments.Computed curTaskEnv = !rows.isEmpty()
-                ? TaskEnvironments.computeDetailed(repo, rows, Map.of())
+        TaskEnvironments.Attribution attr = !rows.isEmpty()
+                ? TaskEnvironments.computeAttribution(repo, rows)
                 : null;
-        Map<String, String> dirAndTaskToAtom = curTaskEnv != null ? curTaskEnv.dirAndTaskToAtom() : Map.of();
+        Map<String, String> dirAndTaskToAtom = attr != null ? attr.dirAndTaskToAtom() : Map.of();
         Map<String, List<AxiomRunner.ClassLocation>> currentMembershipIndex = !rows.isEmpty()
                 ? AxiomRunner.indexTestClassRowsForMembership(rows)
                 : Map.of();
 
         Set<String> newTests = new TreeSet<>();
         Map<String, Set<String>> requiredTasksByTest = new HashMap<>();
+        // First: require per-task passing evidence for EVERY raw changed TASK:/TASK_RES: atom
+        // intersecting a golden witness — even when selection narrowed that TASK: atom — so an
+        // untagged pass or a pass from another task can never vouch for a narrowed task in merge-check.
+        if (goldenHasTasks && !sel.changedAtoms().isEmpty()) {
+            Set<String> rawChanged = new HashSet<>(sel.changedAtoms());
+            for (WitnessRecord gRec : golden.tests.values()) {
+                for (String a : gRec.atoms) {
+                    if (!rawChanged.contains(a)) continue;
+                    if (TaskEnvironments.isTaskAtom(a)) {
+                        requiredTasksByTest.computeIfAbsent(gRec.testId, k -> new HashSet<>()).add(a);
+                    } else if (a.startsWith(TaskEnvironments.TASK_RES_PREFIX)) {
+                        requiredTasksByTest.computeIfAbsent(gRec.testId, k -> new HashSet<>())
+                                .add(TaskEnvironments.TASK_PREFIX + a.substring(TaskEnvironments.TASK_RES_PREFIX.length()));
+                    }
+                }
+            }
+        }
         for (Map.Entry<String, List<String>> e : sel.reasons().entrySet()) {
             String tid = e.getKey();
-            Set<String> required = new HashSet<>();
+            Set<String> required = requiredTasksByTest.computeIfAbsent(tid, k -> new HashSet<>());
             boolean hasNonTaskReason = false;
             for (String r : e.getValue()) {
                 if ("NEW_TEST".equals(r) || "MODIFIED_UNWITNESSED_TEST".equals(r)) {
@@ -2039,19 +2180,19 @@ public final class AxiomMain {
                         if (TaskEnvironments.isTaskAtom(a)) required.add(a);
                     }
                 }
-                if (curTaskEnv != null) {
+                if (attr != null) {
                     AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
                     if (spec != null) {
                         for (AxiomRunner.ClassLocation loc :
                                 currentMembershipIndex.getOrDefault(spec.className(), List.of())) {
-                            String ta = curTaskEnv.rowKeyToAtom().get(loc.moduleId());
+                            String ta = attr.rowKeyToAtom().get(loc.moduleId());
                             if (ta != null) required.add(ta);
                         }
                     }
                 }
             }
-            if (!required.isEmpty()) {
-                requiredTasksByTest.put(tid, required);
+            if (required.isEmpty()) {
+                requiredTasksByTest.remove(tid);
             }
         }
 
@@ -2132,7 +2273,7 @@ public final class AxiomMain {
         }
         SelectionResult res = computeSelection(repo, goldenFile, target, rows);
         Map<String, String> dirAndTaskToAtom = goldenHasTasks
-                ? TaskEnvironments.computeDetailed(repo, rows, Map.of()).dirAndTaskToAtom()
+                ? TaskEnvironments.computeAttribution(repo, rows).dirAndTaskToAtom()
                 : Map.of();
 
         // Verification needs outcomes by testId AND by (taskAtomKey, testId) when task metadata is present.
@@ -2389,13 +2530,14 @@ public final class AxiomMain {
             Set<String> dynamicAtoms,
             int testsWithTrackedLookups,
             Map<String, Set<String>> testTasks,
-            Set<String> testsWithUntaggedTask) {
+            Set<String> testsWithUntaggedTask,
+            Map<String, Integer> testRecorderVersions) {
         public WitnessSet(
                 Map<String, WitnessRecord> records,
                 Map<String, List<String>> unsealedTests,
                 Set<String> dynamicAtoms,
                 int testsWithTrackedLookups) {
-            this(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, Map.of(), Set.of());
+            this(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, Map.of(), Set.of(), Map.of());
         }
 
         public WitnessSet(
@@ -2404,7 +2546,17 @@ public final class AxiomMain {
                 Set<String> dynamicAtoms,
                 int testsWithTrackedLookups,
                 Map<String, Set<String>> testTasks) {
-            this(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks, Set.of());
+            this(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks, Set.of(), Map.of());
+        }
+
+        public WitnessSet(
+                Map<String, WitnessRecord> records,
+                Map<String, List<String>> unsealedTests,
+                Set<String> dynamicAtoms,
+                int testsWithTrackedLookups,
+                Map<String, Set<String>> testTasks,
+                Set<String> testsWithUntaggedTask) {
+            this(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks, testsWithUntaggedTask, Map.of());
         }
     }
 
@@ -2417,6 +2569,7 @@ public final class AxiomMain {
         final TreeSet<String> tasks = new TreeSet<>();
         boolean hasUntaggedTask;
         boolean hasEmptyExecution;
+        int minRecorderVersion = Integer.MAX_VALUE;
     }
 
     /**
@@ -2446,6 +2599,7 @@ public final class AxiomMain {
                     raw.passed = false;
                     raw.taints.add("MALFORMED_WITNESS_RECORD");
                     raw.hasUntaggedTask = true;
+                    raw.minRecorderVersion = 0;
                     continue;
                 }
                 Object testVal = obj.get("test");
@@ -2473,6 +2627,9 @@ public final class AxiomMain {
                 if (durVal instanceof Number n) {
                     raw.durationUs = Math.max(raw.durationUs, n.longValue());
                 }
+                Object recV = obj.get("rec_v");
+                int lineRecV = (recV instanceof Number n) ? n.intValue() : 0;
+                raw.minRecorderVersion = Math.min(raw.minRecorderVersion, lineRecV);
                 List<String> safeAtoms = lineAtoms != null ? lineAtoms : List.of();
                 List<String> safeTaints = lineTaints != null ? lineTaints : List.of();
                 List<String> safeLookups = lineLookups != null ? lineLookups : List.of();
@@ -2779,6 +2936,7 @@ public final class AxiomMain {
                         raw.tasks.addAll(more.tasks);
                         raw.hasUntaggedTask |= more.hasUntaggedTask;
                         raw.hasEmptyExecution |= more.hasEmptyExecution;
+                        raw.minRecorderVersion = Math.min(raw.minRecorderVersion, more.minRecorderVersion);
                     }
                 }
             }
@@ -2790,10 +2948,13 @@ public final class AxiomMain {
         Set<String> dynamicAtoms = new TreeSet<>();
         Map<String, Set<String>> testTasks = new HashMap<>();
         Set<String> testsWithUntaggedTask = new HashSet<>();
+        Map<String, Integer> testRecorderVersions = new HashMap<>();
         int testsWithTrackedLookups = 0;
 
         for (Map.Entry<String, RawWitness> e : raws.entrySet()) {
             RawWitness raw = e.getValue();
+            testRecorderVersions.put(e.getKey(),
+                    raw.minRecorderVersion == Integer.MAX_VALUE ? 0 : raw.minRecorderVersion);
             if (!raw.tasks.isEmpty()) {
                 testTasks.put(e.getKey(), Collections.unmodifiableSet(new TreeSet<>(raw.tasks)));
             }
@@ -2842,7 +3003,30 @@ public final class AxiomMain {
             records.put(e.getKey(), new WitnessRecord(e.getKey(), raw.passed, sealed, raw.durationUs, new ArrayList<>(raw.atoms)));
         }
         return new WitnessSet(
-                records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks, testsWithUntaggedTask);
+                records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks,
+                testsWithUntaggedTask, testRecorderVersions);
+    }
+
+    /**
+     * Per {@code TASK:} atom key, whether every sealed witnessed execution attributed to that task
+     * was recorded by a v2+ recorder ({@link dev.axiom.boot.AxiomProbes#RECORDER_CAPABILITY_VERSION})
+     * with full class-availability probes. Tasks with zero sealed witnesses or any execution from
+     * an older recorder return {@code false} so narrowing stays disabled.
+     */
+    private static Map<String, Boolean> computeTaskWitnessCapability(WitnessSet witnessSet) {
+        Map<String, Boolean> capable = new HashMap<>();
+        Map<String, Integer> versions = witnessSet.testRecorderVersions();
+        for (WitnessRecord rec : witnessSet.records().values()) {
+            if (!rec.sealed) continue;
+            boolean testCapable = versions.getOrDefault(rec.testId, 0)
+                    >= dev.axiom.boot.AxiomProbes.RECORDER_CAPABILITY_VERSION;
+            for (String a : rec.atoms) {
+                if (TaskEnvironments.isTaskAtom(a)) {
+                    capable.merge(a, testCapable, Boolean::logicalAnd);
+                }
+            }
+        }
+        return capable;
     }
 
     /**
@@ -2951,7 +3135,8 @@ public final class AxiomMain {
                 witnessSet.dynamicAtoms(),
                 witnessSet.testsWithTrackedLookups(),
                 witnessSet.testTasks(),
-                witnessSet.testsWithUntaggedTask());
+                witnessSet.testsWithUntaggedTask(),
+                witnessSet.testRecorderVersions());
     }
 
     private static String extractJsonString(String s, String marker) {
@@ -3126,10 +3311,16 @@ public final class AxiomMain {
             Set<String> toSkip,
             Map<String, List<String>> reasons,
             int totalTests,
-            Set<String> classesGoneAtHead) {
+            Set<String> classesGoneAtHead,
+            Map<String, TaskEnvironmentAnalysis.TaskChangeDetail> taskChanges) {
         public SelectionResult(Set<String> changedAtoms, Set<String> toRun, Set<String> toSkip,
                 Map<String, List<String>> reasons, int totalTests) {
-            this(changedAtoms, toRun, toSkip, reasons, totalTests, Set.of());
+            this(changedAtoms, toRun, toSkip, reasons, totalTests, Set.of(), Map.of());
+        }
+
+        public SelectionResult(Set<String> changedAtoms, Set<String> toRun, Set<String> toSkip,
+                Map<String, List<String>> reasons, int totalTests, Set<String> classesGoneAtHead) {
+            this(changedAtoms, toRun, toSkip, reasons, totalTests, classesGoneAtHead, Map.of());
         }
     }
 }

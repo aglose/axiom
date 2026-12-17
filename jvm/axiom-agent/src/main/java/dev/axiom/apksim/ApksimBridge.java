@@ -87,12 +87,21 @@ public final class ApksimBridge {
                 if (header == null || !header.matches("#AXIOM-GOLDEN-V[12]( .*)?")) {
                     throw new IOException("Invalid AXG header in " + goldenFile);
                 }
+                java.util.Set<String> seenMeta = null;
                 for (String line; (line = in.readLine()) != null; ) {
                     if (line.isEmpty() || line.startsWith("#")) continue;
                     if (line.startsWith("T\t") && line.split("\t", 6).length == 6) continue;
                     int sep = line.indexOf('\t', 2);
-                    if (!line.startsWith("A\t") || sep <= 2 || sep == line.length() - 1
-                            || atoms.put(line.substring(2, sep), line.substring(sep + 1)) != null) {
+                    if (!line.startsWith("A\t") || sep <= 2 || sep == line.length() - 1) {
+                        throw new IOException("Invalid AXG row in " + goldenFile);
+                    }
+                    String key = line.substring(2, sep);
+                    if (dev.axiom.hash.TaskEnvironments.isTaskMetadataAtom(key)) {
+                        if (seenMeta == null) seenMeta = new java.util.HashSet<>();
+                        if (!seenMeta.add(key)) throw new IOException("Invalid AXG row in " + goldenFile);
+                        continue;
+                    }
+                    if (atoms.put(key, line.substring(sep + 1)) != null) {
                         throw new IOException("Invalid AXG row in " + goldenFile);
                     }
                 }

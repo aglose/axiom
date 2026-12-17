@@ -122,7 +122,8 @@ public final class AxiomCanonicalHasher {
             List<Path> serviceFiles,
             DynamicAtoms.SourceFiles sourceFiles,
             Enclosures enclosures,
-            Map<String, java.util.Set<String>> looseClassByteHashes) {
+            Map<String, java.util.Set<String>> looseClassByteHashes,
+            Map<String, String> looseFileByteHashes) {
 
         public HashStats(
                 int classFileCount,
@@ -130,7 +131,7 @@ public final class AxiomCanonicalHasher {
                 int manifestAndAssetCount,
                 Map<String, String> atoms,
                 List<Path> serviceFiles) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null, null, Map.of());
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null, null, Map.of(), Map.of());
         }
 
         public HashStats(
@@ -140,7 +141,7 @@ public final class AxiomCanonicalHasher {
                 Map<String, String> atoms,
                 List<Path> serviceFiles,
                 DynamicAtoms.SourceFiles sourceFiles) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, null, Map.of());
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, null, Map.of(), Map.of());
         }
 
         public HashStats(
@@ -151,7 +152,19 @@ public final class AxiomCanonicalHasher {
                 List<Path> serviceFiles,
                 DynamicAtoms.SourceFiles sourceFiles,
                 Enclosures enclosures) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, Map.of());
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, Map.of(), Map.of());
+        }
+
+        public HashStats(
+                int classFileCount,
+                int xmlResourceCount,
+                int manifestAndAssetCount,
+                Map<String, String> atoms,
+                List<Path> serviceFiles,
+                DynamicAtoms.SourceFiles sourceFiles,
+                Enclosures enclosures,
+                Map<String, java.util.Set<String>> looseClassByteHashes) {
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, looseClassByteHashes, Map.of());
         }
     }
 
@@ -639,14 +652,25 @@ public final class AxiomCanonicalHasher {
         atoms.putAll(resources.join());
         Enclosures enclosures = withStats ? new Enclosures(classFiles, atoms) : null;
         Map<String, java.util.Set<String>> looseByteHashes = Map.of();
+        Map<String, String> looseFileHashes = Map.of();
         if (withStats) {
             Map<String, java.util.Set<String>> byClass = new HashMap<>(classFiles.length * 2);
+            Map<String, String> byFile = new HashMap<>(classFiles.length * 2);
+            Path normRoot = repoRoot.toAbsolutePath().normalize();
             for (AtomList cf : classFiles) {
                 if (cf.className != null && cf.rawByteHash != null) {
                     byClass.computeIfAbsent(cf.className, k -> new java.util.HashSet<>(2)).add(cf.rawByteHash);
                 }
+                if (cf.rawByteHash != null) {
+                    Path normFile = cf.file.toAbsolutePath().normalize();
+                    if (normFile.startsWith(normRoot)) {
+                        String rel = normRoot.relativize(normFile).toString().replace('\\', '/');
+                        byFile.put(rel, cf.rawByteHash);
+                    }
+                }
             }
             looseByteHashes = byClass;
+            looseFileHashes = byFile;
         }
 
         return new HashStats(
@@ -659,7 +683,8 @@ public final class AxiomCanonicalHasher {
                         ? new DynamicAtoms.SourceFiles(repoRoot, new ArrayList<>(walk.sourceFiles))
                         : null,
                 enclosures,
-                looseByteHashes);
+                looseByteHashes,
+                looseFileHashes);
     }
 
     /** The {@code R:} atoms of the XML resource files and {@code ENV:robolectric}; each list sorted. */

@@ -47,20 +47,28 @@ public final class AscendingMaps {
      * map. In a naturally sorted map they are one range, found without looking at the other keys.
      */
     public static <V> java.util.Collection<String> keysWithPrefix(Map<String, V> map, String prefix) {
+        return keysWithPrefixMap(map, prefix).keySet();
+    }
+
+    /**
+     * Submap of entries whose keys start with {@code prefix}. On a naturally sorted {@link SortedMap},
+     * returns an O(log N) subMap view without touching other keys.
+     */
+    public static <V> Map<String, V> keysWithPrefixMap(Map<String, V> map, String prefix) {
         if (map instanceof SortedMap && ((SortedMap<String, V>) map).comparator() == null) {
             // Every string from the prefix up to, not including, the prefix with its last character
             // raised by one starts with the prefix, and no other does
             int last = prefix.length() - 1;
             if (last >= 0 && prefix.charAt(last) < Character.MAX_VALUE) {
                 String firstKeyAfter = prefix.substring(0, last) + (char) (prefix.charAt(last) + 1);
-                return ((SortedMap<String, V>) map).subMap(prefix, firstKeyAfter).keySet();
+                return ((SortedMap<String, V>) map).subMap(prefix, firstKeyAfter);
             }
         }
-        java.util.List<String> keys = new java.util.ArrayList<>();
-        for (String key : map.keySet()) {
-            if (key.startsWith(prefix)) keys.add(key);
+        Map<String, V> out = new java.util.LinkedHashMap<>();
+        for (Map.Entry<String, V> e : map.entrySet()) {
+            if (e.getKey().startsWith(prefix)) out.put(e.getKey(), e.getValue());
         }
-        return keys;
+        return out;
     }
 
     /** Just enough of a {@link SortedMap} for {@code new TreeMap<>(SortedMap)}: comparator, size, entries in order. */

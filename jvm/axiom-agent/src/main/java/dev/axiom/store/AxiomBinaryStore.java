@@ -268,9 +268,15 @@ public final class AxiomBinaryStore {
             int atoms = in.readInt();
             if (atoms < 0) throw new IOException("Invalid AXB atom count");
             Map<String, String> hashes = new HashMap<>();
+            java.util.Set<String> seenMeta = null;
             for (int i = 0; i < atoms; i++) {
                 String key = in.readUTF();
                 String hash = in.readUTF();
+                if (dev.axiom.hash.TaskEnvironments.isTaskMetadataAtom(key)) {
+                    if (seenMeta == null) seenMeta = new java.util.HashSet<>();
+                    if (!hash.isEmpty() && !seenMeta.add(key)) throw new IOException("Duplicate AXB atom " + key);
+                    continue;
+                }
                 // A witness can reference an external atom with no hash.
                 if (!hash.isEmpty() && hashes.put(key, hash) != null) throw new IOException("Duplicate AXB atom " + key);
             }

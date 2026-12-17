@@ -72,6 +72,10 @@ public final class AxiomAgent {
         AxiomProbes.setCumulative("class".equalsIgnoreCase(isolation.trim()));
 
         boolean debug = "true".equalsIgnoreCase(opts.getOrDefault("debug", "false"));
+        // Only advertise full class-availability recorder capability (v2) when this agent is active
+        // without a package filter that could exclude lookup/scanner helper classes.
+        AxiomProbes.configureRecorderCapability(
+                includePrefixes.isEmpty() ? AxiomProbes.RECORDER_CAPABILITY_VERSION : 0);
         inst.addTransformer(new AxiomClassTransformer(includePrefixes, debug), false);
 
         if (debug) {

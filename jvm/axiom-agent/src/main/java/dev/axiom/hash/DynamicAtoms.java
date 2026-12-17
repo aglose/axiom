@@ -221,8 +221,11 @@ public final class DynamicAtoms {
     /** Decides whether {@code lookup} can be tracked and, if so, through which atoms. */
     public static Resolution resolve(Lookup lookup, RepoIndex index) {
         switch (lookup.kind()) {
-            case "CLASS":
-                return Resolution.tracked("H:" + lookup.target().replace('.', '/'));
+            case "CLASS": {
+                String internalName = normalizeClassLookupInternalName(lookup.target());
+                if (internalName == null) return Resolution.tracked();
+                return Resolution.tracked("H:" + internalName);
+            }
             case "FILE": {
                 String rel = repoRelative(index.repo(), Path.of(lookup.target()));
                 if (rel == null) return Resolution.untracked("FILE_OUTSIDE_REPO");
@@ -246,6 +249,29 @@ public final class DynamicAtoms {
             default:
                 return Resolution.untracked("UNKNOWN_LOOKUP_" + lookup.kind());
         }
+    }
+
+    /**
+     * Normalizes a {@code Class.forName} / {@code ClassLoader.loadClass} target name into a JVM
+     * internal class name, unwrapping object-array descriptors ({@code "[Ldemo.CoreKt;"} ->
+     * {@code "demo/CoreKt"}). Returns {@code null} for primitive array descriptors ({@code "[I"})
+     * which cannot refer to repository classes.
+     */
+    static String normalizeClassLookupInternalName(String target) {
+        if (target == null || target.isEmpty()) return null;
+        String s = target;
+        if (s.charAt(0) == '[') {
+            int i = 0;
+            while (i < s.length() && s.charAt(i) == '[') i++;
+            if (i >= s.length()) return null;
+            if (s.charAt(i) == 'L' && s.endsWith(";") && s.length() > i + 2) {
+                s = s.substring(i + 1, s.length() - 1);
+            } else {
+                // Primitive array descriptor (e.g. "[I", "[[B")
+                return null;
+            }
+        }
+        return s.replace('.', '/');
     }
 
     /**

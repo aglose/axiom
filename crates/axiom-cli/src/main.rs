@@ -454,6 +454,10 @@ fn parse_settings(sf: &Path, label: &str, composites: &mut BTreeSet<String>, mod
     }
 }
 
+fn is_task_metadata_atom(key: &str) -> bool {
+    key.starts_with("TENV_TASK|") || key.starts_with("TENV_ENTRY|")
+}
+
 fn select_tests<'a>(
     golden_atoms: &BTreeMap<String, String>,
     tests: &'a BTreeMap<String, TestRec>,
@@ -461,9 +465,11 @@ fn select_tests<'a>(
 ) -> (BTreeSet<String>, BTreeSet<&'a str>) {
     let mut changed = BTreeSet::new();
     for (k, v) in golden_atoms {
+        if is_task_metadata_atom(k) { continue; }
         if current_atoms.get(k) != Some(v) { changed.insert(k.clone()); }
     }
     for k in current_atoms.keys() {
+        if is_task_metadata_atom(k) { continue; }
         if !golden_atoms.contains_key(k) { changed.insert(k.clone()); }
     }
 
@@ -486,7 +492,7 @@ fn select_tests<'a>(
     }
     for (test_id, rec) in tests {
         let has_non_task_atom = rec.atoms.iter().any(|a| {
-            !a.starts_with("TASK:") && !a.starts_with("TASK_RES:") && !a.starts_with("TMEM:")
+            !a.starts_with("TASK:") && !a.starts_with("TASK_RES:") && !a.starts_with("TMEM:") && !is_task_metadata_atom(a)
         });
         if !rec.passed || !rec.sealed || !has_non_task_atom {
             to_run.insert(test_id.as_str());
@@ -762,5 +768,36 @@ mod tests {
         assert!(to_run.contains("com.ex.Jup#enabled"), "TASK: change must schedule unwitnessed TMEM: test");
         assert!(to_run.contains("com.ex.Tagged#slow"), "TMEM: hash change must schedule unwitnessed test");
         assert!(to_run.contains("com.ex.Sub#newInherited"), "new inherited TMEM: test must run");
+    }
+
+    #[test]
+    fn native_select_excludes_tenv_metadata_from_changed_while_keeping_task_conservative() {
+        let mut golden_atoms = BTreeMap::new();
+        golden_atoms.insert("TASK:app:testDebug".to_string(), "aaaa".to_string());
+        golden_atoms.insert("TENV_TASK|app:testDebug|0000".to_string(), "v1:1:10:deadbeef:AA".to_string());
+        golden_atoms.insert("TENV_ENTRY|core%2Fclasses.jar|0000".to_string(), "v1:1:10:deadbeef:BB".to_string());
+        golden_atoms.insert("H:com/ex/A".to_string(), "1111".to_string());
+
+        let mut tests = BTreeMap::new();
+        tests.insert("com.ex.A#ok".to_string(), TestRec {
+            passed: true,
+            sealed: true,
+            atoms: vec!["H:com/ex/A".to_string(), "TASK:app:testDebug".to_string()],
+        });
+
+        // Metadata-only difference (same TASK hash) -> 0 changed atoms, 0 tests selected
+        let mut same_task = golden_atoms.clone();
+        same_task.insert("TENV_ENTRY|core%2Fclasses.jar|0000".to_string(), "v1:1:10:deadbeef:CC".to_string());
+        let (changed_same, run_same) = select_tests(&golden_atoms, &tests, &same_task);
+        assert!(changed_same.is_empty(), "TENV_* metadata must not appear in changed: {changed_same:?}");
+        assert!(run_same.is_empty());
+
+        // Full inventory-sensitive TASK: hash changed -> native select stays conservative and selects test
+        let mut diff_task = same_task.clone();
+        diff_task.insert("TASK:app:testDebug".to_string(), "bbbb".to_string());
+        let (changed_diff, run_diff) = select_tests(&golden_atoms, &tests, &diff_task);
+        assert!(changed_diff.contains("TASK:app:testDebug"));
+        assert!(!changed_diff.iter().any(|k| k.starts_with("TENV_")));
+        assert!(run_diff.contains("com.ex.A#ok"));
     }
 }

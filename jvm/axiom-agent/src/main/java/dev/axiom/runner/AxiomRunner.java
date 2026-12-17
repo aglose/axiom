@@ -1736,6 +1736,11 @@ public final class AxiomRunner {
         return index;
     }
 
+    /** Effective test classes (FQCN -> .class file) of a single manifest row. */
+    public static Map<String, Path> testClassFiles(ModuleClasspath row) {
+        return testClassesOf(row, null, true);
+    }
+
     private static Map<String, Path> testClassesOf(
             ModuleClasspath row, Set<String> filteredOut, boolean enforceIncludes) {
         List<Path> roots = new ArrayList<>();
@@ -1849,7 +1854,7 @@ public final class AxiomRunner {
      * Whether a class should get the large heap up front instead of dying in a normal worker
      * first: it uses ArchUnit, whose importer holds a model of every class on the classpath.
      */
-    static boolean needsLargeHeap(Path classFile) {
+    public static boolean needsLargeHeap(Path classFile) {
         try {
             return indexOf(Files.readAllBytes(classFile), ARCHUNIT_MARKER) >= 0;
         } catch (IOException | RuntimeException e) {
