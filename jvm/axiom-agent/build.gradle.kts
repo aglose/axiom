@@ -36,12 +36,23 @@ dependencies {
 
 // The JUnit Vintage engine, for runner tests on a class path that has it; not on this module's own
 val vintageEngine: Configuration by configurations.creating
+// Load the fixture compiler in its own class loader, outside the test and agent classpaths.
+val kotlinCompiler: Configuration by configurations.creating {
+    isCanBeConsumed = false
+}
 dependencies {
+    kotlinCompiler("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.2.0")
+    kotlinCompiler("org.jetbrains.kotlin:kotlin-stdlib:2.2.0")
     vintageEngine("org.junit.vintage:junit-vintage-engine:5.11.3") { isTransitive = false }
 }
 
 tasks.test {
     useJUnitPlatform()
+    val compilerFiles: FileCollection = kotlinCompiler
+    inputs.files(compilerFiles).withPropertyName("kotlinCompiler").withNormalizer(ClasspathNormalizer::class)
+    jvmArgumentProviders.add(CommandLineArgumentProvider {
+        listOf("-Daxiom.test.kotlinCompiler=" + compilerFiles.asPath)
+    })
     val vintageFiles: FileCollection = vintageEngine
     inputs.files(vintageFiles).withPropertyName("vintageEngine").withNormalizer(ClasspathNormalizer::class)
     jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Daxiom.test.vintageEngine=" + vintageFiles.asPath) })
