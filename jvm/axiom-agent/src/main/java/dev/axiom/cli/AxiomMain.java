@@ -12,6 +12,7 @@ import dev.axiom.replay.CommitReplayOracle;
 import dev.axiom.runner.AxiomDaemon;
 import dev.axiom.runner.AxiomRunner;
 import dev.axiom.runner.Reconciliation;
+import dev.axiom.select.ManifestReusePlanner;
 import dev.axiom.select.Stage1Selector;
 import dev.axiom.store.AxiomBinaryStore;
 import java.io.BufferedReader;
@@ -98,8 +99,15 @@ public final class AxiomMain {
                     Path.of(require(flags, "repo")),
                     flags.containsKey("golden") ? Path.of(flags.get("golden")) : null,
                     flags.getOrDefault("changed", ""),
-                    flags.getOrDefault("diff-file", ""),
-                    flags.containsKey("graph") ? Path.of(flags.get("graph")) : null);
+                    flags.containsKey("diff-file") ? flags.get("diff-file") : flags.getOrDefault("diff", ""),
+                    flags.getOrDefault("base", ""),
+                    flags.containsKey("graph") ? Path.of(flags.get("graph")) : null,
+                    flags.containsKey("plan-out") ? Path.of(flags.get("plan-out")) : null,
+                    flags.containsKey("gradle-tasks-out") ? Path.of(flags.get("gradle-tasks-out")) : null,
+                    flags.getOrDefault("export-task", "axiomExportClasspath"),
+                    flags.containsKey("baseline-manifest") ? Path.of(flags.get("baseline-manifest")) : null,
+                    flags.containsKey("reused-manifest-out") ? Path.of(flags.get("reused-manifest-out")) : null,
+                    flags.containsKey("expected-java-home") ? Path.of(flags.get("expected-java-home")) : null);
             case "graph" -> runGraph(
                     Path.of(require(flags, "repo")),
                     target);
@@ -2183,27 +2191,56 @@ public final class AxiomMain {
     }
 
     private static void runStage1(
-            Path repo, Path goldenFile, String changedCsv, String diffFile, Path graphFile) throws IOException {
+            Path repo,
+            Path goldenFile,
+            String changedCsv,
+            String diffFile,
+            String baseRef,
+            Path graphFile,
+            Path planOut,
+            Path gradleTasksOut,
+            String exportTask,
+            Path baselineManifest,
+            Path reusedManifestOut,
+            Path expectedJavaHome) throws IOException {
         long t0 = System.nanoTime();
         Stage1Selector.WorkspaceGraph graph = Stage1Selector.parseWorkspace(repo, graphFile);
-        GoldenStore golden = goldenFile != null && Files.isRegularFile(goldenFile) ? readGolden(goldenFile) : null;
 
         Map<String, String> diffs = new LinkedHashMap<>();
+        Set<String> dirtyWorkspaceFiles = new java.util.LinkedHashSet<>();
+        boolean gitDiffFailed = false;
         if (!diffFile.isBlank() && Files.isRegularFile(Path.of(diffFile))) {
-            String raw = Files.readString(Path.of(diffFile), StandardCharsets.UTF_8);
-            String curFile = null;
-            StringBuilder curBuf = new StringBuilder();
-            for (String line : raw.split("\n")) {
-                if (line.startsWith("diff --git ")) {
-                    if (curFile != null) diffs.put(curFile, curBuf.toString());
-                    curBuf.setLength(0);
-                    String[] parts = line.split(" ");
-                    curFile = parts.length >= 4 && parts[3].startsWith("b/") ? parts[3].substring(2) : null;
-                } else {
-                    curBuf.append(line).append('\n');
+            parseUnifiedDiff(Files.readString(Path.of(diffFile), StandardCharsets.UTF_8), diffs);
+        } else if (!baseRef.isBlank()) {
+            String gitDiff = runGitCommand(repo, "diff", "--no-ext-diff", "-U3", baseRef);
+            if (gitDiff == null) {
+                gitDiffFailed = true;
+            } else {
+                parseUnifiedDiff(gitDiff, diffs);
+            }
+            String gitStatus = runGitCommand(repo, "status", "--porcelain=v1", "-uall");
+            if (gitStatus != null) {
+                for (String line : gitStatus.split("\n")) {
+                    if (line.length() < 4) continue;
+                    String xy = line.substring(0, 2);
+                    String pathPart = line.substring(3).trim();
+                    int arrow = pathPart.indexOf(" -> ");
+                    if (arrow >= 0) {
+                        String oldP = unquoteGitPath(pathPart.substring(0, arrow));
+                        String newP = unquoteGitPath(pathPart.substring(arrow + 4));
+                        dirtyWorkspaceFiles.add(oldP);
+                        dirtyWorkspaceFiles.add(newP);
+                        diffs.putIfAbsent(oldP, "deleted file mode 100644\n");
+                        diffs.putIfAbsent(newP, "new file mode 100644\n");
+                    } else {
+                        String p = unquoteGitPath(pathPart);
+                        dirtyWorkspaceFiles.add(p);
+                        if ("??".equals(xy)) {
+                            diffs.putIfAbsent(p, "new file mode 100644\n");
+                        }
+                    }
                 }
             }
-            if (curFile != null) diffs.put(curFile, curBuf.toString());
         } else if (!changedCsv.isBlank()) {
             for (String f : changedCsv.split(",")) {
                 String trimmed = f.trim();
@@ -2211,22 +2248,138 @@ public final class AxiomMain {
             }
         }
 
-        Stage1Selector.Stage1Plan plan = Stage1Selector.plan(repo, graph, golden, diffs);
+        // Only deserialize --golden when needed (either interactive stage1 without prep outputs,
+        // or when a changed file might be classified as NO_OP_NON_CODE and must be checked against FILE:/RES:).
+        boolean prepOnlyMode = baselineManifest != null || gradleTasksOut != null || reusedManifestOut != null;
+        boolean needsGoldenForNonCode = false;
+        if (prepOnlyMode) {
+            for (String rel : diffs.keySet()) {
+                if (Stage1Selector.mightBeNonCodeFile(rel)) {
+                    needsGoldenForNonCode = true;
+                    break;
+                }
+            }
+        }
+        AxiomBinaryStore.IndexedStore indexedGolden = null;
+        GoldenStore golden = null;
+        if (goldenFile != null && Files.isRegularFile(goldenFile) && (!prepOnlyMode || needsGoldenForNonCode)) {
+            if (goldenFile.toString().endsWith(".axb")) {
+                indexedGolden = AxiomBinaryStore.readIndexed(goldenFile);
+            } else {
+                golden = readGolden(goldenFile);
+            }
+        }
+
+        Stage1Selector.Stage1Plan plan = indexedGolden != null
+                ? Stage1Selector.planIndexed(repo, graph, indexedGolden, diffs)
+                : Stage1Selector.plan(repo, graph, golden, diffs);
+        if (gitDiffFailed) {
+            List<String> fb = new ArrayList<>(plan.fallbackReasons());
+            fb.add("git diff against --base " + baseRef + " failed");
+            plan = new Stage1Selector.Stage1Plan(
+                    plan.classifications(),
+                    graph.modules().keySet(),
+                    Set.of(),
+                    graph.composites(),
+                    Set.of(),
+                    plan.candidateTests(),
+                    plan.moduleInclusionReasons(),
+                    true,
+                    Collections.unmodifiableList(fb));
+        }
+
+        ManifestReusePlanner.PreparationPlan prep = (baselineManifest != null || reusedManifestOut != null)
+                ? ManifestReusePlanner.planWithBaseline(
+                        repo, graph, plan, baselineManifest, exportTask, expectedJavaHome, dirtyWorkspaceFiles)
+                : ManifestReusePlanner.planWithoutBaseline(graph, plan, exportTask);
+
+        if (planOut != null) {
+            prep.writePlanJson(planOut);
+        }
+        if (gradleTasksOut != null) {
+            prep.writeGradleTasks(gradleTasksOut);
+        }
+        if (reusedManifestOut != null) {
+            prep.writeSeededManifest(reusedManifestOut);
+        }
+
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-        System.out.printf("[axiom] Stage-1 pre-compile plan in %d ms%n", elapsedMs);
+        System.out.printf("[axiom] Stage-1 pre-compile plan in %d ms (mode=%s, validation=%d ms)%n",
+                elapsedMs, prep.fallbackToFull() ? "full" : "scoped", prep.validationMs());
         System.out.printf("  Composites    : %d total | COMPILE=%d %s | SKIP=%d %s%n",
                 graph.composites().size(),
                 plan.compositesToCompile().size(), plan.compositesToCompile(),
                 plan.compositesSkipped().size(), plan.compositesSkipped());
-        System.out.printf("  Modules       : %d total | COMPILE=%d %s | SKIP=%d %s%n",
+        System.out.printf("  Modules       : %d total | PREPARE=%d %s | REUSE=%d %s%n",
                 graph.modules().size(),
-                plan.modulesToCompile().size(), plan.modulesToCompile(),
-                plan.modulesSkipped().size(), plan.modulesSkipped());
+                prep.modulesToPrepare().size(), prep.modulesToPrepare(),
+                prep.modulesReused().size(), prep.modulesReused());
+        if (prep.fallbackToFull()) {
+            System.out.printf("  Fallback      : %s%n", prep.fallbackReasons());
+        } else if (baselineManifest != null) {
+            System.out.printf("  Baseline rows : %d verified reused of %d total (expanded=%d)%n",
+                    prep.reusedRows().size(), prep.totalBaselineRows(), prep.expandedModuleReasons().size());
+        }
+        System.out.printf("  Gradle tasks  : %d %s%n", prep.gradleTasks().size(), prep.gradleTasks());
         for (Stage1Selector.FileClassification fc : plan.classifications()) {
             System.out.printf("  File %-60s -> %-24s (module=%s)%n", fc.relPath(), fc.kind(), fc.moduleId());
         }
         if (!plan.candidateTests().isEmpty()) {
             System.out.printf("  Candidate tests from Golden Index: %d%n", plan.candidateTests().size());
+        }
+    }
+
+    private static void parseUnifiedDiff(String raw, Map<String, String> diffs) {
+        String curA = null;
+        String curB = null;
+        StringBuilder curBuf = new StringBuilder();
+        for (String line : raw.split("\n")) {
+            if (line.startsWith("diff --git ")) {
+                flushDiffEntry(diffs, curA, curB, curBuf);
+                curBuf.setLength(0);
+                String[] parts = line.split(" ");
+                curA = parts.length >= 3 && parts[2].startsWith("a/") ? unquoteGitPath(parts[2].substring(2)) : null;
+                curB = parts.length >= 4 && parts[3].startsWith("b/") ? unquoteGitPath(parts[3].substring(2)) : null;
+            } else {
+                curBuf.append(line).append('\n');
+            }
+        }
+        flushDiffEntry(diffs, curA, curB, curBuf);
+    }
+
+    private static void flushDiffEntry(Map<String, String> diffs, String aPath, String bPath, StringBuilder buf) {
+        if (aPath == null && bPath == null) return;
+        String text = buf.toString();
+        if (aPath != null && bPath != null && !aPath.equals(bPath)) {
+            diffs.put(aPath, "deleted file mode 100644\n" + text);
+            diffs.put(bPath, "new file mode 100644\n" + text);
+        } else {
+            String target = bPath != null ? bPath : aPath;
+            diffs.put(target, text);
+        }
+    }
+
+    private static String unquoteGitPath(String p) {
+        if (p.length() >= 2 && p.startsWith("\"") && p.endsWith("\"")) {
+            return p.substring(1, p.length() - 1).replace("\\\"", "\"").replace("\\\\", "\\");
+        }
+        return p;
+    }
+
+    private static String runGitCommand(Path repo, String... args) {
+        List<String> cmd = new ArrayList<>(args.length + 3);
+        cmd.add("git");
+        cmd.add("-C");
+        cmd.add(repo.toAbsolutePath().toString());
+        Collections.addAll(cmd, args);
+        try {
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(false).start();
+            byte[] out = p.getInputStream().readAllBytes();
+            int code = p.waitFor();
+            return code == 0 ? new String(out, StandardCharsets.UTF_8) : null;
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return null;
         }
     }
 
@@ -3746,8 +3899,12 @@ public final class AxiomMain {
             "      [--baseline FILE --base-revision SHA --target NAME --variant NAME] [--report FILE --target-revision SHA]",
             "      [--required IDS] [--max-cases N] [--max-time-ms N] [--durations TSV] [--strict-build-files --diff-file FILE]",
             "  apksim-verify --report FILE --xml FILE_OR_DIR --target-revision SHA [--compare IDS] [--strict|--report-only] [--wall-ms N] [--out FILE]",
-            "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest,",
-            "        merge-check.",
+            "  stage1   --repo <dir> [--graph <module-graph.tsv>] [--diff-file <patch>|--base <git-ref>|--changed <csv>]",
+            "      [--golden <golden.axb|.axg>] [--plan-out <plan.json>] [--gradle-tasks-out <tasks.txt>]",
+            "      [--export-task <name>] [--baseline-manifest <prev.tsv>] [--reused-manifest-out <out.tsv>]",
+            "      [--expected-java-home <dir>]",
+            "",
+            "  Also: daemon, daemon-run, graph, pack, replay, delta, apply-delta, attest, merge-check.",
             "",
             "  Exit codes: 0 ok; 1 test failures, requested tests that did not run, incomplete verification or a",
             "              usage error; 2 verify found a soundness violation or audit an incomplete witness;",

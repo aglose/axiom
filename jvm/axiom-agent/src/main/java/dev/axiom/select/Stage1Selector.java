@@ -1,6 +1,7 @@
 package dev.axiom.select;
 
 import dev.axiom.cli.AxiomMain;
+import dev.axiom.store.AxiomBinaryStore;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -55,9 +56,14 @@ public final class Stage1Selector {
     public record WorkspaceGraph(
             Map<String, ModuleNode> modules,
             Set<String> composites,
-            Set<String> pluginComposites) {
+            Set<String> pluginComposites,
+            boolean graphVerified) {
         public WorkspaceGraph(Map<String, ModuleNode> modules, Set<String> composites) {
-            this(modules, composites, Set.of());
+            this(modules, composites, Set.of(), false);
+        }
+
+        public WorkspaceGraph(Map<String, ModuleNode> modules, Set<String> composites, Set<String> pluginComposites) {
+            this(modules, composites, pluginComposites, false);
         }
     }
 
@@ -78,7 +84,22 @@ public final class Stage1Selector {
             Set<String> modulesSkipped,
             Set<String> compositesToCompile,
             Set<String> compositesSkipped,
-            Set<String> candidateTests) {}
+            Set<String> candidateTests,
+            Map<String, Set<String>> moduleInclusionReasons,
+            boolean fallbackToFull,
+            List<String> fallbackReasons) {
+
+        public Stage1Plan(
+                List<FileClassification> classifications,
+                Set<String> modulesToCompile,
+                Set<String> modulesSkipped,
+                Set<String> compositesToCompile,
+                Set<String> compositesSkipped,
+                Set<String> candidateTests) {
+            this(classifications, modulesToCompile, modulesSkipped, compositesToCompile, compositesSkipped,
+                    candidateTests, Map.of(), false, List.of());
+        }
+    }
 
     /**
      * Statically parses {@code settings.gradle(.kts)} and included composite builds without booting Gradle.
@@ -122,40 +143,46 @@ public final class Stage1Selector {
             }
         }
 
-        // Wire module-to-module dependencies by scanning each module's build.gradle(.kts)
-        // Supports both `project(":a:b")` and Gradle `TYPESAFE_PROJECT_ACCESSORS` (`projects.a.b`).
-        Map<String, String> normalizedToModuleId = new HashMap<>();
-        for (String id : modules.keySet()) {
-            normalizedToModuleId.put(id.toLowerCase().replace("-", "").replace("_", ""), id);
+        // Merge exact Gradle-exported module graph FIRST (covers binary convention plugin dependencies
+        // and avoids scanning hundreds of build.gradle(.kts) files when an exported graph is present).
+        Set<String> exportedModules = new java.util.HashSet<>();
+        boolean graphVerified = false;
+        if (exportedGraphFile != null && Files.isRegularFile(exportedGraphFile)) {
+            exportedModules = mergeExportedGraph(repoRoot, exportedGraphFile, modules, composites);
+            graphVerified = !exportedModules.isEmpty();
         }
-        for (ModuleNode node : modules.values()) {
-            Path buildFile = findBuildFile(node.dir);
-            if (buildFile == null) continue;
-            String content = Files.readString(buildFile, StandardCharsets.UTF_8);
-            Matcher m = PROJECT_DEP.matcher(content);
-            while (m.find()) {
-                wireDep(modules, node, m.group(1));
+
+        // Wire module-to-module dependencies statically ONLY for modules absent from the exported graph.
+        if (exportedModules.size() < modules.size()) {
+            Map<String, String> normalizedToModuleId = new HashMap<>();
+            for (String id : modules.keySet()) {
+                normalizedToModuleId.put(id.toLowerCase().replace("-", "").replace("_", ""), id);
             }
-            Matcher tm = TYPESAFE_PROJECT_DEP.matcher(content);
-            while (tm.find()) {
-                String accessor = ":" + tm.group(1).replace('.', ':');
-                String norm = qualifyModule(node.compositeRoot, accessor).toLowerCase().replace("-", "").replace("_", "");
-                String resolved = normalizedToModuleId.getOrDefault(norm, normalizedToModuleId.get(accessor.toLowerCase().replace("-", "").replace("_", "")));
-                if (resolved != null && !resolved.equals(node.id)) {
-                    node.directDeps.add(resolved);
-                    modules.get(resolved).reverseDeps.add(node.id);
+            for (ModuleNode node : modules.values()) {
+                if (exportedModules.contains(node.id)) continue;
+                Path buildFile = findBuildFile(node.dir);
+                if (buildFile == null) continue;
+                String content = Files.readString(buildFile, StandardCharsets.UTF_8);
+                Matcher m = PROJECT_DEP.matcher(content);
+                while (m.find()) {
+                    wireDep(modules, node, m.group(1));
+                }
+                Matcher tm = TYPESAFE_PROJECT_DEP.matcher(content);
+                while (tm.find()) {
+                    String accessor = ":" + tm.group(1).replace('.', ':');
+                    String norm = qualifyModule(node.compositeRoot, accessor).toLowerCase().replace("-", "").replace("_", "");
+                    String resolved = normalizedToModuleId.getOrDefault(norm, normalizedToModuleId.get(accessor.toLowerCase().replace("-", "").replace("_", "")));
+                    if (resolved != null && !resolved.equals(node.id)) {
+                        node.directDeps.add(resolved);
+                        modules.get(resolved).reverseDeps.add(node.id);
+                    }
                 }
             }
         }
-
-        // Merge exact Gradle-exported module graph (covers binary convention plugin dependencies)
-        if (exportedGraphFile != null && Files.isRegularFile(exportedGraphFile)) {
-            mergeExportedGraph(repoRoot, exportedGraphFile, modules, composites);
-        }
-        return new WorkspaceGraph(modules, composites, pluginComposites);
+        return new WorkspaceGraph(modules, composites, pluginComposites, graphVerified);
     }
 
-    private static void mergeExportedGraph(
+    private static Set<String> mergeExportedGraph(
             Path repoRoot,
             Path exportedGraphFile,
             Map<String, ModuleNode> modules,
@@ -165,7 +192,7 @@ public final class Stage1Selector {
         // `home:foo` instead of creating duplicate un-wired nodes!
         Map<Path, String> dirToExistingId = new HashMap<>();
         for (ModuleNode n : modules.values()) {
-            dirToExistingId.put(n.dir.toAbsolutePath().normalize(), n.id);
+            dirToExistingId.put(canonicalPath(n.dir), n.id);
         }
 
         List<String[]> rows = new ArrayList<>();
@@ -176,7 +203,7 @@ public final class Stage1Selector {
             if (parts.length < 2) continue;
             String modPath = parts[0].trim();
             if (modPath.isEmpty() || ":".equals(modPath)) continue;
-            Path modDir = Path.of(parts[1].trim()).toAbsolutePath().normalize();
+            Path modDir = canonicalPath(Path.of(parts[1].trim()));
             String depsCsv = parts.length >= 3 ? parts[2].trim() : "";
 
             String canonicalId = dirToExistingId.get(modDir);
@@ -190,7 +217,9 @@ public final class Stage1Selector {
             exportedPathToCanonicalId.put(modPath, canonicalId);
             rows.add(new String[] {canonicalId, depsCsv});
         }
+        Set<String> covered = new java.util.HashSet<>(rows.size() * 2);
         for (String[] row : rows) {
+            covered.add(row[0]);
             ModuleNode node = modules.get(row[0]);
             if (node == null || row[1].isEmpty()) continue;
             for (String dep : row[1].split(",")) {
@@ -202,6 +231,7 @@ public final class Stage1Selector {
                 }
             }
         }
+        return covered;
     }
 
     private static String inferCompositeLabel(Path repoRoot, Path modDir, Set<String> composites) {
@@ -374,13 +404,63 @@ public final class Stage1Selector {
             WorkspaceGraph graph,
             AxiomMain.GoldenStore golden,
             Map<String, String> changedFileDiffs) throws IOException {
+        return planInternal(repoRoot, graph, golden, null, changedFileDiffs);
+    }
+
+    /**
+     * Fast Stage-1 planning backed directly by a packed {@code .axb} {@link AxiomBinaryStore.IndexedStore},
+     * avoiding full golden store expansion when checking {@code FILE:}/{@code RES:} atoms and candidate tests.
+     */
+    public static Stage1Plan planIndexed(
+            Path repoRoot,
+            WorkspaceGraph graph,
+            AxiomBinaryStore.IndexedStore indexedGolden,
+            Map<String, String> changedFileDiffs) throws IOException {
+        return planInternal(repoRoot, graph, null, indexedGolden, changedFileDiffs);
+    }
+
+    private static Stage1Plan planInternal(
+            Path repoRoot,
+            WorkspaceGraph graph,
+            AxiomMain.GoldenStore golden,
+            AxiomBinaryStore.IndexedStore indexedGolden,
+            Map<String, String> changedFileDiffs) throws IOException {
         List<FileClassification> classifications = new ArrayList<>();
         Set<String> modulesToCompile = new TreeSet<>();
+        Map<String, Set<String>> inclusionReasons = new TreeMap<>();
         Set<String> candidateTests = new TreeSet<>();
+        List<String> fallbackReasons = new ArrayList<>();
 
-        // Build reverse index from class internal-name prefix -> test IDs
+        // Build reverse index from class internal-name prefix -> test IDs and track dynamic FILE:/RES: atoms
         Map<String, Set<String>> classToTests = new HashMap<>();
-        if (golden != null) {
+        Set<String> dynamicResourceOrFilePaths = new java.util.HashSet<>();
+        if (indexedGolden != null) {
+            if (indexedGolden.atomsStrictlyAscending) {
+                int[] fRange = indexedGolden.prefixRange("FILE:");
+                for (int i = fRange[0]; i < fRange[1]; i++) {
+                    dynamicResourceOrFilePaths.add(indexedGolden.atomKeys[i].substring(5).replace('\\', '/'));
+                }
+                int[] rRange = indexedGolden.prefixRange("RES:");
+                for (int i = rRange[0]; i < rRange[1]; i++) {
+                    dynamicResourceOrFilePaths.add(indexedGolden.atomKeys[i].substring(4).replace('\\', '/'));
+                }
+            } else {
+                for (String atomKey : indexedGolden.atomKeys) {
+                    if (atomKey.startsWith("FILE:")) {
+                        dynamicResourceOrFilePaths.add(atomKey.substring(5).replace('\\', '/'));
+                    } else if (atomKey.startsWith("RES:")) {
+                        dynamicResourceOrFilePaths.add(atomKey.substring(4).replace('\\', '/'));
+                    }
+                }
+            }
+        } else if (golden != null) {
+            for (String atomKey : golden.atoms().keySet()) {
+                if (atomKey.startsWith("FILE:")) {
+                    dynamicResourceOrFilePaths.add(atomKey.substring(5).replace('\\', '/'));
+                } else if (atomKey.startsWith("RES:")) {
+                    dynamicResourceOrFilePaths.add(atomKey.substring(4).replace('\\', '/'));
+                }
+            }
             for (AxiomMain.WitnessRecord rec : golden.tests().values()) {
                 for (String atom : rec.atoms()) {
                     String owner = extractOwner(atom);
@@ -392,19 +472,26 @@ public final class Stage1Selector {
         }
 
         boolean globalInvalidation = false;
+        if (graph.modules().isEmpty()) {
+            globalInvalidation = true;
+            fallbackReasons.add("workspace graph contains no modules");
+        }
 
         for (Map.Entry<String, String> entry : changedFileDiffs.entrySet()) {
-            String relPath = entry.getKey();
+            String relPath = entry.getKey().replace('\\', '/');
             String unifiedDiff = entry.getValue();
             List<String> modIds = locateModules(repoRoot, graph, relPath);
             String primaryModId = modIds.isEmpty() ? null : String.join(",", modIds);
+            boolean fileExists = Files.isRegularFile(repoRoot.resolve(relPath));
+            boolean isTestSource = isTestSourcePath(relPath);
 
             if (isGlobalBuildConfig(relPath, modIds, graph)) {
                 classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.BUILD_CONFIG_GLOBAL, "global build config"));
                 globalInvalidation = true;
+                fallbackReasons.add("global build/toolchain config changed: " + relPath);
                 continue;
             }
-            if (isNonCodeFile(relPath)) {
+            if (isNonCodeFile(relPath, dynamicResourceOrFilePaths)) {
                 classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "docs/meta"));
                 continue;
             }
@@ -412,62 +499,114 @@ public final class Stage1Selector {
                 // Leaf/module build.gradle(.kts) only invalidates that module + its reverse dependents!
                 classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.ABI_OR_INLINE_PROPAGATE, "module build script"));
                 if (!modIds.isEmpty()) {
-                    modulesToCompile.addAll(modIds);
                     for (String mId : modIds) {
-                        modulesToCompile.addAll(transitiveReverseDeps(graph, mId));
+                        addIncluded(modulesToCompile, inclusionReasons, mId, "module-build-script:" + relPath);
+                        for (String rev : transitiveReverseDeps(graph, mId)) {
+                            addIncluded(modulesToCompile, inclusionReasons, rev, "reverse-dep-of:" + mId + " (build-script:" + relPath + ")");
+                        }
                     }
                 } else {
                     globalInvalidation = true;
+                    fallbackReasons.add("unowned build script changed: " + relPath);
                 }
                 continue;
             }
             if (relPath.endsWith(".xml") && (relPath.contains("values") || relPath.contains("composeResources"))) {
                 classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.RESOURCE_XML_SCOPED, "xml resource"));
-                modulesToCompile.addAll(modIds);
+                if (!modIds.isEmpty()) {
+                    for (String mId : modIds) {
+                        addIncluded(modulesToCompile, inclusionReasons, mId, "xml-resource:" + relPath);
+                    }
+                } else {
+                    globalInvalidation = true;
+                    fallbackReasons.add("unowned xml resource changed: " + relPath);
+                }
                 continue;
             }
             if (relPath.endsWith(".kt") || relPath.endsWith(".java")) {
-                ChangeKind kind = classifySourceDiff(unifiedDiff);
-                classifications.add(new FileClassification(relPath, primaryModId, kind, "source diff"));
+                Path absFile = repoRoot.resolve(relPath);
+                ChangeKind kind;
+                String detail;
+                if (!fileExists) {
+                    kind = ChangeKind.ABI_OR_INLINE_PROPAGATE;
+                    detail = isTestSource ? "deleted test source" : "deleted source file";
+                } else if (isNewFileDiff(unifiedDiff)) {
+                    kind = ChangeKind.ABI_OR_INLINE_PROPAGATE;
+                    detail = isTestSource ? "new test source" : "new source file";
+                } else {
+                    kind = classifySourceDiff(unifiedDiff, absFile);
+                    detail = "source diff";
+                }
+                classifications.add(new FileClassification(relPath, primaryModId, kind, detail));
                 if (kind == ChangeKind.NO_OP_COMMENT_ONLY) {
                     continue;
                 }
                 if (!modIds.isEmpty()) {
-                    modulesToCompile.addAll(modIds);
-                    if (kind == ChangeKind.ABI_OR_INLINE_PROPAGATE) {
-                        for (String mId : modIds) {
-                            modulesToCompile.addAll(transitiveReverseDeps(graph, mId));
+                    for (String mId : modIds) {
+                        addIncluded(modulesToCompile, inclusionReasons, mId, detail + ":" + relPath);
+                        // Test-only source changes (src/test, src/androidTest, etc.) do not propagate
+                        // ABI changes to downstream modules unless they live in testFixtures.
+                        boolean propagate = (kind == ChangeKind.ABI_OR_INLINE_PROPAGATE) && !isTestSource;
+                        if (propagate) {
+                            for (String rev : transitiveReverseDeps(graph, mId)) {
+                                addIncluded(modulesToCompile, inclusionReasons, rev,
+                                        "reverse-dep-of:" + mId + " (" + detail + ":" + relPath + ")");
+                            }
                         }
                     }
                 } else {
                     globalInvalidation = true;
+                    fallbackReasons.add("unowned source file changed: " + relPath);
                 }
 
                 // Match impacted tests directly via class prefix from file package + declared types
-                Path absFile = repoRoot.resolve(relPath);
-                if (Files.isRegularFile(absFile)) {
+                if (fileExists) {
                     for (String fqcn : extractDeclaredInternalNames(absFile)) {
-                        Set<String> hits = classToTests.get(fqcn);
-                        if (hits != null) candidateTests.addAll(hits);
+                        if (indexedGolden != null && indexedGolden.atomsStrictlyAscending) {
+                            int hId = indexedGolden.findAtomId("H:" + fqcn);
+                            if (hId >= 0) {
+                                for (int tIdx : indexedGolden.invertedIndex[hId]) {
+                                    candidateTests.add(indexedGolden.testIds[tIdx]);
+                                }
+                            }
+                            int[] mRange = indexedGolden.prefixRange("M:" + fqcn + "#");
+                            for (int a = mRange[0]; a < mRange[1]; a++) {
+                                for (int tIdx : indexedGolden.invertedIndex[a]) {
+                                    candidateTests.add(indexedGolden.testIds[tIdx]);
+                                }
+                            }
+                        } else {
+                            Set<String> hits = classToTests.get(fqcn);
+                            if (hits != null) candidateTests.addAll(hits);
+                        }
                     }
                 }
                 continue;
             }
 
-            // Unknown file type -> conservative module + downstream compile
+            // Unknown or resource file type -> conservative module + downstream compile
             classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.ABI_OR_INLINE_PROPAGATE, "conservative fallback"));
             if (!modIds.isEmpty()) {
-                modulesToCompile.addAll(modIds);
                 for (String mId : modIds) {
-                    modulesToCompile.addAll(transitiveReverseDeps(graph, mId));
+                    addIncluded(modulesToCompile, inclusionReasons, mId, "resource-or-other:" + relPath);
+                    if (!isTestSource) {
+                        for (String rev : transitiveReverseDeps(graph, mId)) {
+                            addIncluded(modulesToCompile, inclusionReasons, rev,
+                                    "reverse-dep-of:" + mId + " (resource-or-other:" + relPath + ")");
+                        }
+                    }
                 }
             } else {
                 globalInvalidation = true;
+                fallbackReasons.add("unowned file changed: " + relPath);
             }
         }
 
         if (globalInvalidation) {
-            modulesToCompile.addAll(graph.modules.keySet());
+            String reason = fallbackReasons.isEmpty() ? "global-fallback" : "global-fallback:" + fallbackReasons.get(0);
+            for (String mId : graph.modules().keySet()) {
+                addIncluded(modulesToCompile, inclusionReasons, mId, reason);
+            }
         }
 
         Set<String> modulesSkipped = new TreeSet<>(graph.modules.keySet());
@@ -481,13 +620,99 @@ public final class Stage1Selector {
         Set<String> compositesSkipped = new TreeSet<>(graph.composites);
         compositesSkipped.removeAll(compositesToCompile);
 
+        Map<String, Set<String>> frozenReasons = new TreeMap<>();
+        inclusionReasons.forEach((k, v) -> frozenReasons.put(k, Collections.unmodifiableSet(v)));
+
         return new Stage1Plan(
-                classifications,
-                modulesToCompile,
-                modulesSkipped,
-                compositesToCompile,
-                compositesSkipped,
-                candidateTests);
+                Collections.unmodifiableList(classifications),
+                Collections.unmodifiableSet(modulesToCompile),
+                Collections.unmodifiableSet(modulesSkipped),
+                Collections.unmodifiableSet(compositesToCompile),
+                Collections.unmodifiableSet(compositesSkipped),
+                Collections.unmodifiableSet(candidateTests),
+                Collections.unmodifiableMap(frozenReasons),
+                globalInvalidation,
+                Collections.unmodifiableList(fallbackReasons));
+    }
+
+    private static void addIncluded(
+            Set<String> modulesToCompile,
+            Map<String, Set<String>> inclusionReasons,
+            String modId,
+            String reason) {
+        modulesToCompile.add(modId);
+        inclusionReasons.computeIfAbsent(modId, k -> new TreeSet<>()).add(reason);
+    }
+
+    /**
+     * Computes qualified Gradle preparation/export tasks for a single Gradle invocation.
+     * Returns {@code List.of(exportTask)} when {@code fallbackToFull} is set (or when an included
+     * module belongs to a non-root composite build that cannot be qualified directly from the root
+     * build), an empty list when zero modules need preparation, or sorted {@code <mod>:<exportTask>}
+     * tasks otherwise.
+     */
+    public static List<String> qualifiedGradleTasks(
+            Stage1Plan plan, WorkspaceGraph graph, String exportTask) {
+        String taskName = (exportTask == null || exportTask.isBlank()) ? "axiomExportClasspath" : exportTask.trim();
+        if (plan.fallbackToFull()) {
+            return List.of(taskName);
+        }
+        if (plan.modulesToCompile().isEmpty()) {
+            return List.of();
+        }
+        List<String> tasks = new ArrayList<>(plan.modulesToCompile().size());
+        for (String modId : plan.modulesToCompile()) {
+            ModuleNode node = graph.modules().get(modId);
+            if (node == null || !".".equals(node.compositeRoot()) || !modId.startsWith(":")) {
+                // Non-root composite or unqualified module: fall back to full export task cleanly
+                return List.of(taskName);
+            }
+            tasks.add(":".equals(modId) ? ":" + taskName : modId + ":" + taskName);
+        }
+        Collections.sort(tasks);
+        return Collections.unmodifiableList(tasks);
+    }
+
+    private static boolean isNewFileDiff(String unifiedDiff) {
+        if (unifiedDiff == null || unifiedDiff.isBlank()) return false;
+        return unifiedDiff.contains("--- /dev/null") || unifiedDiff.contains("new file mode ");
+    }
+
+    private static boolean isTestSourcePath(String relPath) {
+        String norm = "/" + relPath.replace('\\', '/').toLowerCase();
+        if (norm.contains("/src/testfixtures/")) return false;
+        return norm.contains("/src/test/")
+                || norm.contains("/src/androidtest/")
+                || norm.contains("/src/jvmtest/")
+                || norm.contains("/src/commontest/")
+                || norm.contains("/src/unittest/")
+                || norm.contains("/src/debugunittest/");
+    }
+
+    /**
+     * Conservative AST/line diff classifier that also inspects the enclosing source file when
+     * available so edits inside a Kotlin {@code inline fun} or {@code const val} / Java
+     * {@code static final} constant file never slip through as {@code BODY_ONLY_SAFE}.
+     */
+    public static ChangeKind classifySourceDiff(String unifiedDiff, Path sourceFile) {
+        ChangeKind base = classifySourceDiff(unifiedDiff);
+        if (base != ChangeKind.BODY_ONLY_SAFE || sourceFile == null || !Files.isRegularFile(sourceFile)) {
+            return base;
+        }
+        try {
+            String text = Files.readString(sourceFile, StandardCharsets.UTF_8);
+            // If the file declares Kotlin inline functions / value classes or compile-time constants
+            // (const val / Java static final), edits inside them can inline into downstream modules.
+            if (text.contains("inline fun ")
+                    || text.contains("inline\n")
+                    || text.contains("const val ")
+                    || text.contains("static final ")) {
+                return ChangeKind.ABI_OR_INLINE_PROPAGATE;
+            }
+        } catch (IOException e) {
+            return ChangeKind.ABI_OR_INLINE_PROPAGATE;
+        }
+        return base;
     }
 
     /**
@@ -566,12 +791,42 @@ public final class Stage1Selector {
         return matched;
     }
 
+    private static Path canonicalPath(Path p) {
+        if (p == null) return null;
+        Path norm = p.toAbsolutePath().normalize();
+        try {
+            return norm.toRealPath();
+        } catch (IOException e) {
+            // For deleted files (e.g. deleted tests under symlinked roots like /var -> /private/var),
+            // canonicalize the nearest existing ancestor and re-attach the missing suffix.
+            Path cur = norm.getParent();
+            List<Path> tail = new ArrayList<>();
+            if (norm.getFileName() != null) tail.add(norm.getFileName());
+            while (cur != null && !Files.exists(cur)) {
+                if (cur.getFileName() != null) tail.add(cur.getFileName());
+                cur = cur.getParent();
+            }
+            if (cur != null) {
+                try {
+                    Path base = cur.toRealPath();
+                    for (int i = tail.size() - 1; i >= 0; i--) {
+                        base = base.resolve(tail.get(i));
+                    }
+                    return base;
+                } catch (IOException ignored) {
+                    // Fall through to normalized path
+                }
+            }
+            return norm;
+        }
+    }
+
     private static List<String> matchModulesByPath(Path abs, WorkspaceGraph graph) {
-        Path normAbs = abs.toAbsolutePath().normalize();
+        Path normAbs = canonicalPath(abs);
         int bestLen = -1;
         List<String> bestIds = new ArrayList<>();
         for (ModuleNode node : graph.modules.values()) {
-            Path normDir = node.dir.toAbsolutePath().normalize();
+            Path normDir = canonicalPath(node.dir);
             if (normAbs.startsWith(normDir)) {
                 int len = normDir.toString().length();
                 if (len > bestLen) {
@@ -611,14 +866,38 @@ public final class Stage1Selector {
         return null;
     }
 
-    private static boolean isNonCodeFile(String relPath) {
-        String lower = relPath.toLowerCase();
-        // Never treat Gradle version catalogs or build scripts as non-code
-        if (lower.endsWith("libs.versions.toml")
+    /** Returns whether {@code relPath} would be classified as non-code without golden FILE:/RES: atoms. */
+    public static boolean mightBeNonCodeFile(String relPath) {
+        return isNonCodeFile(relPath, Set.of());
+    }
+
+    private static boolean isNonCodeFile(String relPath, Set<String> dynamicResourceOrFilePaths) {
+        String norm = relPath.replace('\\', '/');
+        String lower = norm.toLowerCase();
+        // Never treat Gradle version catalogs, wrapper/toolchain files, or build scripts as non-code
+        if (lower.endsWith(".versions.toml")
                 || lower.endsWith(".gradle")
                 || lower.endsWith(".gradle.kts")
-                || lower.endsWith("gradle.properties")) {
+                || lower.endsWith("gradle.properties")
+                || lower.endsWith("gradle.lockfile")
+                || lower.startsWith("gradle/wrapper/")
+                || lower.equals("gradlew")
+                || lower.equals("gradlew.bat")) {
             return false;
+        }
+        // Never skip files inside module source/resource/res/assets trees (tests read resources like data.txt!)
+        String slashNorm = "/" + lower;
+        if (slashNorm.contains("/src/")) {
+            return false;
+        }
+        // Never skip any file tracked by golden FILE: or RES: atoms
+        if (dynamicResourceOrFilePaths != null && !dynamicResourceOrFilePaths.isEmpty()) {
+            if (dynamicResourceOrFilePaths.contains(norm)) return false;
+            for (String tracked : dynamicResourceOrFilePaths) {
+                if (!tracked.isEmpty() && (norm.endsWith("/" + tracked) || norm.equals(tracked))) {
+                    return false;
+                }
+            }
         }
         return lower.endsWith(".md")
                 || lower.endsWith(".txt")
@@ -652,10 +931,19 @@ public final class Stage1Selector {
 
     private static boolean isGlobalBuildConfig(String relPath, List<String> owningModules, WorkspaceGraph graph) {
         String norm = relPath.replace('\\', '/');
-        if (norm.endsWith("settings.gradle.kts")
-                || norm.endsWith("settings.gradle")
-                || norm.endsWith("libs.versions.toml")
-                || norm.endsWith("gradle.properties")
+        String lower = norm.toLowerCase();
+        if (lower.endsWith("settings.gradle.kts")
+                || lower.endsWith("settings.gradle")
+                || lower.endsWith(".versions.toml")
+                || lower.endsWith("gradle.properties")
+                || lower.endsWith("gradle.lockfile")
+                || lower.startsWith("gradle/wrapper/")
+                || lower.equals("gradlew")
+                || lower.equals("gradlew.bat")
+                || lower.equals(".java-version")
+                || lower.equals(".sdkmanrc")
+                || lower.equals(".tool-versions")
+                || lower.equals("jdk.properties")
                 || norm.startsWith("buildSrc/")
                 || norm.startsWith("build-logic/")
                 || norm.contains("/build-logic/")

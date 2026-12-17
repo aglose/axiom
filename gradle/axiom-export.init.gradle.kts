@@ -132,6 +132,25 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                 continue
             }
             val launch = StringBuilder(launches[i])
+            // Record a local toolchain release fingerprint (ignored by older readers and TaskEnvironments)
+            // so verified manifest reuse detects in-place JDK upgrades even at the same binary path.
+            val javaExecLine = launches[i].lineSequence().firstOrNull { it.startsWith("javaExecutable=") }
+            val javaHomeDir = if (javaExecLine != null) {
+                java.io.File(javaExecLine.removePrefix("javaExecutable=")).parentFile?.parentFile
+            } else {
+                System.getProperty("java.home")?.let { java.io.File(it) }
+            }
+            val releaseFile = javaHomeDir?.let { java.io.File(it, "release") }
+            if (releaseFile != null && releaseFile.isFile) {
+                try {
+                    val md = java.security.MessageDigest.getInstance("SHA-256")
+                    val digest = md.digest(releaseFile.readBytes()).take(16).joinToString("") { "%02x".format(it) }
+                    if (launch.isNotEmpty()) launch.append('\n')
+                    launch.append("javaRelease=").append(digest)
+                } catch (_: Throwable) {
+                    // Best effort; ManifestReusePlanner also checks javaExecutable directly
+                }
+            }
             for (dir in dirs) {
                 if (dir.indexOf('\n') >= 0 || dir.indexOf('\r') >= 0) continue
                 if (launch.isNotEmpty()) launch.append('\n')
@@ -209,6 +228,23 @@ gradle.lifecycle.beforeProject {
                 .matching { it.name in targetTasks || it.name.endsWith("DebugUnitTest") }
                 .map { it.inputs.files }
         )
+    }
+
+    // Also refresh this module's outgoing runtime JAR/classes artifacts when axiomPrepareTests runs
+    // so downstream unaffected modules reusing their manifest rows read fresh jars on disk.
+    configurations.matching {
+        it.isCanBeConsumed && (it.name == "runtimeElements" || it.name == "jvmRuntimeElements")
+    }.configureEach {
+        val outFiles = outgoing.artifacts.files
+        prepare.configure { dependsOn(outFiles) }
+    }
+    configurations.matching {
+        it.isCanBeConsumed && it.name == "debugRuntimeElements"
+    }.configureEach {
+        outgoing.variants.matching { v -> v.name == "classes" }.configureEach {
+            val outFiles = artifacts.files
+            prepare.configure { dependsOn(outFiles) }
+        }
     }
 
     tasks.register("axiomExportClasspath", AxiomExportClasspathTask::class.java) {

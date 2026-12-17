@@ -134,7 +134,8 @@ public final class AxiomRunner {
             List<String> excludeCategories,
             List<String> includeGroups,
             List<String> excludeGroups,
-            String envOverridesHash) {
+            String envOverridesHash,
+            String javaRelease) {
         public static final Launch NONE = new Launch(null, null, List.of(), List.of(), 0L, null);
 
         /** A launch without include or exclude patterns. */
@@ -178,7 +179,21 @@ public final class AxiomRunner {
             this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
                     testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
                     filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
-                    includeGroups, excludeGroups, null);
+                    includeGroups, excludeGroups, null, null);
+        }
+
+        public Launch(
+                Path workingDir, String javaExecutable, List<String> jvmArgs, List<Path> testClassesDirs, long forkEvery,
+                Path tmpDir, List<String> excludes, Map<String, List<String>> otherTaskExcludes, String testFramework,
+                List<String> includes, List<String> includeTags, List<String> excludeTags,
+                List<String> includeEngines, List<String> excludeEngines, List<String> incompleteFields,
+                List<String> filterIncludes, List<String> filterExcludes, String filterFailOnNoMatching,
+                List<String> includeCategories, List<String> excludeCategories,
+                List<String> includeGroups, List<String> excludeGroups, String envOverridesHash) {
+            this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
+                    testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
+                    filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
+                    includeGroups, excludeGroups, envOverridesHash, null);
         }
 
         /**
@@ -263,6 +278,7 @@ public final class AxiomRunner {
             List<String> includeGroups = new ArrayList<>();
             List<String> excludeGroups = new ArrayList<>();
             String envOverridesHash = null;
+            String javaRelease = null;
             for (String line : text.split("\n")) {
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
@@ -319,6 +335,7 @@ public final class AxiomRunner {
                             if (!value.isBlank()) excludeGroups.add(value);
                         }
                         case "envOverridesHash" -> envOverridesHash = value.isBlank() ? null : value;
+                        case "javaRelease" -> javaRelease = value.isBlank() ? null : value;
                         case "incomplete" -> {
                             if (!value.isBlank()) incompleteFields.add(value);
                         }
@@ -349,7 +366,7 @@ public final class AxiomRunner {
                     List.copyOf(includeEngines), List.copyOf(excludeEngines), List.copyOf(incompleteFields),
                     List.copyOf(filterIncludes), List.copyOf(filterExcludes), filterFailOnNoMatching,
                     List.copyOf(includeCategories), List.copyOf(excludeCategories),
-                    List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash);
+                    List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash, javaRelease);
         }
 
         /** The manifest column for this launch (what the export script writes). */
@@ -357,6 +374,7 @@ public final class AxiomRunner {
             StringBuilder sb = new StringBuilder();
             if (workingDir != null) sb.append("workingDir=").append(workingDir).append('\n');
             if (javaExecutable != null) sb.append("javaExecutable=").append(javaExecutable).append('\n');
+            if (javaRelease != null) sb.append("javaRelease=").append(javaRelease).append('\n');
             for (Path d : testClassesDirs) sb.append("testClassesDir=").append(d).append('\n');
             sb.append("forkEvery=").append(forkEvery).append('\n');
             if (tmpDir != null) sb.append("tmpDir=").append(tmpDir).append('\n');
@@ -1497,6 +1515,15 @@ public final class AxiomRunner {
             map.put(key, row.withKey(key));
         }
         return map;
+    }
+
+    /** Returns verified {@code rowId -> computedDigest} from a local {@code .env} sidecar file. */
+    public static Map<String, String> readEnvSidecarDigests(Path sidecar) {
+        Map<String, ParsedEnvSidecar> parsed = readEnvSidecar(sidecar);
+        if (parsed.isEmpty()) return Map.of();
+        Map<String, String> out = new HashMap<>(parsed.size() * 2);
+        parsed.forEach((k, v) -> out.put(k, v.computedDigest()));
+        return out;
     }
 
     private record ParsedEnvSidecar(String computedDigest, Map<String, String> set, Set<String> unset) {}
