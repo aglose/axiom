@@ -444,7 +444,10 @@ public final class AxiomMain {
             }
             manifestRows = AxiomRunner.readManifest(manifestFile);
         }
-        AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, target);
+        Set<String> manifestCoveredDirs = (manifestFile != null && !manifestRows.isEmpty())
+                ? TaskEnvironments.manifestCoveredClassDirs(repo, manifestRows) : null;
+        AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(
+                repo, target, manifestCoveredDirs);
         Map<String, String> atoms = stats.atoms();
         // The walk that hashed the repository has listed its source files: no second and third walk
         DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats);
@@ -541,8 +544,11 @@ public final class AxiomMain {
             Map<String, AxiomRunner.ModuleClasspath> manifestRows) throws IOException {
         GoldenStore golden;
         AxiomCanonicalHasher.HashStats stats;
+        Set<String> manifestCoveredDirs = (manifestRows != null && !manifestRows.isEmpty())
+                ? TaskEnvironments.manifestCoveredClassDirs(repo, manifestRows) : null;
         // The repository is hashed while the golden store loads: neither needs the other
-        try (AxiomCanonicalHasher.PendingHash hashing = AxiomCanonicalHasher.startHashingRepository(repo, target)) {
+        try (AxiomCanonicalHasher.PendingHash hashing =
+                AxiomCanonicalHasher.startHashingRepository(repo, target, manifestCoveredDirs)) {
             golden = readGolden(goldenFile);
             stats = hashing.await();
         }
@@ -606,7 +612,8 @@ public final class AxiomMain {
         TaskEnvironmentAnalysis.AnalysisResult taskAnalysis = curTaskEnv != null
                 ? TaskEnvironmentAnalysis.analyzeTaskChanges(
                         repo, golden.atoms, currentAtoms, changedAtoms,
-                        manifestRows, curTaskEnv, stats.looseClassByteHashes())
+                        manifestRows, curTaskEnv, stats.looseClassByteHashes(),
+                        stats.looseClassPaths(), stats.looseFileByteHashes())
                 : TaskEnvironmentAnalysis.AnalysisResult.EMPTY;
 
         Set<String> toRun = new TreeSet<>();

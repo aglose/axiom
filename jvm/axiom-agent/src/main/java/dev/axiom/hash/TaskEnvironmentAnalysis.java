@@ -497,6 +497,21 @@ public final class TaskEnvironmentAnalysis {
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             TaskEnvironments.Computed curTaskEnv,
             Map<String, Set<String>> looseClassByteHashes) {
+        return analyzeTaskChanges(
+                repoRoot, goldenAtoms, currentAtoms, semanticChangedAtoms,
+                manifestRows, curTaskEnv, looseClassByteHashes, Map.of(), Map.of());
+    }
+
+    public static AnalysisResult analyzeTaskChanges(
+            Path repoRoot,
+            Map<String, String> goldenAtoms,
+            Map<String, String> currentAtoms,
+            Set<String> semanticChangedAtoms,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            TaskEnvironments.Computed curTaskEnv,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, List<String>> looseClassPaths,
+            Map<String, String> looseFileByteHashes) {
         Set<String> changedTaskAtoms = new TreeSet<>();
         Set<String> changedTaskResParents = new TreeSet<>();
         for (String key : semanticChangedAtoms) {
@@ -518,6 +533,10 @@ public final class TaskEnvironmentAnalysis {
         Map<String, EntrySnapshot> baselineEntryCache = new HashMap<>();
         Map<String, String> baselineEntryErrorCache = new HashMap<>();
         Map<String, EntrySnapshot> currentEntryCache = new HashMap<>(curTaskEnv.entrySnapshots());
+        Map<String, UnverifiedBytesDiagnostic> unverifiedDiagCache = new HashMap<>();
+        Map<String, Set<String>> safeLooseHashes = looseClassByteHashes == null ? Map.of() : looseClassByteHashes;
+        Map<String, List<String>> safeLoosePaths = looseClassPaths == null ? Map.of() : looseClassPaths;
+        Map<String, String> safeLooseFiles = looseFileByteHashes == null ? Map.of() : looseFileByteHashes;
         Map<String, AxiomRunner.ModuleClasspath> taskAtomToRow = new HashMap<>();
         if (manifestRows != null) {
             for (AxiomRunner.ModuleClasspath row : manifestRows.values()) {
@@ -696,9 +715,16 @@ public final class TaskEnvironmentAnalysis {
                                 if (blockReason == null) blockReason = "non-class files changed in " + c.identity();
                             }
                             if (!b.cbytesDigest().equals(c.cbytesDigest())) {
-                                changes.add(EntryChange.simple(ChangeCategory.CLASSES_DIR_UNVERIFIED_BYTES, c.identity(), "unverified/ambiguous class bytes changed"));
+                                UnverifiedBytesDiagnostic diag = unverifiedDiagCache.computeIfAbsent(
+                                        c.kind() + "\0" + c.identity() + "\0" + c.cbytesDigest(),
+                                        k -> describeUnverifiedByteChange(
+                                                TaskEnvironments.EntryKind.REPO_CLASSES_DIR,
+                                                c.identity(), c.cbytesDigest(), curTaskEnv,
+                                                safeLooseHashes, safeLoosePaths, safeLooseFiles));
+                                changes.add(EntryChange.simple(
+                                        ChangeCategory.CLASSES_DIR_UNVERIFIED_BYTES, c.identity(), diag.detail()));
                                 eligibleForNarrowing = false;
-                                if (blockReason == null) blockReason = "unverified class bytes changed in " + c.identity();
+                                if (blockReason == null) blockReason = diag.blockReason();
                             }
                             if (!b.inventoryDigest().equals(c.inventoryDigest())) {
                                 EntrySnapshot curInv = resolveCurrentEntrySnapshot(
@@ -725,9 +751,16 @@ public final class TaskEnvironmentAnalysis {
                                 if (blockReason == null) blockReason = "JAR resources changed (" + c.identity() + ")";
                             }
                             if (!b.cbytesDigest().equals(c.cbytesDigest())) {
-                                changes.add(EntryChange.simple(ChangeCategory.JAR_UNVERIFIED_BYTES, c.identity(), "transformed/untracked/multi-variant class bytes changed"));
+                                UnverifiedBytesDiagnostic diag = unverifiedDiagCache.computeIfAbsent(
+                                        c.kind() + "\0" + c.identity() + "\0" + c.cbytesDigest(),
+                                        k -> describeUnverifiedByteChange(
+                                                TaskEnvironments.EntryKind.REPO_MOD_JAR,
+                                                c.identity(), c.cbytesDigest(), curTaskEnv,
+                                                safeLooseHashes, safeLoosePaths, safeLooseFiles));
+                                changes.add(EntryChange.simple(
+                                        ChangeCategory.JAR_UNVERIFIED_BYTES, c.identity(), diag.detail()));
                                 eligibleForNarrowing = false;
-                                if (blockReason == null) blockReason = "transformed or multi-variant bytecode in " + c.identity();
+                                if (blockReason == null) blockReason = diag.blockReason();
                             }
                             if (!b.inventoryDigest().equals(c.inventoryDigest())) {
                                 EntrySnapshot curInv = resolveCurrentEntrySnapshot(
@@ -903,6 +936,174 @@ public final class TaskEnvironmentAnalysis {
         }
 
         return new AnalysisResult(narrowedTasks, details);
+    }
+
+    private record UnverifiedBytesDiagnostic(String detail, String blockReason) {}
+
+    /**
+     * Explains why a {@code REPO_MOD_JAR} or {@code REPO_CLASSES_DIR} had a {@code cbytesDigest}
+     * change, naming the exact classes and conflicting loose output paths whenever possible.
+     * Invoked lazily only for entries whose {@code cbytesDigest} actually changed.
+     */
+    private static UnverifiedBytesDiagnostic describeUnverifiedByteChange(
+            TaskEnvironments.EntryKind kind,
+            String relPath,
+            String curCbytesDigest,
+            TaskEnvironments.Computed curTaskEnv,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, List<String>> looseClassPaths,
+            Map<String, String> looseFileByteHashes) {
+        if (TaskEnvironments.EMPTY_CBYTES_DIGEST.equals(curCbytesDigest)) {
+            return new UnverifiedBytesDiagnostic(
+                    "baseline had unverified/conflicting class bytes that now match unique loose outputs at HEAD",
+                    "loose class verification state changed for " + relPath);
+        }
+        Path realPath = curTaskEnv.relPathToRealPath().get(relPath);
+        if (realPath == null || !Files.exists(realPath)) {
+            return fallbackUnverifiedDiagnostic(kind, relPath);
+        }
+
+        List<String> conflicting = new ArrayList<>();
+        List<String> mismatched = new ArrayList<>();
+        List<String> untracked = new ArrayList<>();
+        List<String> duplicates = new ArrayList<>();
+
+        try {
+            if (kind == TaskEnvironments.EntryKind.REPO_MOD_JAR) {
+                try (ZipFile zip = new ZipFile(realPath.toFile())) {
+                    List<ZipEntry> entries = new ArrayList<>();
+                    Enumeration<? extends ZipEntry> en = zip.entries();
+                    while (en.hasMoreElements()) entries.add(en.nextElement());
+                    entries.sort(java.util.Comparator.comparing(ZipEntry::getName));
+                    String prevName = null;
+                    int occurrence = 0;
+                    for (ZipEntry entry : entries) {
+                        if (entry.isDirectory()) continue;
+                        String name = entry.getName();
+                        if (!name.endsWith(".class")) continue;
+                        occurrence = name.equals(prevName) ? occurrence + 1 : 0;
+                        prevName = name;
+                        String internalName = name.substring(0, name.length() - 6);
+                        byte[] bytes;
+                        try (InputStream in = zip.getInputStream(entry)) {
+                            bytes = in.readAllBytes();
+                        }
+                        String rawHash = sha256Hex16(bytes);
+                        classifyUnverifiedClass(
+                                internalName, rawHash, occurrence,
+                                looseClassByteHashes, looseClassPaths, looseFileByteHashes,
+                                conflicting, mismatched, untracked, duplicates);
+                    }
+                }
+            } else if (kind == TaskEnvironments.EntryKind.REPO_CLASSES_DIR) {
+                String relPrefix = (relPath == null || relPath.isEmpty()) ? "" : (relPath + "/");
+                List<Path> files;
+                try (var walk = Files.walk(realPath)) {
+                    files = walk.filter(Files::isRegularFile).sorted().toList();
+                }
+                for (Path f : files) {
+                    String rel = realPath.relativize(f).toString().replace('\\', '/');
+                    if (!rel.endsWith(".class")) continue;
+                    String internalName = rel.substring(0, rel.length() - 6);
+                    String precomputed = !relPrefix.isEmpty() ? looseFileByteHashes.get(relPrefix + rel) : null;
+                    String rawHash = precomputed != null ? precomputed : sha256Hex16(Files.readAllBytes(f));
+                    classifyUnverifiedClass(
+                            internalName, rawHash, 0,
+                            looseClassByteHashes, looseClassPaths, looseFileByteHashes,
+                            conflicting, mismatched, untracked, duplicates);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            return fallbackUnverifiedDiagnostic(kind, relPath);
+        }
+
+        List<String> parts = new ArrayList<>();
+        if (!conflicting.isEmpty()) {
+            parts.add("conflicting loose outputs: " + sampleClasses(conflicting, 3));
+        }
+        if (!mismatched.isEmpty()) {
+            parts.add("transformed/mismatched bytes: " + sampleClasses(mismatched, 3));
+        }
+        if (!untracked.isEmpty()) {
+            parts.add("no matching loose output: " + sampleClasses(untracked, 3));
+        }
+        if (!duplicates.isEmpty()) {
+            parts.add("duplicate JAR entries: " + sampleClasses(duplicates, 3));
+        }
+        if (parts.isEmpty()) {
+            return fallbackUnverifiedDiagnostic(kind, relPath);
+        }
+        String detail = String.join("; ", parts);
+        String blockReason;
+        if (!conflicting.isEmpty() && mismatched.isEmpty() && untracked.isEmpty() && duplicates.isEmpty()) {
+            blockReason = "conflicting loose class outputs for " + relPath;
+        } else if (!mismatched.isEmpty() || !untracked.isEmpty()) {
+            blockReason = "transformed or untracked bytecode in " + relPath;
+        } else {
+            blockReason = "duplicate class entries in " + relPath;
+        }
+        return new UnverifiedBytesDiagnostic(detail, blockReason);
+    }
+
+    private static void classifyUnverifiedClass(
+            String internalName,
+            String rawHash,
+            int occurrence,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, List<String>> looseClassPaths,
+            Map<String, String> looseFileByteHashes,
+            List<String> conflicting,
+            List<String> mismatched,
+            List<String> untracked,
+            List<String> duplicates) {
+        if (occurrence > 0) {
+            duplicates.add(internalName);
+            return;
+        }
+        Set<String> tracked = looseClassByteHashes.get(internalName);
+        if (tracked != null && tracked.size() == 1 && tracked.contains(rawHash)) {
+            return;
+        }
+        List<String> paths = looseClassPaths.getOrDefault(internalName, List.of());
+        if (tracked == null || tracked.isEmpty()) {
+            untracked.add(internalName);
+        } else if (tracked.size() > 1) {
+            if (!paths.isEmpty()) {
+                List<String> matchingPaths = new ArrayList<>();
+                List<String> otherPaths = new ArrayList<>();
+                for (String p : paths) {
+                    String fh = looseFileByteHashes.get(p);
+                    if (rawHash.equals(fh)) matchingPaths.add(p);
+                    else otherPaths.add(p);
+                }
+                if (!matchingPaths.isEmpty() && !otherPaths.isEmpty()) {
+                    conflicting.add(internalName + " [matches " + sampleClasses(matchingPaths, 2)
+                            + "; conflicts with " + sampleClasses(otherPaths, 3) + "]");
+                } else {
+                    conflicting.add(internalName + " [differs from " + sampleClasses(paths, 4) + "]");
+                }
+            } else {
+                conflicting.add(internalName + " [" + tracked.size() + " distinct loose variants]");
+            }
+        } else {
+            if (!paths.isEmpty()) {
+                mismatched.add(internalName + " [differs from " + sampleClasses(paths, 2) + "]");
+            } else {
+                mismatched.add(internalName);
+            }
+        }
+    }
+
+    private static UnverifiedBytesDiagnostic fallbackUnverifiedDiagnostic(
+            TaskEnvironments.EntryKind kind, String relPath) {
+        if (kind == TaskEnvironments.EntryKind.REPO_CLASSES_DIR) {
+            return new UnverifiedBytesDiagnostic(
+                    "unverified/ambiguous class bytes changed",
+                    "unverified class bytes changed in " + relPath);
+        }
+        return new UnverifiedBytesDiagnostic(
+                "transformed/untracked/multi-variant class bytes changed",
+                "transformed or multi-variant bytecode in " + relPath);
     }
 
     private static EntrySnapshot resolveCurrentEntrySnapshot(

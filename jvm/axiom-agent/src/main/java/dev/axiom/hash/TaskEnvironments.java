@@ -72,6 +72,8 @@ public final class TaskEnvironments {
     public static final String TMEM_PREFIX = "TMEM:";
     public static final String TENV_TASK_PREFIX = "TENV_TASK|";
     public static final String TENV_ENTRY_PREFIX = "TENV_ENTRY|";
+    /** Digest of an empty {@code cbytesMd} stream (every packaged/directory class matched a unique loose copy). */
+    static final String EMPTY_CBYTES_DIGEST = sha256Hex16(new byte[0]);
 
     private static final String REPO_PLACEHOLDER = "<REPO>";
     private static final int FINGERPRINT_VERSION = 4;
@@ -589,13 +591,38 @@ public final class TaskEnvironments {
         return EntryKind.REPO_FULL_CONTENT;
     }
 
+    /**
+     * Returns repo-relative {@code /}-normalized paths of every covered compiled-classes directory
+     * ({@link #isCoveredCompiledClassesDir}) present on any task's runtime classpath in
+     * {@code manifestRows}. Non-covered classpath directories (such as
+     * {@code jacoco_instrumented_classes}, {@code .transforms/}, or custom coverage outputs) are
+     * hashed by full raw content ({@link EntryKind#REPO_FULL_CONTENT}) whenever they appear on a
+     * task's manifest classpath.
+     */
+    public static Set<String> manifestCoveredClassDirs(
+            Path repoRoot, Map<String, AxiomRunner.ModuleClasspath> manifestRows) {
+        if (manifestRows == null || manifestRows.isEmpty()) {
+            return Set.of();
+        }
+        Path realRepo = realPath(repoRoot);
+        Set<String> dirs = new java.util.HashSet<>();
+        for (AxiomRunner.ModuleClasspath row : manifestRows.values()) {
+            for (String rawEntry : row.rawEntries()) {
+                Path realP = realPath(Path.of(rawEntry));
+                if (!Files.isDirectory(realP)) continue;
+                String rel = repoRelative(realRepo, realP);
+                if (rel == null || isWorkspaceGradleCache(rel)) continue;
+                if ((rel.startsWith("build/") || rel.contains("/build/")) && isCoveredCompiledClassesDir(rel)) {
+                    dirs.add(rel);
+                }
+            }
+        }
+        return dirs;
+    }
+
     /** Directories under {@code build/} whose loose {@code .class} files are scanned by {@link AxiomCanonicalHasher}. */
     private static boolean isCoveredCompiledClassesDir(String normRel) {
-        if (normRel.contains("/transforms/")
-                || normRel.contains("/intermediates/dex")
-                || normRel.contains("/intermediates/runtime_library_classes")
-                || normRel.contains("/intermediates/merged_")
-                || normRel.contains("/intermediates/asm_instrumented")) {
+        if (AxiomCanonicalHasher.isExcludedBuildClassPath("/" + normRel)) {
             return false;
         }
         return normRel.contains("/build/classes/")

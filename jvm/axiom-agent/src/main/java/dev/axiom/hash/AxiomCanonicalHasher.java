@@ -105,7 +105,7 @@ public final class AxiomCanonicalHasher {
      *                     to avoid hashing unrelated KMP targets when targeting a specific test runtime.
      */
     public static Map<String, String> hashRepository(Path repoRoot, String targetFilter) throws IOException {
-        return hashRepositoryInternal(repoRoot, targetFilter, false).atoms();
+        return hashRepositoryInternal(repoRoot, targetFilter, false, null).atoms();
     }
 
     /**
@@ -123,7 +123,8 @@ public final class AxiomCanonicalHasher {
             DynamicAtoms.SourceFiles sourceFiles,
             Enclosures enclosures,
             Map<String, java.util.Set<String>> looseClassByteHashes,
-            Map<String, String> looseFileByteHashes) {
+            Map<String, String> looseFileByteHashes,
+            Map<String, List<String>> looseClassPaths) {
 
         public HashStats(
                 int classFileCount,
@@ -131,7 +132,7 @@ public final class AxiomCanonicalHasher {
                 int manifestAndAssetCount,
                 Map<String, String> atoms,
                 List<Path> serviceFiles) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null, null, Map.of(), Map.of());
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, null, null, Map.of(), Map.of(), Map.of());
         }
 
         public HashStats(
@@ -141,7 +142,7 @@ public final class AxiomCanonicalHasher {
                 Map<String, String> atoms,
                 List<Path> serviceFiles,
                 DynamicAtoms.SourceFiles sourceFiles) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, null, Map.of(), Map.of());
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, null, Map.of(), Map.of(), Map.of());
         }
 
         public HashStats(
@@ -152,7 +153,7 @@ public final class AxiomCanonicalHasher {
                 List<Path> serviceFiles,
                 DynamicAtoms.SourceFiles sourceFiles,
                 Enclosures enclosures) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, Map.of(), Map.of());
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, Map.of(), Map.of(), Map.of());
         }
 
         public HashStats(
@@ -164,7 +165,20 @@ public final class AxiomCanonicalHasher {
                 DynamicAtoms.SourceFiles sourceFiles,
                 Enclosures enclosures,
                 Map<String, java.util.Set<String>> looseClassByteHashes) {
-            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, looseClassByteHashes, Map.of());
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, looseClassByteHashes, Map.of(), Map.of());
+        }
+
+        public HashStats(
+                int classFileCount,
+                int xmlResourceCount,
+                int manifestAndAssetCount,
+                Map<String, String> atoms,
+                List<Path> serviceFiles,
+                DynamicAtoms.SourceFiles sourceFiles,
+                Enclosures enclosures,
+                Map<String, java.util.Set<String>> looseClassByteHashes,
+                Map<String, String> looseFileByteHashes) {
+            this(classFileCount, xmlResourceCount, manifestAndAssetCount, atoms, serviceFiles, sourceFiles, enclosures, looseClassByteHashes, looseFileByteHashes, Map.of());
         }
     }
 
@@ -237,7 +251,19 @@ public final class AxiomCanonicalHasher {
     }
 
     public static HashStats hashRepositoryWithStats(Path repoRoot, String targetFilter) throws IOException {
-        return hashRepositoryInternal(repoRoot, targetFilter, true);
+        return hashRepositoryInternal(repoRoot, targetFilter, true, null);
+    }
+
+    /**
+     * Hashes the repository with manifest awareness: when {@code manifestCoveredClassDirs} is
+     * non-null (a test manifest was provided), off-classpath JaCoCo-instrumented class copies that
+     * duplicate an uninstrumented class file are ignored rather than polluting canonical atoms or
+     * loose-class verification. Any runtime that actually loads instrumented bytecode is still
+     * tracked via its manifest entry ({@code REPO_FULL_CONTENT} or {@code CBYTES}).
+     */
+    public static HashStats hashRepositoryWithStats(
+            Path repoRoot, String targetFilter, java.util.Set<String> manifestCoveredClassDirs) throws IOException {
+        return hashRepositoryInternal(repoRoot, targetFilter, true, manifestCoveredClassDirs);
     }
 
     /**
@@ -246,7 +272,12 @@ public final class AxiomCanonicalHasher {
      * hashes itself. Closing abandons a hash that is still running.
      */
     public static PendingHash startHashingRepository(Path repoRoot, String targetFilter) {
-        return new PendingHash(repoRoot, targetFilter);
+        return new PendingHash(repoRoot, targetFilter, null);
+    }
+
+    public static PendingHash startHashingRepository(
+            Path repoRoot, String targetFilter, java.util.Set<String> manifestCoveredClassDirs) {
+        return new PendingHash(repoRoot, targetFilter, manifestCoveredClassDirs);
     }
 
     /** A repository hash in progress; see {@link #startHashingRepository}. */
@@ -257,10 +288,10 @@ public final class AxiomCanonicalHasher {
         private volatile HashStats stats;
         private volatile Throwable failure;
 
-        private PendingHash(Path repoRoot, String targetFilter) {
+        private PendingHash(Path repoRoot, String targetFilter, java.util.Set<String> manifestCoveredClassDirs) {
             task = pool.submit(() -> {
                 try {
-                    stats = hashRepositoryInternal(repoRoot, targetFilter, true);
+                    stats = hashRepositoryInternal(repoRoot, targetFilter, true, manifestCoveredClassDirs);
                 } catch (Throwable t) {
                     failure = t;
                 }
@@ -282,6 +313,23 @@ public final class AxiomCanonicalHasher {
         public void close() {
             pool.shutdownNow();
         }
+    }
+
+    /**
+     * Returns whether a {@code /}-normalized path under {@code /build/} belongs to a derived,
+     * packaged, transformed, or coverage-instrumented intermediate directory rather than a
+     * canonical compiled class output directory.
+     */
+    static boolean isExcludedBuildClassPath(String normPath) {
+        return normPath.contains("/transforms/")
+                || normPath.contains("/.transforms/")
+                || normPath.contains("/intermediates/dex")
+                || normPath.contains("/intermediates/runtime_library_classes")
+                || normPath.contains("/intermediates/runtime_app_classes")
+                || normPath.contains("/intermediates/merged_")
+                || normPath.contains("/intermediates/asm_instrumented")
+                || normPath.contains("/intermediates/jacoco_instrumented")
+                || normPath.contains("/intermediates/jacoco/");
     }
 
     // ---- Repository walk --------------------------------------------------------------------
@@ -351,11 +399,7 @@ public final class AxiomCanonicalHasher {
                 serviceFiles.add(file);
             }
             if (pathStr.endsWith(".class") && pathStr.contains("/build/")) {
-                if (!pathStr.contains("/transforms/")
-                        && !pathStr.contains("/intermediates/dex")
-                        && !pathStr.contains("/intermediates/runtime_library_classes")
-                        && !pathStr.contains("/intermediates/merged_")
-                        && !pathStr.contains("/intermediates/asm_instrumented")) {
+                if (!isExcludedBuildClassPath(pathStr)) {
                     if (targetFilter == null || targetFilter.isBlank() || matchesTarget(pathStr, targetFilter)) {
                         return true;
                     }
@@ -496,6 +540,8 @@ public final class AxiomCanonicalHasher {
         String className;
         /** SHA-256 (128-bit hex) of the raw loose {@code .class} file bytes, for proving jar-entry equivalence. */
         String rawByteHash;
+        /** True when ASM observed synthetic JaCoCo instrumentation markers ({@code $jacocoData}/{@code $jacocoInit}). */
+        boolean jacocoInstrumented;
         /** Once sorted: where the atoms end whose key starts with a character up to F, up to H, up to M. */
         final int[] kindEnd = new int[3];
         /** Pairs: the {@code M:} atom of a method, then {@code C:<class>} or an {@code M:} atom it creates. */
@@ -527,7 +573,9 @@ public final class AxiomCanonicalHasher {
         try {
             byte[] raw = Files.readAllBytes(file);
             atoms.rawByteHash = SCRATCH.get().hash(raw);
-            hashClass(raw, atoms, atoms::created);
+            boolean[] jacoco = new boolean[1];
+            hashClass(raw, atoms, atoms::created, jacoco);
+            atoms.jacocoInstrumented = jacoco[0];
         } catch (Throwable ignored) {
         }
         // Sorted here, while the atoms are in this thread's cache. Stable: atoms of one class with
@@ -633,14 +681,21 @@ public final class AxiomCanonicalHasher {
         return AscendingMaps.treeMap(all, unique);
     }
 
-    private static HashStats hashRepositoryInternal(Path repoRoot, String targetFilter, boolean withStats)
-            throws IOException {
+    private static HashStats hashRepositoryInternal(
+            Path repoRoot,
+            String targetFilter,
+            boolean withStats,
+            java.util.Set<String> manifestCoveredClassDirs) throws IOException {
         RepoWalk walk = new RepoWalk(targetFilter, withStats);
         boolean walkedAsDirectory = walk.walk(repoRoot);
 
         // Hashed in parallel, merged deterministically (in the order of the paths) so duplicate
         // multi-target class names can NEVER race across runs.
         AtomList[] classFiles = walk.classFiles.toArray(new AtomList[0]);
+        Path normRoot = repoRoot.toAbsolutePath().normalize();
+        if (manifestCoveredClassDirs != null) {
+            classFiles = filterOffClasspathCoverageCopies(classFiles, normRoot, manifestCoveredClassDirs);
+        }
         List<Path> xmlResourceFiles = sorted(walk.xmlResourceFiles);
         List<Path> manifestFiles = sorted(walk.manifestFiles);
         List<Path> rawAssetFiles = sorted(walk.rawAssetFiles);
@@ -653,10 +708,11 @@ public final class AxiomCanonicalHasher {
         Enclosures enclosures = withStats ? new Enclosures(classFiles, atoms) : null;
         Map<String, java.util.Set<String>> looseByteHashes = Map.of();
         Map<String, String> looseFileHashes = Map.of();
+        Map<String, List<String>> looseClassPaths = Map.of();
         if (withStats) {
             Map<String, java.util.Set<String>> byClass = new HashMap<>(classFiles.length * 2);
             Map<String, String> byFile = new HashMap<>(classFiles.length * 2);
-            Path normRoot = repoRoot.toAbsolutePath().normalize();
+            Map<String, List<String>> byClassPaths = new HashMap<>(classFiles.length * 2);
             for (AtomList cf : classFiles) {
                 if (cf.className != null && cf.rawByteHash != null) {
                     byClass.computeIfAbsent(cf.className, k -> new java.util.HashSet<>(2)).add(cf.rawByteHash);
@@ -666,11 +722,18 @@ public final class AxiomCanonicalHasher {
                     if (normFile.startsWith(normRoot)) {
                         String rel = normRoot.relativize(normFile).toString().replace('\\', '/');
                         byFile.put(rel, cf.rawByteHash);
+                        if (cf.className != null) {
+                            byClassPaths.computeIfAbsent(cf.className, k -> new ArrayList<>(1)).add(rel);
+                        }
                     }
                 }
             }
+            for (List<String> paths : byClassPaths.values()) {
+                if (paths.size() > 1) Collections.sort(paths);
+            }
             looseByteHashes = byClass;
             looseFileHashes = byFile;
+            looseClassPaths = byClassPaths;
         }
 
         return new HashStats(
@@ -684,7 +747,60 @@ public final class AxiomCanonicalHasher {
                         : null,
                 enclosures,
                 looseByteHashes,
-                looseFileHashes);
+                looseFileHashes,
+                looseClassPaths);
+    }
+
+    /**
+     * When a test manifest is provided, drops off-classpath JaCoCo-instrumented class copies that
+     * duplicate an uninstrumented compiled class file. Any directory on the manifest that is NOT a
+     * covered compiled-classes directory is hashed byte-for-byte via {@code REPO_FULL_CONTENT}, and
+     * any module JAR that packages instrumented bytes fails byte-equivalence against the
+     * uninstrumented loose class and is hashed via {@code CBYTES} conservatively.
+     */
+    private static AtomList[] filterOffClasspathCoverageCopies(
+            AtomList[] classFiles, Path normRoot, java.util.Set<String> manifestCoveredClassDirs) {
+        boolean anyJacoco = false;
+        for (AtomList cf : classFiles) {
+            if (cf.jacocoInstrumented) {
+                anyJacoco = true;
+                break;
+            }
+        }
+        if (!anyJacoco) return classFiles;
+
+        java.util.Set<String> uninstrumentedClasses = new java.util.HashSet<>();
+        for (AtomList cf : classFiles) {
+            if (!cf.jacocoInstrumented && cf.className != null) {
+                uninstrumentedClasses.add(cf.className);
+            }
+        }
+        if (uninstrumentedClasses.isEmpty()) return classFiles;
+
+        List<AtomList> kept = new ArrayList<>(classFiles.length);
+        for (AtomList cf : classFiles) {
+            if (cf.jacocoInstrumented && cf.className != null && uninstrumentedClasses.contains(cf.className)) {
+                Path normFile = cf.file.toAbsolutePath().normalize();
+                if (normFile.startsWith(normRoot)) {
+                    String rel = normRoot.relativize(normFile).toString().replace('\\', '/');
+                    if (!isUnderAnyDir(rel, manifestCoveredClassDirs)) {
+                        continue;
+                    }
+                }
+            }
+            kept.add(cf);
+        }
+        return kept.size() == classFiles.length ? classFiles : kept.toArray(new AtomList[0]);
+    }
+
+    private static boolean isUnderAnyDir(String relFile, java.util.Set<String> relDirs) {
+        if (relDirs.isEmpty()) return false;
+        for (String dir : relDirs) {
+            if (dir.isEmpty() || relFile.startsWith(dir + "/")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The {@code R:} atoms of the XML resource files and {@code ENV:robolectric}; each list sorted. */
@@ -1024,16 +1140,18 @@ public final class AxiomCanonicalHasher {
 
     /** Hashes a single JVM classfile into canonical {@code H:}, {@code F:}, {@code M:}, and {@code TDECL:} atoms. */
     public static void hashClassBytes(byte[] bytecode, Map<String, String> outAtoms) {
-        hashClass(bytecode, outAtoms::put, null);
+        hashClass(bytecode, outAtoms::put, null, null);
     }
 
     /**
      * @param outCreated given the {@code M:} atom of a method and what it creates without running
      *     it ({@code C:<class>} of a class whose enclosing method it is, or the {@code M:} atom of a
      *     method an {@code invokedynamic} in it refers to); null to skip
+     * @param jacocoFlag optional 1-element array set to {@code true} if synthetic JaCoCo
+     *     instrumentation members ({@code $jacocoData} or {@code $jacocoInit}) are present
      */
     private static void hashClass(byte[] bytecode, BiConsumer<String, String> outAtoms,
-            BiConsumer<String, String> outCreated) {
+            BiConsumer<String, String> outCreated, boolean[] jacocoFlag) {
         final Scratch out = SCRATCH.get();
         ClassReader cr = new ClassReader(bytecode);
         List<String> vtableEntries = new ArrayList<>();
@@ -1080,6 +1198,9 @@ public final class AxiomCanonicalHasher {
 
             @Override
             public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
+                if (jacocoFlag != null && (access & Opcodes.ACC_SYNTHETIC) != 0 && "$jacocoData".equals(name)) {
+                    jacocoFlag[0] = true;
+                }
                 String key = "F:" + internalName + "#" + name;
                 String payload = access + "|" + descriptor + "|" + (signature == null ? "" : signature) + "|" + value;
                 outAtoms.accept(key, out.hash(payload.getBytes(StandardCharsets.UTF_8)));
@@ -1091,6 +1212,9 @@ public final class AxiomCanonicalHasher {
 
             @Override
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if (jacocoFlag != null && (access & Opcodes.ACC_SYNTHETIC) != 0 && "$jacocoInit".equals(name)) {
+                    jacocoFlag[0] = true;
+                }
                 // Record method signature into class vtable/hierarchy hash
                 vtableEntries.add(access + "|" + name + descriptor);
 
