@@ -95,7 +95,7 @@ tasks.shadowJar {
             "Premain-Class" to "dev.axiom.agent.AxiomAgent",
             "Agent-Class" to "dev.axiom.agent.AxiomAgent",
             "Can-Redefine-Classes" to "false",
-            "Can-Retransform-Classes" to "false",
+            "Can-Retransform-Classes" to "true",
             "Main-Class" to "dev.axiom.cli.AxiomMain"
         )
     }

@@ -4,6 +4,15 @@ title: Changelog
 
 # Changelog
 
+## v0.7.2
+
+### Keep JaCoCo runtime coverage sealed and matched in either agent order
+- **Stop JaCoCo runtime agent loading from unsealing unchanged tests ([#37](https://github.com/aglose/axiom/issues/37)).** When Axiom's `-javaagent` loaded before JaCoCo's runtime agent (as happens with `axiom-shadow.init.gradle.kts` via `jvmArgs` when Gradle appends JaCoCo through `jvmArgumentProviders`), `AxiomClassTransformer` instrumented JaCoCo's own `org/jacoco/agent/rt/.../AgentModule$1#loadClass`, logging `REFLECTION_CLASS_LOAD` during startup and unsealing every test (`UNSEALED`). `AxiomClassTransformer` now excludes `org/jacoco/` and `com/vladium/emma/rt/` infrastructure classes as well as synthetic `$jacocoInit` methods and `$jacocoData` static reads, producing identical sealed witness atom sets with or without JaCoCo while keeping real application reflection, custom `ClassLoader` calls, and classpath resource lookups conservatively tracked.
+- **Preserve JaCoCo CRC64 class-id coverage matching regardless of `-javaagent` order.** `axiom-agent-all.jar` now enables `Can-Retransform-Classes: true` and `AxiomAgent` registers `AxiomClassTransformer` with `canRetransform = inst.isRetransformClassesSupported()`. Because JVM transformer chaining runs non-retransform-capable transformers (`JaCoCo`'s `CoverageTransformer`) before retransform-capable transformers on initial class load, JaCoCo always sees the original uninstrumented `.class` bytes even when `-javaagent:axiom` precedes `-javaagent:jacoco`, avoiding class-id mismatches (`noMatch`) during coverage report analysis.
+- **Regression tests:** Added `JacocoAgentOrderTest` (4 tests) exercising `Axiom only`, `JaCoCo then Axiom`, and `Axiom then JaCoCo` on Java 17 (Condy) and Java 8 (`$jacocoData`/`$jacocoInit()`) bytecode, verifying `0/2` unsealed and `0/2` selected on unchanged packed `.axb` snapshots, matched JaCoCo `.exec` coverage via `org.jacoco.core.analysis.Analyzer`, surgical selection on live method edits, conservative unsealing/tracking for real application `ClassLoader.loadClass(String, boolean)`, `Class.forName`, and `getResourceAsStream`, and nested Gradle TestKit runs with `axiom-shadow.init.gradle.kts` plus a `CommandLineArgumentProvider` JaCoCo agent with and without `--configuration-cache`.
+
+---
+
 ## v0.7.1
 
 ### Ignore off-classpath JaCoCo copies and name conflicting loose class paths

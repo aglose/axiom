@@ -76,7 +76,12 @@ public final class AxiomAgent {
         // without a package filter that could exclude lookup/scanner helper classes.
         AxiomProbes.configureRecorderCapability(
                 includePrefixes.isEmpty() ? AxiomProbes.RECORDER_CAPABILITY_VERSION : 0);
-        inst.addTransformer(new AxiomClassTransformer(includePrefixes, debug), false);
+        // Register as retransform-capable when supported so JVM transformer chaining runs
+        // non-retransform-capable agents (such as JaCoCo's CoverageTransformer) first on the
+        // original class bytes, preserving JaCoCo's CRC64 class IDs regardless of -javaagent order.
+        inst.addTransformer(
+                new AxiomClassTransformer(includePrefixes, debug),
+                inst.isRetransformClassesSupported());
 
         if (debug) {
             System.err.println("[axiom] Agent active. out=" + outPath + " packages=" + includePrefixes

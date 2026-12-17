@@ -32,6 +32,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
     private static final String[] IGNORED_PREFIXES = {
         "java/", "javax/", "sun/", "jdk/", "com/sun/",
         "dev/axiom/", "org/objectweb/asm/",
+        "org/jacoco/", "com/vladium/emma/rt/",
         "org/gradle/", "worker/org/gradle/",
         "org/junit/", "junit/",
         "kotlin/", "kotlinx/", "org/jetbrains/kotlin/", "_COROUTINE/", // the last: kotlinx.coroutines' stack-trace frames
@@ -125,6 +126,10 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     String[] exceptions) {
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
                 if ((access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                    return mv;
+                }
+                if ((access & Opcodes.ACC_SYNTHETIC) != 0 && "$jacocoInit".equals(name)) {
+                    // JaCoCo runtime/offline probe-array initializer: coverage bookkeeping, not app code.
                     return mv;
                 }
                 // Robolectric renames instrumented bodies to `$$robo$$*` / `__robo_*` and keeps the
@@ -233,7 +238,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                     "recordResourceKey",
                                     "(Ljava/lang/String;)V",
                                     false);
-                        } else if (opcode == Opcodes.GETSTATIC && shouldInstrument(owner)) {
+                        } else if (opcode == Opcodes.GETSTATIC && !"$jacocoData".equals(fName) && shouldInstrument(owner)) {
                             // Reading a static field of an app class depends on its <clinit> & static
                             // initializer even if <clinit> already executed in an earlier test in this JVM.
                             // The probe is per field: it counts as a use of the class (H:<owner>), and
