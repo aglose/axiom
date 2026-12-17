@@ -1,7 +1,8 @@
 package dev.axiom.hash;
 
+import static dev.axiom.hash.SharedJarFixture.row;
+import static dev.axiom.hash.SharedJarFixture.writeJar;
 import static org.junit.jupiter.api.Assertions.*;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import dev.axiom.agent.AxiomClassTransformer;
 import dev.axiom.boot.AxiomProbes;
@@ -17,15 +18,12 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
-import java.util.jar.JarOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.Test;
@@ -153,9 +151,6 @@ class TaskEnvironmentNarrowingTest {
 
     @Test
     void realKotlincCompiledFacadeAndSuspendLambdaNarrowCorrectly() throws Exception {
-        String kotlinc = findOnPath("kotlinc");
-        assumeTrue(kotlinc != null, "kotlinc not installed on PATH");
-
         Path repo = tmp.resolve("kt-repo");
         Path srcDir = repo.resolve("core/src/main/kotlin/demo");
         Path coreClasses = repo.resolve("core/build/classes/kotlin/debug");
@@ -166,7 +161,7 @@ class TaskEnvironmentNarrowingTest {
         Files.createDirectories(srcDir);
         Path coreKtFile = srcDir.resolve("Core.kt");
         Files.writeString(coreKtFile, "package demo\nclass Core { fun value() = 1; fun unused() = 2 }\n");
-        compileKotlin(kotlinc, coreKtFile, coreClasses);
+        KotlinTestCompiler.compile(coreKtFile, coreClasses);
         packDirIntoJar(coreClasses, coreJar);
         writeTestClass(appTestClasses, "demo/AppTest", List.of("usesCore", "unrelated"));
 
@@ -190,7 +185,7 @@ class TaskEnvironmentNarrowingTest {
         cleanDir(coreClasses);
         Files.writeString(coreKtFile,
                 "package demo\nprivate const val NONCE = \"x\"\nclass Core { fun value() = 1; fun unused() = 2 }\n");
-        compileKotlin(kotlinc, coreKtFile, coreClasses);
+        KotlinTestCompiler.compile(coreKtFile, coreClasses);
         packDirIntoJar(coreClasses, coreJar);
         AxiomMain.SelectionResult resFacade = AxiomMain.computeSelection(repo, golden, "android", rows);
         assertTrue(resFacade.toRun().isEmpty(),
@@ -201,7 +196,7 @@ class TaskEnvironmentNarrowingTest {
         cleanDir(coreClasses);
         Files.writeString(coreKtFile,
                 "package demo\nclass Core { fun value() = 1; fun unused() = 2; private fun job(): suspend () -> Int = { 7 } }\n");
-        compileKotlin(kotlinc, coreKtFile, coreClasses);
+        KotlinTestCompiler.compile(coreKtFile, coreClasses);
         packDirIntoJar(coreClasses, coreJar);
         AxiomMain.SelectionResult resSuspend = AxiomMain.computeSelection(repo, golden, "android", rows);
         assertEquals(Set.of("demo.AppTest#usesCore"), resSuspend.toRun(),
@@ -1503,18 +1498,6 @@ class TaskEnvironmentNarrowingTest {
         Files.write(file, bytes);
     }
 
-    private static Path writeJar(Path jarFile, Map<String, byte[]> entries) throws IOException {
-        Files.createDirectories(jarFile.getParent());
-        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarFile))) {
-            for (Map.Entry<String, byte[]> e : entries.entrySet()) {
-                jos.putNextEntry(new JarEntry(e.getKey()));
-                jos.write(e.getValue());
-                jos.closeEntry();
-            }
-        }
-        return jarFile;
-    }
-
     private static void packDirIntoJar(Path dir, Path jarFile) throws IOException {
         Map<String, byte[]> entries = new TreeMap<>();
         try (var walk = Files.walk(dir)) {
@@ -1531,27 +1514,6 @@ class TaskEnvironmentNarrowingTest {
             List<Path> all = walk.sorted((a, b) -> b.compareTo(a)).toList();
             for (Path p : all) Files.deleteIfExists(p);
         }
-    }
-
-    private static void compileKotlin(String kotlinc, Path ktFile, Path outDir) throws Exception {
-        Files.createDirectories(outDir);
-        Process p = new ProcessBuilder(kotlinc, ktFile.toString(), "-d", outDir.toString())
-                .redirectErrorStream(true)
-                .start();
-        String output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertEquals(0, p.waitFor(), "kotlinc failed:\n" + output);
-    }
-
-    private static String findOnPath(String cmd) {
-        String path = System.getenv("PATH");
-        if (path != null) {
-            for (String dir : path.split(File.pathSeparator)) {
-                Path candidate = Path.of(dir, cmd);
-                if (Files.isExecutable(candidate)) return candidate.toString();
-            }
-        }
-        Path brew = Path.of("/opt/homebrew/bin", cmd);
-        return Files.isExecutable(brew) ? brew.toString() : null;
     }
 
     private static Map<String, byte[]> orderedMap(Object... kv) {
@@ -2214,14 +2176,6 @@ class TaskEnvironmentNarrowingTest {
         }
         sb.append("],\"taints\":[],\"lookups\":[],\"duration_us\":100}\n");
         return sb.toString();
-    }
-
-    private static String row(String mod, String task, Path modDir, List<Path> cp, List<Path> testClassesDirs) {
-        AxiomRunner.Launch launch = new AxiomRunner.Launch(
-                modDir, null, List.of("-ea"), testClassesDirs, 0L, modDir.resolve("build/tmp/" + task));
-        String cpStr = String.join(File.pathSeparator, cp.stream().map(Path::toString).toList());
-        String spB64 = Base64.getEncoder().encodeToString("".getBytes(StandardCharsets.UTF_8));
-        return mod + "\t" + task + "\t" + modDir + "\t" + cpStr + "\t" + spB64 + "\t2g\t" + launch.encode();
     }
 
     private static void writeManifest(Path manifest, List<String> rows) throws IOException {
