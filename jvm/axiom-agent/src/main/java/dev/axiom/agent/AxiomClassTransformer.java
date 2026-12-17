@@ -104,6 +104,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
     private byte[] instrumentAppClass(String className, byte[] bytecode, boolean inRobolectricSandbox, ClassLoader loader) {
         ClassReader cr = new ClassReader(bytecode);
+        String superName = cr.getSuperName();
         java.util.Set<String> ownStaticFields = staticFieldsOf(cr);
         if ((cr.getAccess() & Opcodes.ACC_INTERFACE) != 0 && (cr.getAccess() & Opcodes.ACC_ABSTRACT) != 0) {
             // Still instrument default methods / companion static methods on interfaces below.
@@ -268,7 +269,21 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             return;
                         }
                         String site = className + "#" + name;
-                        boolean isLoaderOwner = "java/lang/ClassLoader".equals(owner) || "java/lang/Class".equals(owner);
+                        boolean isInstanceCall = opcode == Opcodes.INVOKEVIRTUAL
+                                || opcode == Opcodes.INVOKESPECIAL
+                                || opcode == Opcodes.INVOKEINTERFACE;
+                        boolean isClassLoaderInstanceCandidate = isInstanceCall
+                                && matchesClassLoaderInstanceDesc(mName, mDesc);
+                        boolean isClassLoaderStaticCandidate = opcode == Opcodes.INVOKESTATIC
+                                && matchesClassLoaderStaticDesc(mName, mDesc);
+                        boolean isClassLoaderCallSite = (isClassLoaderInstanceCandidate
+                                        && (opcode == Opcodes.INVOKEINTERFACE
+                                                || isClassLoaderType(owner, loader, className, superName)))
+                                || (isClassLoaderStaticCandidate
+                                        && isClassLoaderType(owner, loader, className, superName));
+                        int archiveArity = isInstanceCall ? archiveMethodArity(mName, mDesc) : -1;
+                        int jarUrlKind = (opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKESPECIAL)
+                                ? archiveUrlCallKind(owner, mName, mDesc, loader, className, superName) : -1;
                         if ("java/lang/Class".equals(owner) && "forName".equals(mName)) {
                             if ("(Ljava/lang/String;)Ljava/lang/Class;".equals(mDesc)) {
                                 mv.visitInsn(Opcodes.DUP);
@@ -276,6 +291,49 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             } else {
                                 taint("REFLECTION_CLASS_FOR_NAME:" + site);
                             }
+                        } else if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)
+                                && "findClass".equals(mName)
+                                && "(Ljava/lang/String;)Ljava/lang/Class;".equals(mDesc)) {
+                            mv.visitInsn(Opcodes.DUP);
+                            lookupCall("recordClassLookup", "(Ljava/lang/String;Ljava/lang/String;)V", site);
+                        } else if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)
+                                && ("findVirtual".equals(mName)
+                                        || "findStatic".equals(mName)
+                                        || "findSpecial".equals(mName)
+                                        || "findConstructor".equals(mName)
+                                        || "unreflect".equals(mName)
+                                        || "unreflectConstructor".equals(mName)
+                                        || "bind".equals(mName))) {
+                            taint("REFLECTION_METHOD_HANDLE:" + owner + "#" + mName + ":" + site);
+                        } else if ("java/lang/reflect/Method".equals(owner)
+                                && "invoke".equals(mName)
+                                && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(mDesc)) {
+                            // Stack: ..., method, target, args (all category-1). Copy (method, target)
+                            // without introducing locals or altering @CallerSensitive dispatch.
+                            mv.visitInsn(Opcodes.DUP2_X1); // target, args, method, target, args
+                            mv.visitInsn(Opcodes.POP);     // target, args, method, target
+                            mv.visitInsn(Opcodes.DUP2);    // target, args, method, target, method, target
+                            lookupCall("checkReflectiveMethod",
+                                    "(Ljava/lang/reflect/Method;Ljava/lang/Object;Ljava/lang/String;)V", site);
+                            mv.visitInsn(Opcodes.POP);     // target, args, method
+                            mv.visitInsn(Opcodes.DUP_X2);  // method, target, args, method
+                            mv.visitInsn(Opcodes.POP);     // method, target, args
+                        } else if ("java/lang/reflect/Constructor".equals(owner)
+                                && "newInstance".equals(mName)
+                                && "([Ljava/lang/Object;)Ljava/lang/Object;".equals(mDesc)) {
+                            mv.visitInsn(Opcodes.DUP2); // ctor, args, ctor, args
+                            mv.visitInsn(Opcodes.POP);  // ctor, args, ctor
+                            lookupCall("checkReflectiveConstructor",
+                                    "(Ljava/lang/reflect/Constructor;Ljava/lang/String;)V", site);
+                        } else if (("java/lang/invoke/MethodType".equals(owner)
+                                        && "fromMethodDescriptorString".equals(mName))
+                                || ("resolveConstantDesc".equals(mName)
+                                        && mDesc != null
+                                        && mDesc.startsWith("(Ljava/lang/invoke/MethodHandles$Lookup;)"))
+                                || ("java/beans/Beans".equals(owner) && "instantiate".equals(mName))) {
+                            taint("REFLECTION_CLASS_LOAD:" + site);
+                        } else if ("java/lang/Module".equals(owner) && "getResourceAsStream".equals(mName)) {
+                            taint("CLASSPATH_RESOURCE_LOOKUP:" + site);
                         } else if ("java/util/ServiceLoader".equals(owner) && "load".equals(mName)) {
                             if ("(Ljava/lang/Class;)Ljava/util/ServiceLoader;".equals(mDesc)) {
                                 mv.visitInsn(Opcodes.DUP); // service
@@ -288,30 +346,107 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                 // load(ModuleLayer, Class): providers come from module descriptors
                                 taint("REFLECTION_SERVICE_LOADER:" + site);
                             }
-                        } else if (isLoaderOwner
-                                && ("getResource".equals(mName)
-                                        || "getResources".equals(mName)
-                                        || "getResourceAsStream".equals(mName))) {
+                        } else if (isClassLoaderCallSite && isClassLoaderInstanceCandidate) {
+                            if ("loadClass".equals(mName)
+                                    || "findClass".equals(mName)
+                                    || "findSystemClass".equals(mName)
+                                    || "findLoadedClass".equals(mName)) {
+                                if ("(Ljava/lang/String;)Ljava/lang/Class;".equals(mDesc)) {
+                                    mv.visitInsn(Opcodes.DUP2); // receiver, name
+                                    lookupCall("recordClassLoaderLookup",
+                                            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V", site);
+                                } else {
+                                    taint("REFLECTION_CLASS_LOAD:" + site);
+                                }
+                            } else if ("findResource".equals(mName) || "findResources".equals(mName)) {
+                                if (mDesc.startsWith("(Ljava/lang/String;)")) {
+                                    mv.visitInsn(Opcodes.DUP2);
+                                    mv.visitInsn(Opcodes.POP); // receiver
+                                    taintReceiver("taintIfClassLoader", "CLASSPATH_RESOURCE_LOOKUP:" + site);
+                                } else {
+                                    taint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                                }
+                            } else if (opcode == Opcodes.INVOKESPECIAL) {
+                                // Do not call recordResourceLookup on super.getResource*: virtual dispatch
+                                // inside the probe can re-enter the subclass override and overflow the stack.
+                                mv.visitInsn(Opcodes.DUP2);
+                                mv.visitInsn(Opcodes.POP); // receiver
+                                taintReceiver("taintIfClassLoader", "CLASSPATH_RESOURCE_LOOKUP:" + site);
+                            } else {
+                                mv.visitInsn(Opcodes.DUP2); // receiver, name
+                                boolean allResources = "getResources".equals(mName) || "resources".equals(mName);
+                                mv.visitInsn(allResources ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+                                lookupCall("recordResourceLookup",
+                                        "(Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;)V", site);
+                            }
+                        } else if ("java/lang/Class".equals(owner)
+                                && ("getResource".equals(mName) || "getResourceAsStream".equals(mName))) {
                             if (opcode == Opcodes.INVOKEVIRTUAL && mDesc.startsWith("(Ljava/lang/String;)")) {
                                 mv.visitInsn(Opcodes.DUP2); // receiver, name
-                                mv.visitInsn("getResources".equals(mName) ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+                                mv.visitInsn(Opcodes.ICONST_0);
                                 lookupCall("recordResourceLookup",
                                         "(Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;)V", site);
                             } else {
                                 taint("CLASSPATH_RESOURCE_LOOKUP:" + site);
                             }
                         } else if ("java/lang/ClassLoader".equals(owner)
-                                && opcode == Opcodes.INVOKESTATIC
-                                && ("getSystemResource".equals(mName)
-                                        || "getSystemResources".equals(mName)
-                                        || "getSystemResourceAsStream".equals(mName))
-                                && mDesc.startsWith("(Ljava/lang/String;)")) {
+                                && ("getResource".equals(mName)
+                                        || "getResources".equals(mName)
+                                        || "getResourceAsStream".equals(mName)
+                                        || "resources".equals(mName)
+                                        || "findResource".equals(mName)
+                                        || "findResources".equals(mName))) {
+                            taint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                        } else if (isClassLoaderCallSite && isClassLoaderStaticCandidate) {
                             mv.visitInsn(Opcodes.DUP); // name, name
                             mv.visitInsn(Opcodes.ACONST_NULL);
                             mv.visitInsn(Opcodes.SWAP); // name, null (system loader), name
                             mv.visitInsn("getSystemResources".equals(mName) ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
                             lookupCall("recordResourceLookup",
                                     "(Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;)V", site);
+                        } else if (isDirectArchiveLookupCall(owner, mName)) {
+                            taint("ARCHIVE_ENUMERATION:" + site);
+                        } else if (archiveArity >= 0
+                                && ((opcode != Opcodes.INVOKEINTERFACE
+                                                && isArchiveType(owner, loader, className, superName))
+                                        || (opcode == Opcodes.INVOKEINTERFACE
+                                                && !isCommonNonArchiveInterface(owner, mName)))) {
+                            if (archiveArity == 0) {
+                                mv.visitInsn(Opcodes.DUP); // receiver
+                            } else {
+                                mv.visitInsn(Opcodes.DUP2); // receiver, arg
+                                mv.visitInsn(Opcodes.POP);  // receiver
+                            }
+                            taintReceiver("taintIfArchive", "ARCHIVE_ENUMERATION:" + site);
+                        } else if (jarUrlKind >= 0) {
+                            String reason = "ARCHIVE_ENUMERATION:" + site;
+                            if (jarUrlKind == 13) {
+                                taint(reason);
+                            } else if (jarUrlKind == 12) {
+                                // Stack: ..., conn, name, def (all category-1)
+                                mv.visitInsn(Opcodes.DUP2_X1);
+                                mv.visitInsn(Opcodes.POP2);
+                                mv.visitInsn(Opcodes.DUP);
+                                mv.visitInsn(Opcodes.ICONST_1);
+                                mv.visitLdcInsn(reason);
+                                mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "taintIfArchiveUrl",
+                                        "(Ljava/lang/Object;ZLjava/lang/String;)V", false);
+                                mv.visitInsn(Opcodes.DUP_X2);
+                                mv.visitInsn(Opcodes.POP);
+                            } else {
+                                boolean metadataRead = jarUrlKind >= 10;
+                                int arity = metadataRead ? jarUrlKind - 10 : jarUrlKind;
+                                if (arity == 0) {
+                                    mv.visitInsn(Opcodes.DUP); // receiver
+                                } else {
+                                    mv.visitInsn(Opcodes.DUP2); // receiver, arg
+                                    mv.visitInsn(Opcodes.POP);  // receiver
+                                }
+                                mv.visitInsn(metadataRead ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+                                mv.visitLdcInsn(reason);
+                                mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "taintIfArchiveUrl",
+                                        "(Ljava/lang/Object;ZLjava/lang/String;)V", false);
+                            }
                         } else if ("java/lang/System".equals(owner) && "getenv".equals(mName)) {
                             taint("ENV_VAR_LOOKUP:" + site);
                         } else if (isFileReadCall(owner, mName)) {
@@ -334,14 +469,117 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             } else {
                                 taint("FILESYSTEM_READ:" + site);
                             }
+                        } else if ("java/nio/file/Files".equals(owner)
+                                && opcode == Opcodes.INVOKESTATIC
+                                && "mismatch".equals(mName)
+                                && "(Ljava/nio/file/Path;Ljava/nio/file/Path;)J".equals(mDesc)) {
+                            mv.visitInsn(Opcodes.DUP2); // p1, p2, p1, p2
+                            mv.visitLdcInsn("ARCHIVE_ENUMERATION:" + site);
+                            mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "taintIfArchivePaths",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V", false);
+                        } else {
+                            int archivePathExtra = archivePathCallExtraArgs(
+                                    opcode, owner, mName, mDesc, loader, className, superName);
+                            if (archivePathExtra == 0) {
+                                mv.visitInsn(Opcodes.DUP);
+                                taintReceiver("taintIfArchivePath", "ARCHIVE_ENUMERATION:" + site);
+                            } else if (archivePathExtra == 1) {
+                                mv.visitInsn(Opcodes.DUP2);
+                                mv.visitInsn(Opcodes.POP);
+                                taintReceiver("taintIfArchivePath", "ARCHIVE_ENUMERATION:" + site);
+                            } else if (archivePathExtra == 2) {
+                                mv.visitInsn(Opcodes.DUP2_X1);
+                                mv.visitInsn(Opcodes.POP2);
+                                mv.visitInsn(Opcodes.DUP);
+                                taintReceiver("taintIfArchivePath", "ARCHIVE_ENUMERATION:" + site);
+                                mv.visitInsn(Opcodes.DUP_X2);
+                                mv.visitInsn(Opcodes.POP);
+                            } else if (archivePathExtra == 3) {
+                                // Stack: ..., path, a1, a2, a3 (all category-1)
+                                mv.visitInsn(Opcodes.DUP2_X2); // a2, a3, path, a1, a2, a3
+                                mv.visitInsn(Opcodes.POP2);    // a2, a3, path, a1
+                                mv.visitInsn(Opcodes.DUP2_X2); // path, a1, a2, a3, path, a1
+                                mv.visitInsn(Opcodes.POP);     // path, a1, a2, a3, path
+                                taintReceiver("taintIfArchivePath", "ARCHIVE_ENUMERATION:" + site);
+                            }
                         }
                         super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface);
+                    }
+
+                    @Override
+                    public void visitLdcInsn(Object value) {
+                        // Direct CONSTANT_MethodHandle / CONSTANT_Dynamic loads (e.g. LDC constructor handle + invokeExact)
+                        if (value instanceof org.objectweb.asm.Handle || value instanceof org.objectweb.asm.ConstantDynamic) {
+                            String reason = findDynamicLookupTaint(
+                                    value, className + "#" + name, 0,
+                                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+                            if (reason != null) {
+                                taint(reason);
+                            }
+                        }
+                        super.visitLdcInsn(value);
+                    }
+
+                    @Override
+                    public void visitInvokeDynamicInsn(
+                            String indyName, String indyDesc, org.objectweb.asm.Handle bsm, Object... bsmArgs) {
+                        // Method references like Class::forName or ClassLoader::loadClass bypass visitMethodInsn.
+                        String site = className + "#" + name;
+                        String reason = null;
+                        if (bsm != null && isDynamicLookupHandle(bsm, loader, className, superName)) {
+                            reason = "REFLECTION_METHOD_HANDLE:" + bsm.getOwner() + "#" + bsm.getName() + ":" + site;
+                        }
+                        if (reason == null && bsmArgs != null) {
+                            java.util.Set<Object> visited =
+                                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                            for (Object arg : bsmArgs) {
+                                reason = findDynamicLookupTaint(arg, site, 0, visited);
+                                if (reason != null) break;
+                            }
+                        }
+                        if (reason != null) {
+                            taint(reason);
+                        }
+                        super.visitInvokeDynamicInsn(indyName, indyDesc, bsm, bsmArgs);
+                    }
+
+                    private String findDynamicLookupTaint(
+                            Object val, String site, int depth, java.util.Set<Object> visited) {
+                        if (val == null) return null;
+                        if (depth > 8 || visited.size() >= 64) {
+                            return "REFLECTION_METHOD_HANDLE:CONSTANT_DYNAMIC_DEPTH:" + site;
+                        }
+                        if (val instanceof org.objectweb.asm.Handle h) {
+                            if (isDynamicLookupHandle(h, loader, className, superName)) {
+                                return "REFLECTION_METHOD_HANDLE:" + h.getOwner() + "#" + h.getName() + ":" + site;
+                            }
+                            return null;
+                        }
+                        if (val instanceof org.objectweb.asm.ConstantDynamic cd) {
+                            if (!visited.add(cd)) return null;
+                            String bsmHit = findDynamicLookupTaint(cd.getBootstrapMethod(), site, depth + 1, visited);
+                            if (bsmHit != null) return bsmHit;
+                            int argc = cd.getBootstrapMethodArgumentCount();
+                            for (int i = 0; i < argc; i++) {
+                                String argHit = findDynamicLookupTaint(
+                                        cd.getBootstrapMethodArgument(i), site, depth + 1, visited);
+                                if (argHit != null) return argHit;
+                            }
+                        }
+                        return null;
                     }
 
                     private void taint(String reason) {
                         mv.visitLdcInsn(reason);
                         mv.visitMethodInsn(
                                 Opcodes.INVOKESTATIC, PROBES_OWNER, "recordTaint", "(Ljava/lang/String;)V", false);
+                    }
+
+                    /** Calls a receiver-guarded taint probe with the receiver already on top of the stack. */
+                    private void taintReceiver(String probe, String reason) {
+                        mv.visitLdcInsn(reason);
+                        mv.visitMethodInsn(
+                                Opcodes.INVOKESTATIC, PROBES_OWNER, probe, "(Ljava/lang/Object;Ljava/lang/String;)V", false);
                     }
 
                     /** Calls a lookup probe whose last parameter is the call site; its other arguments are already on the stack. */
@@ -359,6 +597,343 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
     /** Declaring class of a static field, by owner and name; see {@link #staticFieldOwner}. */
     private static final java.util.concurrent.ConcurrentHashMap<String, String> FIELD_OWNERS = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Per-ClassLoader cache of whether an internal class name is (or may be) a {@code ClassLoader} subtype. */
+    private static final java.util.WeakHashMap<ClassLoader, java.util.concurrent.ConcurrentHashMap<String, Boolean>> CLASSLOADER_SUBTYPES_BY_LOADER =
+            new java.util.WeakHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> BOOTSTRAP_CLASSLOADER_SUBTYPES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Per-ClassLoader cache of whether an internal class name is (or may be) a {@code ZipFile}/{@code ZipInputStream} subtype. */
+    private static final java.util.WeakHashMap<ClassLoader, java.util.concurrent.ConcurrentHashMap<String, Boolean>> ARCHIVE_SUBTYPES_BY_LOADER =
+            new java.util.WeakHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> BOOTSTRAP_ARCHIVE_SUBTYPES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static java.util.concurrent.ConcurrentHashMap<String, Boolean> loaderSubtypeCache(ClassLoader loader) {
+        if (loader == null) return BOOTSTRAP_CLASSLOADER_SUBTYPES;
+        synchronized (CLASSLOADER_SUBTYPES_BY_LOADER) {
+            return CLASSLOADER_SUBTYPES_BY_LOADER.computeIfAbsent(
+                    loader, k -> new java.util.concurrent.ConcurrentHashMap<>());
+        }
+    }
+
+    private static java.util.concurrent.ConcurrentHashMap<String, Boolean> archiveSubtypeCache(ClassLoader loader) {
+        if (loader == null) return BOOTSTRAP_ARCHIVE_SUBTYPES;
+        synchronized (ARCHIVE_SUBTYPES_BY_LOADER) {
+            return ARCHIVE_SUBTYPES_BY_LOADER.computeIfAbsent(
+                    loader, k -> new java.util.concurrent.ConcurrentHashMap<>());
+        }
+    }
+
+    private static boolean matchesClassLoaderInstanceDesc(String mName, String mDesc) {
+        if (mDesc == null) return false;
+        return switch (mName) {
+            case "loadClass", "findClass", "findSystemClass", "findLoadedClass" ->
+                mDesc.endsWith(")Ljava/lang/Class;");
+            case "getResource" -> "(Ljava/lang/String;)Ljava/net/URL;".equals(mDesc);
+            case "getResources", "findResources" -> "(Ljava/lang/String;)Ljava/util/Enumeration;".equals(mDesc);
+            case "getResourceAsStream" -> "(Ljava/lang/String;)Ljava/io/InputStream;".equals(mDesc);
+            case "resources" -> "(Ljava/lang/String;)Ljava/util/stream/Stream;".equals(mDesc);
+            case "findResource" -> "(Ljava/lang/String;)Ljava/net/URL;".equals(mDesc)
+                    || "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;".equals(mDesc);
+            default -> false;
+        };
+    }
+
+    private static boolean matchesClassLoaderStaticDesc(String mName, String mDesc) {
+        if (mDesc == null) return false;
+        return switch (mName) {
+            case "getSystemResource" -> "(Ljava/lang/String;)Ljava/net/URL;".equals(mDesc);
+            case "getSystemResources" -> "(Ljava/lang/String;)Ljava/util/Enumeration;".equals(mDesc);
+            case "getSystemResourceAsStream" -> "(Ljava/lang/String;)Ljava/io/InputStream;".equals(mDesc);
+            default -> false;
+        };
+    }
+
+    /**
+     * Returns true if {@code owner} is {@code java/lang/ClassLoader}, a subclass of it in
+     * {@code loader}, OR cannot be resolved to {@code java/lang/Object} (fail closed so unresolved
+     * custom loaders never lose lookup probes).
+     */
+    private static boolean isClassLoaderType(
+            String owner, ClassLoader loader, String currentClass, String currentSuper) {
+        if (owner == null) return false;
+        if ("java/lang/ClassLoader".equals(owner)) return true;
+        if ("java/lang/Object".equals(owner) || "java/lang/Class".equals(owner)) return false;
+        if (owner.startsWith("java/lang/") && !owner.endsWith("ClassLoader")) return false;
+        if (owner.equals(currentClass)) {
+            return resolveIsClassLoader(currentSuper, loader, 1);
+        }
+        java.util.concurrent.ConcurrentHashMap<String, Boolean> cache = loaderSubtypeCache(loader);
+        Boolean cached = cache.get(owner);
+        if (cached != null) return cached;
+        boolean result = resolveIsClassLoader(owner, loader, 0);
+        cache.put(owner, result);
+        return result;
+    }
+
+    private static boolean resolveIsClassLoader(String cls, ClassLoader loader, int depth) {
+        if (cls == null || "java/lang/Object".equals(cls)) return false;
+        if ("java/lang/ClassLoader".equals(cls)) return true;
+        if (depth > 32) return true; // fail closed on deep/cyclic hierarchy
+        ClassReader cr = readClass(cls, loader);
+        if (cr == null) return true; // fail closed when owner bytecode is unreadable/unresolved
+        return resolveIsClassLoader(cr.getSuperName(), loader, depth + 1);
+    }
+
+    private static boolean isArchiveType(
+            String owner, ClassLoader loader, String currentClass, String currentSuper) {
+        if (owner == null) return false;
+        if ("java/util/zip/ZipFile".equals(owner)
+                || "java/util/jar/JarFile".equals(owner)
+                || "java/util/zip/ZipInputStream".equals(owner)
+                || "java/util/jar/JarInputStream".equals(owner)) {
+            return true;
+        }
+        if ("java/lang/Object".equals(owner) || owner.startsWith("java/lang/") || owner.startsWith("kotlin/")) {
+            return false;
+        }
+        if (owner.startsWith("java/util/")
+                && !owner.startsWith("java/util/zip/")
+                && !owner.startsWith("java/util/jar/")) {
+            return false;
+        }
+        if (owner.equals(currentClass)) {
+            return resolveIsArchive(currentSuper, loader, 1);
+        }
+        java.util.concurrent.ConcurrentHashMap<String, Boolean> cache = archiveSubtypeCache(loader);
+        Boolean cached = cache.get(owner);
+        if (cached != null) return cached;
+        boolean result = resolveIsArchive(owner, loader, 0);
+        cache.put(owner, result);
+        return result;
+    }
+
+    private static boolean resolveIsArchive(String cls, ClassLoader loader, int depth) {
+        if (cls == null || "java/lang/Object".equals(cls)) return false;
+        if ("java/util/zip/ZipFile".equals(cls)
+                || "java/util/jar/JarFile".equals(cls)
+                || "java/util/zip/ZipInputStream".equals(cls)
+                || "java/util/jar/JarInputStream".equals(cls)) {
+            return true;
+        }
+        if (depth > 32) return true; // fail closed on deep/cyclic hierarchy
+        ClassReader cr = readClass(cls, loader);
+        if (cr == null) return true; // fail closed when owner bytecode is unreadable/unresolved
+        return resolveIsArchive(cr.getSuperName(), loader, depth + 1);
+    }
+
+    private static int archiveMethodArity(String mName, String mDesc) {
+        if (mDesc == null) return -1;
+        return switch (mName) {
+            case "entries" -> "()Ljava/util/Enumeration;".equals(mDesc) ? 0 : -1;
+            case "stream", "versionedStream" -> "()Ljava/util/stream/Stream;".equals(mDesc) ? 0 : -1;
+            case "size" -> "()I".equals(mDesc) ? 0 : -1;
+            case "getNextEntry" -> "()Ljava/util/zip/ZipEntry;".equals(mDesc) ? 0 : -1;
+            case "getNextJarEntry" -> "()Ljava/util/jar/JarEntry;".equals(mDesc) ? 0 : -1;
+            case "getEntry" -> "(Ljava/lang/String;)Ljava/util/zip/ZipEntry;".equals(mDesc) ? 1 : -1;
+            case "getJarEntry" -> "(Ljava/lang/String;)Ljava/util/jar/JarEntry;".equals(mDesc) ? 1 : -1;
+            case "getInputStream" -> "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;".equals(mDesc)
+                    || "(Ljava/util/jar/JarEntry;)Ljava/io/InputStream;".equals(mDesc) ? 1 : -1;
+            default -> -1;
+        };
+    }
+
+    private static boolean isCommonNonArchiveInterface(String owner, String mName) {
+        return ("size".equals(mName) || "stream".equals(mName))
+                && (owner.startsWith("java/") || owner.startsWith("kotlin/"));
+    }
+
+    private static boolean isDirectArchiveLookupCall(String owner, String mName) {
+        if ("java/util/jar/JarFile".equals(owner) || "java/util/zip/ZipFile".equals(owner)) {
+            return "entries".equals(mName)
+                    || "stream".equals(mName)
+                    || "versionedStream".equals(mName)
+                    || "getEntry".equals(mName)
+                    || "getJarEntry".equals(mName)
+                    || "getInputStream".equals(mName)
+                    || "size".equals(mName);
+        }
+        if ("java/util/jar/JarInputStream".equals(owner) || "java/util/zip/ZipInputStream".equals(owner)) {
+            return "getNextEntry".equals(mName) || "getNextJarEntry".equals(mName);
+        }
+        if ("java/nio/file/FileSystems".equals(owner) && "newFileSystem".equals(mName)) {
+            return true;
+        }
+        if ("java/nio/file/Files".equals(owner)
+                && ("find".equals(mName) || "walkFileTree".equals(mName))) {
+            return true;
+        }
+        if ("java/nio/file/spi/FileSystemProvider".equals(owner)
+                && ("newFileSystem".equals(mName)
+                        || "newInputStream".equals(mName)
+                        || "newFileChannel".equals(mName)
+                        || "newAsynchronousFileChannel".equals(mName)
+                        || "newByteChannel".equals(mName)
+                        || "readAttributes".equals(mName)
+                        || "getFileAttributeView".equals(mName)
+                        || "copy".equals(mName))) {
+            return true;
+        }
+        if ("java/net/JarURLConnection".equals(owner)
+                && ("getJarFile".equals(mName) || "getJarEntry".equals(mName))) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Classifies URL/URLConnection calls that can observe archive contents or metadata:
+     * 0/1 = 0-arg/1-arg content read; 10/11/12 = 0-arg/1-arg/2-arg metadata read;
+     * 13 = direct taint metadata read (category-2 arg); -1 = unrelated.
+     */
+    private static int archiveUrlCallKind(
+            String owner, String mName, String mDesc,
+            ClassLoader loader, String currentClass, String currentSuper) {
+        if (owner == null || mDesc == null) return -1;
+        if ("java/net/URL".equals(owner)) {
+            return switch (mName) {
+                case "openStream" -> "()Ljava/io/InputStream;".equals(mDesc) ? 0 : -1;
+                case "openConnection" -> "()Ljava/net/URLConnection;".equals(mDesc) ? 0
+                        : "(Ljava/net/Proxy;)Ljava/net/URLConnection;".equals(mDesc) ? 1 : -1;
+                case "getContent" -> "()Ljava/lang/Object;".equals(mDesc) ? 0
+                        : "([Ljava/lang/Class;)Ljava/lang/Object;".equals(mDesc) ? 1 : -1;
+                default -> -1;
+            };
+        }
+        int connKind = switch (mName) {
+            case "connect" -> "()V".equals(mDesc) ? 0 : -1;
+            case "getInputStream" -> "()Ljava/io/InputStream;".equals(mDesc) ? 0 : -1;
+            case "getContent" -> "()Ljava/lang/Object;".equals(mDesc) ? 0
+                    : "([Ljava/lang/Class;)Ljava/lang/Object;".equals(mDesc) ? 1 : -1;
+            case "getContentLength" -> "()I".equals(mDesc) ? 10 : -1;
+            case "getContentLengthLong", "getLastModified", "getDate", "getExpiration" -> "()J".equals(mDesc) ? 10 : -1;
+            case "getContentType", "getContentEncoding" -> "()Ljava/lang/String;".equals(mDesc) ? 10 : -1;
+            case "getHeaderFields" -> "()Ljava/util/Map;".equals(mDesc) ? 10 : -1;
+            case "getHeaderField" -> "(Ljava/lang/String;)Ljava/lang/String;".equals(mDesc)
+                    || "(I)Ljava/lang/String;".equals(mDesc) ? 11 : -1;
+            case "getHeaderFieldKey" -> "(I)Ljava/lang/String;".equals(mDesc) ? 11 : -1;
+            case "getHeaderFieldInt" -> "(Ljava/lang/String;I)I".equals(mDesc) ? 12 : -1;
+            case "getHeaderFieldLong", "getHeaderFieldDate" -> "(Ljava/lang/String;J)J".equals(mDesc) ? 13 : -1;
+            default -> -1;
+        };
+        if (connKind < 0) return -1;
+        if ("java/net/URLConnection".equals(owner)
+                || "java/net/JarURLConnection".equals(owner)
+                || isUrlConnectionType(owner, loader, currentClass, currentSuper)) {
+            return connKind;
+        }
+        return -1;
+    }
+
+    private static final java.util.WeakHashMap<ClassLoader, java.util.concurrent.ConcurrentHashMap<String, Boolean>> URLCONN_SUBTYPES_BY_LOADER =
+            new java.util.WeakHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> BOOTSTRAP_URLCONN_SUBTYPES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static java.util.concurrent.ConcurrentHashMap<String, Boolean> urlConnSubtypeCache(ClassLoader loader) {
+        if (loader == null) return BOOTSTRAP_URLCONN_SUBTYPES;
+        synchronized (URLCONN_SUBTYPES_BY_LOADER) {
+            return URLCONN_SUBTYPES_BY_LOADER.computeIfAbsent(
+                    loader, k -> new java.util.concurrent.ConcurrentHashMap<>());
+        }
+    }
+
+    private static boolean isUrlConnectionType(
+            String owner, ClassLoader loader, String currentClass, String currentSuper) {
+        if (owner == null || "java/lang/Object".equals(owner)
+                || owner.startsWith("java/lang/")
+                || owner.startsWith("java/util/")
+                || owner.startsWith("kotlin/")) {
+            return false;
+        }
+        if ("java/net/URLConnection".equals(owner) || "java/net/JarURLConnection".equals(owner)) {
+            return true;
+        }
+        if (owner.equals(currentClass)) {
+            return resolveIsUrlConnection(currentSuper, loader, 1);
+        }
+        java.util.concurrent.ConcurrentHashMap<String, Boolean> cache = urlConnSubtypeCache(loader);
+        Boolean cached = cache.get(owner);
+        if (cached != null) return cached;
+        boolean result = resolveIsUrlConnection(owner, loader, 0);
+        cache.put(owner, result);
+        return result;
+    }
+
+    private static boolean resolveIsUrlConnection(String cls, ClassLoader loader, int depth) {
+        if (cls == null || "java/lang/Object".equals(cls)) return false;
+        if ("java/net/URLConnection".equals(cls) || "java/net/JarURLConnection".equals(cls)) return true;
+        if (depth > 32) return true;
+        ClassReader cr = readClass(cls, loader);
+        if (cr == null) return true;
+        return resolveIsUrlConnection(cr.getSuperName(), loader, depth + 1);
+    }
+
+    private static boolean isDynamicLookupHandle(
+            org.objectweb.asm.Handle h, ClassLoader loader, String currentClass, String currentSuper) {
+        String owner = h.getOwner();
+        String mName = h.getName();
+        String mDesc = h.getDesc();
+        if ("java/lang/Class".equals(owner)
+                && ("forName".equals(mName) || "getResource".equals(mName) || "getResourceAsStream".equals(mName))) {
+            return true;
+        }
+        if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)
+                && ("findClass".equals(mName)
+                        || "findVirtual".equals(mName)
+                        || "findStatic".equals(mName)
+                        || "findSpecial".equals(mName)
+                        || "findConstructor".equals(mName)
+                        || "unreflect".equals(mName)
+                        || "unreflectConstructor".equals(mName)
+                        || "bind".equals(mName))) {
+            return true;
+        }
+        if ("java/lang/reflect/Method".equals(owner) && "invoke".equals(mName)) return true;
+        if ("java/lang/reflect/Constructor".equals(owner) && "newInstance".equals(mName)) return true;
+        if ("<init>".equals(mName)
+                && ("java/io/RandomAccessFile".equals(owner)
+                        || "java/util/zip/ZipFile".equals(owner)
+                        || "java/util/jar/JarFile".equals(owner)
+                        || "java/util/zip/ZipInputStream".equals(owner)
+                        || "java/util/jar/JarInputStream".equals(owner)
+                        || "java/io/FileInputStream".equals(owner)
+                        || "java/io/FileReader".equals(owner)
+                        || "java/net/URL".equals(owner)
+                        || "java/net/URLClassLoader".equals(owner))) {
+            return true;
+        }
+        if ("java/nio/file/Files".equals(owner) && "mismatch".equals(mName)) return true;
+        if ("java/lang/invoke/MethodType".equals(owner) && "fromMethodDescriptorString".equals(mName)) return true;
+        if ("resolveConstantDesc".equals(mName)
+                && mDesc != null
+                && mDesc.startsWith("(Ljava/lang/invoke/MethodHandles$Lookup;)")) {
+            return true;
+        }
+        if ("java/beans/Beans".equals(owner) && "instantiate".equals(mName)) return true;
+        if ("java/lang/Module".equals(owner) && "getResourceAsStream".equals(mName)) return true;
+        if ("java/util/ServiceLoader".equals(owner) && "load".equals(mName)) return true;
+        if ("java/lang/System".equals(owner) && "getenv".equals(mName)) return true;
+        if (isDirectArchiveLookupCall(owner, mName)) return true;
+        if (archiveUrlCallKind(owner, mName, mDesc, loader, currentClass, currentSuper) >= 0) return true;
+        if (archiveMethodArity(mName, mDesc) >= 0
+                && (isArchiveType(owner, loader, currentClass, currentSuper)
+                        || (h.getTag() == Opcodes.H_INVOKEINTERFACE && !isCommonNonArchiveInterface(owner, mName)))) {
+            return true;
+        }
+        if (isFileReadCall(owner, mName)) return true;
+        if (isArchivePathHandle(h, loader, currentClass, currentSuper)) return true;
+        if (matchesClassLoaderInstanceDesc(mName, mDesc)
+                && (h.getTag() == Opcodes.H_INVOKEINTERFACE
+                        || isClassLoaderType(owner, loader, currentClass, currentSuper))) {
+            return true;
+        }
+        if (matchesClassLoaderStaticDesc(mName, mDesc)
+                && isClassLoaderType(owner, loader, currentClass, currentSuper)) {
+            return true;
+        }
+        return false;
+    }
 
     /**
      * The class that declares static field {@code name} as {@code GETSTATIC/PUTSTATIC owner.name}
@@ -480,6 +1055,134 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     || "readLines".equals(mName) || "readLines$default".equals(mName);
         }
         return false;
+    }
+
+    private static final java.util.WeakHashMap<ClassLoader, java.util.concurrent.ConcurrentHashMap<String, Boolean>> FILE_SUBTYPES_BY_LOADER =
+            new java.util.WeakHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> BOOTSTRAP_FILE_SUBTYPES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static java.util.concurrent.ConcurrentHashMap<String, Boolean> fileSubtypeCache(ClassLoader loader) {
+        if (loader == null) return BOOTSTRAP_FILE_SUBTYPES;
+        synchronized (FILE_SUBTYPES_BY_LOADER) {
+            return FILE_SUBTYPES_BY_LOADER.computeIfAbsent(
+                    loader, k -> new java.util.concurrent.ConcurrentHashMap<>());
+        }
+    }
+
+    private static boolean isFileType(
+            String owner, ClassLoader loader, String currentClass, String currentSuper) {
+        if (owner == null) return false;
+        if ("java/io/File".equals(owner)) return true;
+        if ("java/lang/Object".equals(owner)
+                || owner.startsWith("java/lang/")
+                || owner.startsWith("java/util/")
+                || owner.startsWith("kotlin/")) {
+            return false;
+        }
+        if (owner.equals(currentClass)) {
+            return resolveIsFile(currentSuper, loader, 1);
+        }
+        java.util.concurrent.ConcurrentHashMap<String, Boolean> cache = fileSubtypeCache(loader);
+        Boolean cached = cache.get(owner);
+        if (cached != null) return cached;
+        boolean result = resolveIsFile(owner, loader, 0);
+        cache.put(owner, result);
+        return result;
+    }
+
+    private static boolean resolveIsFile(String cls, ClassLoader loader, int depth) {
+        if (cls == null || "java/lang/Object".equals(cls)) return false;
+        if ("java/io/File".equals(cls)) return true;
+        if (depth > 32) return true;
+        ClassReader cr = readClass(cls, loader);
+        if (cr == null) return true;
+        return resolveIsFile(cr.getSuperName(), loader, depth + 1);
+    }
+
+    /**
+     * Filesystem metadata / raw-channel calls where observing an archive ({@code .jar}/{@code .zip}/
+     * {@code .aar}) or {@code .class} file can detect added classes. Returns the number of extra
+     * category-1 arguments above the {@code Path}/{@code File}/{@code String} on the operand stack
+     * (0, 1, 2, or 3), or -1 if unrelated.
+     */
+    private static int archivePathCallExtraArgs(
+            int opcode, String owner, String mName, String mDesc,
+            ClassLoader loader, String currentClass, String currentSuper) {
+        if (mDesc == null) return -1;
+        if (("length".equals(mName) || "lastModified".equals(mName))
+                && "()J".equals(mDesc)
+                && ((opcode == Opcodes.INVOKEINTERFACE)
+                        || ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKESPECIAL)
+                                && isFileType(owner, loader, currentClass, currentSuper)))) {
+            return 0;
+        }
+        if ("java/nio/file/Files".equals(owner) && opcode == Opcodes.INVOKESTATIC) {
+            return switch (mName) {
+                case "size" -> "(Ljava/nio/file/Path;)J".equals(mDesc) ? 0 : -1;
+                case "probeContentType" -> "(Ljava/nio/file/Path;)Ljava/lang/String;".equals(mDesc) ? 0 : -1;
+                case "copy" -> "(Ljava/nio/file/Path;Ljava/io/OutputStream;)J".equals(mDesc)
+                        ? 1
+                        : "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;".equals(mDesc)
+                                ? 2 : -1;
+                case "getLastModifiedTime" ->
+                    "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/FileTime;".equals(mDesc)
+                            ? 1 : -1;
+                case "newByteChannel" ->
+                    "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/SeekableByteChannel;".equals(mDesc)
+                            ? 1
+                            : "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/SeekableByteChannel;".equals(mDesc)
+                                    ? 2 : -1;
+                case "readAttributes" ->
+                    "(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;".equals(mDesc)
+                            || "(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/util/Map;".equals(mDesc)
+                            ? 2 : -1;
+                case "getFileAttributeView" ->
+                    "(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/FileAttributeView;".equals(mDesc)
+                            ? 2 : -1;
+                case "getAttribute" ->
+                    "(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/lang/Object;".equals(mDesc)
+                            ? 2 : -1;
+                default -> -1;
+            };
+        }
+        if ("java/nio/channels/FileChannel".equals(owner)
+                && opcode == Opcodes.INVOKESTATIC
+                && "open".equals(mName)) {
+            return "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;".equals(mDesc)
+                    ? 1
+                    : "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/FileChannel;".equals(mDesc)
+                            ? 2 : -1;
+        }
+        if ("java/nio/channels/AsynchronousFileChannel".equals(owner)
+                && opcode == Opcodes.INVOKESTATIC
+                && "open".equals(mName)) {
+            return "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/AsynchronousFileChannel;".equals(mDesc)
+                    ? 1
+                    : "(Ljava/nio/file/Path;Ljava/util/Set;Ljava/util/concurrent/ExecutorService;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/AsynchronousFileChannel;".equals(mDesc)
+                            ? 3 : -1;
+        }
+        if ("java/io/RandomAccessFile".equals(owner)
+                && opcode == Opcodes.INVOKESPECIAL
+                && "<init>".equals(mName)) {
+            return "(Ljava/io/File;Ljava/lang/String;)V".equals(mDesc)
+                    || "(Ljava/lang/String;Ljava/lang/String;)V".equals(mDesc) ? 1 : -1;
+        }
+        return -1;
+    }
+
+    private static boolean isArchivePathHandle(
+            org.objectweb.asm.Handle h, ClassLoader loader, String currentClass, String currentSuper) {
+        String owner = h.getOwner();
+        String mName = h.getName();
+        String mDesc = h.getDesc();
+        int op = switch (h.getTag()) {
+            case Opcodes.H_INVOKESTATIC -> Opcodes.INVOKESTATIC;
+            case Opcodes.H_INVOKEINTERFACE -> Opcodes.INVOKEINTERFACE;
+            case Opcodes.H_INVOKESPECIAL, Opcodes.H_NEWINVOKESPECIAL -> Opcodes.INVOKESPECIAL;
+            default -> Opcodes.INVOKEVIRTUAL;
+        };
+        return archivePathCallExtraArgs(op, owner, mName, mDesc, loader, currentClass, currentSuper) >= 0;
     }
 
     /**

@@ -59,6 +59,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class AxiomProbes {
 
+    /**
+     * Recorder capability schema version emitted in JSONL witnesses ({@code "rec_v"}).
+     * Version 2 guarantees instrumentation for {@code ClassLoader.loadClass}, {@code Lookup.findClass},
+     * {@code ClassLoader.resources}, method-reference lookup handles, archive enumeration taints,
+     * and array descriptor normalization in {@code Class.forName}.
+     */
+    public static final int RECORDER_CAPABILITY_VERSION = 2;
+
     private static final int INITIAL_CAPACITY = 16_384;
     private static final boolean[] NO_PROBES = new boolean[0];
 
@@ -141,6 +149,8 @@ public final class AxiomProbes {
     private static volatile Path outputFile = null;
     private static volatile String taskDir = null;
     private static volatile String taskName = null;
+    /** Active recorder capability version registered by the running agent (0 if unregistered/legacy). */
+    private static volatile int recorderCapabilityVersion = 0;
     private static final Object IO_LOCK = new Object();
 
     static {
@@ -358,6 +368,11 @@ public final class AxiomProbes {
         } catch (IOException ignored) {
             // Will fail noisily on write if unwritable.
         }
+    }
+
+    /** Registers the capability version of the active agent transformer (0 disables narrowing capability). */
+    public static void configureRecorderCapability(int version) {
+        recorderCapabilityVersion = Math.max(0, version);
     }
 
     /** Records which Gradle test task this JVM is running for exact task-environment attribution. */
@@ -791,13 +806,492 @@ public final class AxiomProbes {
     }
 
     /**
+     * {@code ClassLoader.loadClass(name)}: records the lookup only when the runtime receiver is
+     * actually a {@link ClassLoader} (guards fail-closed instrumentation of unresolved owners and
+     * interface-dispatched calls).
+     */
+    public static void recordClassLoaderLookup(Object receiver, String name, String site) {
+        if (!(receiver instanceof ClassLoader)) {
+            return;
+        }
+        recordClassLookup(name, site);
+    }
+
+    /** Records a taint only when {@code receiver} is a {@link ClassLoader}. */
+    public static void taintIfClassLoader(Object receiver, String reason) {
+        if (receiver instanceof ClassLoader) {
+            recordTaint(reason);
+        }
+    }
+
+    /** Records a taint only when {@code receiver} is a {@link java.util.zip.ZipFile} or {@link java.util.zip.ZipInputStream}. */
+    public static void taintIfArchive(Object receiver, String reason) {
+        if (receiver instanceof java.util.zip.ZipFile || receiver instanceof java.util.zip.ZipInputStream) {
+            recordTaint(reason);
+        }
+    }
+
+    /**
+     * Caches whether a {@link java.net.URLConnection} subclass overrides {@code getURL()}. Standard
+     * JDK connections inherit {@code URLConnection.getURL()} (a pure field read); custom subclasses
+     * overriding {@code getURL()} are conservatively tainted without invoking their override.
+     */
+    private static final ClassValue<Boolean> OVERRIDES_GET_URL = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                for (Class<?> c = cls; c != null && c != java.net.URLConnection.class && c != Object.class; c = c.getSuperclass()) {
+                    String n = c.getName();
+                    if ("java.net.JarURLConnection".equals(n)
+                            || "java.net.HttpURLConnection".equals(n)
+                            || n.startsWith("sun.net.www.protocol.")) {
+                        return Boolean.FALSE;
+                    }
+                    for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                        if ("getURL".equals(m.getName()) && m.getParameterCount() == 0) {
+                            return Boolean.TRUE;
+                        }
+                    }
+                }
+                return Boolean.FALSE;
+            } catch (Throwable t) {
+                // e.g. NoClassDefFoundError from an unrelated method referencing an optional dependency
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    /**
+     * Records a taint when a {@link java.net.URL} or {@link java.net.URLConnection} can observe
+     * archive contents or archive metadata:
+     * <ul>
+     *   <li>Any custom {@code URLConnection} overriding {@code getURL()} (tainted without invoking it).</li>
+     *   <li>Any {@code jar:} metadata/header read ({@code metadataRead == true}), because JDK
+     *       {@code JarURLConnection} headers such as {@code content-length} can expose the enclosing
+     *       JAR's size even for a non-class entry.</li>
+     *   <li>Any {@code jar:} content open targeting a {@code .class} entry, directory/root entry, or
+     *       malformed {@code jar:} URL without {@code !/}.</li>
+     *   <li>Any {@code file:} URL targeting an archive ({@code .jar}, {@code .zip}, {@code .aar}),
+     *       {@code .class} file, or directory (e.g. {@code getCodeSource().getLocation().openStream()}).</li>
+     * </ul>
+     * Ordinary non-class resource streams (e.g. {@code jar:.../lib.jar!/a.txt} or {@code file:.../a.json})
+     * stay sealed.
+     */
+    public static void taintIfArchiveUrl(Object receiver, boolean metadataRead, String reason) {
+        try {
+            java.net.URL url;
+            if (receiver instanceof java.net.URL) {
+                url = (java.net.URL) receiver;
+            } else if (receiver instanceof java.net.URLConnection) {
+                if (Boolean.TRUE.equals(OVERRIDES_GET_URL.get(receiver.getClass()))) {
+                    recordTaint(reason);
+                    return;
+                }
+                url = ((java.net.URLConnection) receiver).getURL();
+                if (url == null) {
+                    if (receiver instanceof java.net.JarURLConnection) {
+                        recordTaint(reason);
+                    }
+                    return;
+                }
+                if (metadataRead && (receiver instanceof java.net.JarURLConnection
+                        || "jar".equalsIgnoreCase(url.getProtocol()))) {
+                    recordTaint(reason);
+                    return;
+                }
+            } else {
+                return;
+            }
+            if (url == null) {
+                return;
+            }
+            String proto = url.getProtocol();
+            if ("jar".equalsIgnoreCase(proto)) {
+                if (metadataRead) {
+                    recordTaint(reason);
+                    return;
+                }
+                String file = url.getFile();
+                if (file == null) {
+                    recordTaint(reason);
+                    return;
+                }
+                int sep = file.indexOf("!/");
+                if (sep < 0) {
+                    recordTaint(reason);
+                    return;
+                }
+                String entry = decodeJarUrlEntry(file.substring(sep + 2));
+                if (entry == null
+                        || entry.isEmpty()
+                        || entry.endsWith("/")
+                        || entry.toLowerCase(java.util.Locale.ROOT).endsWith(".class")) {
+                    recordTaint(reason);
+                }
+            } else if ("file".equalsIgnoreCase(proto)) {
+                String path = url.getPath();
+                if (path == null) {
+                    recordTaint(reason);
+                    return;
+                }
+                String decoded = decodeJarUrlEntry(path);
+                if (decoded == null || decoded.isEmpty() || decoded.endsWith("/")) {
+                    recordTaint(reason);
+                    return;
+                }
+                String lower = decoded.toLowerCase(java.util.Locale.ROOT);
+                if (lower.endsWith(".jar")
+                        || lower.endsWith(".zip")
+                        || lower.endsWith(".aar")
+                        || lower.endsWith(".class")) {
+                    recordTaint(reason);
+                }
+            }
+        } catch (Throwable t) {
+            recordTaint(reason);
+        }
+    }
+
+    /**
+     * Records a taint when a filesystem metadata or raw-channel call targets an archive
+     * ({@code .jar}, {@code .zip}, {@code .aar}), a {@code .class} file, a non-default
+     * {@link java.nio.file.FileSystem} (e.g. a mounted ZIP filesystem), or a custom {@link File}/
+     * {@link Path} subclass (tainted conservatively without invoking overridable methods).
+     * Ordinary non-archive files stay sealed.
+     */
+    public static void taintIfArchivePath(Object pathLike, String reason) {
+        try {
+            String pathStr;
+            if (pathLike instanceof Path) {
+                String clsName = pathLike.getClass().getName();
+                if (!clsName.startsWith("sun.nio.fs.")) {
+                    // ZIP-FS or custom Path implementation: conservatively taint without invoking overrides
+                    recordTaint(reason);
+                    return;
+                }
+                Path p = (Path) pathLike;
+                if (p.getFileSystem() != java.nio.file.FileSystems.getDefault()) {
+                    recordTaint(reason);
+                    return;
+                }
+                pathStr = p.toString();
+            } else if (pathLike instanceof java.io.File) {
+                if (pathLike.getClass() != java.io.File.class) {
+                    // Custom File subclass may override getPath(): taint without invoking it
+                    recordTaint(reason);
+                    return;
+                }
+                pathStr = ((java.io.File) pathLike).getPath();
+            } else if (pathLike instanceof String) {
+                pathStr = (String) pathLike;
+            } else {
+                return;
+            }
+            if (pathStr == null) return;
+            String lower = pathStr.toLowerCase(java.util.Locale.ROOT);
+            if (lower.endsWith(".jar")
+                    || lower.endsWith(".zip")
+                    || lower.endsWith(".aar")
+                    || lower.endsWith(".class")) {
+                recordTaint(reason);
+            }
+        } catch (Throwable t) {
+            recordTaint(reason);
+        }
+    }
+
+    /** Variant of {@link #taintIfArchivePath(Object, String)} for two-path calls like {@code Files.mismatch}. */
+    public static void taintIfArchivePaths(Object pathA, Object pathB, String reason) {
+        taintIfArchivePath(pathA, reason);
+        taintIfArchivePath(pathB, reason);
+    }
+
+    /**
+     * Checks a {@link java.lang.reflect.Constructor} about to be invoked via {@code Constructor.newInstance}.
+     * Taints when constructing a sensitive archive/file/URL/loader class so reflective construction
+     * (e.g. {@code RandomAccessFile.class.getConstructor(...).newInstance(...)}) cannot bypass tracking.
+     */
+    public static void checkReflectiveConstructor(java.lang.reflect.Constructor<?> ctor, String site) {
+        try {
+            if (ctor == null) return;
+            Class<?> dc = ctor.getDeclaringClass();
+            if (isSensitiveConstructorOwner(dc)) {
+                recordTaint("REFLECTION_LOOKUP_CTOR:" + dc.getName() + ":" + site);
+            }
+        } catch (Throwable t) {
+            recordTaint("REFLECTION_LOOKUP_CTOR:" + site);
+        }
+    }
+
+    private static boolean isSensitiveConstructorOwner(Class<?> dc) {
+        if (dc == null) return false;
+        return java.io.RandomAccessFile.class.isAssignableFrom(dc)
+                || java.io.FileInputStream.class.isAssignableFrom(dc)
+                || java.io.FileReader.class.isAssignableFrom(dc)
+                || java.util.zip.ZipFile.class.isAssignableFrom(dc)
+                || java.util.zip.ZipInputStream.class.isAssignableFrom(dc)
+                || java.net.URL.class == dc
+                || java.net.URLConnection.class.isAssignableFrom(dc)
+                || ClassLoader.class.isAssignableFrom(dc);
+    }
+
+    /**
+     * Checks a {@link java.lang.reflect.Method} and runtime {@code target} about to be invoked via
+     * {@code Method.invoke}. Checks both the declaring class and the runtime receiver's class so
+     * interface-dispatched reflective calls on {@code ClassLoader}/{@code ZipFile}/{@code URLConnection}
+     * subclasses cannot bypass recording, while ordinary reflective calls stay sealed.
+     */
+    public static void checkReflectiveMethod(java.lang.reflect.Method method, Object target, String site) {
+        try {
+            if (method == null) return;
+            Class<?> dc = method.getDeclaringClass();
+            String name = method.getName();
+            if (isSensitiveLookupMethod(dc, name)) {
+                recordTaint("REFLECTION_LOOKUP_METHOD:" + dc.getName() + "#" + name + ":" + site);
+                return;
+            }
+            if (target != null && isSensitiveLookupMethod(target.getClass(), name)) {
+                recordTaint("REFLECTION_LOOKUP_METHOD:" + target.getClass().getName() + "#" + name + ":" + site);
+            }
+        } catch (Throwable t) {
+            recordTaint("REFLECTION_LOOKUP_METHOD:" + site);
+        }
+    }
+
+    private static boolean isSensitiveLookupMethod(Class<?> dc, String name) {
+        if (dc == null || name == null) return false;
+        if (dc == Class.class) {
+            return "forName".equals(name)
+                    || "getResource".equals(name)
+                    || "getResourceAsStream".equals(name);
+        }
+        if (ClassLoader.class.isAssignableFrom(dc)) {
+            return "loadClass".equals(name)
+                    || "findClass".equals(name)
+                    || "findSystemClass".equals(name)
+                    || "findLoadedClass".equals(name)
+                    || "getResource".equals(name)
+                    || "getResources".equals(name)
+                    || "getResourceAsStream".equals(name)
+                    || "resources".equals(name)
+                    || "findResource".equals(name)
+                    || "findResources".equals(name)
+                    || "getSystemResource".equals(name)
+                    || "getSystemResources".equals(name)
+                    || "getSystemResourceAsStream".equals(name);
+        }
+        if (dc == Module.class) {
+            return "getResourceAsStream".equals(name);
+        }
+        if (dc == java.lang.invoke.MethodHandles.Lookup.class) {
+            return "findClass".equals(name)
+                    || "findVirtual".equals(name)
+                    || "findStatic".equals(name)
+                    || "findSpecial".equals(name)
+                    || "findConstructor".equals(name)
+                    || "unreflect".equals(name)
+                    || "unreflectConstructor".equals(name)
+                    || "bind".equals(name);
+        }
+        if (dc == java.lang.invoke.MethodType.class) {
+            return "fromMethodDescriptorString".equals(name);
+        }
+        if (java.lang.constant.ConstantDesc.class.isAssignableFrom(dc)) {
+            return "resolveConstantDesc".equals(name);
+        }
+        if ("java.beans.Beans".equals(dc.getName())) {
+            return "instantiate".equals(name);
+        }
+        if (dc == java.util.ServiceLoader.class) {
+            return "load".equals(name);
+        }
+        if (java.util.zip.ZipFile.class.isAssignableFrom(dc)) {
+            return "entries".equals(name)
+                    || "stream".equals(name)
+                    || "versionedStream".equals(name)
+                    || "getEntry".equals(name)
+                    || "getJarEntry".equals(name)
+                    || "getInputStream".equals(name)
+                    || "size".equals(name);
+        }
+        if (java.util.zip.ZipInputStream.class.isAssignableFrom(dc)) {
+            return "getNextEntry".equals(name) || "getNextJarEntry".equals(name);
+        }
+        if (dc == java.nio.file.FileSystems.class) {
+            return "newFileSystem".equals(name);
+        }
+        if (dc == java.net.URL.class) {
+            return "openStream".equals(name)
+                    || "openConnection".equals(name)
+                    || "getContent".equals(name);
+        }
+        if (java.net.URLConnection.class.isAssignableFrom(dc)) {
+            return "connect".equals(name)
+                    || "getInputStream".equals(name)
+                    || "getContent".equals(name)
+                    || "getContentLength".equals(name)
+                    || "getContentLengthLong".equals(name)
+                    || "getContentType".equals(name)
+                    || "getContentEncoding".equals(name)
+                    || "getExpiration".equals(name)
+                    || "getDate".equals(name)
+                    || "getLastModified".equals(name)
+                    || "getHeaderFields".equals(name)
+                    || "getHeaderField".equals(name)
+                    || "getHeaderFieldKey".equals(name)
+                    || "getHeaderFieldInt".equals(name)
+                    || "getHeaderFieldLong".equals(name)
+                    || "getHeaderFieldDate".equals(name)
+                    || "getJarFile".equals(name)
+                    || "getJarEntry".equals(name);
+        }
+        if (dc == java.nio.file.Files.class) {
+            return "size".equals(name)
+                    || "getLastModifiedTime".equals(name)
+                    || "readAttributes".equals(name)
+                    || "getAttribute".equals(name)
+                    || "getFileAttributeView".equals(name)
+                    || "copy".equals(name)
+                    || "mismatch".equals(name)
+                    || "probeContentType".equals(name)
+                    || "find".equals(name)
+                    || "walkFileTree".equals(name)
+                    || "newByteChannel".equals(name)
+                    || "readString".equals(name)
+                    || "readAllBytes".equals(name)
+                    || "readAllLines".equals(name)
+                    || "newInputStream".equals(name)
+                    || "newBufferedReader".equals(name)
+                    || "lines".equals(name);
+        }
+        if (java.io.File.class.isAssignableFrom(dc)) {
+            return "length".equals(name) || "lastModified".equals(name);
+        }
+        if (dc == java.nio.channels.FileChannel.class
+                || dc == java.nio.channels.AsynchronousFileChannel.class) {
+            return "open".equals(name);
+        }
+        if (java.nio.file.spi.FileSystemProvider.class.isAssignableFrom(dc)) {
+            return "newFileSystem".equals(name)
+                    || "newInputStream".equals(name)
+                    || "newFileChannel".equals(name)
+                    || "newAsynchronousFileChannel".equals(name)
+                    || "newByteChannel".equals(name)
+                    || "readAttributes".equals(name)
+                    || "getFileAttributeView".equals(name)
+                    || "copy".equals(name);
+        }
+        if (dc == System.class) {
+            return "getenv".equals(name);
+        }
+        if (dc == java.lang.reflect.Method.class) {
+            return "invoke".equals(name);
+        }
+        if (dc == java.lang.reflect.Constructor.class) {
+            return "newInstance".equals(name);
+        }
+        return false;
+    }
+
+    /** Percent-decodes a jar/file URL entry name; returns null on malformed percent escapes (fail closed). */
+    private static String decodeJarUrlEntry(String raw) {
+        if (raw.indexOf('%') < 0) return raw;
+        int len = raw.length();
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(len);
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c == '%') {
+                if (i + 2 >= len) return null;
+                int hi = Character.digit(raw.charAt(i + 1), 16);
+                int lo = Character.digit(raw.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) return null;
+                baos.write((hi << 4) | lo);
+                i += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(raw.charAt(i + 1))) {
+                byte[] utf8 = raw.substring(i, i + 2).getBytes(StandardCharsets.UTF_8);
+                baos.write(utf8, 0, utf8.length);
+                i++;
+            } else {
+                byte[] utf8 = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+                baos.write(utf8, 0, utf8.length);
+            }
+        }
+        return baos.toString(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Caches whether a {@link ClassLoader} subclass declares any custom resource-lookup override.
+     * Standard JDK loaders are pure/idempotent; custom overrides may be stateful and must NOT be
+     * invoked a second time by the probe.
+     */
+    private static final ClassValue<Boolean> CUSTOM_RESOURCE_LOADER = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                for (Class<?> c = cls; c != null && c != ClassLoader.class && c != Object.class; c = c.getSuperclass()) {
+                    String n = c.getName();
+                    if ("java.net.URLClassLoader".equals(n)
+                            || "java.security.SecureClassLoader".equals(n)
+                            || n.startsWith("jdk.internal.loader.")) {
+                        return Boolean.FALSE;
+                    }
+                    for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                        String mn = m.getName();
+                        if ("getResource".equals(mn)
+                                || "getResources".equals(mn)
+                                || "getResourceAsStream".equals(mn)
+                                || "resources".equals(mn)
+                                || "findResource".equals(mn)
+                                || "findResources".equals(mn)) {
+                            return Boolean.TRUE;
+                        }
+                    }
+                }
+                return Boolean.FALSE;
+            } catch (Throwable t) {
+                // Fail closed if reflective inspection fails (e.g. missing optional dependency type)
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    private static boolean hasCustomResourceLoaderInChain(ClassLoader loader) {
+        for (ClassLoader cl = loader; cl != null; cl = cl.getParent()) {
+            if (Boolean.TRUE.equals(CUSTOM_RESOURCE_LOADER.get(cl.getClass()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Re-entrancy guard for {@link #recordResourceLookup} when an instrumented {@code ClassLoader} override is called. */
+    private static final ThreadLocal<Boolean> IN_RESOURCE_PROBE = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    /**
      * {@code Class/ClassLoader.getResource*(name)}; {@code receiver} is the {@code Class} or
      * {@code ClassLoader} the call was made on, or null for {@code ClassLoader.getSystemResource*}.
      * A resource that is not found stays a taint: there is no file whose appearance could be watched.
+     * Custom {@link ClassLoader} overrides are conservatively tainted without re-invoking the loader
+     * so stateful overrides execute exactly once.
      */
     public static void recordResourceLookup(Object receiver, String name, boolean all, String site) {
+        if (receiver != null && !(receiver instanceof Class<?>) && !(receiver instanceof ClassLoader)) {
+            return;
+        }
+        if (Boolean.TRUE.equals(IN_RESOURCE_PROBE.get())) {
+            return;
+        }
+        IN_RESOURCE_PROBE.set(Boolean.TRUE);
         try {
             if (name == null) {
+                recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                return;
+            }
+            ClassLoader checkLoader = receiver instanceof Class<?>
+                    ? ((Class<?>) receiver).getClassLoader()
+                    : (receiver instanceof ClassLoader
+                            ? (ClassLoader) receiver : ClassLoader.getSystemClassLoader());
+            if (hasCustomResourceLoaderInChain(checkLoader)) {
                 recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
                 return;
             }
@@ -835,6 +1329,8 @@ public final class AxiomProbes {
             addLookup("RES", absolute, urls.toString(), site);
         } catch (Throwable t) {
             recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+        } finally {
+            IN_RESOURCE_PROBE.set(Boolean.FALSE);
         }
     }
 
@@ -849,15 +1345,39 @@ public final class AxiomProbes {
             if (pathLike instanceof String) {
                 file = new java.io.File((String) pathLike);
             } else if (pathLike instanceof java.io.File) {
+                if (pathLike.getClass() != java.io.File.class) {
+                    // Custom File subclass may override toPath()/getPath(): taint without invoking overrides
+                    recordTaint("FILESYSTEM_READ:" + site);
+                    return;
+                }
                 file = (java.io.File) pathLike;
-            } else if (pathLike instanceof Path && ((Path) pathLike).getFileSystem() == java.nio.file.FileSystems.getDefault()) {
-                file = ((Path) pathLike).toFile();
+            } else if (pathLike instanceof Path) {
+                if (!pathLike.getClass().getName().startsWith("sun.nio.fs.")) {
+                    // ZIP-FS or custom Path implementation: taint without invoking getFileSystem()/toFile()
+                    recordTaint("FILESYSTEM_READ:" + site);
+                    return;
+                }
+                Path p = (Path) pathLike;
+                if (p.getFileSystem() != java.nio.file.FileSystems.getDefault()) {
+                    recordTaint("FILESYSTEM_READ:" + site);
+                    return;
+                }
+                file = p.toFile();
             } else {
-                // FileDescriptor, a zip/in-memory file system, null: not something to hash later
+                // FileDescriptor, null, etc.: not something to hash later
                 recordTaint("FILESYSTEM_READ:" + site);
                 return;
             }
             Path abs = file.toPath().toAbsolutePath().normalize();
+            String lower = abs.toString().toLowerCase(java.util.Locale.ROOT);
+            if (lower.endsWith(".jar")
+                    || lower.endsWith(".zip")
+                    || lower.endsWith(".aar")
+                    || lower.endsWith(".class")) {
+                // Always taint raw archive/class reads even under java.io.tmpdir (e.g. repos checked out in /tmp)
+                recordTaint("ARCHIVE_ENUMERATION:" + site);
+                return;
+            }
             String tmp = System.getProperty("java.io.tmpdir");
             if (tmp != null && !tmp.isEmpty() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize())) {
                 return;
@@ -1334,8 +1854,12 @@ public final class AxiomProbes {
             sb.append("\",\"task_dir\":\"").append(escapeJson(tDir))
                     .append("\",\"task_name\":\"").append(escapeJson(tName));
         }
-        sb.append("\",\"passed\":").append(passed)
-                .append(",\"duration_us\":").append(durationUs)
+        sb.append("\",\"passed\":").append(passed);
+        int capV = recorderCapabilityVersion;
+        if (capV > 0) {
+            sb.append(",\"rec_v\":").append(capV);
+        }
+        sb.append(",\"duration_us\":").append(durationUs)
                 .append(",\"sealed\":").append(taints.isEmpty())
                 .append(",\"taints\":[");
         for (int i = 0; i < taints.size(); i++) {

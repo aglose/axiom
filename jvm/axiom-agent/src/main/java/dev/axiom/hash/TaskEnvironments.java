@@ -70,6 +70,8 @@ public final class TaskEnvironments {
     public static final String TASK_PREFIX = "TASK:";
     public static final String TASK_RES_PREFIX = "TASK_RES:";
     public static final String TMEM_PREFIX = "TMEM:";
+    public static final String TENV_TASK_PREFIX = "TENV_TASK|";
+    public static final String TENV_ENTRY_PREFIX = "TENV_ENTRY|";
 
     private static final String REPO_PLACEHOLDER = "<REPO>";
     private static final int FINGERPRINT_VERSION = 4;
@@ -84,11 +86,18 @@ public final class TaskEnvironments {
         return atomKey != null && atomKey.startsWith(TASK_PREFIX);
     }
 
+    public static boolean isTaskMetadataAtom(String atomKey) {
+        return atomKey != null
+                && (atomKey.startsWith(TENV_TASK_PREFIX) || atomKey.startsWith(TENV_ENTRY_PREFIX));
+    }
+
     public static boolean isTaskEnvironmentAtom(String atomKey) {
         return atomKey != null
                 && (atomKey.startsWith(TASK_PREFIX)
                         || atomKey.startsWith(TASK_RES_PREFIX)
-                        || atomKey.startsWith(TMEM_PREFIX));
+                        || atomKey.startsWith(TMEM_PREFIX)
+                        || atomKey.startsWith(TENV_TASK_PREFIX)
+                        || atomKey.startsWith(TENV_ENTRY_PREFIX));
     }
 
     public static boolean hasTaskAtoms(Map<String, String> atoms) {
@@ -100,6 +109,30 @@ public final class TaskEnvironments {
             if (key.startsWith(TASK_PREFIX)) return true;
         }
         return false;
+    }
+
+    /** Lightweight task attribution indices without hashing classpaths or JARs. */
+    public record Attribution(
+            Map<String, String> rowKeyToAtom,
+            Map<String, String> dirAndTaskToAtom) {}
+
+    /** Computes only {@code rowKeyToAtom} and {@code dirAndTaskToAtom} without touching classpath archives. */
+    public static Attribution computeAttribution(
+            Path repoRoot, Map<String, AxiomRunner.ModuleClasspath> manifestRows) {
+        if (manifestRows == null || manifestRows.isEmpty()) {
+            return new Attribution(Map.of(), Map.of());
+        }
+        Path realRepo = realPath(repoRoot);
+        Map<String, String> rowKeyToAtom = new HashMap<>(manifestRows.size() * 2);
+        Map<String, String> dirAndTaskToAtom = new HashMap<>(manifestRows.size() * 2);
+        for (AxiomRunner.ModuleClasspath row : manifestRows.values()) {
+            String atomKey = TASK_PREFIX + encodedTaskId(realRepo, row);
+            rowKeyToAtom.put(row.key(), atomKey);
+            if (row.moduleDir() != null) {
+                dirAndTaskToAtom.put(dirAndTaskKey(row.moduleDir(), row.taskName()), atomKey);
+            }
+        }
+        return new Attribution(rowKeyToAtom, dirAndTaskToAtom);
     }
 
     /**
@@ -114,7 +147,42 @@ public final class TaskEnvironments {
             Map<String, String> atoms,
             Map<String, String> rowKeyToAtom,
             Map<String, String> dirAndTaskToAtom,
-            Map<String, String> taskToResAtom) {}
+            Map<String, String> taskToResAtom,
+            Map<String, TaskEnvironmentAnalysis.TaskSnapshot> taskSnapshots,
+            Map<String, TaskEnvironmentAnalysis.EntrySnapshot> entrySnapshots,
+            Map<String, Path> relPathToRealPath,
+            Map<Path, String> realPathToRelPath) {
+
+        public Computed(
+                Map<String, String> atoms,
+                Map<String, String> rowKeyToAtom,
+                Map<String, String> dirAndTaskToAtom,
+                Map<String, String> taskToResAtom) {
+            this(atoms, rowKeyToAtom, dirAndTaskToAtom, taskToResAtom,
+                    Map.of(), Map.of(), Map.of(), Map.of());
+        }
+
+        /**
+         * Encodes per-task and deduplicated per-entry metadata atoms for persistence in the golden store.
+         *
+         * @param taskWitnessCapable per {@code TASK:} atom key, whether every sealed witnessed execution
+         *     attributed to that task was recorded by a v2+ recorder with full class-availability probes
+         */
+        public Map<String, String> encodeMetadataAtoms(Map<String, Boolean> taskWitnessCapable) {
+            if (taskSnapshots.isEmpty() && entrySnapshots.isEmpty()) return Map.of();
+            Map<String, TaskEnvironmentAnalysis.TaskSnapshot> enriched = new TreeMap<>();
+            for (Map.Entry<String, TaskEnvironmentAnalysis.TaskSnapshot> e : taskSnapshots.entrySet()) {
+                boolean capable = taskWitnessCapable != null
+                        && Boolean.TRUE.equals(taskWitnessCapable.get(e.getKey()));
+                enriched.put(e.getKey(), e.getValue().withWitnessCapable(capable));
+            }
+            return TaskEnvironmentAnalysis.encodeAllMetadata(enriched, entrySnapshots);
+        }
+
+        public Map<String, String> encodeMetadataAtoms() {
+            return encodeMetadataAtoms(Map.of());
+        }
+    }
 
     /** Canonical, checkout-portable {@code TASK:} atom key for one manifest row. */
     public static String taskAtomKey(Path repoRoot, AxiomRunner.ModuleClasspath row) {
@@ -169,6 +237,20 @@ public final class TaskEnvironments {
             Path repoRoot,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             Map<String, Set<String>> looseClassByteHashes) {
+        return computeDetailed(repoRoot, manifestRows, looseClassByteHashes, Map.of(), true);
+    }
+
+    /**
+     * Computes {@code TASK:} and {@code TASK_RES:} atoms, optionally reusing path-specific loose
+     * {@code .class} file SHA-256 digests from {@link AxiomCanonicalHasher.HashStats#looseFileByteHashes()}
+     * and skipping retained per-entry class-name inventories during {@code select} until a task changes.
+     */
+    public static Computed computeDetailed(
+            Path repoRoot,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, String> looseFileByteHashes,
+            boolean retainInventories) {
         if (manifestRows == null || manifestRows.isEmpty()) {
             return new Computed(Map.of(), Map.of(), Map.of(), Map.of());
         }
@@ -178,15 +260,17 @@ public final class TaskEnvironments {
         Path realRepo = realPath(repoRoot);
         List<String> repoPrefixes = buildRepoPrefixes(rawRepo, realRepo);
         Map<String, Set<String>> trackedLoose = looseClassByteHashes == null ? Map.of() : looseClassByteHashes;
+        Map<String, String> trackedFiles = looseFileByteHashes == null ? Map.of() : looseFileByteHashes;
 
         // Memoize filesystem resolution and classification across Pass 1 and Pass 2.
         Map<Path, Path> realPathCache = new HashMap<>(2048);
         Map<Path, ClassifiedEntry> classCache = new HashMap<>(2048);
 
-        record HashJob(EntryKind kind, Path realEntryPath, Path moduleDir) {}
+        record HashJob(EntryKind kind, Path realEntryPath, Path moduleDir, String relPath) {}
 
         Set<HashJob> uniqueJobs = new LinkedHashSet<>();
         Map<HashJob, String> jobDigests = new ConcurrentHashMap<>();
+        Map<HashJob, TaskEnvironmentAnalysis.EntryBreakdown> jobBreakdowns = new ConcurrentHashMap<>();
         Map<HashJob, UnitTestConfigPair> utCfgDigests = new ConcurrentHashMap<>();
         Map<String, String> jdkFingerprints = new ConcurrentHashMap<>();
 
@@ -202,7 +286,7 @@ public final class TaskEnvironments {
                 Path agentJar = resolveExistingJavaAgentJar(arg, baseDir);
                 if (agentJar != null) {
                     Path realAgent = realPathCache.computeIfAbsent(agentJar, TaskEnvironments::realPath);
-                    uniqueJobs.add(new HashJob(EntryKind.EXTERNAL_CONTENT, realAgent, null));
+                    uniqueJobs.add(new HashJob(EntryKind.EXTERNAL_CONTENT, realAgent, null, null));
                 }
             }
             for (String rawEntry : row.rawEntries()) {
@@ -216,7 +300,7 @@ public final class TaskEnvironments {
                     return new ClassifiedEntry(classifyRepoEntry(realP, rel), realP, rel);
                 });
                 Path modDir = classified.kind() == EntryKind.REPO_UNIT_TEST_CONFIG ? row.moduleDir() : null;
-                uniqueJobs.add(new HashJob(classified.kind(), classified.realPath(), modDir));
+                uniqueJobs.add(new HashJob(classified.kind(), classified.realPath(), modDir, classified.relPath()));
             }
         }
 
@@ -227,14 +311,22 @@ public final class TaskEnvironments {
                 UnitTestConfigPair d = hashUnitTestConfigPair(job.realEntryPath(), job.moduleDir(), repoPrefixes, cacheDirty);
                 utCfgDigests.put(job, d);
                 jobDigests.put(job, d.taskConfigDigest());
+            } else if (job.kind() == EntryKind.REPO_MOD_JAR) {
+                TaskEnvironmentAnalysis.EntryBreakdown b = hashModuleJarSupplementsDetailed(
+                        job.realEntryPath(), trackedLoose, retainInventories);
+                jobBreakdowns.put(job, b);
+                jobDigests.put(job, b.fullDigest());
+            } else if (job.kind() == EntryKind.REPO_CLASSES_DIR) {
+                TaskEnvironmentAnalysis.EntryBreakdown b = hashClassesDirSupplementsDetailed(
+                        job.realEntryPath(), job.relPath(), trackedLoose, trackedFiles, retainInventories);
+                jobBreakdowns.put(job, b);
+                jobDigests.put(job, b.fullDigest());
             } else {
                 String digest = switch (job.kind()) {
                     case EXTERNAL_CONTENT, REPO_FULL_CONTENT -> hashPathContent(job.realEntryPath(), cacheDirty);
                     case REPO_R_JAR -> hashRJarSchema(job.realEntryPath());
-                    case REPO_MOD_JAR -> hashModuleJarSupplements(job.realEntryPath(), trackedLoose);
-                    case REPO_CLASSES_DIR -> hashClassesDirSupplements(job.realEntryPath(), trackedLoose);
                     case REPO_RESOURCE_DIR -> hashResourceDir(job.realEntryPath());
-                    case REPO_UNIT_TEST_CONFIG -> "";
+                    case REPO_MOD_JAR, REPO_CLASSES_DIR, REPO_UNIT_TEST_CONFIG -> "";
                 };
                 jobDigests.put(job, digest);
             }
@@ -248,28 +340,34 @@ public final class TaskEnvironments {
         Map<String, String> rowKeyToAtom = new HashMap<>(rows.size() * 2);
         Map<String, String> dirAndTaskToAtom = new HashMap<>(rows.size() * 2);
         Map<String, String> taskToResAtom = new HashMap<>();
+        Map<String, TaskEnvironmentAnalysis.TaskSnapshot> taskSnapshots = new TreeMap<>();
+        Map<String, TaskEnvironmentAnalysis.EntrySnapshot> entrySnapshots = new TreeMap<>();
+        Map<String, Path> relPathToRealPath = new HashMap<>();
+        Map<Path, String> realPathToRelPath = new HashMap<>();
 
         for (AxiomRunner.ModuleClasspath row : rows) {
             String atomKey = TASK_PREFIX + encodedTaskId(realRepo, row);
             MessageDigest md = sha256();
+            MessageDigest launchMd = sha256();
             updateField(md, "v", Integer.toString(FINGERPRINT_VERSION));
+            updateField(launchMd, "v", Integer.toString(FINGERPRINT_VERSION));
 
             // 1. Launch & JVM configuration
             AxiomRunner.Launch launch = row.launch();
-            updateField(md, "maxHeap", row.maxHeap() == null ? "" : row.maxHeap());
-            updateField(md, "forkEvery", Long.toString(launch.forkEvery()));
-            updateField(md, "testFramework", launch.testFramework() == null ? "" : launch.testFramework());
+            updateBoth(md, launchMd, "maxHeap", row.maxHeap() == null ? "" : row.maxHeap());
+            updateBoth(md, launchMd, "forkEvery", Long.toString(launch.forkEvery()));
+            updateBoth(md, launchMd, "testFramework", launch.testFramework() == null ? "" : launch.testFramework());
 
             Path workDir = row.workingDir();
-            updateField(md, "workingDir", workDir == null ? "" : normalizeRepoPath(workDir, realRepo, repoPrefixes, realPathCache));
+            updateBoth(md, launchMd, "workingDir", workDir == null ? "" : normalizeRepoPath(workDir, realRepo, repoPrefixes, realPathCache));
             String jdk = launch.javaExecutable() == null ? "" : jdkFingerprints.getOrDefault(launch.javaExecutable(), "");
-            updateField(md, "jdk", jdk);
+            updateBoth(md, launchMd, "jdk", jdk);
 
             // System properties (sorted by key; preserve non-path values such as regex backslashes!)
             TreeMap<String, String> sortedProps = new TreeMap<>(row.systemProperties());
             for (Map.Entry<String, String> prop : sortedProps.entrySet()) {
-                updateField(md, "sysPropKey", prop.getKey());
-                updateField(md, "sysPropVal", normalizeRepoText(prop.getValue(), repoPrefixes));
+                updateBoth(md, launchMd, "sysPropKey", prop.getKey());
+                updateBoth(md, launchMd, "sysPropVal", normalizeRepoText(prop.getValue(), repoPrefixes));
             }
 
             // JVM arguments (ordered)
@@ -278,70 +376,114 @@ public final class TaskEnvironments {
                 if (agentJar != null) {
                     Path realAgent = realPathCache.computeIfAbsent(agentJar, TaskEnvironments::realPath);
                     String agentHash = jobDigests.getOrDefault(
-                            new HashJob(EntryKind.EXTERNAL_CONTENT, realAgent, null), "");
+                            new HashJob(EntryKind.EXTERNAL_CONTENT, realAgent, null, null), "");
                     String opts = extractJavaAgentOptions(arg);
-                    updateField(md, "jvmArgAgent", agentHash);
-                    updateField(md, "jvmArgAgentOpts", normalizeRepoText(opts, repoPrefixes));
+                    updateBoth(md, launchMd, "jvmArgAgent", agentHash);
+                    updateBoth(md, launchMd, "jvmArgAgentOpts", normalizeRepoText(opts, repoPrefixes));
                 } else {
-                    updateField(md, "jvmArg", normalizeRepoText(arg, repoPrefixes));
+                    updateBoth(md, launchMd, "jvmArg", normalizeRepoText(arg, repoPrefixes));
                 }
             }
 
             // Include/exclude patterns, TestFilter, JUnit/TestNG discovery options, incomplete markers
-            for (String inc : sortedCopy(launch.includes())) updateField(md, "include", inc);
-            for (String ex : sortedCopy(launch.excludes())) updateField(md, "exclude", ex);
-            for (String tag : sortedCopy(launch.includeTags())) updateField(md, "includeTag", tag);
-            for (String tag : sortedCopy(launch.excludeTags())) updateField(md, "excludeTag", tag);
-            for (String eng : sortedCopy(launch.includeEngines())) updateField(md, "includeEngine", eng);
-            for (String eng : sortedCopy(launch.excludeEngines())) updateField(md, "excludeEngine", eng);
-            for (String inc : sortedCopy(launch.filterIncludes())) updateField(md, "filterInclude", inc);
-            for (String ex : sortedCopy(launch.filterExcludes())) updateField(md, "filterExclude", ex);
+            for (String inc : sortedCopy(launch.includes())) updateBoth(md, launchMd, "include", inc);
+            for (String ex : sortedCopy(launch.excludes())) updateBoth(md, launchMd, "exclude", ex);
+            for (String tag : sortedCopy(launch.includeTags())) updateBoth(md, launchMd, "includeTag", tag);
+            for (String tag : sortedCopy(launch.excludeTags())) updateBoth(md, launchMd, "excludeTag", tag);
+            for (String eng : sortedCopy(launch.includeEngines())) updateBoth(md, launchMd, "includeEngine", eng);
+            for (String eng : sortedCopy(launch.excludeEngines())) updateBoth(md, launchMd, "excludeEngine", eng);
+            for (String inc : sortedCopy(launch.filterIncludes())) updateBoth(md, launchMd, "filterInclude", inc);
+            for (String ex : sortedCopy(launch.filterExcludes())) updateBoth(md, launchMd, "filterExclude", ex);
             if (launch.filterFailOnNoMatching() != null) {
-                updateField(md, "filterFailOnNoMatching", launch.filterFailOnNoMatching());
+                updateBoth(md, launchMd, "filterFailOnNoMatching", launch.filterFailOnNoMatching());
             }
-            for (String cat : sortedCopy(launch.includeCategories())) updateField(md, "includeCategory", cat);
-            for (String cat : sortedCopy(launch.excludeCategories())) updateField(md, "excludeCategory", cat);
-            for (String grp : sortedCopy(launch.includeGroups())) updateField(md, "includeGroup", grp);
-            for (String grp : sortedCopy(launch.excludeGroups())) updateField(md, "excludeGroup", grp);
+            for (String cat : sortedCopy(launch.includeCategories())) updateBoth(md, launchMd, "includeCategory", cat);
+            for (String cat : sortedCopy(launch.excludeCategories())) updateBoth(md, launchMd, "excludeCategory", cat);
+            for (String grp : sortedCopy(launch.includeGroups())) updateBoth(md, launchMd, "includeGroup", grp);
+            for (String grp : sortedCopy(launch.excludeGroups())) updateBoth(md, launchMd, "excludeGroup", grp);
             if (launch.envOverridesHash() != null) {
-                updateField(md, "envOverridesHash", launch.envOverridesHash());
+                updateBoth(md, launchMd, "envOverridesHash", launch.envOverridesHash());
             }
-            for (String inc : sortedCopy(launch.incompleteFields())) updateField(md, "incomplete", inc);
+            for (String inc : sortedCopy(launch.incompleteFields())) updateBoth(md, launchMd, "incomplete", inc);
 
             // Test classes directories (ordered)
             for (Path dir : launch.testClassesDirs()) {
-                updateField(md, "testClassesDir", normalizeRepoPath(dir, realRepo, repoPrefixes, realPathCache));
+                updateBoth(md, launchMd, "testClassesDir", normalizeRepoPath(dir, realRepo, repoPrefixes, realPathCache));
             }
+            String launchDigest = hex16(launchMd.digest());
 
             // 2. Runtime classpath entries (ordered)
             MessageDigest resMd = null;
+            List<TaskEnvironmentAnalysis.TaskEntryRef> entryRefs = new ArrayList<>(row.rawEntries().size());
             for (String rawEntry : row.rawEntries()) {
                 ClassifiedEntry classified = classCache.get(Path.of(rawEntry));
                 if (classified == null) continue;
                 Path modDir = classified.kind() == EntryKind.REPO_UNIT_TEST_CONFIG ? row.moduleDir() : null;
-                HashJob job = new HashJob(classified.kind(), classified.realPath(), modDir);
+                HashJob job = new HashJob(classified.kind(), classified.realPath(), modDir, classified.relPath());
                 String digest = jobDigests.getOrDefault(job, "");
+                if (classified.relPath() != null) {
+                    relPathToRealPath.putIfAbsent(classified.relPath(), classified.realPath());
+                    realPathToRelPath.putIfAbsent(classified.realPath(), classified.relPath());
+                }
                 switch (classified.kind()) {
-                    case EXTERNAL_CONTENT -> updateField(md, "cpExt", digest);
+                    case EXTERNAL_CONTENT -> {
+                        updateField(md, "cpExt", digest);
+                        entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                EntryKind.EXTERNAL_CONTENT,
+                                TaskEnvironmentAnalysis.portableExternalLabel(classified.realPath()),
+                                digest, "", "", ""));
+                    }
                     case REPO_CLASSES_DIR -> {
                         updateField(md, "cpRepoClasses", classified.relPath());
                         updateField(md, "cpRepoClassesSup", digest);
+                        TaskEnvironmentAnalysis.EntryBreakdown b = jobBreakdowns.get(job);
+                        if (b != null) {
+                            if (retainInventories && b.classInventory() != null) {
+                                entrySnapshots.putIfAbsent(classified.relPath(),
+                                        new TaskEnvironmentAnalysis.EntrySnapshot(b.inventoryDigest(), b.classInventory()));
+                            }
+                            entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                    EntryKind.REPO_CLASSES_DIR, classified.relPath(),
+                                    b.primaryDigest(), "", b.cbytesDigest(), b.inventoryDigest()));
+                        } else {
+                            entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                    EntryKind.REPO_CLASSES_DIR, classified.relPath(), digest, "", "", ""));
+                        }
                     }
                     case REPO_RESOURCE_DIR -> {
                         updateField(md, "cpRepoRes", classified.relPath());
                         updateField(md, "cpRepoResHash", digest);
+                        entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                EntryKind.REPO_RESOURCE_DIR, classified.relPath(), digest, "", "", ""));
                     }
                     case REPO_R_JAR -> {
                         updateField(md, "cpRepoR", classified.relPath());
                         updateField(md, "cpRepoRSchema", digest);
+                        entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                EntryKind.REPO_R_JAR, classified.relPath(), digest, "", "", ""));
                     }
                     case REPO_MOD_JAR -> {
                         updateField(md, "cpRepoModJar", classified.relPath());
                         updateField(md, "cpRepoModJarSup", digest);
+                        TaskEnvironmentAnalysis.EntryBreakdown b = jobBreakdowns.get(job);
+                        if (b != null) {
+                            if (retainInventories && b.classInventory() != null) {
+                                entrySnapshots.putIfAbsent(classified.relPath(),
+                                        new TaskEnvironmentAnalysis.EntrySnapshot(b.inventoryDigest(), b.classInventory()));
+                            }
+                            entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                    EntryKind.REPO_MOD_JAR, classified.relPath(),
+                                    b.primaryDigest(), b.secondaryDigest(), b.cbytesDigest(), b.inventoryDigest()));
+                        } else {
+                            entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                    EntryKind.REPO_MOD_JAR, classified.relPath(), digest, "", "", ""));
+                        }
                     }
                     case REPO_UNIT_TEST_CONFIG -> {
                         updateField(md, "cpRepoUtCfg", classified.relPath());
                         updateField(md, "cpRepoUtCfgHash", digest);
+                        entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                EntryKind.REPO_UNIT_TEST_CONFIG, classified.relPath(), digest, "", "", ""));
                         UnitTestConfigPair utd = utCfgDigests.get(job);
                         if (utd != null && !utd.resourceApkDigest().isEmpty()) {
                             if (resMd == null) resMd = sha256();
@@ -352,18 +494,24 @@ public final class TaskEnvironments {
                     case REPO_FULL_CONTENT -> {
                         updateField(md, "cpRepoContent", classified.relPath());
                         updateField(md, "cpRepoContentHash", digest);
+                        entryRefs.add(new TaskEnvironmentAnalysis.TaskEntryRef(
+                                EntryKind.REPO_FULL_CONTENT, classified.relPath(), digest, "", "", ""));
                     }
                 }
             }
 
             // Missing declared entries from manifest (e.g. a required jar deleted between builds)
+            MessageDigest missingMd = sha256();
             for (String missing : row.missingEntries()) {
                 String normMissing = normalizeRepoText(missing, repoPrefixes);
-                updateField(md, "cpMissing", normMissing);
+                updateBoth(md, missingMd, "cpMissing", normMissing);
             }
+            String missingDigest = row.missingEntries().isEmpty() ? "" : hex16(missingMd.digest());
 
             String taskHash = hex16(md.digest());
             taskAtoms.put(atomKey, taskHash);
+            taskSnapshots.put(atomKey, new TaskEnvironmentAnalysis.TaskSnapshot(
+                    taskHash, launchDigest, missingDigest, entryRefs, false));
             rowKeyToAtom.put(row.key(), atomKey);
             if (row.moduleDir() != null) {
                 dirAndTaskToAtom.put(dirAndTaskKey(row.moduleDir(), row.taskName()), atomKey);
@@ -375,12 +523,19 @@ public final class TaskEnvironments {
             }
         }
 
-        return new Computed(taskAtoms, rowKeyToAtom, dirAndTaskToAtom, taskToResAtom);
+        return new Computed(
+                taskAtoms, rowKeyToAtom, dirAndTaskToAtom, taskToResAtom,
+                taskSnapshots, entrySnapshots, relPathToRealPath, realPathToRelPath);
+    }
+
+    private static void updateBoth(MessageDigest md1, MessageDigest md2, String tag, String value) {
+        updateField(md1, tag, value);
+        updateField(md2, tag, value);
     }
 
     private record ClassifiedEntry(EntryKind kind, Path realPath, String relPath) {}
 
-    private enum EntryKind {
+    enum EntryKind {
         EXTERNAL_CONTENT,
         REPO_CLASSES_DIR,
         REPO_RESOURCE_DIR,
@@ -537,10 +692,16 @@ public final class TaskEnvironments {
      *       {@code META-INF/*.kotlin_module}.</li>
      * </ul>
      */
-    private static String hashModuleJarSupplements(Path jarFile, Map<String, Set<String>> looseClassByteHashes) {
+    private static TaskEnvironmentAnalysis.EntryBreakdown hashModuleJarSupplementsDetailed(
+            Path jarFile, Map<String, Set<String>> looseClassByteHashes, boolean retainInventory) {
         try (ZipFile zip = new ZipFile(jarFile.toFile())) {
             List<ZipEntry> entries = sortedZipEntries(zip);
             MessageDigest md = sha256();
+            MessageDigest manifestMd = sha256();
+            MessageDigest resourcesMd = sha256();
+            MessageDigest cbytesMd = sha256();
+            TreeMap<String, Integer> inventory = retainInventory ? new TreeMap<>() : null;
+            List<String> flatNames = retainInventory ? null : new ArrayList<>(Math.min(entries.size(), 1024));
             byte[] buf = new byte[16384];
             int occurrence = 0;
             String prevName = null;
@@ -553,6 +714,7 @@ public final class TaskEnvironments {
                 if ("META-INF/MANIFEST.MF".equals(name)) {
                     byte[] bytes = readZipEntryBytes(zip, entry, buf);
                     hashRuntimeManifest(bytes, md);
+                    hashRuntimeManifest(bytes, manifestMd);
                     continue;
                 }
                 if (name.endsWith(".class")) {
@@ -561,12 +723,23 @@ public final class TaskEnvironments {
                     byte[] bytes = readZipEntryBytes(zip, entry, buf);
                     String rawHash = sha256Hex16(bytes);
                     String internalName = name.substring(0, name.length() - 6);
+                    if (inventory != null) {
+                        inventory.merge(internalName, 1, Integer::sum);
+                    } else {
+                        flatNames.add(internalName);
+                    }
                     Set<String> trackedHashes = looseClassByteHashes.get(internalName);
                     // Only omit raw bytes when there is a UNIQUE loose definition in the repo matching
                     // byte-for-byte. If multiple distinct variants exist (size > 1), hash the packaged
                     // bytes so switching the JAR between tracked variants always invalidates TASK:.
-                    if (trackedHashes == null || trackedHashes.size() != 1 || !trackedHashes.contains(rawHash)) {
+                    boolean unverified = trackedHashes == null || trackedHashes.size() != 1 || !trackedHashes.contains(rawHash);
+                    if (unverified) {
                         updateField(md, "CBYTES", rawHash);
+                    }
+                    if (unverified || occurrence > 0) {
+                        updateField(cbytesMd, "CNAME", name);
+                        updateInt(cbytesMd, occurrence);
+                        updateField(cbytesMd, "CBYTES", rawHash);
                     }
                     continue;
                 }
@@ -574,10 +747,22 @@ public final class TaskEnvironments {
                 updateField(md, "RES", name);
                 updateInt(md, occurrence);
                 updateLenPrefixed(md, bytes);
+                updateField(resourcesMd, "RES", name);
+                updateInt(resourcesMd, occurrence);
+                updateLenPrefixed(resourcesMd, bytes);
             }
-            return hex16(md.digest());
+            String invDigest = inventory != null ? hashInventory(inventory) : hashInventoryFromFlatNames(flatNames);
+            return new TaskEnvironmentAnalysis.EntryBreakdown(
+                    hex16(md.digest()),
+                    hex16(manifestMd.digest()),
+                    hex16(resourcesMd.digest()),
+                    hex16(cbytesMd.digest()),
+                    invDigest,
+                    inventory);
         } catch (IOException e) {
-            return hashPathContent(jarFile, new boolean[1]);
+            String fallback = hashPathContent(jarFile, new boolean[1]);
+            return new TaskEnvironmentAnalysis.EntryBreakdown(
+                    fallback, fallback, fallback, fallback, "", null);
         }
     }
 
@@ -635,37 +820,135 @@ public final class TaskEnvironments {
      *   <li>Hashes any supplementary non-{@code .class} files (other than {@code META-INF/*.kotlin_module}).</li>
      * </ul>
      */
-    private static String hashClassesDirSupplements(Path dir, Map<String, Set<String>> looseClassByteHashes) {
+    private static TaskEnvironmentAnalysis.EntryBreakdown hashClassesDirSupplementsDetailed(
+            Path dir,
+            String dirRelPath,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, String> looseFileByteHashes,
+            boolean retainInventory) {
         try {
             List<Path> files;
             try (Stream<Path> walk = Files.walk(dir)) {
                 files = walk.filter(Files::isRegularFile).sorted().toList();
             }
             MessageDigest md = sha256();
+            MessageDigest supMd = sha256();
+            MessageDigest cbytesMd = sha256();
+            TreeMap<String, Integer> inventory = retainInventory ? new TreeMap<>() : null;
+            List<String> flatNames = retainInventory ? null : new ArrayList<>(Math.min(files.size(), 1024));
+            String relPrefix = (dirRelPath == null || dirRelPath.isEmpty()) ? "" : (dirRelPath + "/");
             for (Path f : files) {
                 String rel = dir.relativize(f).toString().replace('\\', '/');
                 if (rel.startsWith("META-INF/") && rel.endsWith(".kotlin_module")) continue;
                 if (rel.endsWith(".class")) {
                     updateField(md, "CNAME", rel);
                     String internalName = rel.substring(0, rel.length() - 6);
-                    Set<String> tracked = looseClassByteHashes.get(internalName);
-                    if (tracked != null && tracked.size() == 1) {
-                        byte[] raw = Files.readAllBytes(f);
-                        String h = sha256Hex16(raw);
-                        if (tracked.contains(h)) continue;
-                        updateField(md, "CBYTES", h);
+                    if (inventory != null) {
+                        inventory.merge(internalName, 1, Integer::sum);
                     } else {
-                        updateField(md, "CBYTES", sha256Hex16(Files.readAllBytes(f)));
+                        flatNames.add(internalName);
                     }
+                    // Reuse exact path-specific raw byte hash from AxiomCanonicalHasher when available.
+                    String precomputed = (looseFileByteHashes != null && !looseFileByteHashes.isEmpty() && !relPrefix.isEmpty())
+                            ? looseFileByteHashes.get(relPrefix + rel) : null;
+                    String h = precomputed != null ? precomputed : sha256Hex16(Files.readAllBytes(f));
+                    Set<String> tracked = looseClassByteHashes.get(internalName);
+                    if (tracked != null && tracked.size() == 1 && tracked.contains(h)) {
+                        continue;
+                    }
+                    updateField(md, "CBYTES", h);
+                    updateField(cbytesMd, "CNAME", rel);
+                    updateField(cbytesMd, "CBYTES", h);
                     continue;
                 }
+                byte[] bytes = Files.readAllBytes(f);
                 updateField(md, "SUP", rel);
-                updateLenPrefixed(md, Files.readAllBytes(f));
+                updateLenPrefixed(md, bytes);
+                updateField(supMd, "SUP", rel);
+                updateLenPrefixed(supMd, bytes);
             }
-            return hex16(md.digest());
+            String invDigest = inventory != null ? hashInventory(inventory) : hashInventoryFromFlatNames(flatNames);
+            return new TaskEnvironmentAnalysis.EntryBreakdown(
+                    hex16(md.digest()),
+                    hex16(supMd.digest()),
+                    "",
+                    hex16(cbytesMd.digest()),
+                    invDigest,
+                    inventory);
         } catch (IOException e) {
-            return "unreadable:" + e.getClass().getSimpleName();
+            String err = "unreadable:" + e.getClass().getSimpleName();
+            return new TaskEnvironmentAnalysis.EntryBreakdown(err, err, "", err, "", null);
         }
+    }
+
+    /** On-demand class inventory reader used during {@code select} only for entries whose inventory digest changed. */
+    static TaskEnvironmentAnalysis.EntrySnapshot readEntryInventory(EntryKind kind, Path entryPath) {
+        if (entryPath == null || !Files.exists(entryPath)) return null;
+        try {
+            TreeMap<String, Integer> inv = new TreeMap<>();
+            if (kind == EntryKind.REPO_MOD_JAR) {
+                try (ZipFile zip = new ZipFile(entryPath.toFile())) {
+                    Enumeration<? extends ZipEntry> en = zip.entries();
+                    while (en.hasMoreElements()) {
+                        ZipEntry e = en.nextElement();
+                        if (e.isDirectory()) continue;
+                        String name = e.getName();
+                        if (name.endsWith(".class")) {
+                            inv.merge(name.substring(0, name.length() - 6), 1, Integer::sum);
+                        }
+                    }
+                }
+            } else if (kind == EntryKind.REPO_CLASSES_DIR) {
+                try (Stream<Path> walk = Files.walk(entryPath)) {
+                    walk.filter(Files::isRegularFile).forEach(f -> {
+                        String rel = entryPath.relativize(f).toString().replace('\\', '/');
+                        if (rel.endsWith(".class")) {
+                            inv.merge(rel.substring(0, rel.length() - 6), 1, Integer::sum);
+                        }
+                    });
+                }
+            } else {
+                return null;
+            }
+            return new TaskEnvironmentAnalysis.EntrySnapshot(hashInventory(inv), inv);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    static String hashInventory(TreeMap<String, Integer> inventory) {
+        MessageDigest invMd = sha256();
+        updateInt(invMd, inventory.size());
+        for (Map.Entry<String, Integer> e : inventory.entrySet()) {
+            updateLenPrefixed(invMd, e.getKey());
+            updateInt(invMd, e.getValue());
+        }
+        return hex16(invMd.digest());
+    }
+
+    private static String hashInventoryFromFlatNames(List<String> names) {
+        if (names.isEmpty()) {
+            MessageDigest invMd = sha256();
+            updateInt(invMd, 0);
+            return hex16(invMd.digest());
+        }
+        Collections.sort(names);
+        int unique = 1;
+        for (int i = 1; i < names.size(); i++) {
+            if (!names.get(i).equals(names.get(i - 1))) unique++;
+        }
+        MessageDigest invMd = sha256();
+        updateInt(invMd, unique);
+        int i = 0;
+        while (i < names.size()) {
+            String key = names.get(i);
+            int j = i + 1;
+            while (j < names.size() && names.get(j).equals(key)) j++;
+            updateLenPrefixed(invMd, key);
+            updateInt(invMd, j - i);
+            i = j;
+        }
+        return hex16(invMd.digest());
     }
 
     /**
@@ -827,7 +1110,7 @@ public final class TaskEnvironments {
         }
     }
 
-    private static boolean looksLikeZip(Path file) throws IOException {
+    static boolean looksLikeZip(Path file) throws IOException {
         byte[] magic = new byte[4];
         try (InputStream in = Files.newInputStream(file)) {
             int n = in.read(magic);
