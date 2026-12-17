@@ -877,7 +877,11 @@ public final class TaskEnvironmentAnalysis {
 
             if (lookups == null) lookups = LookupIndex.build(goldenAtoms, witnessAtoms);
             List<String> decodedResLookups = lookups.resources(taskAtomKey);
-            if (lookups.hasServices(taskAtomKey)) {
+            // Only the class-isolated recorder can supply this proof. Older, untagged or
+            // mixed captures retain a whole-task veto. The selector still runs every witness
+            // carrying the service atom, even when its other atoms are unchanged.
+            boolean serviceUsers = lookups.hasServices(taskAtomKey);
+            if (serviceUsers && (!baseSnap.archUnitAbsent() || lookups.hasUnattributedService())) {
                 details.put(taskAtomKey, new TaskChangeDetail(
                         taskAtomKey, false,
                         "conservative: baseline tracks ServiceLoader (SVC:) lookups",
@@ -981,6 +985,16 @@ public final class TaskEnvironmentAnalysis {
                 for (JarInventoryDelta cand : jarCandidates) {
                     Path jarPath = curTaskEnv.relPathToRealPath().get(cand.relPath());
                     try (JarBytecodeInspector inspector = new JarBytecodeInspector(jarPath, looseClassByteHashes)) {
+                        for (String cls : cand.removedClasses()) {
+                            String method = cand.baseline().enclosingMethods().get(cls);
+                            String owner = method.substring(2, method.indexOf('#'));
+                            ParsedClassShape surviving = inspector.parseFromJar(owner);
+                            if (surviving == null || !owner.equals(surviving.internalName())) {
+                                gateFailure = "unverified enclosing class after removal: " + owner;
+                                break;
+                            }
+                        }
+                        if (gateFailure != null) break;
                         Set<String> addedSet = new HashSet<>(cand.addedClasses());
                         for (String cls : cand.addedClasses()) {
                             ClassQualification q = inspector.qualify(
@@ -1004,6 +1018,7 @@ public final class TaskEnvironmentAnalysis {
                 String status = "narrowed (" + String.join(", ", narrowedKinds) + "; "
                         + (inventoryChanges.size() - removedCount) + " added class(es)"
                         + (removedCount == 0 ? "" : ", " + removedCount + " removed class(es)") + ")"
+                        + (serviceUsers ? "; ServiceLoader witnesses still run" : "")
                         + (taskResChanged ? "; TASK_RES: still invalidates Robolectric witnesses" : "");
                 details.put(taskAtomKey, new TaskChangeDetail(taskAtomKey, true, status, changes));
             }
@@ -1297,8 +1312,12 @@ public final class TaskEnvironmentAnalysis {
             return new LookupIndex(resources, services);
         }
 
+        boolean hasUnattributedService() {
+            return serviceTasks.contains(GLOBAL);
+        }
+
         boolean hasServices(String task) {
-            return serviceTasks.contains(GLOBAL) || serviceTasks.contains(task);
+            return hasUnattributedService() || serviceTasks.contains(task);
         }
 
         List<String> resources(String task) {

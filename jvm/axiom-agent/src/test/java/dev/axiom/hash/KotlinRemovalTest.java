@@ -109,4 +109,57 @@ class KotlinRemovalTest {
         }
         assertTrue(AxiomMain.computeSelection(fixture.repo, proof, "android", rows).toRun().isEmpty());
     }
+
+    @Test void everyServiceObserverFollowsTheRawTaskEvenWhenItsNeighborCanSkip() throws Exception {
+        var fixture = new SharedJarFixture(root);
+        fixture.install(SUSPEND);
+        String source = TEST.formatted("AppTest").replace("public Object result;", """
+                public Object result;
+                @org.junit.Test public void service() { result = 7; }
+                """);
+        fixture.addConsumer("app", "AppTest", source);
+        fixture.snapshot(Map.of());
+        var events = root.resolve("baseline/app.jsonl");
+        var lines = new java.util.ArrayList<String>();
+        for (String line : Files.readAllLines(events)) {
+            if (line.contains("AppTest#service")) {
+                line = line.replace("\"lookups\":[]", "\"lookups\":[\"SVC|demo.Service||AppTest#service\"]");
+            }
+            lines.add(line.replace("\"rec_v\":2", "\"rec_v\":2,\"archunit_absent\":true"));
+        }
+        Files.write(events, lines);
+        AxiomMain.runSnapshot(fixture.repo, events.getParent(), fixture.golden, "android", null, true, fixture.manifest);
+        removeLambda(fixture);
+        var result = fixture.select();
+        assertEquals(Set.of("demo.AppTest#service"), result.toRun());
+        assertEquals(Set.of("demo.AppTest#pure"), result.toSkip());
+        assertEquals(java.util.List.of("TASK:app:test"), result.reasons().get("demo.AppTest#service"));
+    }
+
+    @Test void deletingLambdaWithABrokenCallerSelectsTheActualFailure() throws Exception {
+        var fixture = new SharedJarFixture(root);
+        fixture.install(LAMBDA);
+        fixture.addConsumer("app", "AppTest", TEST.formatted("AppTest").replace("public Object result;", """
+                public Object result;
+                @org.junit.Test public void value() { org.junit.Assert.assertEquals(1, new Core().value()); }
+                """));
+        fixture.snapshot(Map.of());
+        fixture.install(BASE.replace("value() = 1", "value() = 3"));
+        Files.delete(fixture.repo.resolve("core/build/classes/kotlin/debug").resolve(GENERATED));
+        var selection = fixture.select();
+        assertEquals(Set.of("demo.AppTest#value"), selection.toRun());
+        assertEquals(Set.of("demo.AppTest#pure"), selection.toSkip());
+
+        var task = AxiomRunner.readManifest(fixture.manifest).values().iterator().next();
+        try (var loader = new java.net.URLClassLoader(task.urls().toArray(java.net.URL[]::new),
+                getClass().getClassLoader())) {
+            var suite = org.junit.runner.JUnitCore.runClasses(loader.loadClass("demo.AppTest"));
+            assertEquals(2, suite.getRunCount());
+            assertEquals(1, suite.getFailureCount());
+            var failure = suite.getFailures().get(0);
+            assertInstanceOf(AssertionError.class, failure.getException());
+            var description = failure.getDescription();
+            assertEquals(Set.of(description.getClassName() + "#" + description.getMethodName()), selection.toRun());
+        }
+    }
 }
