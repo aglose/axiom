@@ -65,6 +65,26 @@ inputs:
     description: 'pr mode: Gradle tasks that write the manifest when export-manifest is true. The bare task name runs in every project of the root build; add project paths (:included:module:axiomExportClasspath) for modules of included builds.'
     required: false
     default: 'axiomExportClasspath'
+  scoped-prep:
+    description: 'pr mode: true to run axiom stage1 with verified baseline manifest reuse and qualified Gradle export tasks, falling back automatically to full compile-tasks + export-tasks when outputs/graph/toolchain cannot be verified'
+    required: false
+    default: 'false'
+  stage1-graph:
+    description: 'pr mode (when scoped-prep is true): path to Gradle-exported module graph TSV from axiom-graph.init.gradle.kts'
+    required: false
+    default: '.axiom/module-graph.tsv'
+  stage1-base:
+    description: 'pr mode (when scoped-prep is true): git base ref for diffing (used when stage1-diff is empty)'
+    required: false
+    default: 'origin/main'
+  stage1-diff:
+    description: 'pr mode (when scoped-prep is true): optional unified diff file to use instead of git diff against stage1-base'
+    required: false
+    default: ''
+  baseline-manifest:
+    description: 'pr mode (when scoped-prep is true): optional local baseline classpaths.tsv for verified unaffected row reuse (defaults to manifest path if already present on disk)'
+    required: false
+    default: ''
   build-status:
     description: 'Build status stamp written by the build-status init script. pr mode: defaults to .axiom/build-status.txt. select mode: passed to axiom select when set (exit code 3 when the build failed or the stamp is missing).'
     required: false
@@ -190,6 +210,11 @@ runs:
         IN_MANIFEST: ${{ inputs.manifest }}
         IN_EXPORT_MANIFEST: ${{ inputs.export-manifest }}
         IN_EXPORT_TASKS: ${{ inputs.export-tasks }}
+        IN_SCOPED_PREP: ${{ inputs.scoped-prep }}
+        IN_STAGE1_GRAPH: ${{ inputs.stage1-graph }}
+        IN_STAGE1_BASE: ${{ inputs.stage1-base }}
+        IN_STAGE1_DIFF: ${{ inputs.stage1-diff }}
+        IN_BASELINE_MANIFEST: ${{ inputs.baseline-manifest }}
         IN_BUILD_STATUS: ${{ inputs.build-status }}
         IN_HEAVY_OUT: ${{ inputs.heavy-out }}
         IN_LANE: ${{ inputs.lane }}
@@ -324,41 +349,93 @@ runs:
             # A stamp from an earlier build must never vouch for this one: Gradle writes no stamp
             # when it crashes or fails before the init script is applied.
             rm -f "$STATUS"
-            split_words "$IN_GRADLE_COMMAND"
-            GRADLE=(${WORDS[@]+"${WORDS[@]}"})
-            GRADLE+=(-I "$BUILD_STATUS_INIT" "-Daxiom.buildStatus=$STATUS")
-            split_words "$IN_GRADLE_ARGS"
-            GRADLE+=(${WORDS[@]+"${WORDS[@]}"})
-            GRADLE+=("${COMPILE_TASKS[@]}")
-            if [ "$IN_EXPORT_MANIFEST" = "true" ]; then
-              # The export task appends rows, so start from an empty manifest.
-              rm -f "$MANIFEST"
-              GRADLE+=(-I "$EXPORT_INIT" "-Daxiom.manifest=$MANIFEST")
-              split_words "$IN_EXPORT_TASKS"
+            USE_SCOPED="false"
+            SKIP_GRADLE="false"
+            SCOPED_TASKS=()
+            if [ "$IN_SCOPED_PREP" = "true" ] && [ "$IN_EXPORT_MANIFEST" = "true" ]; then
+              STAGE1_DIR="$(dirname "$MANIFEST")"
+              PLAN_JSON="$STAGE1_DIR/stage1-plan.json"
+              TASKS_TXT="$STAGE1_DIR/stage1-gradle-tasks.txt"
+              BASE_MANIFEST=""
+              TMP_BASE=""
+              if [ -n "$IN_BASELINE_MANIFEST" ] && [ -f "$IN_BASELINE_MANIFEST" ]; then
+                BASE_MANIFEST="$(abs_path "$IN_BASELINE_MANIFEST")"
+              elif [ -f "$MANIFEST" ]; then
+                TMP_BASE="$STAGE1_DIR/baseline-classpaths.tsv"
+                cp "$MANIFEST" "$TMP_BASE"
+                if [ -f "$MANIFEST.env" ]; then cp -p "$MANIFEST.env" "$TMP_BASE.env"; fi
+                BASE_MANIFEST="$TMP_BASE"
+              fi
+              STAGE1_CMD=(axiom stage1 --repo "$REPO" --golden "$GOLDEN" --plan-out "$PLAN_JSON" --gradle-tasks-out "$TASKS_TXT")
+              if [ -n "$IN_STAGE1_GRAPH" ] && [ -f "$IN_STAGE1_GRAPH" ]; then
+                STAGE1_CMD+=(--graph "$(abs_path "$IN_STAGE1_GRAPH")")
+              fi
+              if [ -n "$IN_STAGE1_DIFF" ] && [ -f "$IN_STAGE1_DIFF" ]; then
+                STAGE1_CMD+=(--diff-file "$(abs_path "$IN_STAGE1_DIFF")")
+              elif [ -n "$IN_STAGE1_BASE" ]; then
+                STAGE1_CMD+=(--base "$IN_STAGE1_BASE")
+              fi
+              if [ -n "$BASE_MANIFEST" ]; then
+                STAGE1_CMD+=(--baseline-manifest "$BASE_MANIFEST" --reused-manifest-out "$MANIFEST")
+              fi
+              run_phase stage1 "${STAGE1_CMD[@]}"
+              if [ -n "$TMP_BASE" ]; then rm -f "$TMP_BASE" "$TMP_BASE.env"; fi
+              if [ -f "$PLAN_JSON" ] && grep -q '"fallbackToFull": false' "$PLAN_JSON"; then
+                USE_SCOPED="true"
+                while IFS= read -r t; do
+                  if [ -n "$t" ]; then SCOPED_TASKS+=("$t"); fi
+                done < "$TASKS_TXT"
+                if [ "${#SCOPED_TASKS[@]}" -eq 0 ]; then
+                  SKIP_GRADLE="true"
+                fi
+              fi
+            fi
+
+            if [ "$SKIP_GRADLE" = "true" ]; then
+              echo "[axiom-action] Stage-1 verified zero modules need Gradle preparation; reusing verified manifest."
+            else
+              split_words "$IN_GRADLE_COMMAND"
+              GRADLE=(${WORDS[@]+"${WORDS[@]}"})
+              GRADLE+=(-I "$BUILD_STATUS_INIT" "-Daxiom.buildStatus=$STATUS")
+              split_words "$IN_GRADLE_ARGS"
               GRADLE+=(${WORDS[@]+"${WORDS[@]}"})
-            elif [ ! -f "$MANIFEST" ]; then
-              echo "::error::export-manifest is false but there is no manifest at $MANIFEST." >&2
-              exit 1
-            elif [ -n "$EXPORT_INIT" ] && grep -q axiomPrepareTests "$EXPORT_INIT"; then
-              # The manifest's classpaths name runtime jars (an Android library runs its main classes
-              # from runtime_library_classes_jar) that compile tasks do not rebuild: build them, or
-              # axiom run tests the classes of an older build. axiomExportClasspath depends on it.
-              GRADLE+=(-I "$EXPORT_INIT" axiomPrepareTests)
+              if [ "$USE_SCOPED" = "true" ]; then
+                GRADLE+=(-I "$EXPORT_INIT" "-Daxiom.manifest=$MANIFEST")
+                GRADLE+=("${SCOPED_TASKS[@]}")
+              else
+                GRADLE+=("${COMPILE_TASKS[@]}")
+                if [ "$IN_EXPORT_MANIFEST" = "true" ]; then
+                  # The export task appends rows, so start from an empty manifest.
+                  rm -f "$MANIFEST" "$MANIFEST.env"
+                  GRADLE+=(-I "$EXPORT_INIT" "-Daxiom.manifest=$MANIFEST")
+                  split_words "$IN_EXPORT_TASKS"
+                  GRADLE+=(${WORDS[@]+"${WORDS[@]}"})
+                elif [ ! -f "$MANIFEST" ]; then
+                  echo "::error::export-manifest is false but there is no manifest at $MANIFEST." >&2
+                  exit 1
+                elif [ -n "$EXPORT_INIT" ] && grep -q axiomPrepareTests "$EXPORT_INIT"; then
+                  # The manifest's classpaths name runtime jars (an Android library runs its main classes
+                  # from runtime_library_classes_jar) that compile tasks do not rebuild: build them, or
+                  # axiom run tests the classes of an older build. axiomExportClasspath depends on it.
+                  GRADLE+=(-I "$EXPORT_INIT" axiomPrepareTests)
+                fi
+              fi
+
+              echo "[axiom-action] (cd $REPO && ${GRADLE[*]})"
+              set +e
+              (cd "$REPO" && run_phase compile "${GRADLE[@]}")
+              GRADLE_RC=$?
+              set -e
+              echo "[axiom-action] Build status stamp ($STATUS):"
+              if [ -f "$STATUS" ]; then sed 's/^/  /' "$STATUS"; else echo "  (none written)"; fi
+              if [ "$GRADLE_RC" -ne 0 ]; then
+                echo "::error::Gradle failed (exit $GRADLE_RC). Not selecting or running tests: the classes may be stale. If the log says axiomExportClasspath could not resolve a test task, that task's tests could not be run by axiom." >&2
+                exit "$GRADLE_RC"
+              fi
             fi
 
-            echo "[axiom-action] (cd $REPO && ${GRADLE[*]})"
-            set +e
-            (cd "$REPO" && run_phase compile "${GRADLE[@]}")
-            GRADLE_RC=$?
-            set -e
-            echo "[axiom-action] Build status stamp ($STATUS):"
-            if [ -f "$STATUS" ]; then sed 's/^/  /' "$STATUS"; else echo "  (none written)"; fi
-            if [ "$GRADLE_RC" -ne 0 ]; then
-              echo "::error::Gradle failed (exit $GRADLE_RC). Not selecting or running tests: the classes may be stale. If the log says axiomExportClasspath could not resolve a test task, that task's tests could not be run by axiom." >&2
-              exit "$GRADLE_RC"
-            fi
-
-            SELECT=(axiom select --repo "$REPO" --golden "$GOLDEN" --manifest "$MANIFEST" --build-status "$STATUS" --out "$OUT")
+            SELECT=(axiom select --repo "$REPO" --golden "$GOLDEN" --manifest "$MANIFEST" --out "$OUT")
+            if [ "$SKIP_GRADLE" != "true" ]; then SELECT+=(--build-status "$STATUS"); fi
             if [ -n "$IN_HEAVY_OUT" ]; then SELECT+=(--heavy-out "$(abs_path "$IN_HEAVY_OUT")"); fi
             SELECT+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
             set +e
@@ -376,7 +453,8 @@ runs:
               exit 0
             fi
 
-            RUN=(axiom run --manifest "$MANIFEST" --golden "$GOLDEN" --tests "@$OUT" --build-status "$STATUS" --lane "$IN_LANE")
+            RUN=(axiom run --manifest "$MANIFEST" --golden "$GOLDEN" --tests "@$OUT" --lane "$IN_LANE")
+            if [ "$SKIP_GRADLE" != "true" ]; then RUN+=(--build-status "$STATUS"); fi
             if [ "$IN_STOP_BUILD_DAEMONS" = "true" ]; then RUN+=(--stop-build-daemons); fi
             RUN_NAME="run"
             if [ "$IN_LANE" != "all" ]; then RUN_NAME="run-$IN_LANE"; fi
