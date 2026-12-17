@@ -4,6 +4,16 @@ title: Changelog
 
 # Changelog
 
+## v0.7.1
+
+### Ignore off-classpath JaCoCo copies and name conflicting loose class paths
+- **Stop off-classpath JaCoCo and Android `.transforms` copies from invalidating unchanged test tasks ([#34](https://github.com/aglose/axiom/issues/34), [#35](https://github.com/aglose/axiom/pull/35)).** In v0.7.0, the repository walker excluded `/transforms/` and `/intermediates/asm_instrumented` but still visited `/.transforms/` and `/intermediates/jacoco_instrumented_classes/`. Adding or removing an off-classpath offline JaCoCo copy duplicated classes with distinct bytecode hashes, flipping `CBYTES` verification on unchanged runtime JARs and selecting whole test tasks. `AxiomCanonicalHasher`, `BytecodeSymbolGraph`, and `TaskEnvironments.isCoveredCompiledClassesDir` now exclude `/.transforms/`, `/intermediates/jacoco_instrumented`, `/intermediates/jacoco/`, and `/intermediates/runtime_app_classes`.
+- **Manifest-aware off-classpath coverage filtering.** When `--manifest` is supplied to `snapshot` or `select`, `AxiomCanonicalHasher` detects synthetic JaCoCo markers (`$jacocoData` / `$jacocoInit`) during ASM hashing and drops off-classpath JaCoCo-instrumented duplicates of uninstrumented classes while retaining all manifest-covered compiled-class directories. Runtimes that actually load instrumented directories (`REPO_FULL_CONTENT` or on-classpath `REPO_CLASSES_DIR`) or package instrumented bytes inside a module JAR (`CBYTES`) stay conservatively tracked, and stale off-classpath copies never mask real edits.
+- **Actionable `JAR_UNVERIFIED_BYTES` and `CLASSES_DIR_UNVERIFIED_BYTES` diagnostics.** `HashStats` now tracks per-class loose `.class` paths (`looseClassPaths`), and `TaskEnvironmentAnalysis` names the exact matched and conflicting/mismatched loose output paths (or reports when baseline conflicts cleared at HEAD) instead of printing a generic JAR-changed message.
+- **Regression tests:** Added `JacocoCoverageCopiesTest` (7 tests) using `javac --release 17 -g:none`, JaCoCo 0.8.14 offline instrumentation (`OfflineInstrumentationAccessGenerator`), Axiom agent witness recording, and packed `.axb` stores covering both directions of off-classpath coverage changes, the Android `.transforms/` anonymous-class layout, the stale-copy real-change guard with a direct execution oracle, runtimes that genuinely execute instrumented directories or JARs, and multi-variant/classes-dir path diagnostics.
+
+---
+
 ## v0.7.0
 
 ### Narrow Kotlin shared-JAR task invalidation, explain `TASK:` changes, and validate APKSim baselines
