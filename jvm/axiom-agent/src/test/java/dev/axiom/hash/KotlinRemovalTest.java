@@ -85,4 +85,28 @@ class KotlinRemovalTest {
         assertTrue(result.taskChanges().get("TASK:app:test").narrowed());
         assertTrue(result.taskChanges().get("TASK:feature:test").narrowingStatus().contains("ServiceLoader"));
     }
+
+    @Test void dormantArchUnitRequiresPositiveEvidenceFromEveryExecution() throws Exception {
+        Path jar = writeJar(root.resolve("archunit-1.0.1.jar"), Map.of(
+                "com/tngtech/archunit/core/importer/ClassFileImporter.class", new byte[] {1}));
+        var fixture = baseline(jar);
+        Path witnesses = root.resolve("baseline");
+        Path events = witnesses.resolve("app.jsonl");
+        String old = Files.readString(events);
+        String observed = old.replace("\"rec_v\":2", "\"rec_v\":2,\"archunit_absent\":true");
+        Files.writeString(events, observed);
+        Path proof = root.resolve("proof.axg");
+        AxiomMain.runSnapshot(fixture.repo, witnesses, proof, "android", null, true, fixture.manifest);
+        Files.writeString(witnesses.resolve("retry.jsonl"), old);
+        Path mixed = root.resolve("mixed.axg");
+        AxiomMain.runSnapshot(fixture.repo, witnesses, mixed, "android", null, true, fixture.manifest);
+        removeLambda(fixture);
+        var rows = AxiomRunner.readManifest(fixture.manifest);
+        for (Path store : java.util.List.of(fixture.golden, mixed)) {
+            var result = AxiomMain.computeSelection(fixture.repo, store, "android", rows);
+            assertEquals(Set.of("demo.AppTest#pure"), result.toRun());
+            assertTrue(result.taskChanges().get("TASK:app:test").narrowingStatus().contains("scanner"));
+        }
+        assertTrue(AxiomMain.computeSelection(fixture.repo, proof, "android", rows).toRun().isEmpty());
+    }
 }

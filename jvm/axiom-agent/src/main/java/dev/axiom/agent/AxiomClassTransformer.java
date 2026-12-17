@@ -56,6 +56,9 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             Class<?> classBeingRedefined,
             ProtectionDomain protectionDomain,
             byte[] classfileBuffer) {
+        if (className != null && className.startsWith("com/tngtech/archunit/")) {
+            AxiomProbes.archUnitLoaded();
+        }
         if (className == null || classfileBuffer == null) {
             return null;
         }

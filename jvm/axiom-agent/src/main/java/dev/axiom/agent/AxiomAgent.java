@@ -83,6 +83,18 @@ public final class AxiomAgent {
                 new AxiomClassTransformer(includePrefixes, debug),
                 inst.isRetransformClassesSupported());
 
+        // Only isolated, unfiltered captures can attest that an optional ArchUnit dependency
+        // stayed dormant. Register the transformer before inspecting already-loaded classes.
+        if (includePrefixes.isEmpty() && "class".equalsIgnoreCase(isolation.trim())) {
+            for (Class<?> type : inst.getAllLoadedClasses()) {
+                if (type.getName().startsWith("com.tngtech.archunit.")) {
+                    AxiomProbes.archUnitLoaded();
+                    break;
+                }
+            }
+            AxiomProbes.enableArchUnitObservation();
+        }
+
         if (debug) {
             System.err.println("[axiom] Agent active. out=" + outPath + " packages=" + includePrefixes
                     + " isolation=" + isolation);

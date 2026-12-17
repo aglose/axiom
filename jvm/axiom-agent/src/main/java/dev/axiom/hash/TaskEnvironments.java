@@ -171,12 +171,17 @@ public final class TaskEnvironments {
          *     attributed to that task was recorded by a v2+ recorder with full class-availability probes
          */
         public Map<String, String> encodeMetadataAtoms(Map<String, Boolean> taskWitnessCapable) {
+            return encodeMetadataAtoms(taskWitnessCapable, Set.of());
+        }
+
+        public Map<String, String> encodeMetadataAtoms(
+                Map<String, Boolean> taskWitnessCapable, Set<String> withoutArchUnit) {
             if (taskSnapshots.isEmpty() && entrySnapshots.isEmpty()) return Map.of();
             Map<String, TaskEnvironmentAnalysis.TaskSnapshot> enriched = new TreeMap<>();
             for (Map.Entry<String, TaskEnvironmentAnalysis.TaskSnapshot> e : taskSnapshots.entrySet()) {
                 boolean capable = taskWitnessCapable != null
                         && Boolean.TRUE.equals(taskWitnessCapable.get(e.getKey()));
-                enriched.put(e.getKey(), e.getValue().withWitnessCapable(capable));
+                enriched.put(e.getKey(), e.getValue().withWitnessCapable(capable, withoutArchUnit.contains(e.getKey())));
             }
             return TaskEnvironmentAnalysis.encodeAllMetadata(enriched, entrySnapshots);
         }
@@ -513,7 +518,7 @@ public final class TaskEnvironments {
             String taskHash = hex16(md.digest());
             taskAtoms.put(atomKey, taskHash);
             taskSnapshots.put(atomKey, new TaskEnvironmentAnalysis.TaskSnapshot(
-                    taskHash, launchDigest, missingDigest, entryRefs, false));
+                    taskHash, launchDigest, missingDigest, entryRefs, false, false));
             rowKeyToAtom.put(row.key(), atomKey);
             if (row.moduleDir() != null) {
                 dirAndTaskToAtom.put(dirAndTaskKey(row.moduleDir(), row.taskName()), atomKey);

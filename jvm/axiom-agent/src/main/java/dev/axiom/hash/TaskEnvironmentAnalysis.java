@@ -176,10 +176,11 @@ public final class TaskEnvironmentAnalysis {
             String launchDigest,
             String missingEntriesDigest,
             List<TaskEntryRef> entries,
-            boolean allWitnessesCapable) {
+            boolean allWitnessesCapable,
+            boolean archUnitAbsent) {
 
-        TaskSnapshot withWitnessCapable(boolean capable) {
-            return new TaskSnapshot(taskHash, launchDigest, missingEntriesDigest, entries, capable);
+        TaskSnapshot withWitnessCapable(boolean capable, boolean absent) {
+            return new TaskSnapshot(taskHash, launchDigest, missingEntriesDigest, entries, capable, absent);
         }
     }
 
@@ -402,11 +403,12 @@ public final class TaskEnvironmentAnalysis {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
             DataOutputStream dos = new DataOutputStream(baos);
-            dos.writeByte(2); // binary record version 2 (includes allWitnessesCapable)
+            dos.writeByte(snap.archUnitAbsent() ? 3 : 2);
             writeString(dos, snap.taskHash());
             writeString(dos, snap.launchDigest());
             writeString(dos, snap.missingEntriesDigest());
             dos.writeBoolean(snap.allWitnessesCapable());
+            if (snap.archUnitAbsent()) dos.writeBoolean(true);
             writeVarInt(dos, snap.entries().size());
             for (TaskEntryRef ref : snap.entries()) {
                 dos.writeByte(ref.kind().ordinal());
@@ -426,11 +428,12 @@ public final class TaskEnvironmentAnalysis {
     private static TaskSnapshot deserializeTaskSnapshot(byte[] bytes) throws IOException {
         DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bytes));
         int ver = dis.readUnsignedByte();
-        if (ver != 1 && ver != 2) throw new IOException("unsupported task record version " + ver);
+        if (ver < 1 || ver > 3) throw new IOException("unsupported task record version " + ver);
         String taskHash = readString(dis);
         String launchDigest = readString(dis);
         String missingDigest = readString(dis);
         boolean allWitnessesCapable = ver >= 2 && dis.readBoolean();
+        boolean archUnitAbsent = ver >= 3 && dis.readUnsignedByte() == 1;
         int count = readVarInt(dis);
         if (count < 0 || count > 100_000) throw new IOException("invalid entry count " + count);
         TaskEnvironments.EntryKind[] kinds = TaskEnvironments.EntryKind.values();
@@ -447,7 +450,7 @@ public final class TaskEnvironmentAnalysis {
                     readString(dis)));
         }
         if (dis.read() != -1) throw new IOException("trailing bytes in task metadata");
-        return new TaskSnapshot(taskHash, launchDigest, missingDigest, entries, allWitnessesCapable);
+        return new TaskSnapshot(taskHash, launchDigest, missingDigest, entries, allWitnessesCapable, archUnitAbsent);
     }
 
     private static byte[] serializeEntrySnapshot(EntrySnapshot snap) {
@@ -890,7 +893,7 @@ public final class TaskEnvironmentAnalysis {
             }
 
             // Task-level classpath scanner & heavy-test guard (fail closed on unreadable files/archives)
-            String scannerBlock = sharedCache.checkTaskForClasspathScanners(row);
+            String scannerBlock = sharedCache.checkTaskForClasspathScanners(row, baseSnap.archUnitAbsent());
             if (scannerBlock != null) {
                 details.put(taskAtomKey, new TaskChangeDetail(
                         taskAtomKey, false, "conservative: " + scannerBlock, changes));
@@ -1346,15 +1349,15 @@ public final class TaskEnvironmentAnalysis {
             this.currentEntryCache = currentEntryCache;
         }
 
-        String checkTaskForClasspathScanners(AxiomRunner.ModuleClasspath row) {
+        String checkTaskForClasspathScanners(AxiomRunner.ModuleClasspath row, boolean archUnitAbsent) {
             String cached = taskScannerCache.get(row.key());
             if (cached != null) return cached.isEmpty() ? null : cached;
-            String blocked = detectTaskScanner(row);
+            String blocked = detectTaskScanner(row, archUnitAbsent);
             taskScannerCache.put(row.key(), blocked == null ? "" : blocked);
             return blocked;
         }
 
-        private String detectTaskScanner(AxiomRunner.ModuleClasspath row) {
+        private String detectTaskScanner(AxiomRunner.ModuleClasspath row, boolean archUnitAbsent) {
             // 1. Walk effective test roots directly (do NOT drop traversal failures silently!)
             List<Path> testRoots = new ArrayList<>();
             for (Path dir : row.launch().testClassesDirs()) {
@@ -1403,6 +1406,15 @@ public final class TaskEnvironmentAnalysis {
                     return "missing classpath entry blocks scanner check: " + entryPath.getFileName();
                 }
                 String lower = entryPath.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+                // Only consider ordinary ArchUnit artifacts when the entire task positively
+                // attested absence. Test bytecode, other scanners and unreadable inputs still veto.
+                boolean dormant = archUnitAbsent && Files.isRegularFile(entryPath)
+                        && entryPath.getFileName().toString().matches("archunit(?:-junit4)?-[0-9.]+[.]jar");
+                if (dormant) {
+                    String block = scanEntryForScannerFramework(entryPath, true);
+                    if (!block.isEmpty()) return block;
+                    continue;
+                }
                 if (lower.contains("archunit") || lower.contains("classgraph") || lower.contains("reflections-")) {
                     return "classpath scanner dependency present (" + entryPath.getFileName() + ")";
                 }
@@ -1438,6 +1450,10 @@ public final class TaskEnvironmentAnalysis {
         }
 
         private static String scanEntryForScannerFramework(Path entryPath) {
+            return scanEntryForScannerFramework(entryPath, false);
+        }
+
+        private static String scanEntryForScannerFramework(Path entryPath, boolean dormant) {
             if (Files.isDirectory(entryPath)) {
                 if (!Files.isReadable(entryPath)) {
                     return "unreadable classpath directory blocks scanner check: " + entryPath.getFileName();
@@ -1459,18 +1475,20 @@ public final class TaskEnvironmentAnalysis {
             }
             try {
                 if (!TaskEnvironments.looksLikeZip(entryPath)) {
-                    return "";
+                    return dormant ? "invalid ArchUnit archive" : "";
                 }
             } catch (IOException e) {
                 return "unreadable classpath archive blocks scanner check: " + entryPath.getFileName();
             }
             try (ZipFile zip = new ZipFile(entryPath.toFile())) {
                 for (String dirMarker : SCANNER_DIR_MARKERS) {
+                    if (dormant && dirMarker.equals("com/tngtech/archunit")) continue;
                     if (zip.getEntry(dirMarker + "/") != null) {
                         return "classpath scanner framework in " + entryPath.getFileName() + " (" + dirMarker + "/)";
                     }
                 }
                 for (String clsMarker : SCANNER_CLASS_MARKERS) {
+                    if (dormant && clsMarker.startsWith("com/tngtech/archunit/")) continue;
                     if (zip.getEntry(clsMarker) != null) {
                         return "classpath scanner framework in " + entryPath.getFileName() + " (" + clsMarker + ")";
                     }
