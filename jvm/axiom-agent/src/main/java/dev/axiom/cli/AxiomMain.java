@@ -613,7 +613,8 @@ public final class AxiomMain {
                 ? TaskEnvironmentAnalysis.analyzeTaskChanges(
                         repo, golden.atoms, currentAtoms, changedAtoms,
                         manifestRows, curTaskEnv, stats.looseClassByteHashes(),
-                        stats.looseClassPaths(), stats.looseFileByteHashes())
+                        stats.looseClassPaths(), stats.looseFileByteHashes(),
+                        () -> golden.tests.values().stream().map(WitnessRecord::atoms).iterator())
                 : TaskEnvironmentAnalysis.AnalysisResult.EMPTY;
 
         Set<String> toRun = new TreeSet<>();

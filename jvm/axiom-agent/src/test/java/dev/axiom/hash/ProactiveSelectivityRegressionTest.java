@@ -5,6 +5,7 @@ import static dev.axiom.hash.TaskEnvironmentAnalysis.ChangeCategory.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import dev.axiom.hash.TaskEnvironmentAnalysis.ChangeCategory;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +35,9 @@ class ProactiveSelectivityRegressionTest {
         EDIT_CONST(FACADE, FACADE.replace("FLAG = 1", "FLAG = 2"), Scope.NONE),
         SUSPEND_JOB(BASE, SUSPEND, Scope.CORE, JAR_INVENTORY, "demo/Core$job$1"),
         LAMBDA_JOB(BASE, LAMBDA, Scope.CORE, JAR_INVENTORY, "demo/Core$job$1"),
+        STALE_LAMBDA(LAMBDA, BASE, Scope.TASK, JAR_INVENTORY, "demo/Core$job$1"),
+        REMOVE_SUSPEND(SUSPEND, BASE, Scope.CORE, JAR_INVENTORY, "demo/Core$job$1"),
+        REMOVE_LAMBDA(LAMBDA, BASE, Scope.CORE, JAR_INVENTORY, "demo/Core$job$1"),
         PRIVATE_HELPER(BASE, member("private fun helper() = 3").replace("value() = 1", "value() = helper()"),
                 Scope.CORE),
         BODY(BASE, BASE.replace("value() = 1", "value() = 3"), Scope.VALUE),
@@ -78,6 +82,8 @@ class ProactiveSelectivityRegressionTest {
 
         var entries = fixture.compileLooseOutputs(edit.after);
         switch (edit) {
+            case REMOVE_SUSPEND, REMOVE_LAMBDA ->
+                    Files.delete(fixture.repo.resolve("core/build/classes/kotlin/debug/demo/Core$job$1.class"));
             case RESOURCE_ADDED -> entries.put(RESOURCE, new byte[] {1});
             case MANIFEST_EDIT -> entries.put(MANIFEST, manifest(2));
             case DELETE_CLASS -> entries.remove("demo/Core.class"); // Keep the loose output.
@@ -123,7 +129,10 @@ class ProactiveSelectivityRegressionTest {
             assertEquals(edit.category, delta.category(), diagnostic);
             if (edit.changedClass != null) {
                 assertEquals(List.of(edit.changedClass),
-                        edit == Edit.DELETE_CLASS ? delta.removedClasses() : delta.addedClasses(), diagnostic);
+                        switch (edit) {
+                            case DELETE_CLASS, REMOVE_SUSPEND, REMOVE_LAMBDA, STALE_LAMBDA -> delta.removedClasses();
+                            default -> delta.addedClasses();
+                        }, diagnostic);
             }
         }
     }
