@@ -151,6 +151,17 @@ public final class AxiomProbes {
     private static volatile String taskName = null;
     /** Active recorder capability version registered by the running agent (0 if unregistered/legacy). */
     private static volatile int recorderCapabilityVersion = 0;
+    // Process-wide and intentionally sticky across tests and recorder resets.
+    private static volatile boolean observingArchUnit;
+    private static volatile boolean loadedArchUnit;
+
+    public static void enableArchUnitObservation() {
+        observingArchUnit = true;
+    }
+
+    public static void archUnitLoaded() {
+        loadedArchUnit = true;
+    }
     private static final Object IO_LOCK = new Object();
 
     static {
@@ -1855,6 +1866,9 @@ public final class AxiomProbes {
                     .append("\",\"task_name\":\"").append(escapeJson(tName));
         }
         sb.append("\",\"passed\":").append(passed);
+        if (observingArchUnit && !loadedArchUnit && cumulative && recorderCapabilityVersion >= 2) {
+            sb.append(",\"archunit_absent\":true");
+        }
         int capV = recorderCapabilityVersion;
         if (capV > 0) {
             sb.append(",\"rec_v\":").append(capV);

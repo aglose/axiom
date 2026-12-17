@@ -4,6 +4,7 @@ import static dev.axiom.hash.SharedJarFixture.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -21,6 +22,10 @@ class NarrowingSoundnessOracleTest {
         ADD_FACADE(FACADE, "demo.CoreKt"),
         ADD_SUSPEND(SUSPEND, "demo.Core$job$1"),
         ADD_LAMBDA(LAMBDA, "demo.Core$job$1"),
+        REMOVE_FACADE(BASE, "demo.CoreKt"),
+        REMOVE_LAMBDA(BASE, "demo.Core$job$1"),
+        REMOVE_SUSPEND(BASE, "demo.Core$job$1"),
+        RENAME_JOB(SUSPEND.replace("job()", "later()"), "demo.Core$job$1"),
         SHADOW(FACADE, "demo.CoreKt"),
         ADD_RESOURCE(BASE, null),
         EDIT_MANIFEST(BASE, null);
@@ -63,7 +68,12 @@ class NarrowingSoundnessOracleTest {
     void noChangedObservationMayBeSkipped(Mutation edit, String name, String entry, @TempDir Path root)
             throws Exception {
         var fixture = new SharedJarFixture(root);
-        fixture.install(BASE);
+        fixture.install(switch (edit) {
+            case REMOVE_FACADE -> FACADE;
+            case REMOVE_LAMBDA -> LAMBDA;
+            case REMOVE_SUSPEND, RENAME_JOB -> SUSPEND;
+            default -> BASE;
+        });
         Path[] extra = {};
         if (edit == Mutation.SHADOW) {
             // The later dependency wins at baseline. The new facade has one field instead of two.
@@ -77,6 +87,9 @@ class NarrowingSoundnessOracleTest {
         Map<String, Object> inputs = Map.of("name", name, "entry", entry, "jar", fixture.coreJar);
         var before = fixture.snapshot(inputs);
         var entries = fixture.compileLooseOutputs(edit.source);
+        boolean removes = edit == Mutation.REMOVE_LAMBDA || edit == Mutation.REMOVE_SUSPEND
+                || edit == Mutation.REMOVE_FACADE || edit == Mutation.RENAME_JOB;
+        if (removes) Files.delete(fixture.repo.resolve("core/build/classes/kotlin/debug").resolve(edit.entry()));
         if (edit == Mutation.ADD_RESOURCE) entries.put(RESOURCE, new byte[] {1, 2, 3});
         if (edit == Mutation.EDIT_MANIFEST) entries.put(MANIFEST, manifest(2026));
         writeJar(fixture.coreJar, entries);
@@ -107,22 +120,27 @@ class NarrowingSoundnessOracleTest {
         }
         assertEquals(1, selection.taskChanges().size(), diagnostic);
         var detail = selection.taskChanges().values().iterator().next();
-        boolean narrow = edit == Mutation.ADD_FACADE || edit == Mutation.ADD_SUSPEND || edit == Mutation.ADD_LAMBDA;
+        boolean narrow = removes || edit == Mutation.ADD_FACADE || edit == Mutation.ADD_SUSPEND || edit == Mutation.ADD_LAMBDA;
         assertEquals(narrow, detail.narrowed(), diagnostic);
         assertEquals(narrow, selection.toSkip().contains("demo.LookupTest#pure"), diagnostic);
         if (narrow) {
             assertNotEquals(before.get("demo.LookupTest#size"), after.get("demo.LookupTest#size"), diagnostic);
             if (name.equals(edit.className)) {
                 for (String api : List.of("forName", "loadClass")) {
-                    assertEquals(List.of("H:" + name.replace('.', '/')),
-                            selection.reasons().get("demo.LookupTest#" + api), diagnostic);
+                    String type = name.replace('.', '/');
+                    // forName initializes an existing singleton before deletion. Its constructor
+                    // and static initializer disappear along with the class header.
+                    List<String> expected = edit == Mutation.REMOVE_LAMBDA && api.equals("forName")
+                            ? List.of("H:" + type, "M:" + type + "#<clinit>()V", "M:" + type + "#<init>()V")
+                            : List.of("H:" + type);
+                    assertEquals(expected, selection.reasons().get("demo.LookupTest#" + api), diagnostic);
                 }
             }
         }
         if (edit == Mutation.SHADOW) {
-            // A tracked resource collision is checked before the classpath shadowing proof.
-            String guard = entry.equals(edit.entry()) ? "resource lookup collision" : "shadowing";
-            assertTrue(detail.narrowingStatus().contains(guard), diagnostic);
+            // Even a precisely attributed resource lookup must not bypass the task-wide shadow check.
+            assertTrue(detail.narrowingStatus().contains("shadowing"), diagnostic);
+            assertEquals(before.keySet(), selection.toRun(), diagnostic);
         }
     }
 }

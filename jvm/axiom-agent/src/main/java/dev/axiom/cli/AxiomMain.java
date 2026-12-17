@@ -463,7 +463,8 @@ public final class AxiomMain {
             fingerprintedTasks = taskEnv.rowKeyToAtom().size();
             witnessSet = attachTaskEnvironments(witnessSet, taskEnv, manifestRows, atoms);
             witnesses = witnessSet.records();
-            atoms.putAll(taskEnv.encodeMetadataAtoms(computeTaskWitnessCapability(witnessSet)));
+            atoms.putAll(taskEnv.encodeMetadataAtoms(computeTaskWitnessCapability(witnessSet),
+                    tasksWithoutArchUnit(witnessSet)));
         }
         if (createdCode) witnesses = withCreatedCode(witnesses, stats.enclosures(), atoms);
 
@@ -613,20 +614,23 @@ public final class AxiomMain {
                 ? TaskEnvironmentAnalysis.analyzeTaskChanges(
                         repo, golden.atoms, currentAtoms, changedAtoms,
                         manifestRows, curTaskEnv, stats.looseClassByteHashes(),
-                        stats.looseClassPaths(), stats.looseFileByteHashes())
+                        stats.looseClassPaths(), stats.looseFileByteHashes(),
+                        () -> golden.tests.values().stream().map(WitnessRecord::atoms).iterator())
                 : TaskEnvironmentAnalysis.AnalysisResult.EMPTY;
 
         Set<String> toRun = new TreeSet<>();
         Map<String, List<String>> reasons = new TreeMap<>();
 
-        // A test is impacted by each changed atom its witness holds (excluding narrowed TASK: atoms).
+        // A narrowed task still affects witnesses with service or colliding resource lookups.
         Set<String> changedLookup = new HashSet<>(changedAtoms);
         changedLookup.removeAll(taskAnalysis.narrowedTasks());
-        if (!changedLookup.isEmpty()) {
+        boolean checkLookups = !taskAnalysis.retainedLookups().isEmpty();
+        if (!changedLookup.isEmpty() || checkLookups) {
             for (WitnessRecord rec : golden.tests.values()) {
                 Set<String> impactedBy = null;
                 for (String atom : rec.atoms) {
-                    if (changedLookup.contains(atom)) {
+                    if (changedLookup.contains(atom)
+                            || (checkLookups && TaskEnvironments.isTaskAtom(atom) && taskAnalysis.retainsTask(atom, rec.atoms))) {
                         if (impactedBy == null) impactedBy = new TreeSet<>();
                         impactedBy.add(atom);
                     }
@@ -2538,7 +2542,20 @@ public final class AxiomMain {
             int testsWithTrackedLookups,
             Map<String, Set<String>> testTasks,
             Set<String> testsWithUntaggedTask,
-            Map<String, Integer> testRecorderVersions) {
+            Map<String, Integer> testRecorderVersions,
+            Set<String> archUnitAbsent) {
+        public WitnessSet(
+                Map<String, WitnessRecord> records,
+                Map<String, List<String>> unsealedTests,
+                Set<String> dynamicAtoms,
+                int testsWithTrackedLookups,
+                Map<String, Set<String>> testTasks,
+                Set<String> testsWithUntaggedTask,
+                Map<String, Integer> testRecorderVersions) {
+            this(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks,
+                    testsWithUntaggedTask, testRecorderVersions, Set.of());
+        }
+
         public WitnessSet(
                 Map<String, WitnessRecord> records,
                 Map<String, List<String>> unsealedTests,
@@ -2577,6 +2594,7 @@ public final class AxiomMain {
         boolean hasUntaggedTask;
         boolean hasEmptyExecution;
         int minRecorderVersion = Integer.MAX_VALUE;
+        boolean archUnitAbsent = true;
     }
 
     /**
@@ -2607,6 +2625,7 @@ public final class AxiomMain {
                     raw.taints.add("MALFORMED_WITNESS_RECORD");
                     raw.hasUntaggedTask = true;
                     raw.minRecorderVersion = 0;
+                    raw.archUnitAbsent = false;
                     continue;
                 }
                 Object testVal = obj.get("test");
@@ -2637,6 +2656,7 @@ public final class AxiomMain {
                 Object recV = obj.get("rec_v");
                 int lineRecV = (recV instanceof Number n) ? n.intValue() : 0;
                 raw.minRecorderVersion = Math.min(raw.minRecorderVersion, lineRecV);
+                raw.archUnitAbsent &= schemaOk && lineRecV >= 2 && Boolean.TRUE.equals(obj.get("archunit_absent"));
                 List<String> safeAtoms = lineAtoms != null ? lineAtoms : List.of();
                 List<String> safeTaints = lineTaints != null ? lineTaints : List.of();
                 List<String> safeLookups = lineLookups != null ? lineLookups : List.of();
@@ -2944,6 +2964,7 @@ public final class AxiomMain {
                         raw.hasUntaggedTask |= more.hasUntaggedTask;
                         raw.hasEmptyExecution |= more.hasEmptyExecution;
                         raw.minRecorderVersion = Math.min(raw.minRecorderVersion, more.minRecorderVersion);
+                        raw.archUnitAbsent &= more.archUnitAbsent;
                     }
                 }
             }
@@ -2956,10 +2977,12 @@ public final class AxiomMain {
         Map<String, Set<String>> testTasks = new HashMap<>();
         Set<String> testsWithUntaggedTask = new HashSet<>();
         Map<String, Integer> testRecorderVersions = new HashMap<>();
+        Set<String> archUnitAbsent = new HashSet<>();
         int testsWithTrackedLookups = 0;
 
         for (Map.Entry<String, RawWitness> e : raws.entrySet()) {
             RawWitness raw = e.getValue();
+            if (raw.archUnitAbsent) archUnitAbsent.add(e.getKey());
             testRecorderVersions.put(e.getKey(),
                     raw.minRecorderVersion == Integer.MAX_VALUE ? 0 : raw.minRecorderVersion);
             if (!raw.tasks.isEmpty()) {
@@ -3011,7 +3034,21 @@ public final class AxiomMain {
         }
         return new WitnessSet(
                 records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks,
-                testsWithUntaggedTask, testRecorderVersions);
+                testsWithUntaggedTask, testRecorderVersions, archUnitAbsent);
+    }
+
+    private static Set<String> tasksWithoutArchUnit(WitnessSet set) {
+        Set<String> observed = new HashSet<>();
+        Set<String> unknown = new HashSet<>();
+        for (WitnessRecord witness : set.records().values()) {
+            boolean absent = set.archUnitAbsent().contains(witness.testId())
+                    && !set.testsWithUntaggedTask().contains(witness.testId());
+            for (String atom : witness.atoms()) {
+                if (TaskEnvironments.isTaskAtom(atom)) (absent ? observed : unknown).add(atom);
+            }
+        }
+        observed.removeAll(unknown);
+        return observed;
     }
 
     /**
@@ -3143,7 +3180,8 @@ public final class AxiomMain {
                 witnessSet.testsWithTrackedLookups(),
                 witnessSet.testTasks(),
                 witnessSet.testsWithUntaggedTask(),
-                witnessSet.testRecorderVersions());
+                witnessSet.testRecorderVersions(),
+                witnessSet.archUnitAbsent());
     }
 
     private static String extractJsonString(String s, String marker) {

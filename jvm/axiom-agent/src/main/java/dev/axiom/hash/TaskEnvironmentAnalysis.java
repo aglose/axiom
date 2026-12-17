@@ -53,8 +53,8 @@ import org.objectweb.asm.TypePath;
  *   <li>Pinpoint the exact launch/classpath entry and change category behind any {@code TASK:} or
  *       {@code TASK_RES:} invalidation (including added/removed class counts and example names).</li>
  *   <li>Narrow witnessed-test selection strictly when a {@code TASK:} change consists solely of
- *       genuinely new, non-shadowing, unique-loose-matched Kotlin compiler-generated classes
- *       (private-only file facades and enclosed coroutine/lambda classes) in a repo module JAR,
+ *       non-shadowing, unique-loose-matched Kotlin compiler-generated classes in a repo module
+ *       JAR (private-only file facades or enclosed coroutine/lambda classes),
  *       provided all sealed baseline witnesses in that task were captured by a v2+ recorder with
  *       full class-availability probes.</li>
  * </ol>
@@ -142,7 +142,17 @@ public final class TaskEnvironmentAnalysis {
     /** Result of analyzing all changed {@code TASK:} and {@code TASK_RES:} atoms during {@code select}. */
     public record AnalysisResult(
             Set<String> narrowedTasks,
-            Map<String, TaskChangeDetail> taskChanges) {
+            Map<String, TaskChangeDetail> taskChanges,
+            Map<String, Set<String>> retainedLookups) {
+        public AnalysisResult(Set<String> narrowedTasks, Map<String, TaskChangeDetail> taskChanges) {
+            this(narrowedTasks, taskChanges, Map.of());
+        }
+
+        public boolean retainsTask(String task, List<String> witness) {
+            Set<String> keys = retainedLookups.get(task);
+            return keys != null && !Collections.disjoint(keys, witness);
+        }
+
         public static final AnalysisResult EMPTY = new AnalysisResult(Set.of(), Map.of());
     }
 
@@ -153,7 +163,13 @@ public final class TaskEnvironmentAnalysis {
             String secondaryDigest,
             String cbytesDigest,
             String inventoryDigest,
-            TreeMap<String, Integer> classInventory) {}
+            TreeMap<String, Integer> classInventory,
+            Map<String, String> removalEvidence) {
+        EntryBreakdown(String full, String primary, String secondary, String bytes,
+                String inventoryDigest, TreeMap<String, Integer> inventory) {
+            this(full, primary, secondary, bytes, inventoryDigest, inventory, Map.of());
+        }
+    }
 
     /** Portable per-entry reference stored inside {@link TaskSnapshot}. */
     record TaskEntryRef(
@@ -170,17 +186,42 @@ public final class TaskEnvironmentAnalysis {
             String launchDigest,
             String missingEntriesDigest,
             List<TaskEntryRef> entries,
-            boolean allWitnessesCapable) {
+            boolean allWitnessesCapable,
+            boolean archUnitAbsent) {
 
-        TaskSnapshot withWitnessCapable(boolean capable) {
-            return new TaskSnapshot(taskHash, launchDigest, missingEntriesDigest, entries, capable);
+        TaskSnapshot withWitnessCapable(boolean capable, boolean absent) {
+            return new TaskSnapshot(taskHash, launchDigest, missingEntriesDigest, entries, capable, absent);
         }
     }
 
     /** Deduplicated per-repo-entry class inventory persisted under {@code TENV_ENTRY|}. */
     record EntrySnapshot(
             String inventoryDigest,
-            TreeMap<String, Integer> classInventory) {}
+            TreeMap<String, Integer> classInventory,
+            Map<String, String> removalEvidence) {
+        EntrySnapshot(String inventoryDigest, TreeMap<String, Integer> inventory) {
+            this(inventoryDigest, inventory, Map.of());
+        }
+    }
+
+    private static final String PRIVATE_FACADE = "private-const-facade";
+
+    // Only the recording still has the old bytecode. Record a positive proof, never infer
+    // Kotlin provenance from a dollar sign or an anonymous class name at selection time.
+    static String generatedClassEvidence(String name, byte[] bytes) {
+        if (name.indexOf('$') < 0 && !name.endsWith("Kt")) return null;
+        try {
+            ParsedClassShape shape = JarBytecodeInspector.parseClassShape(bytes);
+            if (!name.equals(shape.internalName())) return null;
+            if (JarBytecodeInspector.isPrivateOnlyKotlinFileFacade(shape)) return PRIVATE_FACADE;
+            if (!JarBytecodeInspector.isKotlinEnclosedLambdaShape(shape)
+                    || (shape.access() & (Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED)) != 0
+                    || !name.startsWith(shape.outerOwner() + "$")) return null;
+            return "M:" + shape.outerOwner() + "#" + shape.outerMethodName() + shape.outerMethodDesc();
+        } catch (RuntimeException unsupported) {
+            return null;
+        }
+    }
 
     // ---- Encoding & decoding ----------------------------------------------------------------
 
@@ -376,11 +417,12 @@ public final class TaskEnvironmentAnalysis {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
             DataOutputStream dos = new DataOutputStream(baos);
-            dos.writeByte(2); // binary record version 2 (includes allWitnessesCapable)
+            dos.writeByte(snap.archUnitAbsent() ? 3 : 2);
             writeString(dos, snap.taskHash());
             writeString(dos, snap.launchDigest());
             writeString(dos, snap.missingEntriesDigest());
             dos.writeBoolean(snap.allWitnessesCapable());
+            if (snap.archUnitAbsent()) dos.writeBoolean(true);
             writeVarInt(dos, snap.entries().size());
             for (TaskEntryRef ref : snap.entries()) {
                 dos.writeByte(ref.kind().ordinal());
@@ -400,11 +442,12 @@ public final class TaskEnvironmentAnalysis {
     private static TaskSnapshot deserializeTaskSnapshot(byte[] bytes) throws IOException {
         DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bytes));
         int ver = dis.readUnsignedByte();
-        if (ver != 1 && ver != 2) throw new IOException("unsupported task record version " + ver);
+        if (ver < 1 || ver > 3) throw new IOException("unsupported task record version " + ver);
         String taskHash = readString(dis);
         String launchDigest = readString(dis);
         String missingDigest = readString(dis);
         boolean allWitnessesCapable = ver >= 2 && dis.readBoolean();
+        boolean archUnitAbsent = ver >= 3 && dis.readUnsignedByte() == 1;
         int count = readVarInt(dis);
         if (count < 0 || count > 100_000) throw new IOException("invalid entry count " + count);
         TaskEnvironments.EntryKind[] kinds = TaskEnvironments.EntryKind.values();
@@ -421,14 +464,15 @@ public final class TaskEnvironmentAnalysis {
                     readString(dis)));
         }
         if (dis.read() != -1) throw new IOException("trailing bytes in task metadata");
-        return new TaskSnapshot(taskHash, launchDigest, missingDigest, entries, allWitnessesCapable);
+        return new TaskSnapshot(taskHash, launchDigest, missingDigest, entries, allWitnessesCapable, archUnitAbsent);
     }
 
     private static byte[] serializeEntrySnapshot(EntrySnapshot snap) {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(256, snap.classInventory().size() * 24));
             DataOutputStream dos = new DataOutputStream(baos);
-            dos.writeByte(1);
+            boolean withEvidence = !snap.removalEvidence().isEmpty();
+            dos.writeByte(withEvidence ? 2 : 1);
             writeString(dos, snap.inventoryDigest());
             writeVarInt(dos, snap.classInventory().size());
             String prev = "";
@@ -438,6 +482,7 @@ public final class TaskEnvironmentAnalysis {
                 writeVarInt(dos, prefix);
                 writeString(dos, name.substring(prefix));
                 writeVarInt(dos, e.getValue());
+                if (withEvidence) writeString(dos, snap.removalEvidence().getOrDefault(name, ""));
                 prev = name;
             }
             dos.flush();
@@ -450,7 +495,8 @@ public final class TaskEnvironmentAnalysis {
     private static EntrySnapshot deserializeEntrySnapshot(byte[] bytes) throws IOException {
         DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bytes));
         int ver = dis.readUnsignedByte();
-        if (ver != 1) throw new IOException("unsupported entry record version " + ver);
+        if (ver != 1 && ver != 2) throw new IOException("unsupported entry record version " + ver);
+        Map<String, String> evidence = new HashMap<>();
         String invDigest = readString(dis);
         int count = readVarInt(dis);
         if (count < 0 || count > MAX_DECODED_INVENTORY_ENTRIES) {
@@ -476,10 +522,21 @@ public final class TaskEnvironmentAnalysis {
                 throw new IOException("non-ascending inventory entry");
             }
             inv.put(full, mult);
+            if (ver == 2) {
+                String method = readString(dis);
+                if (!method.isEmpty() && !PRIVATE_FACADE.equals(method)) {
+                    int sep = method.indexOf('#');
+                    if (!method.startsWith("M:") || sep <= 2 || !full.startsWith(method.substring(2, sep) + "$")
+                            || method.indexOf('(', sep) <= sep + 1) {
+                        throw new IOException("invalid enclosing method in inventory");
+                    }
+                }
+                if (!method.isEmpty()) evidence.put(full, method);
+            }
             prev = full;
         }
         if (dis.read() != -1) throw new IOException("trailing bytes in entry metadata");
-        return new EntrySnapshot(invDigest, inv);
+        return new EntrySnapshot(invDigest, inv, evidence);
     }
 
     // ---- Analysis & Strict Tier-1 Narrowing -------------------------------------------------
@@ -512,6 +569,21 @@ public final class TaskEnvironmentAnalysis {
             Map<String, Set<String>> looseClassByteHashes,
             Map<String, List<String>> looseClassPaths,
             Map<String, String> looseFileByteHashes) {
+        return analyzeTaskChanges(repoRoot, goldenAtoms, currentAtoms, semanticChangedAtoms, manifestRows,
+                curTaskEnv, looseClassByteHashes, looseClassPaths, looseFileByteHashes, null);
+    }
+
+    public static AnalysisResult analyzeTaskChanges(
+            Path repoRoot,
+            Map<String, String> goldenAtoms,
+            Map<String, String> currentAtoms,
+            Set<String> semanticChangedAtoms,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            TaskEnvironments.Computed curTaskEnv,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, List<String>> looseClassPaths,
+            Map<String, String> looseFileByteHashes,
+            Iterable<List<String>> witnessAtoms) {
         Set<String> changedTaskAtoms = new TreeSet<>();
         Set<String> changedTaskResParents = new TreeSet<>();
         for (String key : semanticChangedAtoms) {
@@ -545,8 +617,8 @@ public final class TaskEnvironmentAnalysis {
             }
         }
 
-        List<String> decodedResLookups = null;
-        boolean hasAnySvcLookup = false;
+        LookupIndex lookups = null;
+        Map<String, Set<String>> retainedLookups = new HashMap<>();
         ShadowAndScannerCache sharedCache = new ShadowAndScannerCache(curTaskEnv, currentEntryCache);
 
         Set<String> narrowedTasks = new TreeSet<>();
@@ -657,8 +729,9 @@ public final class TaskEnvironmentAnalysis {
                 }
             }
 
-            record JarAdditionCandidate(String relPath, List<String> addedClasses, TreeMap<String, Integer> baselineInv) {}
-            List<JarAdditionCandidate> jarCandidates = new ArrayList<>();
+            record JarInventoryDelta(String relPath, List<String> addedClasses, List<String> removedClasses,
+                    EntrySnapshot baseline) {}
+            List<JarInventoryDelta> jarCandidates = new ArrayList<>();
 
             if (structureChanged) {
                 String summary = summarizeStructureChange(baseEntries, curEntries);
@@ -773,24 +846,19 @@ public final class TaskEnvironmentAnalysis {
                                 if (invChange.detail() != null) {
                                     eligibleForNarrowing = false;
                                     if (blockReason == null) blockReason = invChange.detail();
-                                } else if (!invChange.removedClasses().isEmpty()) {
-                                    eligibleForNarrowing = false;
-                                    if (blockReason == null) {
-                                        blockReason = invChange.removedClasses().size() + " class(es) removed from " + c.identity();
-                                    }
                                 } else if (!invChange.multiplicityChangedClasses().isEmpty()) {
                                     eligibleForNarrowing = false;
                                     if (blockReason == null) {
                                         blockReason = "duplicate class multiplicity changed in " + c.identity();
                                     }
-                                } else if (!invChange.addedClasses().isEmpty()) {
+                                } else if (!invChange.addedClasses().isEmpty() || !invChange.removedClasses().isEmpty()) {
                                     EntrySnapshot baseInvSnap = baselineEntryCache.get(c.identity() + "\0" + b.inventoryDigest());
                                     if (baseInvSnap == null) {
                                         eligibleForNarrowing = false;
                                         if (blockReason == null) blockReason = "missing baseline inventory for " + c.identity();
                                     } else {
-                                        jarCandidates.add(new JarAdditionCandidate(
-                                                c.identity(), invChange.addedClasses(), baseInvSnap.classInventory()));
+                                        jarCandidates.add(new JarInventoryDelta(
+                                                c.identity(), invChange.addedClasses(), invChange.removedClasses(), baseInvSnap));
                                     }
                                 }
                             }
@@ -822,23 +890,16 @@ public final class TaskEnvironmentAnalysis {
                 continue;
             }
 
-            // Lazily collect RES:/SVC: atoms once if at least one task is a narrowing candidate.
-            if (decodedResLookups == null) {
-                List<String> resList = new ArrayList<>();
-                for (String dk : DynamicAtoms.dynamicKeys(goldenAtoms)) {
-                    if (dk.startsWith(DynamicAtoms.RES_PREFIX)) {
-                        resList.add(AxiomProbes.decodeField(dk.substring(DynamicAtoms.RES_PREFIX.length())));
-                    } else if (dk.startsWith(DynamicAtoms.SVC_PREFIX)) {
-                        hasAnySvcLookup = true;
-                    }
-                }
-                decodedResLookups = resList;
-            }
-
-            if (hasAnySvcLookup) {
+            if (lookups == null) lookups = LookupIndex.build(goldenAtoms, witnessAtoms);
+            List<String> decodedResLookups = lookups.unattributedResources();
+            // Only an isolated capture can establish that a service observer did not
+            // affect other tests through shared state. Keep the legacy task-wide veto.
+            if (lookups.unattributedService() || (!baseSnap.archUnitAbsent()
+                    && lookups.byTask().getOrDefault(taskAtomKey, Set.of()).stream()
+                            .anyMatch(k -> k.startsWith(DynamicAtoms.SVC_PREFIX)))) {
                 details.put(taskAtomKey, new TaskChangeDetail(
                         taskAtomKey, false,
-                        "conservative: baseline tracks ServiceLoader (SVC:) lookups",
+                        "conservative: ServiceLoader lookup without complete isolation evidence",
                         changes));
                 continue;
             }
@@ -851,30 +912,69 @@ public final class TaskEnvironmentAnalysis {
             }
 
             // Task-level classpath scanner & heavy-test guard (fail closed on unreadable files/archives)
-            String scannerBlock = sharedCache.checkTaskForClasspathScanners(row);
+            String scannerBlock = sharedCache.checkTaskForClasspathScanners(row, baseSnap.archUnitAbsent());
             if (scannerBlock != null) {
                 details.put(taskAtomKey, new TaskChangeDetail(
                         taskAtomKey, false, "conservative: " + scannerBlock, changes));
                 continue;
             }
 
-            // Collect all added classes across changed module JARs in this task (batched shadowing check)
-            Map<String, String> addedClassToSourceRel = new HashMap<>();
-            List<String> allAddedList = new ArrayList<>();
+            // A removed class can expose another definition. Check both directions for shadowing.
+            Set<String> narrowedKinds = new LinkedHashSet<>();
+            int removedCount = 0;
+            Map<String, String> changedClassToSourceRel = new HashMap<>();
+            List<String> inventoryChanges = new ArrayList<>();
             String gateFailure = null;
-            for (JarAdditionCandidate cand : jarCandidates) {
+            for (JarInventoryDelta cand : jarCandidates) {
                 Path jarPath = curTaskEnv.relPathToRealPath().get(cand.relPath());
                 if (jarPath == null || !Files.isRegularFile(jarPath)) {
                     gateFailure = "cannot read module JAR " + cand.relPath();
                     break;
                 }
+                Set<String> removedInJar = Set.copyOf(cand.removedClasses());
+                for (String cls : cand.removedClasses()) {
+                    String evidence = cand.baseline().removalEvidence().get(cls);
+                    if (evidence == null || cand.baseline().classInventory().get(cls) != 1) {
+                        gateFailure = "class removed without verified Kotlin bytecode: " + cls;
+                        break;
+                    }
+                    if (PRIVATE_FACADE.equals(evidence)) {
+                        narrowedKinds.add("removed private-only Kotlin file facade");
+                    } else {
+                        // A nested lambda may disappear with its parent. Every removed parent must
+                        // pass this same loop, and the decoder requires a strictly shorter owner name.
+                        String owner = evidence.substring(2, evidence.indexOf('#'));
+                        String header = "H:" + owner;
+                        if (cand.baseline().classInventory().getOrDefault(owner, 0) != 1
+                                || !goldenAtoms.containsKey(header) || !goldenAtoms.containsKey(evidence)
+                                || !(currentAtoms.containsKey(header) || removedInJar.contains(owner))
+                                || !(semanticChangedAtoms.contains(header) || semanticChangedAtoms.contains(evidence))) {
+                            gateFailure = "missing or unchanged enclosing owner for removed class " + cls;
+                            break;
+                        }
+                        narrowedKinds.add("removed enclosed Kotlin coroutine/lambda");
+                    }
+                    if (!goldenAtoms.containsKey("H:" + cls) || currentAtoms.containsKey("H:" + cls)
+                            || safeLooseHashes.containsKey(cls) || !semanticChangedAtoms.contains("H:" + cls)) {
+                        gateFailure = "packaging-only or untracked removal of " + cls;
+                        break;
+                    }
+                    if (changedClassToSourceRel.put(cls, cand.relPath()) != null
+                            || findResourceLookupCollision(cls, decodedResLookups) != null) {
+                        gateFailure = "ambiguous source or resource lookup for removed class " + cls;
+                        break;
+                    }
+                    inventoryChanges.add(cls);
+                    removedCount++;
+                }
+                if (gateFailure != null) break;
                 for (String cls : cand.addedClasses()) {
-                    String prevSrc = addedClassToSourceRel.put(cls, cand.relPath());
+                    String prevSrc = changedClassToSourceRel.put(cls, cand.relPath());
                     if (prevSrc != null && !prevSrc.equals(cand.relPath())) {
                         gateFailure = "shadowing: " + cls + " added in multiple JARs (" + prevSrc + ", " + cand.relPath() + ")";
                         break;
                     }
-                    allAddedList.add(cls);
+                    inventoryChanges.add(cls);
                     // Gate A: genuinely new in repo (blocks packaging-only addition of existing loose class)
                     if (goldenAtoms.containsKey("H:" + cls)) {
                         gateFailure = "packaging-only addition (baseline already tracked H:" + cls + ")";
@@ -899,19 +999,31 @@ public final class TaskEnvironmentAnalysis {
             // Gate D: Batched shadowing check across JDK, source JAR manifests/versioned entries,
             // and ALL other classpath entries of this task.
             if (gateFailure == null) {
-                gateFailure = sharedCache.checkShadowingBatched(row, addedClassToSourceRel, allAddedList);
+                gateFailure = sharedCache.checkShadowingBatched(row, changedClassToSourceRel, inventoryChanges);
             }
 
             // Gate E: Strict Tier-1 Kotlin bytecode shape + owner/change verification (close each JAR promptly)
-            Set<String> narrowedKinds = new LinkedHashSet<>();
             if (gateFailure == null) {
-                for (JarAdditionCandidate cand : jarCandidates) {
+                for (JarInventoryDelta cand : jarCandidates) {
                     Path jarPath = curTaskEnv.relPathToRealPath().get(cand.relPath());
                     try (JarBytecodeInspector inspector = new JarBytecodeInspector(jarPath, looseClassByteHashes)) {
+                        Set<String> removed = Set.copyOf(cand.removedClasses());
+                        for (String cls : removed) {
+                            String method = cand.baseline().removalEvidence().get(cls);
+                            if (PRIVATE_FACADE.equals(method)) continue;
+                            String owner = method.substring(2, method.indexOf('#'));
+                            if (removed.contains(owner)) continue; // Verified independently in the same delta.
+                            ParsedClassShape surviving = inspector.parseFromJar(owner);
+                            if (surviving == null || !owner.equals(surviving.internalName())) {
+                                gateFailure = "unverified enclosing class after removal: " + owner;
+                                break;
+                            }
+                        }
+                        if (gateFailure != null) break;
                         Set<String> addedSet = new HashSet<>(cand.addedClasses());
                         for (String cls : cand.addedClasses()) {
                             ClassQualification q = inspector.qualify(
-                                    cls, addedSet, cand.baselineInv(), semanticChangedAtoms);
+                                    cls, addedSet, cand.baseline().classInventory(), semanticChangedAtoms);
                             if (!q.qualified()) {
                                 gateFailure = q.reason();
                                 break;
@@ -928,14 +1040,18 @@ public final class TaskEnvironmentAnalysis {
                         taskAtomKey, false, "conservative: " + gateFailure, changes));
             } else {
                 narrowedTasks.add(taskAtomKey);
+                Set<String> retained = lookups.affectedKeys(taskAtomKey, inventoryChanges);
+                if (!retained.isEmpty()) retainedLookups.put(taskAtomKey, retained);
                 String status = "narrowed (" + String.join(", ", narrowedKinds) + "; "
-                        + allAddedList.size() + " added class(es))"
+                        + (inventoryChanges.size() - removedCount) + " added class(es)"
+                        + (removedCount == 0 ? "" : ", " + removedCount + " removed class(es)") + ")"
+                        + (retained.isEmpty() ? "" : "; retaining witnesses with ServiceLoader or colliding resource lookups")
                         + (taskResChanged ? "; TASK_RES: still invalidates Robolectric witnesses" : "");
                 details.put(taskAtomKey, new TaskChangeDetail(taskAtomKey, true, status, changes));
             }
         }
 
-        return new AnalysisResult(narrowedTasks, details);
+        return new AnalysisResult(narrowedTasks, details, retainedLookups);
     }
 
     private record UnverifiedBytesDiagnostic(String detail, String blockReason) {}
@@ -1189,27 +1305,81 @@ public final class TaskEnvironmentAnalysis {
         return "classpath order changed";
     }
 
-    private static String findResourceLookupCollision(String internalClassName, List<String> decodedResLookups) {
-        if (decodedResLookups == null || decodedResLookups.isEmpty()) return null;
-        String classRes = internalClassName + ".class";
-        for (String res : decodedResLookups) {
-            if (res == null) continue;
-            String norm = res.replace('\\', '/');
-            while (norm.startsWith("/")) norm = norm.substring(1);
-            if (norm.isEmpty() || ".".equals(norm) || "/".equals(norm)) {
-                return "root resource lookup";
+    // Witnesses are already unioned across every task that executed the test. A lookup
+    // with missing attribution must still veto narrowing everywhere, including legacy callers.
+    private record LookupIndex(Map<String, Set<String>> byTask, List<String> unattributedResources,
+            boolean unattributedService) {
+
+        static LookupIndex build(Map<String, String> golden, Iterable<List<String>> witnesses) {
+            List<String> dynamicKeys = DynamicAtoms.dynamicKeys(golden);
+            if (dynamicKeys.isEmpty()) return new LookupIndex(Map.of(), List.of(), false);
+            Map<String, Set<String>> byTask = new HashMap<>();
+            Set<String> attributed = new HashSet<>();
+            Set<String> unassigned = new HashSet<>();
+            if (witnesses != null) {
+                for (List<String> atoms : witnesses) {
+                    List<String> tasks = null;
+                    for (String atom : atoms) {
+                        if (!atom.startsWith(DynamicAtoms.SVC_PREFIX) && !atom.startsWith(DynamicAtoms.RES_PREFIX)) continue;
+                        if (tasks == null) tasks = atoms.stream().filter(TaskEnvironments::isTaskAtom).toList();
+                        if (tasks.isEmpty()) unassigned.add(atom);
+                        for (String task : tasks) {
+                            byTask.computeIfAbsent(task, k -> new HashSet<>()).add(atom);
+                            attributed.add(atom);
+                        }
+                    }
+                }
             }
-            if (norm.equals(classRes)) {
-                return "RES:" + norm;
+            List<String> resources = new ArrayList<>();
+            boolean service = false;
+            for (String key : dynamicKeys) {
+                if (attributed.contains(key) && !unassigned.contains(key)) continue;
+                if (key.startsWith(DynamicAtoms.SVC_PREFIX)) service = true;
+                if (key.startsWith(DynamicAtoms.RES_PREFIX)) resources.add(decodeResource(key));
             }
-            if (norm.endsWith(".kotlin_module")) {
-                return "RES:" + norm;
-            }
-            String dirPrefix = norm.endsWith("/") ? norm : (norm + "/");
-            if (internalClassName.startsWith(dirPrefix)) {
-                return "RES:" + norm;
-            }
+            return new LookupIndex(byTask, resources, service);
         }
+
+        // Only after the entire inventory delta passes the task-wide safety checks can
+        // a lookup veto be restricted to witnesses that actually recorded that lookup.
+        Set<String> affectedKeys(String task, List<String> classes) {
+            Set<String> affected = new HashSet<>();
+            for (String key : byTask.getOrDefault(task, Set.of())) {
+                if (key.startsWith(DynamicAtoms.SVC_PREFIX)) {
+                    affected.add(key);
+                    continue;
+                }
+                String resource = decodeResource(key);
+                for (String cls : classes) {
+                    if (resourceCollision(cls, resource) != null) {
+                        affected.add(key);
+                        break;
+                    }
+                }
+            }
+            return affected;
+        }
+
+        private static String decodeResource(String key) {
+            return AxiomProbes.decodeField(key.substring(DynamicAtoms.RES_PREFIX.length()));
+        }
+    }
+
+    private static String findResourceLookupCollision(String internalClassName, List<String> decodedResLookups) {
+        for (String res : decodedResLookups) {
+            String collision = resourceCollision(internalClassName, res);
+            if (collision != null) return collision;
+        }
+        return null;
+    }
+
+    private static String resourceCollision(String internalClassName, String resource) {
+        String norm = resource.replace('\\', '/');
+        while (norm.startsWith("/")) norm = norm.substring(1);
+        if (norm.isEmpty() || ".".equals(norm)) return "root resource lookup";
+        String dirPrefix = norm.endsWith("/") ? norm : norm + "/";
+        if (norm.equals(internalClassName + ".class") || norm.endsWith(".kotlin_module")
+                || internalClassName.startsWith(dirPrefix)) return "RES:" + norm;
         return null;
     }
 
@@ -1228,15 +1398,15 @@ public final class TaskEnvironmentAnalysis {
             this.currentEntryCache = currentEntryCache;
         }
 
-        String checkTaskForClasspathScanners(AxiomRunner.ModuleClasspath row) {
+        String checkTaskForClasspathScanners(AxiomRunner.ModuleClasspath row, boolean archUnitAbsent) {
             String cached = taskScannerCache.get(row.key());
             if (cached != null) return cached.isEmpty() ? null : cached;
-            String blocked = detectTaskScanner(row);
+            String blocked = detectTaskScanner(row, archUnitAbsent);
             taskScannerCache.put(row.key(), blocked == null ? "" : blocked);
             return blocked;
         }
 
-        private String detectTaskScanner(AxiomRunner.ModuleClasspath row) {
+        private String detectTaskScanner(AxiomRunner.ModuleClasspath row, boolean archUnitAbsent) {
             // 1. Walk effective test roots directly (do NOT drop traversal failures silently!)
             List<Path> testRoots = new ArrayList<>();
             for (Path dir : row.launch().testClassesDirs()) {
@@ -1285,6 +1455,15 @@ public final class TaskEnvironmentAnalysis {
                     return "missing classpath entry blocks scanner check: " + entryPath.getFileName();
                 }
                 String lower = entryPath.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+                // Only consider ordinary ArchUnit artifacts when the entire task positively
+                // attested absence. Test bytecode, other scanners and unreadable inputs still veto.
+                boolean dormant = archUnitAbsent && Files.isRegularFile(entryPath)
+                        && entryPath.getFileName().toString().matches("archunit(?:-junit4)?-[0-9.]+[.]jar");
+                if (dormant) {
+                    String block = scanEntryForScannerFramework(entryPath, true);
+                    if (!block.isEmpty()) return block;
+                    continue;
+                }
                 if (lower.contains("archunit") || lower.contains("classgraph") || lower.contains("reflections-")) {
                     return "classpath scanner dependency present (" + entryPath.getFileName() + ")";
                 }
@@ -1320,6 +1499,10 @@ public final class TaskEnvironmentAnalysis {
         }
 
         private static String scanEntryForScannerFramework(Path entryPath) {
+            return scanEntryForScannerFramework(entryPath, false);
+        }
+
+        private static String scanEntryForScannerFramework(Path entryPath, boolean dormant) {
             if (Files.isDirectory(entryPath)) {
                 if (!Files.isReadable(entryPath)) {
                     return "unreadable classpath directory blocks scanner check: " + entryPath.getFileName();
@@ -1341,18 +1524,20 @@ public final class TaskEnvironmentAnalysis {
             }
             try {
                 if (!TaskEnvironments.looksLikeZip(entryPath)) {
-                    return "";
+                    return dormant ? "invalid ArchUnit archive" : "";
                 }
             } catch (IOException e) {
                 return "unreadable classpath archive blocks scanner check: " + entryPath.getFileName();
             }
             try (ZipFile zip = new ZipFile(entryPath.toFile())) {
                 for (String dirMarker : SCANNER_DIR_MARKERS) {
+                    if (dormant && dirMarker.equals("com/tngtech/archunit")) continue;
                     if (zip.getEntry(dirMarker + "/") != null) {
                         return "classpath scanner framework in " + entryPath.getFileName() + " (" + dirMarker + "/)";
                     }
                 }
                 for (String clsMarker : SCANNER_CLASS_MARKERS) {
+                    if (dormant && clsMarker.startsWith("com/tngtech/archunit/")) continue;
                     if (zip.getEntry(clsMarker) != null) {
                         return "classpath scanner framework in " + entryPath.getFileName() + " (" + clsMarker + ")";
                     }
@@ -1369,11 +1554,11 @@ public final class TaskEnvironmentAnalysis {
          */
         String checkShadowingBatched(
                 AxiomRunner.ModuleClasspath row,
-                Map<String, String> addedClassToSourceRel,
-                List<String> allAddedInternalNames) {
+                Map<String, String> changedClassToSourceRel,
+                List<String> changedInternalNames) {
             // 1. Check JDK / platform classloader + boot prefixes
             ClassLoader platformCl = ClassLoader.getPlatformClassLoader();
-            for (String cls : allAddedInternalNames) {
+            for (String cls : changedInternalNames) {
                 for (String pfx : JDK_BOOT_PREFIXES) {
                     if (cls.startsWith(pfx)) {
                         return "added class in JDK/boot package: " + cls;
@@ -1387,7 +1572,7 @@ public final class TaskEnvironmentAnalysis {
             // Map source real path -> relPath so we check source JAR's own manifest & versioned entries
             // without false-matching the newly added root entry in the same source JAR!
             Map<Path, String> sourceRealToRel = new HashMap<>();
-            for (String srcRel : new HashSet<>(addedClassToSourceRel.values())) {
+            for (String srcRel : new HashSet<>(changedClassToSourceRel.values())) {
                 Path srcReal = curTaskEnv.relPathToRealPath().get(srcRel);
                 if (srcReal != null) sourceRealToRel.put(srcReal, srcRel);
             }
@@ -1411,7 +1596,7 @@ public final class TaskEnvironmentAnalysis {
                         return "manifest Class-Path attribute in " + sourceRelIfSelf + " blocks shadowing proof";
                     }
                     if (selfInfo.multiRelease()) {
-                        for (String cls : allAddedInternalNames) {
+                        for (String cls : changedInternalNames) {
                             if (selfInfo.versionedClasses().contains(cls)) {
                                 return "multi-release shadowing in source archive " + sourceRelIfSelf + ": " + cls;
                             }
@@ -1419,8 +1604,8 @@ public final class TaskEnvironmentAnalysis {
                     }
                     // Also check classes added in OTHER source JARs against this source JAR's root entries
                     List<String> fromOtherSources = null;
-                    for (String cls : allAddedInternalNames) {
-                        if (!sourceRelIfSelf.equals(addedClassToSourceRel.get(cls))) {
+                    for (String cls : changedInternalNames) {
+                        if (!sourceRelIfSelf.equals(changedClassToSourceRel.get(cls))) {
                             if (fromOtherSources == null) fromOtherSources = new ArrayList<>();
                             fromOtherSources.add(cls);
                         }
@@ -1439,13 +1624,13 @@ public final class TaskEnvironmentAnalysis {
                     String otherRel = curTaskEnv.realPathToRelPath().get(entryReal);
                     EntrySnapshot cachedInv = otherRel != null ? currentEntryCache.get(otherRel) : null;
                     if (cachedInv != null) {
-                        for (String cls : allAddedInternalNames) {
+                        for (String cls : changedInternalNames) {
                             if (cachedInv.classInventory().containsKey(cls)) {
                                 return "shadowing: " + cls + " also exists in " + otherRel;
                             }
                         }
                     } else {
-                        for (String cls : allAddedInternalNames) {
+                        for (String cls : changedInternalNames) {
                             if (Files.exists(entryReal.resolve(cls + ".class"))) {
                                 return "shadowing: " + cls + " also exists in directory "
                                         + (otherRel != null ? otherRel : entryReal.getFileName());
@@ -1465,7 +1650,7 @@ public final class TaskEnvironmentAnalysis {
                 if (info.hasManifestClassPath()) {
                     return "manifest Class-Path attribute in " + label + " blocks shadowing proof";
                 }
-                String hit = checkArchiveForClasses(entryReal, info, label, allAddedInternalNames);
+                String hit = checkArchiveForClasses(entryReal, info, label, changedInternalNames);
                 if (hit != null) return hit;
             }
             return null;
