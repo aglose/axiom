@@ -90,7 +90,9 @@ public final class AxiomMain {
                         flags.containsKey("gradle-filter-out") ? Path.of(flags.get("gradle-filter-out")) : null,
                         flags.containsKey("gradle-tasks-out") ? Path.of(flags.get("gradle-tasks-out")) : null,
                         flags.containsKey("heavy-out") ? Path.of(flags.get("heavy-out")) : null,
-                        flags.containsKey("build-status") ? Path.of(flags.get("build-status")) : null);
+                        flags.containsKey("build-status") ? Path.of(flags.get("build-status")) : null,
+                        flags.containsKey("profile"),
+                        flags.containsKey("profile-out") ? Path.of(flags.get("profile-out")) : null);
             }
             case "stage1" -> runStage1(
                     Path.of(require(flags, "repo")),
@@ -444,8 +446,9 @@ public final class AxiomMain {
             }
             manifestRows = AxiomRunner.readManifest(manifestFile);
         }
-        Set<String> manifestCoveredDirs = (manifestFile != null && !manifestRows.isEmpty())
-                ? TaskEnvironments.manifestCoveredClassDirs(repo, manifestRows) : null;
+        TaskEnvironments.ManifestContext manifestCtx = (manifestFile != null && !manifestRows.isEmpty())
+                ? TaskEnvironments.prepareManifestContext(repo, manifestRows) : null;
+        Set<String> manifestCoveredDirs = manifestCtx != null ? manifestCtx.coveredClassDirs() : null;
         AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(
                 repo, target, manifestCoveredDirs);
         Map<String, String> atoms = stats.atoms();
@@ -458,10 +461,10 @@ public final class AxiomMain {
         int fingerprintedTasks = 0;
         if (manifestFile != null) {
             TaskEnvironments.Computed taskEnv = TaskEnvironments.computeDetailed(
-                    repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(), true);
+                    repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(), true, manifestCtx, null);
             atoms.putAll(taskEnv.atoms());
             fingerprintedTasks = taskEnv.rowKeyToAtom().size();
-            witnessSet = attachTaskEnvironments(witnessSet, taskEnv, manifestRows, atoms);
+            witnessSet = attachTaskEnvironments(witnessSet, taskEnv, manifestRows, atoms, manifestCtx);
             witnesses = witnessSet.records();
             atoms.putAll(taskEnv.encodeMetadataAtoms(computeTaskWitnessCapability(witnessSet),
                     tasksWithoutArchUnit(witnessSet)));
@@ -543,51 +546,160 @@ public final class AxiomMain {
             Path goldenFile,
             String target,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows) throws IOException {
-        GoldenStore golden;
-        AxiomCanonicalHasher.HashStats stats;
-        Set<String> manifestCoveredDirs = (manifestRows != null && !manifestRows.isEmpty())
-                ? TaskEnvironments.manifestCoveredClassDirs(repo, manifestRows) : null;
-        // The repository is hashed while the golden store loads: neither needs the other
-        try (AxiomCanonicalHasher.PendingHash hashing =
-                AxiomCanonicalHasher.startHashingRepository(repo, target, manifestCoveredDirs)) {
-            golden = readGolden(goldenFile);
-            stats = hashing.await();
+        return computeSelection(repo, goldenFile, target, manifestRows, null, null);
+    }
+
+    public static SelectionResult computeSelection(
+            Path repo,
+            Path goldenFile,
+            String target,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            SelectionProfile profile) throws IOException {
+        return computeSelection(repo, goldenFile, target, manifestRows, profile, null);
+    }
+
+    private static SelectionResult computeSelection(
+            Path repo,
+            Path goldenFile,
+            String target,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            SelectionProfile profile,
+            AxiomRunner.TestClassIndexes[] sharedTestIndexesOut) throws IOException {
+        long computeT0 = System.nanoTime();
+        boolean hasManifest = manifestRows != null && !manifestRows.isEmpty();
+
+        // Phase 1: Shared validated classpath traversal (reused by repo hashing, task env, analysis, membership)
+        long tTraversal0 = System.nanoTime();
+        TaskEnvironments.ManifestContext manifestCtx = hasManifest
+                ? TaskEnvironments.prepareManifestContext(repo, manifestRows) : null;
+        Set<String> manifestCoveredDirs = manifestCtx != null ? manifestCtx.coveredClassDirs() : null;
+        if (profile != null) {
+            profile.manifestTraversalMs = SelectionProfile.nanosToMs(System.nanoTime() - tTraversal0);
+            if (manifestCtx != null) {
+                profile.manifestEntriesTotal = manifestCtx.totalEntries();
+                profile.manifestEntriesUnique = manifestCtx.uniqueEntries();
+                profile.coveredClassDirs = manifestCoveredDirs.size();
+            }
+            profile.sampleHeap();
         }
+
+        // Phase 2: Repository hashing overlapped with golden loading.
+        // For ascending .axb stores, keep the compact IndexedStore directly instead of materializing
+        // a million-node TreeMap and per-test atom lists.
+        long tLoadHash0 = System.nanoTime();
+        GoldenStore golden = null;
+        AxiomBinaryStore.IndexedStore indexedGolden = null;
+        Map<String, String> goldenAtoms;
+        AxiomCanonicalHasher.HashStats stats;
+        long goldenLoadNanos;
+        long repoHashNanos;
+        boolean isBinary = goldenFile.toString().endsWith(".axb");
+        try (AxiomCanonicalHasher.PendingHash hashing =
+                AxiomCanonicalHasher.startHashingRepository(repo, target, manifestCoveredDirs, false)) {
+            long tGold0 = System.nanoTime();
+            if (isBinary) {
+                AxiomBinaryStore.IndexedStore idx = AxiomBinaryStore.readIndexed(goldenFile);
+                if (idx.atomsStrictlyAscending) {
+                    indexedGolden = idx;
+                    goldenAtoms = idx.hashedAtomMap();
+                } else {
+                    golden = idx.toGoldenStore();
+                    goldenAtoms = golden.atoms;
+                }
+            } else {
+                golden = readGolden(goldenFile);
+                goldenAtoms = golden.atoms;
+            }
+            goldenLoadNanos = System.nanoTime() - tGold0;
+            stats = hashing.await();
+            repoHashNanos = hashing.elapsedNanos();
+        }
+        int totalGoldenTests = indexedGolden != null ? indexedGolden.testIds.length : golden.tests.size();
+        if (profile != null) {
+            profile.loadAndHashWallMs = SelectionProfile.nanosToMs(System.nanoTime() - tLoadHash0);
+            profile.goldenLoadMs = SelectionProfile.nanosToMs(goldenLoadNanos);
+            profile.repoHashMs = SelectionProfile.nanosToMs(repoHashNanos);
+            profile.goldenFormat = isBinary ? "axb" : "axg";
+            profile.goldenIndexedMode = indexedGolden != null;
+            try {
+                profile.goldenBytes = Files.size(goldenFile);
+            } catch (IOException ignored) {
+            }
+            profile.goldenAtoms = goldenAtoms.size();
+            profile.goldenTests = totalGoldenTests;
+            profile.repoClassFiles = stats.classFileCount();
+            profile.repoClassBytes = stats.classFileBytes();
+            profile.repoXmlResources = stats.xmlResourceCount();
+            profile.repoManifestsAndAssets = stats.manifestAndAssetCount();
+            profile.repoCurrentAtoms = stats.atoms().size();
+            profile.sampleHeap();
+        }
+
         Map<String, String> currentAtoms = stats.atoms();
-        // FILE:/RES:/SVC: atoms exist only because a test looked that up; re-hash exactly those
-        List<String> dynamicKeys = DynamicAtoms.dynamicKeys(golden.atoms);
+
+        // Phase 3: Dynamic lookups (FILE:/RES:/SVC: atoms exist only because a test looked that up)
+        long tDyn0 = System.nanoTime();
+        List<String> dynamicKeys = DynamicAtoms.dynamicKeys(goldenAtoms);
         if (!dynamicKeys.isEmpty()) {
             currentAtoms.putAll(DynamicAtoms.compute(repo, dynamicKeys, stats));
         }
-        // TASK: atoms exist when snapshot recorded per-task runtime environments from --manifest
-        boolean goldenHasTasks = TaskEnvironments.hasTaskAtoms(golden.atoms);
-        Set<String> newTaskMemberTests = new TreeSet<>();
-        Map<String, List<String>> newTaskMemberReasons = new TreeMap<>();
+        if (profile != null) {
+            profile.dynamicLookupsMs = SelectionProfile.nanosToMs(System.nanoTime() - tDyn0);
+            profile.dynamicKeys = dynamicKeys.size();
+            profile.sampleHeap();
+        }
+
+        // Phase 4 & 5: Task environment digests and task membership discovery (TMEM:)
+        boolean goldenHasTasks = TaskEnvironments.hasTaskAtoms(goldenAtoms);
         TaskEnvironments.Computed curTaskEnv = null;
+        Map<String, String> tmemAtoms = Map.of();
         if (goldenHasTasks) {
-            if (manifestRows != null && !manifestRows.isEmpty()) {
+            if (hasManifest) {
+                long tEnv0 = System.nanoTime();
                 curTaskEnv = TaskEnvironments.computeDetailed(
-                        repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(), false);
+                        repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(),
+                        false, manifestCtx, profile);
                 currentAtoms.putAll(curTaskEnv.atoms());
-                // Unwitnessed TMEM: members conservatively follow raw TASK: hashes even if
-                // witnessed tests are later narrowed for strict Kotlin compiler-generated additions.
-                collectNewTaskMembers(
-                        golden, currentAtoms, manifestRows, curTaskEnv, newTaskMemberTests, newTaskMemberReasons);
+                if (profile != null) {
+                    profile.taskEnvironmentsMs = SelectionProfile.nanosToMs(System.nanoTime() - tEnv0);
+                    profile.sampleHeap();
+                }
+
+                long tMem0 = System.nanoTime();
+                AxiomRunner.TestClassIndexes testIndexes = AxiomRunner.indexTestClassRowsCombined(manifestRows);
+                if (sharedTestIndexesOut != null && sharedTestIndexesOut.length > 0) {
+                    sharedTestIndexesOut[0] = testIndexes;
+                }
+                java.util.Collection<String> witnessedIds = indexedGolden != null
+                        ? java.util.Arrays.asList(indexedGolden.testIds)
+                        : golden.tests.keySet();
+                tmemAtoms = computeTaskMemberships(
+                        currentAtoms, witnessedIds, manifestRows, curTaskEnv,
+                        testIndexes.runnerIndex(), testIndexes.membershipIndex(), manifestCtx, profile);
+                if (!tmemAtoms.isEmpty()) {
+                    currentAtoms.putAll(tmemAtoms);
+                }
+                if (profile != null) {
+                    profile.membershipDiscoveryMs = SelectionProfile.nanosToMs(System.nanoTime() - tMem0);
+                    profile.membershipTmemAtoms = tmemAtoms.size();
+                    profile.sampleHeap();
+                }
             } else {
                 System.err.println(
                         "[axiom] WARNING: golden store tracks per-task runtime environments (TASK: atoms), "
                                 + "but no --manifest was given (or it has no rows); selecting every test with a TASK: witness. "
                                 + "Pass --manifest <classpaths.tsv> to compare task environments.");
             }
-        } else if (manifestRows != null && !manifestRows.isEmpty()) {
+        } else if (hasManifest) {
             System.err.println(
                     "[axiom] WARNING: --manifest was provided, but golden store has no TASK: atoms (captured without --manifest). "
                             + "Re-run `axiom snapshot --manifest <classpaths.tsv>` to track build-logic and classpath changes.");
         }
 
-        // Changed: another hash than in the baseline, gone since, or new
-        dev.axiom.store.AtomDiff.Changed diff = dev.axiom.store.AtomDiff.between(golden.atoms, currentAtoms);
-        int goldenMetaCount = countTaskMetadataAtoms(golden.atoms);
+        // Phase 6: Atom diff (changed: another hash than in the baseline, gone since, or new)
+        long tDiff0 = System.nanoTime();
+        dev.axiom.store.AtomDiff.Changed diff = dev.axiom.store.AtomDiff.between(goldenAtoms, currentAtoms);
+        int goldenMetaCount = countTaskMetadataAtoms(goldenAtoms);
         int missingMeta = 0;
         Set<String> changedAtoms = diff.atoms();
         if (goldenMetaCount > 0) {
@@ -595,12 +707,18 @@ public final class AxiomMain {
                 String k = it.next();
                 if (TaskEnvironments.isTaskMetadataAtom(k)) {
                     it.remove();
-                    if (golden.atoms.containsKey(k)) missingMeta++;
+                    if (goldenAtoms.containsKey(k)) missingMeta++;
                 }
             }
         }
         int missingFromCurrent = Math.max(0, diff.missingFromCurrent() - missingMeta);
-        int goldenSemanticAtoms = Math.max(0, golden.atoms.size() - goldenMetaCount);
+        if (profile != null) {
+            profile.atomDiffMs = SelectionProfile.nanosToMs(System.nanoTime() - tDiff0);
+            profile.changedAtoms = changedAtoms.size();
+            profile.missingFromCurrent = missingFromCurrent;
+            profile.sampleHeap();
+        }
+        int goldenSemanticAtoms = Math.max(0, goldenAtoms.size() - goldenMetaCount);
         if (goldenSemanticAtoms >= 100 && missingFromCurrent > goldenSemanticAtoms / 2) {
             System.err.printf(
                     "[axiom] WARNING: %d / %d baseline atoms are missing under --repo %s (%d .class files hashed). "
@@ -608,16 +726,30 @@ public final class AxiomMain {
                     missingFromCurrent, goldenSemanticAtoms, repo.toAbsolutePath(), stats.classFileCount());
         }
 
-        // Diagnose changed TASK: atoms and evaluate strict Tier-1 narrowing for witnessed tests.
+        // Phase 7: Diagnose changed TASK: atoms and evaluate strict Tier-1 narrowing for witnessed tests.
         // Raw TASK: atoms stay in changedAtoms so attestations and merge-queue drift stay conservative.
+        long tTaskAnalysis0 = System.nanoTime();
+        final GoldenStore goldenRef = golden;
         TaskEnvironmentAnalysis.AnalysisResult taskAnalysis = curTaskEnv != null
                 ? TaskEnvironmentAnalysis.analyzeTaskChanges(
-                        repo, golden.atoms, currentAtoms, changedAtoms,
+                        repo, goldenAtoms, currentAtoms, changedAtoms,
                         manifestRows, curTaskEnv, stats.looseClassByteHashes(),
                         stats.looseClassPaths(), stats.looseFileByteHashes(),
-                        () -> golden.tests.values().stream().map(WitnessRecord::atoms).iterator())
+                        indexedGolden == null
+                                ? (() -> goldenRef.tests.values().stream().map(WitnessRecord::atoms).iterator())
+                                : null,
+                        indexedGolden, manifestCtx)
                 : TaskEnvironmentAnalysis.AnalysisResult.EMPTY;
+        if (profile != null) {
+            profile.taskChangeAnalysisMs = SelectionProfile.nanosToMs(System.nanoTime() - tTaskAnalysis0);
+            profile.changedTasks = taskAnalysis.taskChanges().size();
+            profile.narrowedTasks = taskAnalysis.narrowedTasks().size();
+            profile.invalidatedTasks = Math.max(0, taskAnalysis.taskChanges().size() - taskAnalysis.narrowedTasks().size());
+            profile.sampleHeap();
+        }
 
+        // Phase 8: Impacted test selection (witnesses, conservative floor, TDECL:, TMEM:)
+        long tImpact0 = System.nanoTime();
         Set<String> toRun = new TreeSet<>();
         Map<String, List<String>> reasons = new TreeMap<>();
 
@@ -625,51 +757,119 @@ public final class AxiomMain {
         Set<String> changedLookup = new HashSet<>(changedAtoms);
         changedLookup.removeAll(taskAnalysis.narrowedTasks());
         boolean checkLookups = !taskAnalysis.retainedLookups().isEmpty();
-        if (!changedLookup.isEmpty() || checkLookups) {
-            for (WitnessRecord rec : golden.tests.values()) {
-                Set<String> impactedBy = null;
-                for (String atom : rec.atoms) {
-                    if (changedLookup.contains(atom)
-                            || (checkLookups && TaskEnvironments.isTaskAtom(atom) && taskAnalysis.retainsTask(atom, rec.atoms))) {
-                        if (impactedBy == null) impactedBy = new TreeSet<>();
-                        impactedBy.add(atom);
+
+        int witnessSelectedCount = 0;
+        int floorSelectedCount = 0;
+        if (indexedGolden != null) {
+            if (!changedLookup.isEmpty() || checkLookups) {
+                Map<Integer, Set<String>> impactedByTest = new HashMap<>();
+                for (String atom : changedLookup) {
+                    int atomId = indexedGolden.findAtomId(atom);
+                    if (atomId < 0) continue;
+                    int[] postings = indexedGolden.invertedIndex[atomId];
+                    for (int tIdx : postings) {
+                        impactedByTest.computeIfAbsent(tIdx, k -> new TreeSet<>()).add(atom);
                     }
                 }
-                if (impactedBy != null) {
-                    toRun.add(rec.testId);
-                    // Each atom once, in ascending order
-                    reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).addAll(impactedBy);
+                if (checkLookups) {
+                    for (Map.Entry<String, Set<String>> re : taskAnalysis.retainedLookups().entrySet()) {
+                        String taskAtom = re.getKey();
+                        int taskAid = indexedGolden.findAtomId(taskAtom);
+                        if (taskAid < 0) continue;
+                        int[] taskPostings = indexedGolden.invertedIndex[taskAid];
+                        if (taskPostings.length == 0) continue;
+                        java.util.BitSet inTask = new java.util.BitSet(indexedGolden.testIds.length);
+                        for (int tIdx : taskPostings) inTask.set(tIdx);
+                        for (String lookupKey : re.getValue()) {
+                            int lAid = indexedGolden.findAtomId(lookupKey);
+                            if (lAid < 0) continue;
+                            for (int tIdx : indexedGolden.invertedIndex[lAid]) {
+                                if (inTask.get(tIdx)) {
+                                    impactedByTest.computeIfAbsent(tIdx, k -> new TreeSet<>()).add(taskAtom);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (Map.Entry<Integer, Set<String>> ie : impactedByTest.entrySet()) {
+                    String tid = indexedGolden.testIds[ie.getKey()];
+                    toRun.add(tid);
+                    reasons.computeIfAbsent(tid, k -> new ArrayList<>()).addAll(ie.getValue());
+                    witnessSelectedCount++;
                 }
             }
-        }
 
-        // Conservative soundness: any previously failed, unsealed, or code-empty witness MUST run.
-        for (WitnessRecord rec : golden.tests.values()) {
-            if (!rec.passed) {
-                toRun.add(rec.testId);
-                reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("PREVIOUSLY_FAILED");
-            } else if (!rec.sealed) {
-                toRun.add(rec.testId);
-                reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("UNSEALED");
-            } else if (!hasNonTaskAtom(rec.atoms)) {
-                toRun.add(rec.testId);
-                reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("EMPTY_WITNESS");
+            // Conservative soundness: any previously failed, unsealed, or code-empty witness MUST run.
+            for (int t = 0; t < indexedGolden.testIds.length; t++) {
+                String tid = indexedGolden.testIds[t];
+                if (!indexedGolden.testPassed[t]) {
+                    if (toRun.add(tid)) floorSelectedCount++;
+                    reasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("PREVIOUSLY_FAILED");
+                } else if (!indexedGolden.testSealed[t]) {
+                    if (toRun.add(tid)) floorSelectedCount++;
+                    reasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("UNSEALED");
+                } else if (!indexedGolden.testHasNonTaskAtom[t]) {
+                    if (toRun.add(tid)) floorSelectedCount++;
+                    reasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("EMPTY_WITNESS");
+                }
+            }
+        } else {
+            if (!changedLookup.isEmpty() || checkLookups) {
+                for (WitnessRecord rec : golden.tests.values()) {
+                    Set<String> impactedBy = null;
+                    for (String atom : rec.atoms) {
+                        if (changedLookup.contains(atom)
+                                || (checkLookups && TaskEnvironments.isTaskAtom(atom) && taskAnalysis.retainsTask(atom, rec.atoms))) {
+                            if (impactedBy == null) impactedBy = new TreeSet<>();
+                            impactedBy.add(atom);
+                        }
+                    }
+                    if (impactedBy != null) {
+                        toRun.add(rec.testId);
+                        // Each atom once, in ascending order
+                        reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).addAll(impactedBy);
+                        witnessSelectedCount++;
+                    }
+                }
+            }
+
+            // Conservative soundness: any previously failed, unsealed, or code-empty witness MUST run.
+            for (WitnessRecord rec : golden.tests.values()) {
+                if (!rec.passed) {
+                    if (toRun.add(rec.testId)) floorSelectedCount++;
+                    reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("PREVIOUSLY_FAILED");
+                } else if (!rec.sealed) {
+                    if (toRun.add(rec.testId)) floorSelectedCount++;
+                    reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("UNSEALED");
+                } else if (!hasNonTaskAtom(rec.atoms)) {
+                    if (toRun.add(rec.testId)) floorSelectedCount++;
+                    reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("EMPTY_WITNESS");
+                }
             }
         }
 
         // Soundness: newly added, renamed, or discovery-modified unwitnessed @Test methods
         // (e.g. @Tag("slow") or @Disabled removed from a method or its enclosing class) MUST run.
+        Set<String> goldenTestIdSet = null;
+        if (indexedGolden != null) {
+            goldenTestIdSet = new HashSet<>(indexedGolden.testIds.length * 2 + 1);
+            Collections.addAll(goldenTestIdSet, indexedGolden.testIds);
+        }
+        int newTestSelectedCount = 0;
         for (String curKey : dev.axiom.hash.AscendingMaps.keysWithPrefix(currentAtoms, "TDECL:")) {
             if (!curKey.startsWith("TDECL:")) continue;
             String testId = curKey.substring("TDECL:".length());
-            if (golden.tests.containsKey(testId)) continue;
+            boolean knownTest = indexedGolden != null
+                    ? goldenTestIdSet.contains(testId)
+                    : golden.tests.containsKey(testId);
+            if (knownTest) continue;
             String curHash = currentAtoms.get(curKey);
-            String goldHash = golden.atoms.get(curKey);
+            String goldHash = goldenAtoms.get(curKey);
             if (goldHash == null) {
-                toRun.add(testId);
+                if (toRun.add(testId)) newTestSelectedCount++;
                 reasons.computeIfAbsent(testId, k -> new ArrayList<>()).add("NEW_TEST");
             } else if (!goldHash.equals(curHash) || isClassOrOuterHierarchyChanged(testId, changedLookup)) {
-                toRun.add(testId);
+                if (toRun.add(testId)) newTestSelectedCount++;
                 reasons.computeIfAbsent(testId, k -> new ArrayList<>()).add("MODIFIED_UNWITNESSED_TEST");
             }
         }
@@ -677,14 +877,30 @@ public final class AxiomMain {
         // Soundness: tests newly runnable in a task at HEAD (previously excluded, newly added
         // inherited test, discovery annotation changed on an unwitnessed test, or a new/second
         // task now runs an existing test) have no baseline witness for that task and MUST run.
-        for (String tid : newTaskMemberTests) {
-            toRun.add(tid);
-            reasons.computeIfAbsent(tid, k -> new ArrayList<>())
-                    .addAll(newTaskMemberReasons.getOrDefault(tid, List.of("NEW_TASK_MEMBER")));
+        int newTaskMemberSelectedCount = 0;
+        if (!tmemAtoms.isEmpty()) {
+            Set<String> newTaskMemberTests = new TreeSet<>();
+            Map<String, List<String>> newTaskMemberReasons = new TreeMap<>();
+            evaluateNewTaskMembers(
+                    goldenAtoms, golden, indexedGolden, currentAtoms, tmemAtoms,
+                    taskAnalysis.narrowedTasks(), newTaskMemberTests, newTaskMemberReasons);
+            for (String tid : newTaskMemberTests) {
+                if (toRun.add(tid)) newTaskMemberSelectedCount++;
+                reasons.computeIfAbsent(tid, k -> new ArrayList<>())
+                        .addAll(newTaskMemberReasons.getOrDefault(tid, List.of("NEW_TASK_MEMBER")));
+            }
         }
 
-        Set<String> toSkip = new TreeSet<>(golden.tests.keySet());
-        toSkip.removeAll(toRun);
+        Set<String> toSkip = new TreeSet<>();
+        if (indexedGolden != null) {
+            for (String tid : indexedGolden.testIds) {
+                if (!toRun.contains(tid)) toSkip.add(tid);
+            }
+        } else {
+            for (String tid : golden.tests.keySet()) {
+                if (!toRun.contains(tid)) toSkip.add(tid);
+            }
+        }
         // Selected tests whose class no longer exists at HEAD (deleted or renamed): nothing can run them
         Set<String> classesGone = new TreeSet<>();
         for (String tid : toRun) {
@@ -693,8 +909,19 @@ public final class AxiomMain {
                 classesGone.add(spec.className());
             }
         }
+        if (profile != null) {
+            profile.impactedSelectionMs = SelectionProfile.nanosToMs(System.nanoTime() - tImpact0);
+            profile.witnessSelected = witnessSelectedCount;
+            profile.floorSelected = floorSelectedCount;
+            profile.newTestSelected = newTestSelectedCount;
+            profile.newTaskMemberSelected = newTaskMemberSelectedCount;
+            profile.totalSelected = toRun.size();
+            profile.totalSkipped = toSkip.size();
+            profile.computeSelectionWallMs = SelectionProfile.nanosToMs(System.nanoTime() - computeT0);
+            profile.sampleHeap();
+        }
         return new SelectionResult(
-                changedAtoms, toRun, toSkip, reasons, golden.tests.size(), classesGone, taskAnalysis.taskChanges());
+                changedAtoms, toRun, toSkip, reasons, totalGoldenTests, classesGone, taskAnalysis.taskChanges());
     }
 
     private static int countTaskMetadataAtoms(Map<String, String> atoms) {
@@ -741,9 +968,13 @@ public final class AxiomMain {
             java.util.Collection<String> witnessedTestIds,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             TaskEnvironments.Computed taskEnv,
-            Map<String, List<AxiomRunner.ClassLocation>> allClassIndex) {
-        Map<String, List<AxiomRunner.ClassLocation>> membershipIndex =
-                AxiomRunner.indexTestClassRowsForMembership(manifestRows);
+            Map<String, List<AxiomRunner.ClassLocation>> allClassIndex,
+            Map<String, List<AxiomRunner.ClassLocation>> precomputedMembershipIndex,
+            TaskEnvironments.ManifestContext manifestCtx,
+            SelectionProfile profile) {
+        Map<String, List<AxiomRunner.ClassLocation>> membershipIndex = precomputedMembershipIndex != null
+                ? precomputedMembershipIndex
+                : AxiomRunner.indexTestClassRowsForMembership(manifestRows);
         if (membershipIndex.isEmpty()) return Map.of();
 
         Map<String, Set<String>> testsByClass = new HashMap<>();
@@ -762,57 +993,79 @@ public final class AxiomMain {
             }
         }
 
-        HierarchyCache hierarchy = new HierarchyCache(allClassIndex);
-        Map<String, String> out = new TreeMap<>();
+        record MembershipWork(String className, AxiomRunner.ClassLocation loc, String taskAtomKey, AxiomRunner.ModuleClasspath row) {}
+        List<MembershipWork> workItems = new ArrayList<>(membershipIndex.size());
         for (Map.Entry<String, List<AxiomRunner.ClassLocation>> e : membershipIndex.entrySet()) {
             String className = e.getKey();
-            Set<String> directTests = testsByClass.getOrDefault(className, Set.of());
             for (AxiomRunner.ClassLocation loc : e.getValue()) {
                 String taskAtomKey = taskEnv.rowKeyToAtom().get(loc.moduleId());
                 if (taskAtomKey == null) continue;
-                AxiomRunner.ModuleClasspath row = manifestRows.get(loc.moduleId());
-                HierarchyCache.ClassMembershipInfo info =
-                        hierarchy.inspectClass(className, loc.classFile(), row);
-                Set<String> effectiveTests = new TreeSet<>(directTests);
-                effectiveTests.addAll(info.directMethodDigests().keySet());
-                effectiveTests.addAll(info.inheritedMethodDigests().keySet());
-                if (effectiveTests.isEmpty()) continue;
+                workItems.add(new MembershipWork(className, loc, taskAtomKey, manifestRows.get(loc.moduleId())));
+            }
+        }
+        if (profile != null) {
+            profile.membershipClasses = workItems.size();
+            profile.membershipTests = witnessedTestIds.size();
+        }
+        if (workItems.isEmpty()) return Map.of();
 
-                // Enclosing outer class H: and composed meta-annotation chain (covers @Tag/@Disabled/
-                // composed meta-annotations/@EnabledIfEnvironmentVariable on enclosing classes of @Nested tests)
-                StringBuilder classContext = new StringBuilder();
-                String hSelf = atoms.get("H:" + className.replace('.', '/'));
-                classContext.append("HS:").append(hSelf == null ? "" : hSelf)
-                        .append("|SM:").append(info.selfMetaDigest())
-                        .append("|SC:").append(info.superChainDigest());
-                boolean classOrOuterEnvCond = info.classEnvConditional();
-                String cur = className;
-                while (true) {
-                    int dollar = cur.lastIndexOf('$');
-                    if (dollar <= 0) break;
-                    cur = cur.substring(0, dollar);
-                    String outerInternal = cur.replace('.', '/');
-                    String hOuter = atoms.get("H:" + outerInternal);
-                    HierarchyCache.ChainSummary outerChain = hierarchy.resolveClassChainSummary(outerInternal, row);
-                    classContext.append("|HO:").append(cur).append('=').append(hOuter == null ? "" : hOuter)
-                            .append(':').append(outerChain.chainDigest());
-                    if (outerChain.envConditional()) classOrOuterEnvCond = true;
-                }
-                String classCtxStr = classContext.toString();
+        HierarchyCache hierarchy = new HierarchyCache(allClassIndex, manifestCtx, profile);
+        List<List<Map.Entry<String, String>>> perItem = workItems.parallelStream()
+                .map(work -> {
+                    String className = work.className();
+                    Set<String> directTests = testsByClass.getOrDefault(className, Set.of());
+                    HierarchyCache.ClassMembershipInfo info =
+                            hierarchy.inspectClass(className, work.loc().classFile(), work.row());
+                    Set<String> effectiveTests = new TreeSet<>(directTests);
+                    effectiveTests.addAll(info.directMethodDigests().keySet());
+                    effectiveTests.addAll(info.inheritedMethodDigests().keySet());
+                    if (effectiveTests.isEmpty()) return List.<Map.Entry<String, String>>of();
 
-                for (String tid : effectiveTests) {
-                    String tdecl = atoms.get("TDECL:" + tid);
-                    String dirMeta = info.directMethodDigests().get(tid);
-                    String inh = info.inheritedMethodDigests().get(tid);
-                    String payload = "TD:" + (tdecl == null ? "" : tdecl)
-                            + "|DM:" + (dirMeta == null ? "" : dirMeta)
-                            + "|INH:" + (inh == null ? "" : inh)
-                            + "|" + classCtxStr;
-                    String discoveryHash = AxiomCanonicalHasher.sha256Hex16(payload.getBytes(StandardCharsets.UTF_8));
-                    boolean isEnvCond = classOrOuterEnvCond || info.envConditionalTests().contains(tid);
-                    out.put(TaskEnvironments.membershipAtomKey(taskAtomKey, tid),
-                            isEnvCond ? ("COND:" + discoveryHash) : discoveryHash);
-                }
+                    // Enclosing outer class H: and composed meta-annotation chain (covers @Tag/@Disabled/
+                    // composed meta-annotations/@EnabledIfEnvironmentVariable on enclosing classes of @Nested tests)
+                    StringBuilder classContext = new StringBuilder();
+                    String hSelf = atoms.get("H:" + className.replace('.', '/'));
+                    classContext.append("HS:").append(hSelf == null ? "" : hSelf)
+                            .append("|SM:").append(info.selfMetaDigest())
+                            .append("|SC:").append(info.superChainDigest());
+                    boolean classOrOuterEnvCond = info.classEnvConditional();
+                    String cur = className;
+                    while (true) {
+                        int dollar = cur.lastIndexOf('$');
+                        if (dollar <= 0) break;
+                        cur = cur.substring(0, dollar);
+                        String outerInternal = cur.replace('.', '/');
+                        String hOuter = atoms.get("H:" + outerInternal);
+                        HierarchyCache.ChainSummary outerChain = hierarchy.resolveClassChainSummary(outerInternal, work.row());
+                        classContext.append("|HO:").append(cur).append('=').append(hOuter == null ? "" : hOuter)
+                                .append(':').append(outerChain.chainDigest());
+                        if (outerChain.envConditional()) classOrOuterEnvCond = true;
+                    }
+                    String classCtxStr = classContext.toString();
+
+                    List<Map.Entry<String, String>> rowsOut = new ArrayList<>(effectiveTests.size());
+                    for (String tid : effectiveTests) {
+                        String tdecl = atoms.get("TDECL:" + tid);
+                        String dirMeta = info.directMethodDigests().get(tid);
+                        String inh = info.inheritedMethodDigests().get(tid);
+                        String payload = "TD:" + (tdecl == null ? "" : tdecl)
+                                + "|DM:" + (dirMeta == null ? "" : dirMeta)
+                                + "|INH:" + (inh == null ? "" : inh)
+                                + "|" + classCtxStr;
+                        String discoveryHash = AxiomCanonicalHasher.sha256Hex16(payload.getBytes(StandardCharsets.UTF_8));
+                        boolean isEnvCond = classOrOuterEnvCond || info.envConditionalTests().contains(tid);
+                        rowsOut.add(Map.entry(
+                                TaskEnvironments.membershipAtomKey(work.taskAtomKey(), tid),
+                                isEnvCond ? ("COND:" + discoveryHash) : discoveryHash));
+                    }
+                    return rowsOut;
+                })
+                .toList();
+
+        Map<String, String> out = new TreeMap<>();
+        for (List<Map.Entry<String, String>> entries : perItem) {
+            for (Map.Entry<String, String> entry : entries) {
+                out.put(entry.getKey(), entry.getValue());
             }
         }
         return out;
@@ -830,31 +1083,54 @@ public final class AxiomMain {
      *       overrides changed), OR the test carries an environment-dependent discovery condition
      *       ({@code COND:}), any test lacking a baseline witness in that task is scheduled as
      *       {@code NEW_TASK_MEMBER:<taskAtom>}.</li>
+     *   <li>When only {@code TASK:} changed AND that task was strictly narrowed (launch/filter/tag
+     *       settings unchanged, only verified Kotlin generated classes in a shared JAR changed),
+     *       a bare method {@code Class#method} already witnessed in that task via parameterized
+     *       invocations ({@code Class#method[...]} or {@code Class#method(...)}) is not spuriously
+     *       selected as an unwitnessed member.</li>
      * </ul>
      */
-    private static void collectNewTaskMembers(
+    private static void evaluateNewTaskMembers(
+            Map<String, String> goldenAtoms,
             GoldenStore golden,
+            AxiomBinaryStore.IndexedStore indexedGolden,
             Map<String, String> currentAtoms,
-            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
-            TaskEnvironments.Computed curTaskEnv,
+            Map<String, String> tmemAtoms,
+            Set<String> narrowedTasks,
             Set<String> outTests,
             Map<String, List<String>> outReasons) {
-        Map<String, List<AxiomRunner.ClassLocation>> allClassIndex = AxiomRunner.indexTestClassRows(manifestRows);
-        Map<String, String> tmemAtoms = computeTaskMemberships(
-                currentAtoms, golden.tests.keySet(), manifestRows, curTaskEnv, allClassIndex);
-        if (tmemAtoms.isEmpty()) return;
-        currentAtoms.putAll(tmemAtoms);
-
         Map<String, Set<String>> witnessedTasksByTest = new HashMap<>();
-        for (WitnessRecord rec : golden.tests.values()) {
-            Set<String> tAtoms = null;
-            for (String a : rec.atoms) {
-                if (TaskEnvironments.isTaskAtom(a)) {
-                    if (tAtoms == null) tAtoms = new HashSet<>(2);
-                    tAtoms.add(a);
+        Map<String, Set<String>> witnessedTasksByBaseMethod = new HashMap<>();
+        if (indexedGolden != null) {
+            int[] taskRange = indexedGolden.prefixRange(TaskEnvironments.TASK_PREFIX);
+            for (int a = taskRange[0]; a < taskRange[1]; a++) {
+                String taskAtom = indexedGolden.atomKeys[a];
+                for (int tIdx : indexedGolden.invertedIndex[a]) {
+                    String testId = indexedGolden.testIds[tIdx];
+                    witnessedTasksByTest.computeIfAbsent(testId, k -> new HashSet<>(2)).add(taskAtom);
+                    String baseId = baseMethodTestId(testId);
+                    if (baseId != null) {
+                        witnessedTasksByBaseMethod.computeIfAbsent(baseId, k -> new HashSet<>(2)).add(taskAtom);
+                    }
                 }
             }
-            if (tAtoms != null) witnessedTasksByTest.put(rec.testId, tAtoms);
+        } else {
+            for (WitnessRecord rec : golden.tests.values()) {
+                Set<String> tAtoms = null;
+                for (String a : rec.atoms) {
+                    if (TaskEnvironments.isTaskAtom(a)) {
+                        if (tAtoms == null) tAtoms = new HashSet<>(2);
+                        tAtoms.add(a);
+                    }
+                }
+                if (tAtoms != null) {
+                    witnessedTasksByTest.put(rec.testId, tAtoms);
+                    String baseId = baseMethodTestId(rec.testId);
+                    if (baseId != null) {
+                        witnessedTasksByBaseMethod.computeIfAbsent(baseId, k -> new HashSet<>(2)).addAll(tAtoms);
+                    }
+                }
+            }
         }
 
         for (Map.Entry<String, String> e : tmemAtoms.entrySet()) {
@@ -866,11 +1142,11 @@ public final class AxiomMain {
             String taskAtomKey = TaskEnvironments.TASK_PREFIX + rest.substring(0, sep);
             String tid = rest.substring(sep + 1);
 
-            String goldHash = golden.atoms.get(memKey);
+            String goldHash = goldenAtoms.get(memKey);
             boolean isNewMember = goldHash == null;
             boolean tmemChanged = !curHash.equals(goldHash);
             boolean envConditional = curHash.startsWith("COND:");
-            String goldenTaskHash = golden.atoms.get(taskAtomKey);
+            String goldenTaskHash = goldenAtoms.get(taskAtomKey);
             String currentTaskHash = currentAtoms.get(taskAtomKey);
             boolean taskChanged = goldenTaskHash == null || !goldenTaskHash.equals(currentTaskHash);
 
@@ -879,12 +1155,44 @@ public final class AxiomMain {
                 outReasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEW_TASK_MEMBER:" + taskAtomKey);
             } else if (tmemChanged || taskChanged || envConditional) {
                 Set<String> wTasks = witnessedTasksByTest.get(tid);
-                if (wTasks == null || !wTasks.contains(taskAtomKey)) {
-                    outTests.add(tid);
-                    outReasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEW_TASK_MEMBER:" + taskAtomKey);
+                boolean witnessedExact = wTasks != null && wTasks.contains(taskAtomKey);
+                if (!witnessedExact) {
+                    boolean coveredByParameterizedWitness = !tmemChanged && !envConditional
+                            && narrowedTasks != null && narrowedTasks.contains(taskAtomKey)
+                            && witnessedTasksByBaseMethod.getOrDefault(tid, Set.of()).contains(taskAtomKey);
+                    if (!coveredByParameterizedWitness) {
+                        outTests.add(tid);
+                        outReasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEW_TASK_MEMBER:" + taskAtomKey);
+                    }
                 }
             }
         }
+    }
+
+    /**
+     * For a parameterized or unique-id test witness ({@code Class#method[0]},
+     * {@code Class#method(a, b) [0]}, or {@code [engine:...]}), returns its bare {@code Class#method}
+     * declaration key; returns {@code null} when {@code testId} is already a bare method id.
+     */
+    private static String baseMethodTestId(String testId) {
+        if (testId == null || testId.isEmpty()) return null;
+        if (testId.startsWith("[engine:")) {
+            AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(testId, 1_000L);
+            if (spec != null && spec.className() != null && spec.methodName() != null && !spec.methodName().isEmpty()) {
+                return spec.className() + "#" + spec.methodName();
+            }
+            return null;
+        }
+        int hash = testId.indexOf('#');
+        if (hash <= 0 || hash >= testId.length() - 1) return null;
+        String method = testId.substring(hash + 1);
+        for (int i = 1; i < method.length(); i++) {
+            char c = method.charAt(i);
+            if (c == '[' || c == '(') {
+                return testId.substring(0, hash + 1) + method.substring(0, i);
+            }
+        }
+        return null;
     }
 
     /**
@@ -941,14 +1249,50 @@ public final class AxiomMain {
                 "Lorg/junit/jupiter/api/condition/EnabledIf;",
                 "Lorg/junit/jupiter/api/condition/DisabledIf;");
 
-        private final Map<String, List<AxiomRunner.ClassLocation>> allIndex;
-        private final Map<Path, Set<String>> jarClassEntries = new HashMap<>();
-        private final Map<String, RawClassMeta> rawByPath = new HashMap<>();
-        private final Map<String, ParentSummary> byRowAndInternal = new HashMap<>();
-        private final Map<String, AnnotationSummary> annByRowAndDesc = new HashMap<>();
+        private record PreparedRowClasspath(Path[] paths, boolean[] isDir, boolean[] isJar) {}
 
-        HierarchyCache(Map<String, List<AxiomRunner.ClassLocation>> allIndex) {
+        private final Map<String, List<AxiomRunner.ClassLocation>> allIndex;
+        private final TaskEnvironments.ManifestContext manifestCtx;
+        private final SelectionProfile profile;
+        private final Map<Path, Set<String>> jarClassEntries = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, RawClassMeta> rawByPath = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, ParentSummary> byRowAndInternal = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, AnnotationSummary> annByRowAndDesc = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, PreparedRowClasspath> preparedRows = new java.util.concurrent.ConcurrentHashMap<>();
+
+        HierarchyCache(
+                Map<String, List<AxiomRunner.ClassLocation>> allIndex,
+                TaskEnvironments.ManifestContext manifestCtx,
+                SelectionProfile profile) {
             this.allIndex = allIndex;
+            this.manifestCtx = manifestCtx;
+            this.profile = profile;
+        }
+
+        private PreparedRowClasspath prepareRow(AxiomRunner.ModuleClasspath row) {
+            return preparedRows.computeIfAbsent(row.key(), k -> {
+                List<String> rawEntries = row.rawEntries();
+                int n = rawEntries.size();
+                Path[] paths = new Path[n];
+                boolean[] isDir = new boolean[n];
+                boolean[] isJar = new boolean[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawEntries.get(i);
+                    TaskEnvironments.ManifestContext.EntryInfo info = manifestCtx != null ? manifestCtx.entryInfo(raw) : null;
+                    if (info != null) {
+                        paths[i] = info.path();
+                        isDir[i] = info.isDirectory();
+                        isJar[i] = !info.isDirectory() && raw.endsWith(".jar") && info.isRegularFile();
+                    } else {
+                        Path p = Path.of(raw);
+                        paths[i] = p;
+                        boolean d = Files.isDirectory(p);
+                        isDir[i] = d;
+                        isJar[i] = !d && raw.endsWith(".jar") && Files.isRegularFile(p);
+                    }
+                }
+                return new PreparedRowClasspath(paths, isDir, isJar);
+            });
         }
 
         ClassMembershipInfo inspectClass(String className, Path classFile, AxiomRunner.ModuleClasspath row) {
@@ -1207,15 +1551,22 @@ public final class AxiomMain {
             String dotName = internalName.replace('/', '.');
             String entryRel = internalName + ".class";
             if (row != null) {
-                for (String cpEntry : row.rawEntries()) {
-                    Path p = Path.of(cpEntry);
-                    if (Files.isDirectory(p)) {
+                PreparedRowClasspath prepared = prepareRow(row);
+                Path[] paths = prepared.paths();
+                boolean[] isDir = prepared.isDir();
+                boolean[] isJar = prepared.isJar();
+                for (int i = 0; i < paths.length; i++) {
+                    Path p = paths[i];
+                    if (isDir[i]) {
                         Path candidate = p.resolve(entryRel);
                         if (Files.isRegularFile(candidate)) {
                             return parseClassFileCached(candidate, internalName);
                         }
-                    } else if (cpEntry.endsWith(".jar") && Files.isRegularFile(p)) {
-                        Set<String> entries = jarClassEntries.computeIfAbsent(p, HierarchyCache::readJarClassEntries);
+                    } else if (isJar[i]) {
+                        Set<String> entries = jarClassEntries.computeIfAbsent(p, jar -> {
+                            if (profile != null) profile.membershipJarIndexOpens.incrementAndGet();
+                            return readJarClassEntries(jar);
+                        });
                         if (entries.contains(entryRel)) {
                             String jarKey = p + "|" + internalName;
                             RawClassMeta hit = rawByPath.get(jarKey);
@@ -1409,8 +1760,21 @@ public final class AxiomMain {
             Path gradleFilterOut,
             Path gradleTasksOut,
             Path heavyOut,
-            Path buildStatus)
+            Path buildStatus,
+            boolean printProfileFlag,
+            Path profileOutFlag)
             throws IOException {
+        boolean printProfile = printProfileFlag || "1".equals(System.getenv("AXIOM_SELECT_PROFILE"));
+        Path profileOut = profileOutFlag;
+        if (profileOut == null) {
+            String envProfileOut = System.getenv("AXIOM_SELECT_PROFILE_OUT");
+            if (envProfileOut != null && !envProfileOut.isBlank()) {
+                profileOut = Path.of(envProfileOut);
+            }
+        }
+        if (profileOut != null) Files.deleteIfExists(profileOut);
+        SelectionProfile profile = (printProfile || profileOut != null) ? new SelectionProfile() : null;
+
         boolean haveManifest = manifestFile != null && Files.isRegularFile(manifestFile);
         if (heavyOut != null && !haveManifest) {
             // An empty --heavy-out would tell CI there is no heavy job to start, and the heavy tests would never run
@@ -1418,18 +1782,45 @@ public final class AxiomMain {
                     + " are heavy is read from the test classes the manifest lists"
                     + (manifestFile != null ? "; " + manifestFile + " does not exist" : ""));
         }
+        long tManifest0 = System.nanoTime();
         Map<String, AxiomRunner.ModuleClasspath> rows = haveManifest ? AxiomRunner.readManifest(manifestFile) : Map.of();
+        if (profile != null) {
+            profile.manifestReadMs = SelectionProfile.nanosToMs(System.nanoTime() - tManifest0);
+            profile.manifestRows = rows.size();
+            if (haveManifest) {
+                try {
+                    profile.manifestBytes = Files.size(manifestFile);
+                } catch (IOException ignored) {
+                }
+            }
+            profile.sampleHeap();
+        }
         if (buildStatus != null && !buildStatusAllows(buildStatus)) {
             return BuildStatus.EXIT_BUILD_NOT_SOUND;
         }
         long t0 = System.nanoTime();
-        SelectionResult res = computeSelection(repo, goldenFile, target, rows);
+        AxiomRunner.TestClassIndexes[] sharedIndexes = new AxiomRunner.TestClassIndexes[1];
+        SelectionResult res = computeSelection(repo, goldenFile, target, rows, profile, sharedIndexes);
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-        Set<String> filteredOut = new TreeSet<>();
-        Map<String, List<AxiomRunner.ClassLocation>> index =
-                haveManifest || gradleFilterOut != null || gradleTasksOut != null
-                        ? AxiomRunner.indexTestClassRows(rows, filteredOut) : Map.of();
+
+        long tPost0 = System.nanoTime();
+        Set<String> filteredOut;
+        Map<String, List<AxiomRunner.ClassLocation>> index;
+        if (haveManifest || gradleFilterOut != null || gradleTasksOut != null) {
+            if (sharedIndexes[0] != null) {
+                index = sharedIndexes[0].runnerIndex();
+                filteredOut = sharedIndexes[0].filteredOut();
+            } else {
+                filteredOut = new TreeSet<>();
+                index = AxiomRunner.indexTestClassRows(rows, filteredOut);
+            }
+        } else {
+            filteredOut = Set.of();
+            index = Map.of();
+        }
         List<String> unrunnable = new ArrayList<>();
+        int deletedCount = 0;
+        int patternFilteredCount = 0;
         if (haveManifest) {
             // A selected test that no test task of the manifest has never runs. If its class is gone
             // at HEAD, the test was deleted: leave it out. If the class still exists, its test task is
@@ -1452,6 +1843,8 @@ public final class AxiomMain {
                     unrunnable.add(tid);
                 }
             }
+            deletedCount = deleted.size();
+            patternFilteredCount = leftOutByPatterns.size();
             if (!deleted.isEmpty()) {
                 System.out.printf("[axiom] %d selected test(s) are in classes deleted at HEAD and are left out, e.g. %s%n",
                         deleted.size(), AxiomRunner.sampleOf(deleted, 3));
@@ -1542,8 +1935,10 @@ public final class AxiomMain {
             }
         }
 
+        int heavySelectedCount = 0;
         if (haveManifest) {
             HeavySelection heavy = heavySelection(res.toRun, index);
+            heavySelectedCount = heavy.tests().size();
             if (heavy.tests().isEmpty()) {
                 System.out.println("[axiom] No selected test is in a heavy class (ArchUnit): `axiom run --lane heavy` has nothing to run.");
             } else {
@@ -1558,6 +1953,19 @@ public final class AxiomMain {
                         heavyOut,
                         heavy.tests().isEmpty() ? "" : String.join("\n", heavy.tests()) + "\n",
                         StandardCharsets.UTF_8);
+            }
+        }
+        if (profile != null) {
+            profile.postSelectMs = SelectionProfile.nanosToMs(System.nanoTime() - tPost0);
+            profile.heavySelected = heavySelectedCount;
+            profile.deletedFiltered = deletedCount;
+            profile.patternFiltered = patternFilteredCount;
+            profile.finishTotal();
+            if (profileOut != null) {
+                profile.write(profileOut);
+            }
+            if (printProfile) {
+                System.out.println(profile.formatSummary());
             }
         }
         if (!unrunnable.isEmpty()) {
@@ -3093,8 +3501,10 @@ public final class AxiomMain {
             WitnessSet witnessSet,
             TaskEnvironments.Computed taskEnv,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
-            Map<String, String> outAtoms) {
-        Map<String, List<AxiomRunner.ClassLocation>> classIndex = null;
+            Map<String, String> outAtoms,
+            TaskEnvironments.ManifestContext manifestCtx) {
+        AxiomRunner.TestClassIndexes combinedIndexes = AxiomRunner.indexTestClassRowsCombined(manifestRows);
+        Map<String, List<AxiomRunner.ClassLocation>> classIndex = combinedIndexes.runnerIndex();
         Map<String, WitnessRecord> updatedRecords = new TreeMap<>();
         Map<String, List<String>> updatedUnsealed = new TreeMap<>(witnessSet.unsealedTests());
 
@@ -3169,9 +3579,9 @@ public final class AxiomMain {
         }
         // Record per-method baseline runnable (task, testId) membership with discovery hashes via
         // the exact same helper used by `select`, covering direct, inherited, nested, and witnessed tests.
-        Map<String, List<AxiomRunner.ClassLocation>> allIndex =
-                classIndex != null ? classIndex : AxiomRunner.indexTestClassRows(manifestRows);
-        outAtoms.putAll(computeTaskMemberships(outAtoms, updatedRecords.keySet(), manifestRows, taskEnv, allIndex));
+        outAtoms.putAll(computeTaskMemberships(
+                outAtoms, updatedRecords.keySet(), manifestRows, taskEnv,
+                classIndex, combinedIndexes.membershipIndex(), manifestCtx, null));
 
         return new WitnessSet(
                 updatedRecords,
@@ -3285,6 +3695,8 @@ public final class AxiomMain {
             "                                  (needs --manifest)",
             "      --build-status <file>       refuse (exit 3) unless the compile build succeeded (any failed",
             "                                  task refuses: write the stamp from a compile-only invocation)",
+            "      --profile                   print internal selection phase timings, counts, and byte totals",
+            "      --profile-out <file>        write selection phase timings as key=value lines (no local paths)",
             "",
             "  run      --manifest <classpaths.tsv> [flags]",
             "      --tests <ALL|@file|id,id>   what to run (default ALL: every test of --golden)",

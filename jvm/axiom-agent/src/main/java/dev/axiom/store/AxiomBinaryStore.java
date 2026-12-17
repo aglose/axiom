@@ -55,6 +55,9 @@ public final class AxiomBinaryStore {
         public final boolean[] testSealed;
         public final long[] testDurationUs;
         public final int[][] invertedIndex; // atomId -> sorted testIdx[]
+        public final boolean[] testHasNonTaskAtom;
+        public final boolean atomsStrictlyAscending;
+        private volatile java.util.SortedMap<String, String> hashedAtomView;
 
         IndexedStore(
                 String[] atomKeys,
@@ -63,7 +66,8 @@ public final class AxiomBinaryStore {
                 boolean[] testPassed,
                 boolean[] testSealed,
                 long[] testDurationUs,
-                int[][] invertedIndex) {
+                int[][] invertedIndex,
+                boolean[] testHasNonTaskAtom) {
             this.atomKeys = atomKeys;
             this.atomHashes = atomHashes;
             this.testIds = testIds;
@@ -71,7 +75,58 @@ public final class AxiomBinaryStore {
             this.testSealed = testSealed;
             this.testDurationUs = testDurationUs;
             this.invertedIndex = invertedIndex;
+            this.testHasNonTaskAtom = testHasNonTaskAtom;
+            this.atomsStrictlyAscending = AscendingMaps.isStrictlyAscending(atomKeys, atomKeys.length);
             this.atomKeyToId = new LazyAtomIds(atomKeys);
+        }
+
+        /** Looks up {@code key}'s index in {@link #atomKeys}, or {@code -1} if absent. */
+        public int findAtomId(String key) {
+            if (atomsStrictlyAscending) {
+                int idx = Arrays.binarySearch(atomKeys, key);
+                return idx >= 0 ? idx : -1;
+            }
+            Integer id = atomKeyToId.get(key);
+            return id == null ? -1 : id;
+        }
+
+        /**
+         * Inclusive-exclusive index range in {@link #atomKeys} of keys starting with {@code prefix}.
+         * Requires {@link #atomsStrictlyAscending}.
+         */
+        public int[] prefixRange(String prefix) {
+            int last = prefix.length() - 1;
+            if (last < 0 || prefix.charAt(last) == Character.MAX_VALUE) {
+                return new int[] {0, atomKeys.length};
+            }
+            String after = prefix.substring(0, last) + (char) (prefix.charAt(last) + 1);
+            int lo = lowerBound(atomKeys, 0, atomKeys.length, prefix);
+            int hi = lowerBound(atomKeys, lo, atomKeys.length, after);
+            return new int[] {lo, hi};
+        }
+
+        /**
+         * Compact naturally-sorted view of all non-empty hashed atoms in this store without
+         * building a {@link TreeMap}. Requires {@link #atomsStrictlyAscending}.
+         */
+        public java.util.SortedMap<String, String> hashedAtomMap() {
+            java.util.SortedMap<String, String> view = hashedAtomView;
+            if (view != null) return view;
+            int count = 0;
+            for (int i = 0; i < atomKeys.length; i++) {
+                if (!atomHashes[i].isEmpty()) count++;
+            }
+            int[] indices = null;
+            if (count != atomKeys.length) {
+                indices = new int[count];
+                int n = 0;
+                for (int i = 0; i < atomKeys.length; i++) {
+                    if (!atomHashes[i].isEmpty()) indices[n++] = i;
+                }
+            }
+            view = new SortedArrayAtomMap(atomKeys, atomHashes, indices, 0, count);
+            hashedAtomView = view;
+            return view;
         }
 
         /** Sub-millisecond BitSet union selection over changed canonical atom keys. */
@@ -248,6 +303,11 @@ public final class AxiomBinaryStore {
         }
     }
 
+    /** Reads a compact binary {@code .axb} store directly into an {@link IndexedStore} without materializing {@code atomKeyToId}. */
+    public static IndexedStore readIndexed(Path inFile) throws IOException {
+        return read(inFile);
+    }
+
     /** Reads a compact binary {@code .axb} store directly into an {@link IndexedStore}. */
     public static IndexedStore readBinary(Path inFile) throws IOException {
         IndexedStore store = read(inFile);
@@ -367,6 +427,7 @@ public final class AxiomBinaryStore {
                 testDurationUs[t] = readVarLong(dis);
             }
             int[][] inverted = new int[atomCount][];
+            boolean[] testHasNonTaskAtom = new boolean[testCount];
             int[] empty = new int[0];
             for (int a = 0; a < atomCount; a++) {
                 int len = readVarInt(dis);
@@ -375,14 +436,19 @@ public final class AxiomBinaryStore {
                 } else {
                     int[] arr = new int[len];
                     int prev = 0;
+                    boolean nonTask = !dev.axiom.hash.TaskEnvironments.isTaskEnvironmentAtom(atomKeys[a]);
                     for (int j = 0; j < len; j++) {
                         prev += readVarInt(dis);
                         arr[j] = prev;
+                        if (nonTask && prev >= 0 && prev < testCount) {
+                            testHasNonTaskAtom[prev] = true;
+                        }
                     }
                     inverted[a] = arr;
                 }
             }
-            return new IndexedStore(atomKeys, atomHashes, testIds, testPassed, testSealed, testDurationUs, inverted);
+            return new IndexedStore(
+                    atomKeys, atomHashes, testIds, testPassed, testSealed, testDurationUs, inverted, testHasNonTaskAtom);
         }
     }
 
@@ -694,6 +760,164 @@ public final class AxiomBinaryStore {
             val >>>= 7;
         }
         dos.writeByte((int) val);
+    }
+
+    private static int lowerBound(String[] keys, int lo, int hi, String target) {
+        int l = lo;
+        int r = hi;
+        while (l < r) {
+            int mid = (l + r) >>> 1;
+            if (keys[mid].compareTo(target) < 0) {
+                l = mid + 1;
+            } else {
+                r = mid;
+            }
+        }
+        return l;
+    }
+
+    /**
+     * Read-only naturally-sorted {@link java.util.SortedMap} backed by flat ascending key/value
+     * arrays (with optional indirection when some dictionary keys have empty hashes). Avoids
+     * allocating a million-node {@link TreeMap} while keeping {@code O(log N)} lookups and
+     * {@code subMap} views for {@link AtomDiff}, {@link AscendingMaps}, and metadata decoding.
+     */
+    private static final class SortedArrayAtomMap extends AbstractMap<String, String>
+            implements java.util.SortedMap<String, String> {
+        private final String[] keys;
+        private final String[] values;
+        private final int[] indices; // null when every entry in keys[] is included directly
+        private final int from;
+        private final int to;
+
+        SortedArrayAtomMap(String[] keys, String[] values, int[] indices, int from, int to) {
+            this.keys = keys;
+            this.values = values;
+            this.indices = indices;
+            this.from = from;
+            this.to = to;
+        }
+
+        private String keyAt(int pos) {
+            return keys[indices == null ? pos : indices[pos]];
+        }
+
+        private String valueAt(int pos) {
+            return values[indices == null ? pos : indices[pos]];
+        }
+
+        private int lowerBoundPos(String target) {
+            int l = from;
+            int r = to;
+            while (l < r) {
+                int mid = (l + r) >>> 1;
+                if (keyAt(mid).compareTo(target) < 0) {
+                    l = mid + 1;
+                } else {
+                    r = mid;
+                }
+            }
+            return l;
+        }
+
+        @Override
+        public int size() {
+            return to - from;
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return to <= from;
+        }
+
+        @Override
+        public String get(Object key) {
+            if (!(key instanceof String k)) return null;
+            int pos = lowerBoundPos(k);
+            return pos < to && keyAt(pos).equals(k) ? valueAt(pos) : null;
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            if (!(key instanceof String k)) return false;
+            int pos = lowerBoundPos(k);
+            return pos < to && keyAt(pos).equals(k);
+        }
+
+        @Override
+        public java.util.Comparator<? super String> comparator() {
+            return null;
+        }
+
+        @Override
+        public String firstKey() {
+            if (isEmpty()) throw new java.util.NoSuchElementException();
+            return keyAt(from);
+        }
+
+        @Override
+        public String lastKey() {
+            if (isEmpty()) throw new java.util.NoSuchElementException();
+            return keyAt(to - 1);
+        }
+
+        @Override
+        public java.util.SortedMap<String, String> subMap(String fromKey, String toKey) {
+            if (fromKey.compareTo(toKey) > 0) {
+                throw new IllegalArgumentException("fromKey > toKey");
+            }
+            int lo = lowerBoundPos(fromKey);
+            int hi = lowerBoundPos(toKey);
+            return new SortedArrayAtomMap(keys, values, indices, lo, Math.max(lo, hi));
+        }
+
+        @Override
+        public java.util.SortedMap<String, String> headMap(String toKey) {
+            int hi = lowerBoundPos(toKey);
+            return new SortedArrayAtomMap(keys, values, indices, from, hi);
+        }
+
+        @Override
+        public java.util.SortedMap<String, String> tailMap(String fromKey) {
+            int lo = lowerBoundPos(fromKey);
+            return new SortedArrayAtomMap(keys, values, indices, lo, to);
+        }
+
+        @Override
+        public Set<String> keySet() {
+            return new java.util.AbstractSet<>() {
+                @Override public int size() { return to - from; }
+                @Override public boolean contains(Object o) { return containsKey(o); }
+                @Override public java.util.Iterator<String> iterator() {
+                    return new java.util.Iterator<>() {
+                        private int pos = from;
+                        @Override public boolean hasNext() { return pos < to; }
+                        @Override public String next() {
+                            if (pos >= to) throw new java.util.NoSuchElementException();
+                            return keyAt(pos++);
+                        }
+                    };
+                }
+            };
+        }
+
+        @Override
+        public Set<Map.Entry<String, String>> entrySet() {
+            return new java.util.AbstractSet<>() {
+                @Override public int size() { return to - from; }
+                @Override public java.util.Iterator<Map.Entry<String, String>> iterator() {
+                    return new java.util.Iterator<>() {
+                        private int pos = from;
+                        @Override public boolean hasNext() { return pos < to; }
+                        @Override public Map.Entry<String, String> next() {
+                            if (pos >= to) throw new java.util.NoSuchElementException();
+                            int p = pos++;
+                            return new AbstractMap.SimpleImmutableEntry<>(keyAt(p), valueAt(p));
+                        }
+                    };
+                }
+            };
+        }
     }
 
     private static long readVarLong(DataInputStream dis) throws IOException {

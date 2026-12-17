@@ -1,17 +1,22 @@
 package dev.axiom.hash;
 
 import dev.axiom.boot.AxiomProbes;
+import dev.axiom.cli.SelectionProfile;
 import dev.axiom.runner.AxiomRunner;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringReader;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.DigestException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -28,9 +33,12 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
 import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
@@ -73,14 +81,210 @@ public final class TaskEnvironments {
     public static final String TENV_TASK_PREFIX = "TENV_TASK|";
     public static final String TENV_ENTRY_PREFIX = "TENV_ENTRY|";
     /** Digest of an empty {@code cbytesMd} stream (every packaged/directory class matched a unique loose copy). */
-    static final String EMPTY_CBYTES_DIGEST = sha256Hex16(new byte[0]);
+    static final String EMPTY_CBYTES_DIGEST = hex16(sha256().digest(new byte[0]));
 
     private static final String REPO_PLACEHOLDER = "<REPO>";
     private static final int FINGERPRINT_VERSION = 4;
+    private static final int MOD_JAR_CACHE_MAGIC = 0x41584D4A; // "AXMJ"
+    private static final int MOD_JAR_CACHE_VERSION = 1;
+    private static final int MAX_MOD_JAR_CACHE_ENTRIES = 4_000;
+    private static final int MAX_MOD_JAR_CACHE_CLASSES = 300_000;
 
     /** In-process mirror of the content-addressed canonical ZIP digest cache: rawSHA256 -> canonicalDigest. */
     private static final ConcurrentHashMap<String, String> ZIP_DIGEST_CACHE = new ConcurrentHashMap<>();
-    private static volatile boolean zipCacheLoaded = false;
+    private static volatile Path loadedZipCachePath = null;
+
+    /** Content-addressed structural cache for repo module JARs keyed by full raw SHA-256. */
+    private record CachedModJar(
+            String allVerifiedFullDigest,
+            String manifestDigest,
+            String resourcesDigest,
+            String inventoryDigest,
+            String[] classNames,
+            String[] classRawHashes) {}
+
+    private static final ConcurrentHashMap<String, CachedModJar> MOD_JAR_CACHE = new ConcurrentHashMap<>();
+    private static volatile Path loadedModJarCachePath = null;
+
+    /** Per-thread reusable SHA-256 and I/O buffers to avoid per-entry allocations and provider lookups. */
+    private static final class DigestScratch {
+        private static final char[] HEX = "0123456789abcdef".toCharArray();
+        final MessageDigest sha256;
+        final byte[] ioBuf = new byte[32768];
+        final byte[] intBuf = new byte[4];
+        final byte[] digestBuf = new byte[32];
+        final char[] hex32 = new char[32];
+        final char[] hex64 = new char[64];
+
+        DigestScratch() {
+            this.sha256 = sha256();
+        }
+
+        String hashHex16(byte[] data) {
+            sha256.reset();
+            sha256.update(data);
+            return finishHex16(sha256);
+        }
+
+        String finishHex16(MessageDigest md) {
+            try {
+                md.digest(digestBuf, 0, digestBuf.length);
+            } catch (DigestException e) {
+                throw new IllegalStateException(e);
+            }
+            for (int i = 0; i < 16; i++) {
+                int v = digestBuf[i] & 0xFF;
+                hex32[i * 2] = HEX[v >>> 4];
+                hex32[i * 2 + 1] = HEX[v & 0x0F];
+            }
+            return new String(hex32);
+        }
+
+        String finishHexFull(MessageDigest md) {
+            try {
+                md.digest(digestBuf, 0, digestBuf.length);
+            } catch (DigestException e) {
+                throw new IllegalStateException(e);
+            }
+            for (int i = 0; i < 32; i++) {
+                int v = digestBuf[i] & 0xFF;
+                hex64[i * 2] = HEX[v >>> 4];
+                hex64[i * 2 + 1] = HEX[v & 0x0F];
+            }
+            return new String(hex64);
+        }
+    }
+
+    private static final ThreadLocal<DigestScratch> SCRATCH = ThreadLocal.withInitial(DigestScratch::new);
+
+    /**
+     * Validated, deduplicated classpath entry metadata shared across {@link #manifestCoveredClassDirs},
+     * {@link #computeDetailed}, {@link TaskEnvironmentAnalysis}, and membership discovery so every
+     * unique classpath path is resolved and classified once per selection.
+     */
+    public static final class ManifestContext {
+        public record EntryInfo(
+                String rawEntry,
+                Path path,
+                Path realPath,
+                boolean exists,
+                boolean isDirectory,
+                boolean isRegularFile,
+                String relPath,
+                EntryKind kind) {}
+
+        private final Path rawRepo;
+        private final Path realRepo;
+        private final List<String> repoPrefixes;
+        private final Map<String, EntryInfo> entriesByRaw;
+        private final Map<Path, Path> realPathCache;
+        private final Set<String> coveredClassDirs;
+        private final int totalEntries;
+
+        ManifestContext(
+                Path rawRepo,
+                Path realRepo,
+                List<String> repoPrefixes,
+                Map<String, EntryInfo> entriesByRaw,
+                Map<Path, Path> realPathCache,
+                Set<String> coveredClassDirs,
+                int totalEntries) {
+            this.rawRepo = rawRepo;
+            this.realRepo = realRepo;
+            this.repoPrefixes = repoPrefixes;
+            this.entriesByRaw = entriesByRaw;
+            this.realPathCache = realPathCache;
+            this.coveredClassDirs = coveredClassDirs;
+            this.totalEntries = totalEntries;
+        }
+
+        public Set<String> coveredClassDirs() {
+            return coveredClassDirs;
+        }
+
+        public int totalEntries() {
+            return totalEntries;
+        }
+
+        public int uniqueEntries() {
+            return entriesByRaw.size();
+        }
+
+        public EntryInfo entryInfo(String rawEntry) {
+            return entriesByRaw.get(rawEntry);
+        }
+
+        public Path resolveRealPath(String rawEntry) {
+            EntryInfo info = entriesByRaw.get(rawEntry);
+            return info != null ? info.realPath() : TaskEnvironments.realPath(Path.of(rawEntry));
+        }
+
+        Path rawRepo() {
+            return rawRepo;
+        }
+
+        Path realRepo() {
+            return realRepo;
+        }
+
+        List<String> repoPrefixes() {
+            return repoPrefixes;
+        }
+
+        Map<Path, Path> realPathCache() {
+            return realPathCache;
+        }
+    }
+
+    /**
+     * Resolves and classifies every unique classpath entry in {@code manifestRows} once, in parallel.
+     */
+    public static ManifestContext prepareManifestContext(
+            Path repoRoot, Map<String, AxiomRunner.ModuleClasspath> manifestRows) {
+        Path rawRepo = repoRoot.toAbsolutePath().normalize();
+        Path realRepo = realPath(repoRoot);
+        List<String> repoPrefixes = buildRepoPrefixes(rawRepo, realRepo);
+        if (manifestRows == null || manifestRows.isEmpty()) {
+            return new ManifestContext(rawRepo, realRepo, repoPrefixes, Map.of(), new HashMap<>(), Set.of(), 0);
+        }
+        Set<String> uniqueRaw = new LinkedHashSet<>(2048);
+        int total = 0;
+        for (AxiomRunner.ModuleClasspath row : manifestRows.values()) {
+            List<String> rawEntries = row.rawEntries();
+            total += rawEntries.size();
+            uniqueRaw.addAll(rawEntries);
+        }
+        List<String> uniqueList = new ArrayList<>(uniqueRaw);
+        List<ManifestContext.EntryInfo> resolved = uniqueList.parallelStream()
+                .map(rawEntry -> classifyRawEntry(rawEntry, realRepo))
+                .toList();
+        Map<String, ManifestContext.EntryInfo> byRaw = new HashMap<>(resolved.size() * 2);
+        Map<Path, Path> realPaths = new HashMap<>(resolved.size() * 2);
+        Set<String> coveredDirs = new java.util.HashSet<>();
+        for (ManifestContext.EntryInfo info : resolved) {
+            byRaw.put(info.rawEntry(), info);
+            realPaths.put(info.path(), info.realPath());
+            if (info.kind() == EntryKind.REPO_CLASSES_DIR && info.relPath() != null) {
+                coveredDirs.add(info.relPath());
+            }
+        }
+        return new ManifestContext(rawRepo, realRepo, repoPrefixes, byRaw, realPaths, coveredDirs, total);
+    }
+
+    private static ManifestContext.EntryInfo classifyRawEntry(String rawEntry, Path realRepo) {
+        Path p = Path.of(rawEntry);
+        Path realP = realPath(p);
+        boolean isDir = Files.isDirectory(realP);
+        boolean isFile = !isDir && Files.isRegularFile(realP);
+        boolean exists = isDir || isFile || Files.exists(realP);
+        String rel = repoRelative(realRepo, realP);
+        if (rel == null || isWorkspaceGradleCache(rel)) {
+            return new ManifestContext.EntryInfo(
+                    rawEntry, p, realP, exists, isDir, isFile, null, EntryKind.EXTERNAL_CONTENT);
+        }
+        EntryKind kind = classifyRepoEntry(realP, rel, isDir);
+        return new ManifestContext.EntryInfo(rawEntry, p, realP, exists, isDir, isFile, rel, kind);
+    }
 
     private TaskEnvironments() {}
 
@@ -258,20 +462,42 @@ public final class TaskEnvironments {
             Map<String, Set<String>> looseClassByteHashes,
             Map<String, String> looseFileByteHashes,
             boolean retainInventories) {
+        return computeDetailed(
+                repoRoot, manifestRows, looseClassByteHashes, looseFileByteHashes, retainInventories, null, null);
+    }
+
+    /**
+     * Computes {@code TASK:} and {@code TASK_RES:} atoms reusing an existing {@link ManifestContext}
+     * and optionally recording per-category timings/counts into {@code profile}.
+     */
+    public static Computed computeDetailed(
+            Path repoRoot,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            Map<String, Set<String>> looseClassByteHashes,
+            Map<String, String> looseFileByteHashes,
+            boolean retainInventories,
+            ManifestContext sharedContext,
+            SelectionProfile profile) {
         if (manifestRows == null || manifestRows.isEmpty()) {
             return new Computed(Map.of(), Map.of(), Map.of(), Map.of());
         }
-        ensureZipCacheLoaded();
+        boolean cacheEnabled = !isCacheDisabled();
+        if (cacheEnabled) {
+            ensureZipCacheLoaded();
+            if (!retainInventories) {
+                ensureModJarCacheLoaded();
+            }
+        }
 
-        Path rawRepo = repoRoot.toAbsolutePath().normalize();
-        Path realRepo = realPath(repoRoot);
-        List<String> repoPrefixes = buildRepoPrefixes(rawRepo, realRepo);
+        ManifestContext ctx = sharedContext != null
+                ? sharedContext : prepareManifestContext(repoRoot, manifestRows);
+        Path realRepo = ctx.realRepo();
+        List<String> repoPrefixes = ctx.repoPrefixes();
         Map<String, Set<String>> trackedLoose = looseClassByteHashes == null ? Map.of() : looseClassByteHashes;
         Map<String, String> trackedFiles = looseFileByteHashes == null ? Map.of() : looseFileByteHashes;
 
-        // Memoize filesystem resolution and classification across Pass 1 and Pass 2.
-        Map<Path, Path> realPathCache = new HashMap<>(2048);
-        Map<Path, ClassifiedEntry> classCache = new HashMap<>(2048);
+        Map<Path, Path> realPathCache = new HashMap<>(ctx.realPathCache());
+        Map<String, ClassifiedEntry> classCache = new HashMap<>(ctx.uniqueEntries() * 2 + 16);
 
         record HashJob(EntryKind kind, Path realEntryPath, Path moduleDir, String relPath) {}
 
@@ -297,40 +523,47 @@ public final class TaskEnvironments {
                 }
             }
             for (String rawEntry : row.rawEntries()) {
-                Path entryPath = Path.of(rawEntry);
-                ClassifiedEntry classified = classCache.computeIfAbsent(entryPath, p -> {
-                    Path realP = realPathCache.computeIfAbsent(p, TaskEnvironments::realPath);
-                    String rel = repoRelative(realRepo, realP);
-                    if (rel == null || isWorkspaceGradleCache(rel)) {
-                        return new ClassifiedEntry(EntryKind.EXTERNAL_CONTENT, realP, null);
+                ClassifiedEntry classified = classCache.computeIfAbsent(rawEntry, r -> {
+                    ManifestContext.EntryInfo info = ctx.entryInfo(r);
+                    if (info != null) {
+                        return new ClassifiedEntry(info.kind(), info.realPath(), info.relPath());
                     }
-                    return new ClassifiedEntry(classifyRepoEntry(realP, rel), realP, rel);
+                    ManifestContext.EntryInfo fresh = classifyRawEntry(r, realRepo);
+                    realPathCache.putIfAbsent(fresh.path(), fresh.realPath());
+                    return new ClassifiedEntry(fresh.kind(), fresh.realPath(), fresh.relPath());
                 });
                 Path modDir = classified.kind() == EntryKind.REPO_UNIT_TEST_CONFIG ? row.moduleDir() : null;
                 uniqueJobs.add(new HashJob(classified.kind(), classified.realPath(), modDir, classified.relPath()));
             }
         }
+        if (profile != null) {
+            profile.taskRows = rows.size();
+            profile.taskUniqueJobs = uniqueJobs.size();
+        }
 
         // Hash all unique jobs in parallel.
-        boolean[] cacheDirty = {false};
+        AtomicBoolean zipCacheDirty = new AtomicBoolean(false);
+        AtomicBoolean modJarCacheDirty = new AtomicBoolean(false);
         uniqueJobs.parallelStream().forEach(job -> {
             if (job.kind() == EntryKind.REPO_UNIT_TEST_CONFIG) {
-                UnitTestConfigPair d = hashUnitTestConfigPair(job.realEntryPath(), job.moduleDir(), repoPrefixes, cacheDirty);
+                UnitTestConfigPair d = hashUnitTestConfigPair(
+                        job.realEntryPath(), job.moduleDir(), repoPrefixes, zipCacheDirty, cacheEnabled, profile);
                 utCfgDigests.put(job, d);
                 jobDigests.put(job, d.taskConfigDigest());
             } else if (job.kind() == EntryKind.REPO_MOD_JAR) {
                 TaskEnvironmentAnalysis.EntryBreakdown b = hashModuleJarSupplementsDetailed(
-                        job.realEntryPath(), trackedLoose, retainInventories);
+                        job.realEntryPath(), trackedLoose, retainInventories, modJarCacheDirty, cacheEnabled, profile);
                 jobBreakdowns.put(job, b);
                 jobDigests.put(job, b.fullDigest());
             } else if (job.kind() == EntryKind.REPO_CLASSES_DIR) {
                 TaskEnvironmentAnalysis.EntryBreakdown b = hashClassesDirSupplementsDetailed(
-                        job.realEntryPath(), job.relPath(), trackedLoose, trackedFiles, retainInventories);
+                        job.realEntryPath(), job.relPath(), trackedLoose, trackedFiles, retainInventories, profile);
                 jobBreakdowns.put(job, b);
                 jobDigests.put(job, b.fullDigest());
             } else {
                 String digest = switch (job.kind()) {
-                    case EXTERNAL_CONTENT, REPO_FULL_CONTENT -> hashPathContent(job.realEntryPath(), cacheDirty);
+                    case EXTERNAL_CONTENT, REPO_FULL_CONTENT ->
+                            hashPathContent(job.realEntryPath(), zipCacheDirty, cacheEnabled, profile);
                     case REPO_R_JAR -> hashRJarSchema(job.realEntryPath());
                     case REPO_RESOURCE_DIR -> hashResourceDir(job.realEntryPath());
                     case REPO_MOD_JAR, REPO_CLASSES_DIR, REPO_UNIT_TEST_CONFIG -> "";
@@ -338,8 +571,11 @@ public final class TaskEnvironments {
                 jobDigests.put(job, digest);
             }
         });
-        if (cacheDirty[0]) {
+        if (cacheEnabled && zipCacheDirty.get()) {
             persistZipCache();
+        }
+        if (cacheEnabled && modJarCacheDirty.get()) {
+            persistModJarCache();
         }
 
         // Pass 2: assemble each task's canonical length-prefixed fingerprint deterministically.
@@ -423,7 +659,7 @@ public final class TaskEnvironments {
             MessageDigest resMd = null;
             List<TaskEnvironmentAnalysis.TaskEntryRef> entryRefs = new ArrayList<>(row.rawEntries().size());
             for (String rawEntry : row.rawEntries()) {
-                ClassifiedEntry classified = classCache.get(Path.of(rawEntry));
+                ClassifiedEntry classified = classCache.get(rawEntry);
                 if (classified == null) continue;
                 Path modDir = classified.kind() == EntryKind.REPO_UNIT_TEST_CONFIG ? row.moduleDir() : null;
                 HashJob job = new HashJob(classified.kind(), classified.realPath(), modDir, classified.relPath());
@@ -559,10 +795,10 @@ public final class TaskEnvironments {
                 || norm.contains("/.gradle/wrapper/");
     }
 
-    private static EntryKind classifyRepoEntry(Path entryPath, String rel) {
+    private static EntryKind classifyRepoEntry(Path entryPath, String rel, boolean isDirectory) {
         String norm = rel.replace('\\', '/');
         boolean underBuild = norm.startsWith("build/") || norm.contains("/build/");
-        if (Files.isDirectory(entryPath)) {
+        if (isDirectory) {
             if (Files.isRegularFile(entryPath.resolve("com/android/tools/test_config.properties"))) {
                 return EntryKind.REPO_UNIT_TEST_CONFIG;
             }
@@ -609,20 +845,7 @@ public final class TaskEnvironments {
         if (manifestRows == null || manifestRows.isEmpty()) {
             return Set.of();
         }
-        Path realRepo = realPath(repoRoot);
-        Set<String> dirs = new java.util.HashSet<>();
-        for (AxiomRunner.ModuleClasspath row : manifestRows.values()) {
-            for (String rawEntry : row.rawEntries()) {
-                Path realP = realPath(Path.of(rawEntry));
-                if (!Files.isDirectory(realP)) continue;
-                String rel = repoRelative(realRepo, realP);
-                if (rel == null || isWorkspaceGradleCache(rel)) continue;
-                if ((rel.startsWith("build/") || rel.contains("/build/")) && isCoveredCompiledClassesDir(rel)) {
-                    dirs.add(rel);
-                }
-            }
-        }
-        return dirs;
+        return prepareManifestContext(repoRoot, manifestRows).coveredClassDirs();
     }
 
     /** Directories under {@code build/} whose loose {@code .class} files are scanned by {@link AxiomCanonicalHasher}. */
@@ -632,6 +855,10 @@ public final class TaskEnvironments {
         }
         return normRel.contains("/build/classes/")
                 || normRel.startsWith("build/classes/")
+                || normRel.contains("/build/tmp/kotlin-classes/")
+                || normRel.startsWith("build/tmp/kotlin-classes/")
+                || normRel.contains("/build/tmp/kapt3/classes/")
+                || normRel.startsWith("build/tmp/kapt3/classes/")
                 || normRel.contains("/intermediates/built_in_kotlinc/")
                 || normRel.contains("/intermediates/javac/")
                 || normRel.contains("/generated/ksp/") && normRel.endsWith("/classes")
@@ -677,7 +904,7 @@ public final class TaskEnvironments {
             }
             return hex16(md.digest());
         } catch (IOException e) {
-            return hashPathContent(jarFile, new boolean[1]);
+            return hashPathContent(jarFile);
         }
     }
 
@@ -725,17 +952,54 @@ public final class TaskEnvironments {
      * </ul>
      */
     private static TaskEnvironmentAnalysis.EntryBreakdown hashModuleJarSupplementsDetailed(
-            Path jarFile, Map<String, Set<String>> looseClassByteHashes, boolean retainInventory) {
+            Path jarFile,
+            Map<String, Set<String>> looseClassByteHashes,
+            boolean retainInventory,
+            AtomicBoolean modJarCacheDirty,
+            boolean cacheEnabled,
+            SelectionProfile profile) {
+        RawFileDigest rawFile = null;
+        if (!retainInventory) {
+            try {
+                rawFile = readRawFileDigest(jarFile);
+                if (profile != null) {
+                    profile.taskModuleJars.incrementAndGet();
+                    profile.taskModuleJarBytes.addAndGet(rawFile.bytes());
+                }
+                if (cacheEnabled && rawFile.isZip()) {
+                    CachedModJar hit = MOD_JAR_CACHE.get(rawFile.sha256());
+                    if (hit != null && allClassesMatchUniqueLoose(hit, looseClassByteHashes)) {
+                        if (profile != null) profile.taskModJarCacheHits.incrementAndGet();
+                        return new TaskEnvironmentAnalysis.EntryBreakdown(
+                                hit.allVerifiedFullDigest(),
+                                hit.manifestDigest(),
+                                hit.resourcesDigest(),
+                                EMPTY_CBYTES_DIGEST,
+                                hit.inventoryDigest(),
+                                null,
+                                Map.of());
+                    }
+                }
+            } catch (IOException ignored) {
+                // Fall through to ZipFile / fallback handler below
+            }
+            if (profile != null) profile.taskModJarCacheMisses.incrementAndGet();
+        }
         try (ZipFile zip = new ZipFile(jarFile.toFile())) {
             List<ZipEntry> entries = sortedZipEntries(zip);
             MessageDigest md = sha256();
             MessageDigest manifestMd = sha256();
             MessageDigest resourcesMd = sha256();
             MessageDigest cbytesMd = sha256();
+            DigestScratch scratch = SCRATCH.get();
+            byte[] buf = scratch.ioBuf;
             TreeMap<String, Integer> inventory = retainInventory ? new TreeMap<>() : null;
             Map<String, String> removalEvidence = new HashMap<>();
             List<String> flatNames = retainInventory ? null : new ArrayList<>(Math.min(entries.size(), 1024));
-            byte[] buf = new byte[16384];
+            List<String> cachedClassHashes = (!retainInventory && cacheEnabled && rawFile != null && rawFile.isZip())
+                    ? new ArrayList<>(Math.min(entries.size(), 1024)) : null;
+            boolean allVerified = true;
+            boolean hasDuplicateClasses = false;
             int occurrence = 0;
             String prevName = null;
             for (ZipEntry entry : entries) {
@@ -753,13 +1017,21 @@ public final class TaskEnvironments {
                 if (name.endsWith(".class")) {
                     updateField(md, "CNAME", name);
                     updateInt(md, occurrence);
-                    byte[] bytes = readZipEntryBytes(zip, entry, buf);
-                    String rawHash = sha256Hex16(bytes);
+                    if (occurrence > 0) hasDuplicateClasses = true;
                     String internalName = name.substring(0, name.length() - 6);
+                    String rawHash;
+                    byte[] bytes = null;
+                    if (retainInventory) {
+                        bytes = readZipEntryBytes(zip, entry, buf);
+                        rawHash = scratch.hashHex16(bytes);
+                    } else {
+                        rawHash = hashZipEntryHex16(zip, entry, scratch);
+                    }
                     if (inventory != null) {
                         inventory.merge(internalName, 1, Integer::sum);
                     } else {
                         flatNames.add(internalName);
+                        if (cachedClassHashes != null) cachedClassHashes.add(rawHash);
                     }
                     Set<String> trackedHashes = looseClassByteHashes.get(internalName);
                     // Only omit raw bytes when there is a UNIQUE loose definition in the repo matching
@@ -767,6 +1039,7 @@ public final class TaskEnvironments {
                     // bytes so switching the JAR between tracked variants always invalidates TASK:.
                     boolean unverified = trackedHashes == null || trackedHashes.size() != 1 || !trackedHashes.contains(rawHash);
                     if (unverified) {
+                        allVerified = false;
                         updateField(md, "CBYTES", rawHash);
                     }
                     if (retainInventory && !unverified && occurrence == 0) {
@@ -788,20 +1061,59 @@ public final class TaskEnvironments {
                 updateInt(resourcesMd, occurrence);
                 updateLenPrefixed(resourcesMd, bytes);
             }
+            String fullDigest = scratch.finishHex16(md);
+            String manifestDigest = scratch.finishHex16(manifestMd);
+            String resourcesDigest = scratch.finishHex16(resourcesMd);
+            String cbytesDigest = scratch.finishHex16(cbytesMd);
             String invDigest = inventory != null ? hashInventory(inventory) : hashInventoryFromFlatNames(flatNames);
+            if (!retainInventory && cacheEnabled && rawFile != null && rawFile.isZip()
+                    && allVerified && !hasDuplicateClasses && cachedClassHashes != null
+                    && cachedClassHashes.size() == flatNames.size()) {
+                MOD_JAR_CACHE.put(rawFile.sha256(), new CachedModJar(
+                        fullDigest, manifestDigest, resourcesDigest, invDigest,
+                        flatNames.toArray(new String[0]),
+                        cachedClassHashes.toArray(new String[0])));
+                modJarCacheDirty.set(true);
+            }
             return new TaskEnvironmentAnalysis.EntryBreakdown(
-                    hex16(md.digest()),
-                    hex16(manifestMd.digest()),
-                    hex16(resourcesMd.digest()),
-                    hex16(cbytesMd.digest()),
+                    fullDigest,
+                    manifestDigest,
+                    resourcesDigest,
+                    cbytesDigest,
                     invDigest,
                     inventory,
                     removalEvidence);
         } catch (IOException e) {
-            String fallback = hashPathContent(jarFile, new boolean[1]);
+            String fallback = hashPathContent(jarFile, new AtomicBoolean(false), cacheEnabled, null);
             return new TaskEnvironmentAnalysis.EntryBreakdown(
                     fallback, fallback, fallback, fallback, "", null);
         }
+    }
+
+    private static boolean allClassesMatchUniqueLoose(
+            CachedModJar cached, Map<String, Set<String>> looseClassByteHashes) {
+        String[] names = cached.classNames();
+        String[] hashes = cached.classRawHashes();
+        for (int i = 0; i < names.length; i++) {
+            Set<String> tracked = looseClassByteHashes.get(names[i]);
+            if (tracked == null || tracked.size() != 1 || !tracked.contains(hashes[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String hashZipEntryHex16(ZipFile zip, ZipEntry entry, DigestScratch scratch) throws IOException {
+        MessageDigest entryMd = scratch.sha256;
+        entryMd.reset();
+        byte[] buf = scratch.ioBuf;
+        try (InputStream in = zip.getInputStream(entry)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                entryMd.update(buf, 0, n);
+            }
+        }
+        return scratch.finishHex16(entryMd);
     }
 
     /**
@@ -863,7 +1175,9 @@ public final class TaskEnvironments {
             String dirRelPath,
             Map<String, Set<String>> looseClassByteHashes,
             Map<String, String> looseFileByteHashes,
-            boolean retainInventory) {
+            boolean retainInventory,
+            SelectionProfile profile) {
+        if (profile != null) profile.taskClassesDirs.incrementAndGet();
         try {
             List<Path> files;
             try (Stream<Path> walk = Files.walk(dir)) {
@@ -875,6 +1189,8 @@ public final class TaskEnvironments {
             TreeMap<String, Integer> inventory = retainInventory ? new TreeMap<>() : null;
             List<String> flatNames = retainInventory ? null : new ArrayList<>(Math.min(files.size(), 1024));
             String relPrefix = (dirRelPath == null || dirRelPath.isEmpty()) ? "" : (dirRelPath + "/");
+            int looseReuses = 0;
+            int looseFallbacks = 0;
             for (Path f : files) {
                 String rel = dir.relativize(f).toString().replace('\\', '/');
                 if (rel.startsWith("META-INF/") && rel.endsWith(".kotlin_module")) continue;
@@ -889,7 +1205,14 @@ public final class TaskEnvironments {
                     // Reuse exact path-specific raw byte hash from AxiomCanonicalHasher when available.
                     String precomputed = (looseFileByteHashes != null && !looseFileByteHashes.isEmpty() && !relPrefix.isEmpty())
                             ? looseFileByteHashes.get(relPrefix + rel) : null;
-                    String h = precomputed != null ? precomputed : sha256Hex16(Files.readAllBytes(f));
+                    String h;
+                    if (precomputed != null) {
+                        h = precomputed;
+                        looseReuses++;
+                    } else {
+                        h = sha256Hex16(Files.readAllBytes(f));
+                        looseFallbacks++;
+                    }
                     Set<String> tracked = looseClassByteHashes.get(internalName);
                     if (tracked != null && tracked.size() == 1 && tracked.contains(h)) {
                         continue;
@@ -904,6 +1227,10 @@ public final class TaskEnvironments {
                 updateLenPrefixed(md, bytes);
                 updateField(supMd, "SUP", rel);
                 updateLenPrefixed(supMd, bytes);
+            }
+            if (profile != null) {
+                if (looseReuses > 0) profile.taskLooseHashReuses.addAndGet(looseReuses);
+                if (looseFallbacks > 0) profile.taskLooseHashFallbacks.addAndGet(looseFallbacks);
             }
             String invDigest = inventory != null ? hashInventory(inventory) : hashInventoryFromFlatNames(flatNames);
             return new TaskEnvironmentAnalysis.EntryBreakdown(
@@ -1025,7 +1352,12 @@ public final class TaskEnvironments {
     private record UnitTestConfigPair(String taskConfigDigest, String resourceApkDigest) {}
 
     private static UnitTestConfigPair hashUnitTestConfigPair(
-            Path configDir, Path moduleDir, List<String> repoPrefixes, boolean[] cacheDirty) {
+            Path configDir,
+            Path moduleDir,
+            List<String> repoPrefixes,
+            AtomicBoolean cacheDirty,
+            boolean cacheEnabled,
+            SelectionProfile profile) {
         Path propsFile = configDir.resolve("com/android/tools/test_config.properties");
         MessageDigest cfgMd = sha256();
         MessageDigest resMd = sha256();
@@ -1055,13 +1387,15 @@ public final class TaskEnvironments {
             if (resourceApkProp != null && !resourceApkProp.isBlank()) {
                 Path apkPath = resolveAgainstModule(resourceApkProp, moduleDir);
                 hasRes = true;
-                updateField(resMd, "resourceApk", Files.exists(apkPath) ? hashPathContent(apkPath, cacheDirty) : "MISSING");
+                updateField(resMd, "resourceApk",
+                        Files.exists(apkPath) ? hashPathContent(apkPath, cacheDirty, cacheEnabled, profile) : "MISSING");
             }
             String mergedAssetsProp = props.getProperty("android_merged_assets");
             if (mergedAssetsProp != null && !mergedAssetsProp.isBlank()) {
                 Path assetsPath = resolveAgainstModule(mergedAssetsProp, moduleDir);
                 hasRes = true;
-                updateField(resMd, "mergedAssets", Files.exists(assetsPath) ? hashPathContent(assetsPath, cacheDirty) : "MISSING");
+                updateField(resMd, "mergedAssets",
+                        Files.exists(assetsPath) ? hashPathContent(assetsPath, cacheDirty, cacheEnabled, profile) : "MISSING");
             }
             // Also hash any sibling files in configDir (e.g. junit-platform.properties placed
             // alongside com/android/tools/test_config.properties in a shared resource directory).
@@ -1101,10 +1435,39 @@ public final class TaskEnvironments {
      * </ul>
      */
     static String hashPathContent(Path path) {
-        return hashPathContent(path, new boolean[1]);
+        return hashPathContent(path, new AtomicBoolean(false), !isCacheDisabled(), null);
     }
 
-    private static String hashPathContent(Path path, boolean[] cacheDirty) {
+    private record RawFileDigest(String sha256, long bytes, boolean isZip) {}
+
+    private static RawFileDigest readRawFileDigest(Path file) throws IOException {
+        DigestScratch scratch = SCRATCH.get();
+        MessageDigest md = scratch.sha256;
+        md.reset();
+        byte[] buf = scratch.ioBuf;
+        byte[] magic = new byte[4];
+        int magicLen = 0;
+        long total = 0L;
+        try (InputStream in = Files.newInputStream(file)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (magicLen < 4) {
+                    int take = Math.min(4 - magicLen, n);
+                    System.arraycopy(buf, 0, magic, magicLen, take);
+                    magicLen += take;
+                }
+                md.update(buf, 0, n);
+                total += n;
+            }
+        }
+        boolean isZip = magicLen == 4
+                && magic[0] == 'P' && magic[1] == 'K'
+                && ((magic[2] == 3 && magic[3] == 4) || (magic[2] == 5 && magic[3] == 6));
+        return new RawFileDigest(scratch.finishHexFull(md), total, isZip);
+    }
+
+    private static String hashPathContent(
+            Path path, AtomicBoolean cacheDirty, boolean cacheEnabled, SelectionProfile profile) {
         try {
             if (Files.isDirectory(path)) {
                 return hashDirectory(path);
@@ -1112,16 +1475,24 @@ public final class TaskEnvironments {
             if (!Files.isRegularFile(path)) {
                 return "missing";
             }
-            if (looksLikeZip(path)) {
-                String rawSha256 = sha256HexFull(path);
-                String cached = ZIP_DIGEST_CACHE.get(rawSha256);
-                if (cached != null) {
-                    return cached;
+            RawFileDigest raw = readRawFileDigest(path);
+            if (raw.isZip()) {
+                if (profile != null) {
+                    profile.taskExternalJars.incrementAndGet();
+                    profile.taskExternalJarBytes.addAndGet(raw.bytes());
                 }
+                if (cacheEnabled) {
+                    String cached = ZIP_DIGEST_CACHE.get(raw.sha256());
+                    if (cached != null) {
+                        if (profile != null) profile.taskZipCacheHits.incrementAndGet();
+                        return cached;
+                    }
+                }
+                if (profile != null) profile.taskZipCacheMisses.incrementAndGet();
                 try (ZipFile zip = new ZipFile(path.toFile())) {
                     List<ZipEntry> entries = sortedZipEntries(zip);
                     MessageDigest md = sha256();
-                    byte[] buf = new byte[16384];
+                    byte[] buf = SCRATCH.get().ioBuf;
                     int occurrence = 0;
                     String prevName = null;
                     for (ZipEntry entry : entries) {
@@ -1134,15 +1505,17 @@ public final class TaskEnvironments {
                         byte[] bytes = readZipEntryBytes(zip, entry, buf);
                         updateLenPrefixed(md, bytes);
                     }
-                    String canonical = hex16(md.digest());
-                    ZIP_DIGEST_CACHE.put(rawSha256, canonical);
-                    cacheDirty[0] = true;
+                    String canonical = SCRATCH.get().finishHex16(md);
+                    if (cacheEnabled) {
+                        ZIP_DIGEST_CACHE.put(raw.sha256(), canonical);
+                        cacheDirty.set(true);
+                    }
                     return canonical;
                 } catch (IOException ignored) {
-                    return rawSha256.substring(0, 32);
+                    return raw.sha256().substring(0, 32);
                 }
             }
-            return sha256HexFull(path).substring(0, 32);
+            return raw.sha256().substring(0, 32);
         } catch (IOException e) {
             return "unreadable:" + e.getClass().getSimpleName();
         }
@@ -1206,32 +1579,42 @@ public final class TaskEnvironments {
         return hex16(md.digest());
     }
 
-    // ---- Content-addressed canonical ZIP digest cache ---------------------------------------
+    // ---- Content-addressed canonical ZIP & module-JAR digest caches -------------------------
 
-    private static Path zipCacheFile() {
-        if ("1".equals(System.getenv("AXIOM_NO_CACHE")) || "true".equalsIgnoreCase(System.getProperty("axiom.noCache"))) {
-            return null;
-        }
+    private static boolean isCacheDisabled() {
+        return "1".equals(System.getenv("AXIOM_NO_CACHE"))
+                || "true".equalsIgnoreCase(System.getProperty("axiom.noCache"));
+    }
+
+    private static Path cacheDir() {
+        if (isCacheDisabled()) return null;
         String custom = System.getProperty("axiom.cacheDir");
         if (custom == null || custom.isBlank()) custom = System.getenv("AXIOM_CACHE_DIR");
-        Path dir;
         if (custom != null && !custom.isBlank()) {
-            dir = Path.of(custom);
-        } else {
-            String home = System.getProperty("user.home");
-            if (home == null || home.isBlank()) return null;
-            dir = Path.of(home, ".cache", "axiom");
+            return Path.of(custom);
         }
-        return dir.resolve("zip-digests-v" + FINGERPRINT_VERSION + ".tsv");
+        String home = System.getProperty("user.home");
+        if (home == null || home.isBlank()) return null;
+        return Path.of(home, ".cache", "axiom");
+    }
+
+    private static Path zipCacheFile() {
+        Path dir = cacheDir();
+        return dir == null ? null : dir.resolve("zip-digests-v" + FINGERPRINT_VERSION + ".tsv");
+    }
+
+    private static Path modJarCacheFile() {
+        Path dir = cacheDir();
+        return dir == null ? null : dir.resolve("modjar-digests-v" + FINGERPRINT_VERSION + ".bin");
     }
 
     private static void ensureZipCacheLoaded() {
-        if (zipCacheLoaded) return;
+        Path file = zipCacheFile();
+        if (file == null || file.equals(loadedZipCachePath)) return;
         synchronized (ZIP_DIGEST_CACHE) {
-            if (zipCacheLoaded) return;
-            zipCacheLoaded = true;
-            Path file = zipCacheFile();
-            if (file == null || !Files.isRegularFile(file)) return;
+            if (file.equals(loadedZipCachePath)) return;
+            loadedZipCachePath = file;
+            if (!Files.isRegularFile(file)) return;
             try (BufferedReader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
                 String line;
                 while ((line = r.readLine()) != null) {
@@ -1261,6 +1644,95 @@ public final class TaskEnvironments {
                     sb.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
                 }
                 Files.writeString(tmp, sb.toString(), StandardCharsets.UTF_8);
+                try {
+                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicUnsupported) {
+                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (IOException ignored) {
+                // Read-only home/cache dir: stay in-memory only
+            }
+        }
+    }
+
+    private static void ensureModJarCacheLoaded() {
+        Path file = modJarCacheFile();
+        if (file == null || file.equals(loadedModJarCachePath)) return;
+        synchronized (MOD_JAR_CACHE) {
+            if (file.equals(loadedModJarCachePath)) return;
+            loadedModJarCachePath = file;
+            if (!Files.isRegularFile(file)) return;
+            try (DataInputStream dis = new DataInputStream(
+                    new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file), 65536)))) {
+                if (dis.readInt() != MOD_JAR_CACHE_MAGIC) return;
+                if (dis.readInt() != MOD_JAR_CACHE_VERSION) return;
+                int count = dis.readInt();
+                if (count < 0 || count > MAX_MOD_JAR_CACHE_ENTRIES) return;
+                int totalClasses = 0;
+                for (int i = 0; i < count; i++) {
+                    String rawSha = dis.readUTF();
+                    String full = dis.readUTF();
+                    String mf = dis.readUTF();
+                    String res = dis.readUTF();
+                    String inv = dis.readUTF();
+                    int classCount = dis.readInt();
+                    if (classCount < 0 || totalClasses + classCount > MAX_MOD_JAR_CACHE_CLASSES) return;
+                    totalClasses += classCount;
+                    String[] names = new String[classCount];
+                    String[] hashes = new String[classCount];
+                    for (int c = 0; c < classCount; c++) {
+                        names[c] = dis.readUTF();
+                        hashes[c] = dis.readUTF();
+                    }
+                    if (rawSha.length() == 64) {
+                        MOD_JAR_CACHE.putIfAbsent(rawSha, new CachedModJar(full, mf, res, inv, names, hashes));
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Corrupt or truncated cache: ignore and recompute cleanly
+            }
+        }
+    }
+
+    private static void persistModJarCache() {
+        Path file = modJarCacheFile();
+        if (file == null || MOD_JAR_CACHE.isEmpty()) return;
+        synchronized (MOD_JAR_CACHE) {
+            try {
+                if (file.getParent() != null) Files.createDirectories(file.getParent());
+                Path tmp = file.resolveSibling(file.getFileName() + ".tmp." + ProcessHandle.current().pid());
+                List<Map.Entry<String, CachedModJar>> toWrite = new ArrayList<>();
+                int totalClasses = 0;
+                for (Map.Entry<String, CachedModJar> e : MOD_JAR_CACHE.entrySet()) {
+                    int n = e.getValue().classNames().length;
+                    if (toWrite.size() >= MAX_MOD_JAR_CACHE_ENTRIES
+                            || totalClasses + n > MAX_MOD_JAR_CACHE_CLASSES) {
+                        break;
+                    }
+                    toWrite.add(e);
+                    totalClasses += n;
+                }
+                try (DataOutputStream dos = new DataOutputStream(
+                        new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(tmp), 65536)))) {
+                    dos.writeInt(MOD_JAR_CACHE_MAGIC);
+                    dos.writeInt(MOD_JAR_CACHE_VERSION);
+                    dos.writeInt(toWrite.size());
+                    for (Map.Entry<String, CachedModJar> e : toWrite) {
+                        CachedModJar v = e.getValue();
+                        dos.writeUTF(e.getKey());
+                        dos.writeUTF(v.allVerifiedFullDigest());
+                        dos.writeUTF(v.manifestDigest());
+                        dos.writeUTF(v.resourcesDigest());
+                        dos.writeUTF(v.inventoryDigest());
+                        String[] names = v.classNames();
+                        String[] hashes = v.classRawHashes();
+                        dos.writeInt(names.length);
+                        for (int c = 0; c < names.length; c++) {
+                            dos.writeUTF(names[c]);
+                            dos.writeUTF(hashes[c]);
+                        }
+                    }
+                }
                 try {
                     Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
                 } catch (IOException atomicUnsupported) {
@@ -1461,7 +1933,12 @@ public final class TaskEnvironments {
     }
 
     private static void updateInt(MessageDigest md, int v) {
-        md.update(ByteBuffer.allocate(4).putInt(v).array());
+        byte[] b = SCRATCH.get().intBuf;
+        b[0] = (byte) (v >>> 24);
+        b[1] = (byte) (v >>> 16);
+        b[2] = (byte) (v >>> 8);
+        b[3] = (byte) v;
+        md.update(b, 0, 4);
     }
 
     private static MessageDigest sha256() {
@@ -1473,7 +1950,7 @@ public final class TaskEnvironments {
     }
 
     private static String sha256Hex16(byte[] data) {
-        return hex16(sha256().digest(data));
+        return SCRATCH.get().hashHex16(data);
     }
 
     private static String hex16(byte[] digest) {
