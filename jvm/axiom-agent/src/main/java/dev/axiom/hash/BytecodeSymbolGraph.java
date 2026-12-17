@@ -55,11 +55,9 @@ public final class BytecodeSymbolGraph {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                String p = file.toString();
+                String p = file.toString().replace('\\', '/');
                 if (p.endsWith(".class") && p.contains("/build/")
-                        && !p.contains("/transforms/")
-                        && !p.contains("/intermediates/dex")
-                        && !p.contains("/intermediates/runtime_library_classes")) {
+                        && !AxiomCanonicalHasher.isExcludedBuildClassPath(p)) {
                     if (targetFilter == null || targetFilter.isBlank()
                             || p.toLowerCase().contains("/" + targetFilter.toLowerCase() + "/")
                             || ("android".equalsIgnoreCase(targetFilter) && (p.contains("/androidHostTest/") || p.contains("/classes/kotlin/main/")))) {

@@ -30,6 +30,9 @@ dependencies {
     testImplementation("org.mockito:mockito-core:5.12.0")
     // Fixture-only: kotlin.Lazy, whose initializers the witness recorder follows
     testImplementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.0")
+    // Fixture-only: real JaCoCo offline instrumentation for off-classpath vs runtime coverage regression tests
+    testImplementation("org.jacoco:org.jacoco.core:0.8.14")
+    testImplementation("org.jacoco:org.jacoco.agent:0.8.14:runtime")
     // The init scripts under gradle/ run in nested builds of generated projects (ExportInitScriptTest)
     testImplementation(gradleTestKit())
 }
@@ -61,6 +64,9 @@ tasks.test {
     // The witness listener is on this module's own class path. Tests here open witness windows
     // of their own (AxiomProbes.beginTest), which must not overlap with windows for themselves.
     systemProperty("junit.platform.execution.listeners.deactivate", "dev.axiom.agent.AxiomJUnit5Listener")
+    // JacocoCoverageCopiesTest executes offline-instrumented fixture classes via jacoco-agent runtime;
+    // keep the test JVM from writing a stray jacoco.exec into the module working directory.
+    systemProperty("jacoco-agent.output", "none")
     // End-to-end tests fork a JVM under the built agent, as a capture does
     val bootJar = project(":jvm:axiom-boot").tasks.named<Jar>("jar")
     dependsOn(tasks.shadowJar, bootJar)
