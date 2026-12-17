@@ -63,7 +63,7 @@ fn main() {
                 run_select(&golden, &current);
             }
         }
-        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "audit" | "delta" | "apply-delta" | "attest" | "apksim-select" => {
+        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "audit" | "delta" | "apply-delta" | "attest" | "apksim-baseline" | "apksim-select" | "apksim-verify" => {
             delegate_to_jvm(&args[1..]);
         }
         other => {
@@ -633,7 +633,12 @@ fn print_usage() {
     println!("  axiom audit       --manifest <classpaths.tsv> --golden <golden.axb> [--sample 100] [--packages a.b] [--out <dir>]");
     println!("  axiom phase       --name <phase> [--log <file>] -- <command> [args...]   (records wall time and memory of one CI step)");
     println!("  axiom phase report [--log <file>] [--format text|markdown]");
-    println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-check|replay|delta|apply-delta|attest|apksim-select> [flags]");
+    println!("  axiom apksim-baseline --golden FILE --deps FILE --base-revision SHA --target NAME --variant NAME --out FILE");
+    println!("  axiom apksim-select --repo DIR --golden FILE --deps FILE [--inventory IDS] [--out FILTER] [--report FILE --target-revision SHA]");
+    println!("                      [--baseline FILE --base-revision SHA --target NAME --variant NAME] [--strict-build-files --diff-file FILE]");
+    println!("                      [--required IDS] [--max-cases N] [--max-time-ms N] [--durations TSV]");
+    println!("  axiom apksim-verify --report FILE --xml FILE_OR_DIR --target-revision SHA [--strict|--report-only] [--compare IDS] [--wall-ms N] [--out FILE]");
+    println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-check|replay|delta|apply-delta|attest> [flags]");
     println!("Exit codes: 0 ok | 1 test failures, requested tests that did not run, incomplete verification or error | 2 verify found soundness violations or audit an incomplete witness | 3 build status refused | 4 select --manifest: a selected test has no test task");
 }
 

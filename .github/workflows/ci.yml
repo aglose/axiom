@@ -18,11 +18,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.2'
-      - name: Build, test, and verify ASM relocation
+      - name: Build, test, and verify dependency relocation
         run: |
           gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-dsl:test :jvm:axiom-agent:shadowJar --console=plain
-          UNRELOCATED=$(jar tf jvm/axiom-agent/build/libs/axiom-agent-all.jar | grep '^org/objectweb/asm/' | wc -l | tr -d ' ')
-          echo "Unrelocated ASM classes: $UNRELOCATED"
+          UNRELOCATED=$(jar tf jvm/axiom-agent/build/libs/axiom-agent-all.jar | awk '/^(org\/objectweb\/asm|com\/google\/(gson|errorprone))\// {n++} END {print n+0}')
+          echo "Unrelocated dependency classes: $UNRELOCATED"
           test "$UNRELOCATED" -eq 0
 
   rust-cli:

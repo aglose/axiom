@@ -1,6 +1,7 @@
 package dev.axiom.cli;
 
 import dev.axiom.apksim.ApksimBridge;
+import dev.axiom.apksim.ApksimCli;
 import dev.axiom.hash.AxiomCanonicalHasher;
 import dev.axiom.hash.BytecodeSymbolGraph;
 import dev.axiom.hash.DynamicAtoms;
@@ -141,14 +142,9 @@ public final class AxiomMain {
                     target,
                     Path.of(require(flags, "out")),
                     flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null);
-            case "apksim-select" -> runApksimSelect(
-                    Path.of(require(flags, "repo")),
-                    Path.of(require(flags, "golden")),
-                    Path.of(require(flags, "deps")),
-                    target,
-                    flags.containsKey("out") ? Path.of(flags.get("out")) : null,
-                    flags.containsKey("strict-build-files"),
-                    flags.containsKey("diff-file") ? Path.of(flags.get("diff-file")) : null);
+            case "apksim-baseline", "apksim-select", "apksim-verify" -> {
+                return ApksimCli.run(cmd, flags);
+            }
             case "merge-check" -> runMergeCheck(
                     Path.of(require(flags, "golden")),
                     require(flags, "attestations"),
@@ -2102,35 +2098,15 @@ public final class AxiomMain {
             Path outFile,
             boolean strictBuildFiles,
             Path diffFile) throws IOException {
-        long t0 = System.nanoTime();
-        List<String> changedFiles = new ArrayList<>();
-        if (diffFile != null && Files.isRegularFile(diffFile)) {
-            for (String line : Files.readAllLines(diffFile, StandardCharsets.UTF_8)) {
-                if (line.startsWith("diff --git ")) {
-                    String[] parts = line.split(" ");
-                    if (parts.length >= 4 && parts[3].startsWith("b/")) {
-                        changedFiles.add(parts[3].substring(2));
-                    }
-                }
-            }
-        }
-        ApksimBridge.ApksimSelection sel = ApksimBridge.select(
-                repo, goldenFile, apksimDepsFile, target, strictBuildFiles, changedFiles);
-        long ms = (System.nanoTime() - t0) / 1_000_000L;
-        if (outFile != null) {
-            if (outFile.getParent() != null) Files.createDirectories(outFile.getParent());
-            Files.writeString(outFile, sel.amInstrumentClassArg(), StandardCharsets.UTF_8);
-        }
-        int total = sel.selectedTests().size() + sel.skippedTests().size();
-        double skipPct = total == 0 ? 0.0 : (100.0 * sel.skippedTests().size() / total);
-        System.out.printf(
-                "[axiom-apksim] Selected in %d ms | changedClasses=%d | RUN=%d | SKIP=%d (%.1f%%)%s%n",
-                ms, sel.changedClasses().size(), sel.selectedTests().size(), sel.skippedTests().size(), skipPct,
-                sel.fullSuiteFallback() ? (" | FALLBACK=" + sel.fallbackReason()) : "");
-        if (!sel.amInstrumentClassArg().isEmpty()) {
-            System.out.println("  -e class " + sel.amInstrumentClassArg());
-        }
-        return sel;
+        Map<String, String> flags = new LinkedHashMap<>();
+        flags.put("repo", repo.toString());
+        flags.put("golden", goldenFile.toString());
+        flags.put("deps", apksimDepsFile.toString());
+        if (target != null) flags.put("target", target);
+        if (outFile != null) flags.put("out", outFile.toString());
+        if (strictBuildFiles) flags.put("strict-build-files", "true");
+        if (diffFile != null) flags.put("diff-file", diffFile.toString());
+        return ApksimCli.select(flags);
     }
 
     private static int runVerify(Path repo, Path goldenFile, Path actualWitnessDir, String target) throws IOException {
@@ -3123,7 +3099,12 @@ public final class AxiomMain {
             "      --agent-jar, --boot-jar     the recorder to attach (default: this installation's)",
             "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
             "",
-            "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest, apksim-select,",
+            "  apksim-baseline --golden FILE --deps FILE --base-revision SHA --target NAME --variant NAME --out FILE",
+            "  apksim-select --repo DIR --golden FILE --deps FILE [--inventory IDS] [--out FILTER]",
+            "      [--baseline FILE --base-revision SHA --target NAME --variant NAME] [--report FILE --target-revision SHA]",
+            "      [--required IDS] [--max-cases N] [--max-time-ms N] [--durations TSV] [--strict-build-files --diff-file FILE]",
+            "  apksim-verify --report FILE --xml FILE_OR_DIR --target-revision SHA [--compare IDS] [--strict|--report-only] [--wall-ms N] [--out FILE]",
+            "  Also: daemon, daemon-run, stage1, graph, pack, replay, delta, apply-delta, attest,",
             "        merge-check.",
             "",
             "  Exit codes: 0 ok; 1 test failures, requested tests that did not run, incomplete verification or a",

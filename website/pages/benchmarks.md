@@ -113,3 +113,50 @@ When memory leaves no room for a normal worker next to a heavy class (or there i
 The job takes as long as before; the other tests' results and failures are known 2.6 and 4.2 times earlier.
 
 See [Soundness Proof](soundness.md) for the complete 50-mutation / 183,950-test breakdown.
+
+## 4. Matched Gradle and Greenlight measurements
+
+Both experiments used [Element X Android at 79b83b25](https://github.com/element-hq/element-x-android/commit/79b83b25962c3c209395c9f0e85010cdece2ff1b), macOS 26.1 arm64, 12 logical CPUs and 24 GiB RAM. Each number is the median of three local runs after one warm-up per mode. The experiments ran separately.
+
+### One JVM module
+
+Axiom 0.6.0, Temurin 21.0.6, Gradle 9.9.3, a four-worker cap for both Gradle and replay. The checkout was already compiled, with a warm daemon and configuration cache. Both Gradle test runs used `--offline --no-build-cache` and reran only the test task. The script checked the exact same 28 IDs across plain Gradle, capture and the snapshot. Replay accounted for all 28 passes. There were no ArchUnit tests in this module. See the generated project above for the lane comparison.
+
+| Step | Wall time | Peak sampled job RSS |
+|---|---:|---:|
+| Plain Gradle test | 2.753 s | 5.48 GiB |
+| Capture with class isolation | 3.790 s | 5.35 GiB |
+| Classpath export in a separate Gradle invocation | 0.576 s | 5.05 GiB |
+| Snapshot with task environments | 0.593 s | 5.02 GiB |
+| Pack | 0.147 s | 4.50 GiB |
+| Replay all 28 tests | 0.293 s | 4.56 GiB |
+| Select against the unchanged checkout | 0.551 s | 4.76 GiB |
+
+Refreshing the store took **5.104 s** (median of each run's combined capture, export, snapshot and pack times). Reusing it for an unchanged checkout took 0.551 s for selection, with no tests selected. That excludes checkout, compilation, export and artifact transfer. On changed builds include those costs and replay the selected tests. Keep the full-suite refresh job and the build-status check. Use the generated drift experiment above to measure how selection grows with an older store.
+
+Three Gradle daemons accounted for most of the sampled job RSS, including during replay. Axiom workers alone used about 68–71 MiB at the three replay peaks. Short steps can fall between samples. macOS has no Linux memory cgroup, and adding process RSS can count shared pages more than once. The job totals cannot be attributed to the replay JVM.
+
+### Greenlight on the full checkout
+
+Greenlight 0.4.2 (`0e721bf4b`, release build), 4,486 tracked Kotlin files, no library model, warm filesystem cache. Timings include JSON output. Peak RSS comes from macOS `/usr/bin/time -l` for the scan process. The temporary baseline was generated on this same revision.
+
+| Scan with ktlint enabled | Wall time | Peak RSS | Findings |
+|---|---:|---:|---:|
+| Default configuration | 0.497 s | 409.7 MiB | 9,696 |
+| Combined, baseline off | 0.491 s | 406.2 MiB | 9,696 |
+| Combined, baseline off, one thread | 2.293 s | 378.9 MiB | 9,696 |
+| Standard rules only, baseline off | 0.471 s | 25.2 MiB | 33 |
+| Standard rules only, baseline off, one thread | 1.006 s | 16.2 MiB | 33 |
+| Combined with the generated baseline | 0.494 s | 404.5 MiB | 0 |
+
+The script hashes sorted JSON diagnostics, including messages and locations. They matched across repetitions and worker counts within each rule configuration. One thread saved 27.3 MiB on combined scans at a cost of 1.802 s. Filtering through the baseline removed findings from the output with little effect on peak RSS. These measurements cover one checkout and leave the defaults unchanged.
+
+### Reproduce
+
+Use a dedicated checkout at the revision above, with the Android SDK and JDK configured and Gradle dependencies already cached. Run these commands from the Axiom checkout with the corresponding binaries on PATH. `matched.sh` expects a conventional `:module:test` task, its standard XML results directory and a new output directory outside the checkout. `greenlight.py` requires macOS and Python 3.9 or newer.
+
+```bash
+(cd "$ELEMENT" && ./gradlew --offline --no-build-cache --max-workers 4 :libraries:core:test)
+scripts/bench/matched.sh "$ELEMENT" :libraries:core "$OUTPUT" 3
+python3 scripts/bench/greenlight.py "$ELEMENT" 3
+```
