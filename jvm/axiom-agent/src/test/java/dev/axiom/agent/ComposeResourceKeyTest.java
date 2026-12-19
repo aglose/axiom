@@ -39,4 +39,14 @@ class ComposeResourceKeyTest {
         assertFalse(AxiomClassTransformer.isComposeStringResource("()Lorg/jetbrains/compose/resources/DrawableResource;"));
         assertFalse(AxiomClassTransformer.isComposeStringResource("()Lorg/jetbrains/compose/resources/FontResource;"));
     }
+
+    @Test
+    void methodsD8MovedOffAnInterfaceNameTheCompiledMethod() {
+        assertEquals("M:demo/Shape#area(I)V",
+                AxiomClassTransformer.compiledMethodAtom("demo/Shape$-CC", "$default$area", "(Ldemo/Shape;I)V"));
+        assertEquals("M:demo/Shape#of(I)Ldemo/Shape;",
+                AxiomClassTransformer.compiledMethodAtom("demo/Shape$-CC", "of", "(I)Ldemo/Shape;"));
+        assertEquals("M:demo/Shape#area(I)V",
+                AxiomClassTransformer.compiledMethodAtom("demo/Shape", "area", "(I)V"));
+    }
 }

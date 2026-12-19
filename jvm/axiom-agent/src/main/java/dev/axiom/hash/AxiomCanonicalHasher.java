@@ -389,6 +389,10 @@ public final class AxiomCanonicalHasher {
         final ConcurrentLinkedQueue<Path> xmlResourceFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> manifestFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> rawAssetFiles = new ConcurrentLinkedQueue<>();
+        /** Drawables, fonts and {@code files/} of Compose resources: one atom per key or path. */
+        final ConcurrentLinkedQueue<Path> composeFiles = new ConcurrentLinkedQueue<>();
+        /** What an installed app holds besides code and Compose resources ({@code ENV:android}). */
+        final ConcurrentLinkedQueue<Path> packagedFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> serviceFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> sourceFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Map.Entry<Path, IOException>> failures = new ConcurrentLinkedQueue<>();
@@ -436,6 +440,15 @@ public final class AxiomCanonicalHasher {
             String pathStr = file.toString().replace('\\', '/');
             if (withStats && pathStr.contains("/META-INF/services/")) {
                 serviceFiles.add(file);
+            }
+            if (!pathStr.contains("/build/")) {
+                if (pathStr.contains("/composeResources/")) {
+                    if (!pathStr.contains("/composeResources/values")) composeFiles.add(file);
+                } else if (pathStr.endsWith("/AndroidManifest.xml") || pathStr.contains("/res/")
+                        || pathStr.contains("/assets/") || pathStr.contains("/jniLibs/")
+                        || pathStr.contains("/META-INF/services/")) {
+                    packagedFiles.add(file);
+                }
             }
             if (pathStr.endsWith(".class") && pathStr.contains("/build/")) {
                 if (!isExcludedBuildClassPath(pathStr)) {
@@ -745,7 +758,11 @@ public final class AxiomCanonicalHasher {
 
         // Resources are read and hashed while the class atoms are merged
         ForkJoinTask<Map<String, String>> resources = ForkJoinTask.adapt(
-                () -> hashResources(repoRoot, xmlResourceFiles, manifestFiles, rawAssetFiles)).fork();
+                () -> {
+                    Map<String, String> atoms = hashResources(repoRoot, xmlResourceFiles, manifestFiles, rawAssetFiles);
+                    hashPackagedFiles(repoRoot, sorted(walk.composeFiles), sorted(walk.packagedFiles), atoms);
+                    return atoms;
+                }).fork();
         Map<String, String> atoms = mergeAtoms(classFiles);
         atoms.putAll(resources.join());
         Enclosures enclosures = (withStats && needEnclosures) ? new Enclosures(classFiles, atoms) : null;
@@ -928,6 +945,56 @@ public final class AxiomCanonicalHasher {
             atoms.put("ENV:robolectric", sha256Hex16(envDigest.toString().getBytes(StandardCharsets.UTF_8)));
         }
         return atoms;
+    }
+
+    /**
+     * The files an installed app carries beside its code:
+     * <ul>
+     *   <li>{@code R:compose:<key>} of a drawable or font: its bytes in every variant
+     *       ({@code drawable-dark/logo.xml}). A string of the same name shares the atom.</li>
+     *   <li>{@code R:compose-file:<path>}: a file read by path, as {@code Res.readBytes} names it.</li>
+     *   <li>{@code ENV:android}: manifests, Android resources, assets, {@code jniLibs} and service
+     *       registrations, as one. A Java resource is tracked by its lookup ({@code RES:}), not here.</li>
+     * </ul>
+     */
+    private static void hashPackagedFiles(
+            Path repoRoot, List<Path> composeFiles, List<Path> packagedFiles, Map<String, String> atoms) {
+        Map<String, StringBuilder> values = new TreeMap<>();
+        List<String> composeHashes = composeFiles.parallelStream().map(AxiomCanonicalHasher::hashBytes).toList();
+        for (int i = 0; i < composeFiles.size(); i++) {
+            String rel = repoRoot.relativize(composeFiles.get(i)).toString().replace('\\', '/');
+            String path = rel.substring(rel.indexOf("composeResources/") + "composeResources/".length());
+            String key;
+            if (path.startsWith("files/")) {
+                key = "R:compose-file:" + path;
+            } else {
+                String name = path.substring(path.lastIndexOf('/') + 1);
+                int dot = name.indexOf('.');
+                // The generated accessor turns what a Kotlin name cannot hold into an underscore
+                key = "R:compose:" + (dot > 0 ? name.substring(0, dot) : name).replace('-', '_').replace(' ', '_');
+            }
+            values.computeIfAbsent(key, k -> new StringBuilder())
+                    .append(rel).append('=').append(composeHashes.get(i)).append('\n');
+        }
+        values.forEach((key, digest) -> atoms.merge(
+                key, sha256Hex16(digest.toString().getBytes(StandardCharsets.UTF_8)),
+                (string, file) -> sha256Hex16((string + file).getBytes(StandardCharsets.UTF_8))));
+
+        if (packagedFiles.isEmpty()) return;
+        List<String> hashes = packagedFiles.parallelStream().map(AxiomCanonicalHasher::hashBytes).toList();
+        StringBuilder digest = new StringBuilder();
+        for (int i = 0; i < packagedFiles.size(); i++) {
+            digest.append(repoRoot.relativize(packagedFiles.get(i))).append('=').append(hashes.get(i)).append('\n');
+        }
+        atoms.put("ENV:android", sha256Hex16(digest.toString().getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static String hashBytes(Path file) {
+        try {
+            return sha256Hex16(Files.readAllBytes(file));
+        } catch (IOException e) {
+            return "unreadable";
+        }
     }
 
     /**
@@ -1238,7 +1305,7 @@ public final class AxiomCanonicalHasher {
 
             @Override
             public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
-                if ("Lkotlin/Metadata;".equals(desc)) return null;
+                if ("Lkotlin/Metadata;".equals(desc) || isSourcePositionAnnotation(desc)) return null;
                 out.reset();
                 out.writeUTF("CANN:" + desc + ":" + visible);
                 return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(out)) {
@@ -1299,6 +1366,9 @@ public final class AxiomCanonicalHasher {
                 return new MethodVisitor(Opcodes.ASM9) {
                     private boolean isTestMethod;
                     private int labelCount;
+                    /** Where the last string constant starts and ends in {@code out}. */
+                    private int stringStart = -1;
+                    private int stringEnd = -1;
 
                     /** Labels are numbered in the order this method first mentions them. */
                     private int labelId(Label l) {
@@ -1317,6 +1387,7 @@ public final class AxiomCanonicalHasher {
                         if (isTestAnnotation(desc)) {
                             isTestMethod = true;
                         }
+                        if (isSourcePositionAnnotation(desc)) return null;
                         writeStr("ANN:" + desc + ":" + visible);
                         return deterministicAnnotationVisitor(out);
                     }
@@ -1329,6 +1400,7 @@ public final class AxiomCanonicalHasher {
                         writeInt(opcode); writeStr(owner); writeStr(n); writeStr(d);
                     }
                     @Override public void visitMethodInsn(int opcode, String owner, String n, String d, boolean isIface) {
+                        if (out.len == stringEnd && isComposeSourceInformation(owner, n)) out.len = stringStart;
                         writeInt(opcode); writeStr(owner); writeStr(n); writeStr(d); writeInt(isIface ? 1 : 0);
                     }
                     @Override public void visitInvokeDynamicInsn(String n, String d, Handle bsm, Object... args) {
@@ -1360,6 +1432,10 @@ public final class AxiomCanonicalHasher {
                         int mark = out.beginUTF();
                         out.append("LDC:"); out.append(className); out.append(':'); out.append(text);
                         out.endUTF(mark);
+                        if (value instanceof String) {
+                            stringStart = mark;
+                            stringEnd = out.len;
+                        }
                     }
                     @Override public void visitIincInsn(int varIndex, int increment) { writeInt(132); writeInt(varIndex); writeInt(increment); }
                     @Override public void visitTableSwitchInsn(int min, int max, Label dflt, Label... labels) {
@@ -1418,6 +1494,27 @@ public final class AxiomCanonicalHasher {
             }
             outAtoms.accept("H:" + meta[0], out.hash(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
         }
+    }
+
+    /**
+     * Annotations that only say where in the source file code came from, as line numbers do: Kotlin's map
+     * of inlined lines and of a coroutine's suspension points (stack traces, debuggers), and the Compose
+     * compiler's offsets of a composable (live edit). They change with every line added above.
+     */
+    private static boolean isSourcePositionAnnotation(String desc) {
+        return "Lkotlin/jvm/internal/SourceDebugExtension;".equals(desc)
+                || "Lkotlin/coroutines/jvm/internal/DebugMetadata;".equals(desc)
+                || desc.startsWith("Landroidx/compose/runtime/internal/FunctionKeyMeta");
+    }
+
+    /**
+     * The Compose runtime's calls whose last argument is text for tools, with the line and offset of every
+     * call in the composable: the layout inspector's source information and the names of trace sections.
+     */
+    private static boolean isComposeSourceInformation(String owner, String name) {
+        return owner.startsWith("androidx/compose/runtime/Composer")
+                && ("sourceInformation".equals(name) || "sourceInformationMarkerStart".equals(name)
+                        || "traceEventStart".equals(name));
     }
 
     private static AnnotationVisitor deterministicAnnotationVisitor(Scratch out) {

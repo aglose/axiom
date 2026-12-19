@@ -202,6 +202,28 @@ axiom attest --repo <dir> --golden <base.axb> --witness-dir <pr-witness> --pr <i
 axiom merge-check --golden <golden.axb> --attestations <pr1.axp,pr2.axp> [--main-drift <atomCsv>]
 ```
 
+### Recording inside APKSim with the agent
+
+APKSim runs an APK on a JVM, so the capture agent can record its tests as it records host tests, down to the method, string, drawable and resource file. Pass it to every app process through APKSim's `--jvm` option, with one witness file per process:
+
+```bash
+python3 "$APKSIM/scripts/instrument.py" "$APP_APK" "$TEST_APK" --xml results.xml -- --jvm \
+  "-javaagent:$AXIOM_HOME/libexec/axiom-agent-all.jar=boot=$AXIOM_HOME/libexec/axiom-boot.jar,out=$PWD/witness/app-{pid}.jsonl,packages=com/example,isolation=jvm,env=android"
+axiom snapshot --repo . --target android --witness-dir witness --out golden.axg
+axiom pack --golden golden.axg --out golden.axb
+```
+
+On a change, build the same APKs and use the ordinary `axiom select --repo . --target android --golden golden.axb --out selected.txt`.
+
+- `{pid}` in `out=` is replaced by the process id, which keeps shards and restarted processes apart.
+- `env=android` makes every test depend on `ENV:android`: the manifests, Android resources, assets, `jniLibs` and `META-INF/services` files in the repository, as one value. A change to any of them selects every test. A Java resource (`src/*/resources`) is tracked when code in `packages=` looks it up.
+- `packages=` lists the code to follow, separated by `;`. Code compiled from the repository that is outside these packages leaves no witness, and a change to it selects nothing, so list every package of your own. Add the package of the generated Compose resource accessors when it is not under the app's own.
+- `isolation=jvm` says that test classes share a process, which is how APKSim runs them. The [limits of shared processes](soundness.md) apply: a value an earlier test left in a map held by a singleton is not followed. Keep a job that runs everything.
+- Library and plugin versions are not in these witnesses, because no Gradle classpath manifest describes an APK. Run every test when a build file, the version catalog or the APKSim version changes.
+- On macOS, APKSim's sandbox lets a process write only to the temporary directory, so put the witness files there.
+
+The `apksim-*` commands below work from APKSim's own class-level recording instead and need no agent.
+
 ### APKSim baseline, selection and verification
 
 Use a clean build of one variant for both artifacts. At the base revision, compile the app and instrumentation APKs, run the full APKSim suite with probes, and snapshot the **same compiled classes**. Use a fresh empty witness directory for an APKSim-only snapshot. APKSim supplies the test dependencies.

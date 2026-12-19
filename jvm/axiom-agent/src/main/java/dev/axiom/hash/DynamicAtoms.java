@@ -283,6 +283,23 @@ public final class DynamicAtoms {
         List<String> sources = null;
         for (String url : urls.split(" ")) {
             if (url.isBlank()) continue;
+            int digestAt = url.indexOf(AxiomProbes.SERVED_DIGEST);
+            if (digestAt >= 0) {
+                // Packaged in an app: it cannot be told which library or module it came from, so only
+                // a source file with the same content makes it trackable
+                String digest = url.substring(digestAt + AxiomProbes.SERVED_DIGEST.length());
+                if (sources == null) sources = index.sourcesNamed(name);
+                boolean same = false;
+                for (String source : sources) {
+                    // hashFile keeps the first half of the digest
+                    if (digest.length() == 64 && digest.startsWith(hashFile(index.repo().resolve(source)))) {
+                        same = true;
+                        break;
+                    }
+                }
+                if (!same) return noSourceReason;
+                continue;
+            }
             Path container = containerOf(url);
             if (container == null) return "RESOURCE_URL_UNSUPPORTED";
             String rel = repoRelative(index.repo(), container);

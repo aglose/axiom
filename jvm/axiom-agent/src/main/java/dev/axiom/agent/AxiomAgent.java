@@ -37,7 +37,8 @@ public final class AxiomAgent {
         }
 
         String outPath = opts.getOrDefault("out", System.getProperty("axiom.witness.out", "axiom-witnesses.jsonl"));
-        AxiomProbes.configureOutput(Path.of(outPath));
+        // {pid}: several processes of one run (apksim's shards, a process restarted after a crash)
+        AxiomProbes.configureOutput(Path.of(outPath.replace("{pid}", Long.toString(ProcessHandle.current().pid()))));
 
         String taskB64 = opts.get("taskB64");
         if (taskB64 != null && !taskB64.isBlank()) {
@@ -80,7 +81,7 @@ public final class AxiomAgent {
         // non-retransform-capable agents (such as JaCoCo's CoverageTransformer) first on the
         // original class bytes, preserving JaCoCo's CRC64 class IDs regardless of -javaagent order.
         inst.addTransformer(
-                new AxiomClassTransformer(includePrefixes, debug),
+                new AxiomClassTransformer(includePrefixes, debug, opts.get("env")),
                 inst.isRetransformClassesSupported());
 
         // Only isolated, unfiltered captures can attest that an optional ArchUnit dependency
