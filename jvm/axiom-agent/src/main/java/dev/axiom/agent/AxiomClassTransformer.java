@@ -43,10 +43,18 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
     private final List<String> includePrefixes;
     private final boolean debug;
+    /** {@code ENV:<env>}, recorded by every instrumented method; null: Robolectric's sandbox alone records one. */
+    private final String environmentAtom;
 
     public AxiomClassTransformer(List<String> includePrefixes, boolean debug) {
+        this(includePrefixes, debug, null);
+    }
+
+    /** @param env {@code android} when the tests run a packaged app ({@code ENV:android}); null otherwise */
+    public AxiomClassTransformer(List<String> includePrefixes, boolean debug, String env) {
         this.includePrefixes = includePrefixes;
         this.debug = debug;
+        this.environmentAtom = env == null || env.isBlank() ? null : "ENV:" + env.trim();
     }
 
     @Override
@@ -114,9 +122,11 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             // Still instrument default methods / companion static methods on interfaces below.
         }
         ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
-        int hierarchyAtomId = AxiomProbes.registerAtom("H:" + className);
+        int hierarchyAtomId = AxiomProbes.registerAtom(
+                "H:" + (className.endsWith("$-CC") ? className.substring(0, className.length() - 4) : className));
         registerSupers(hierarchyAtomId, cr);
-        int roboSandboxAtomId = inRobolectricSandbox ? AxiomProbes.registerAtom("ENV:robolectric") : -1;
+        int roboSandboxAtomId = environmentAtom != null ? AxiomProbes.registerAtom(environmentAtom)
+                : inRobolectricSandbox ? AxiomProbes.registerAtom("ENV:robolectric") : -1;
         boolean isComposeResClass = isComposeResourceAccessorClass(className);
 
         ClassVisitor cv = new ClassVisitor(Opcodes.ASM9, cw) {
@@ -187,7 +197,12 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     return mv;
                 }
 
-                int methodAtomId = isRoboBody ? -1 : AxiomProbes.registerAtom("M:" + className + "#" + name + descriptor);
+                int methodAtomId = isRoboBody ? -1
+                        : AxiomProbes.registerAtom(compiledMethodAtom(className, name, descriptor));
+                // Res.readBytes(path) and Res.getUri(path): the file named is what the caller depends on
+                boolean readsResourceFile = isComposeResClass && className.endsWith("/Res")
+                        && ("readBytes".equals(name) || "getUri".equals(name))
+                        && descriptor.startsWith("(Ljava/lang/String;");
                 // Record H:<className> on every non-trampoline method entry so even when <clinit> or
                 // fixture construction ran during an earlier test in the same JVM, this test still
                 // records a witness on H:<className> (which folds <clinit> + vtable + static fields).
@@ -200,6 +215,14 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     @Override
                     public void visitCode() {
                         super.visitCode();
+                        if (readsResourceFile) {
+                            mv.visitLdcInsn("R:compose-file:");
+                            mv.visitVarInsn(Opcodes.ALOAD, (access & Opcodes.ACC_STATIC) != 0 ? 0 : 1);
+                            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "concat",
+                                    "(Ljava/lang/String;)Ljava/lang/String;", false);
+                            mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "recordResourceFile",
+                                    "(Ljava/lang/String;)V", false);
+                        }
                         if (isClinit) {
                             // What the initializer runs is what every later reader of this
                             // class's static state depends on
@@ -1320,6 +1343,25 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
     static boolean isComposeResourceAccessorClass(String internalName) {
         return internalName.contains("/generated/resources/");
+    }
+
+    /**
+     * The atom of the compiled method that {@code className#name} comes from. D8 moves the bodies of
+     * an interface's default, static and private methods to a companion class {@code Foo$-CC} when the
+     * app's minSdk has no default methods; every other method keeps its name.
+     */
+    static String compiledMethodAtom(String className, String name, String descriptor) {
+        if (className.endsWith("$-CC")) {
+            String owner = className.substring(0, className.length() - "$-CC".length());
+            for (String moved : new String[] {"$default$", "$private$"}) {
+                String self = "(L" + owner + ";";
+                if (name.startsWith(moved) && descriptor.startsWith(self)) {
+                    return "M:" + owner + "#" + name.substring(moved.length()) + "(" + descriptor.substring(self.length());
+                }
+            }
+            return "M:" + owner + "#" + name + descriptor;
+        }
+        return "M:" + className + "#" + name + descriptor;
     }
 
     static boolean isAndroidRClass(String internalName) {

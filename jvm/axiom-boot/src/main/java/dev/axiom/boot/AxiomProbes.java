@@ -92,6 +92,8 @@ public final class AxiomProbes {
         int[] supers;
         /** Class: what its static initializer ran; one entry per time it ran (once per class loader). */
         Closure init;
+        /** Class: {@code R:} atoms of the resource files its code read; null if none (see {@link #recordResourceFile}). */
+        volatile Set<String> files;
     }
 
     // ---- Where hits go -------------------------------------------------------------------
@@ -559,6 +561,35 @@ public final class AxiomProbes {
     /** Records a key-level Android/Compose resource read ({@code R:<module>:<type>:<key>}). */
     public static void recordResourceKey(String atomKey) {
         current.extras().dynamicAtoms.add(atomKey);
+    }
+
+    /**
+     * A packaged resource file read by path ({@code Res.readBytes("files/a.json")}).
+     *
+     * <p>Code that decodes such a file nearly always keeps the result (a map of decoded pictures in
+     * an object), where a later test of the same process finds it without another read. No probe can
+     * see that, so the file is also recorded against the class that read it and the classes around
+     * it: every test that runs code of one of them depends on the file from then on.
+     */
+    public static void recordResourceFile(String atomKey) {
+        current.extras().dynamicAtoms.add(atomKey);
+        String reader = StackWalker.getInstance().walk(frames -> frames
+                .map(StackWalker.StackFrame::getClassName)
+                .filter(c -> !c.startsWith("dev.axiom.") && !c.contains(".generated.resources.")
+                        && ATOM_TO_ID.containsKey("H:" + c.replace('.', '/')))
+                .findFirst().orElse(null));
+        if (reader == null) return;
+        for (String c = reader.replace('.', '/'); ; c = c.substring(0, c.lastIndexOf('$'))) {
+            Integer id = ATOM_TO_ID.get("H:" + c);
+            if (id != null) {
+                synchronized (LOCK) {
+                    Meta m = metaFor(id);
+                    if (m.files == null) m.files = ConcurrentHashMap.newKeySet();
+                    m.files.add(atomKey);
+                }
+            }
+            if (c.lastIndexOf('$') <= c.lastIndexOf('/') + 1) return;
+        }
     }
 
     /** Records a negative lookup witness ({@code N:<kind>:<name>}) when a class/resource/service is absent. */
@@ -1318,7 +1349,7 @@ public final class AxiomProbes {
                     absolute = dot < 0 ? name : cn.substring(0, dot).replace('.', '/') + "/" + name;
                 }
                 java.net.URL u = c.getResource(name);
-                if (u != null) urls.append(u);
+                if (u != null) urls.append(served(u));
             } else {
                 ClassLoader loader = receiver instanceof ClassLoader
                         ? (ClassLoader) receiver : ClassLoader.getSystemClassLoader();
@@ -1326,11 +1357,11 @@ public final class AxiomProbes {
                     java.util.Enumeration<java.net.URL> found = loader.getResources(name);
                     while (found.hasMoreElements()) {
                         if (urls.length() > 0) urls.append(' ');
-                        urls.append(found.nextElement());
+                        urls.append(served(found.nextElement()));
                     }
                 } else {
                     java.net.URL u = loader.getResource(name);
-                    if (u != null) urls.append(u);
+                    if (u != null) urls.append(served(u));
                 }
             }
             if (urls.length() == 0) {
@@ -1427,11 +1458,34 @@ public final class AxiomProbes {
             // A child-first loader (Robolectric's sandbox) reports the same file twice
             java.util.LinkedHashSet<String> urls = new java.util.LinkedHashSet<>();
             while (found.hasMoreElements()) {
-                urls.add(found.nextElement().toString());
+                urls.add(served(found.nextElement()));
             }
             addLookup("SVC", service.getName(), String.join(" ", urls), site);
         } catch (Throwable t) {
             recordTaint("REFLECTION_SERVICE_LOADER:" + site);
+        }
+    }
+
+    /** Separates a URL from the SHA-256 of what it served, where {@code axiom snapshot} cannot open it. */
+    public static final String SERVED_DIGEST = "#axiom-sha256=";
+
+    /**
+     * The URL as a lookup records it. A packaged app on a simulated device serves its resources
+     * from a scheme of its own ({@code apksim:/app/...}), which means nothing outside that process,
+     * so the digest of the content goes with it.
+     */
+    private static String served(java.net.URL url) {
+        String text = url.toString();
+        if (!"apksim".equals(url.getProtocol())) return text;
+        try (java.io.InputStream in = url.openStream()) {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(in.readAllBytes());
+            StringBuilder sb = new StringBuilder(text).append(SERVED_DIGEST);
+            for (byte b : d) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return text; // without a digest the lookup stays untracked
         }
     }
 
@@ -1776,6 +1830,7 @@ public final class AxiomProbes {
             if (m.supers != null) {
                 for (int s : m.supers) add(s);
             }
+            if (m.files != null) dynamicAtoms.addAll(m.files);
             enqueue(m.init);
         }
 

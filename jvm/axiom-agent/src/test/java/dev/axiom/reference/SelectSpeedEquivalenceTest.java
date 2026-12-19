@@ -18,6 +18,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -98,8 +99,13 @@ class SelectSpeedEquivalenceTest {
         assertTrue(compared > 300, "only " + compared + " classes compared");
     }
 
-    /** @return 1 if compared; 0 if v0.3.2 itself hashes this class differently each time (an array in a method annotation) */
+    /**
+     * @return 1 if compared; 0 if v0.3.2 itself hashes this class differently each time (an array in a method
+     *     annotation), or if it counts source positions that later versions leave out (see SourcePositionTest)
+     */
     private static int sameAtoms(byte[] bytecode, String what) {
+        String text = new String(bytecode, StandardCharsets.ISO_8859_1);
+        if (text.contains("SourceDebugExtension;") || text.contains("DebugMetadata;")) return 0;
         Map<String, String> expected = new LinkedHashMap<>();
         Throwable expectedFailure = null;
         try {
@@ -323,9 +329,9 @@ class SelectSpeedEquivalenceTest {
 
             // against another target, and against a directory that has nothing of the baseline
             for (String target : new String[] {"android", "desktop"}) {
-                assertEquals(String.valueOf(ReferenceV032.computeSelection(repo.root, golden, target)),
+                assertEquals(String.valueOf(v032(ReferenceV032.computeSelection(repo.root, golden, target))),
                         String.valueOf(v032(AxiomMain.computeSelection(repo.root, golden, target))), target);
-                assertEquals(String.valueOf(ReferenceV032.computeSelection(repo.root, binary, target)),
+                assertEquals(String.valueOf(v032(ReferenceV032.computeSelection(repo.root, binary, target))),
                         String.valueOf(v032(AxiomMain.computeSelection(repo.root, binary, target))), target);
             }
             Path elsewhere = Files.createDirectories(temp.resolve("elsewhere" + seed));
@@ -339,17 +345,19 @@ class SelectSpeedEquivalenceTest {
         SelectionResult actual = null;
         for (int run = 0; run < 3; run++) {
             actual = AxiomMain.computeSelection(repo, golden, null);
-            assertEquals(expected, v032(actual), what);
-            assertEquals(String.valueOf(expected), String.valueOf(v032(actual)), what + " (order)");
+            assertEquals(v032(expected), v032(actual), what);
+            assertEquals(String.valueOf(v032(expected)), String.valueOf(v032(actual)), what + " (order)");
             SelectionResult fromBinary = AxiomMain.computeSelection(repo, binary, null);
-            assertEquals(String.valueOf(ReferenceV032.computeSelection(repo, binary, null)), String.valueOf(v032(fromBinary)), what + " (.axb)");
+            assertEquals(String.valueOf(v032(ReferenceV032.computeSelection(repo, binary, null))), String.valueOf(v032(fromBinary)), what + " (.axb)");
         }
         return actual;
     }
 
     /** The fields v0.3.2 computed; classesGoneAtHead came later and only feeds select --manifest's checks. */
     private static SelectionResult v032(SelectionResult r) {
-        return new SelectionResult(r.changedAtoms(), r.toRun(), r.toSkip(), r.reasons(), r.totalTests());
+        Set<String> changed = new java.util.TreeSet<>(r.changedAtoms());
+        changed.removeIf(SelectSpeedEquivalenceTest::isPackagedFileAtom);
+        return new SelectionResult(changed, r.toRun(), r.toSkip(), r.reasons(), r.totalTests());
     }
 
     @Test
@@ -371,7 +379,7 @@ class SelectSpeedEquivalenceTest {
         Files.write(golden, lines);
         SelectionResult expected = ReferenceV032.computeSelection(repo.root, golden, null);
         SelectionResult actual = AxiomMain.computeSelection(repo.root, golden, null);
-        assertEquals(String.valueOf(expected), String.valueOf(v032(actual)));
+        assertEquals(String.valueOf(v032(expected)), String.valueOf(v032(actual)));
         assertEquals(List.of("M:gone/Away#m()V"), actual.reasons().get("gone.AwayTest#t"));
         assertEquals(java.util.Set.of("gone.AwayTest"), actual.classesGoneAtHead());
     }
@@ -570,11 +578,19 @@ class SelectSpeedEquivalenceTest {
     }
 
     private static List<Map.Entry<String, String>> entries(Map<String, String> map) {
-        return new ArrayList<>(map.entrySet());
+        return map.entrySet().stream().filter(e -> !isPackagedFileAtom(e.getKey()))
+                .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
     }
 
     private static String withoutHeader(Path golden) throws java.io.IOException {
         String text = Files.readString(golden);
-        return text.startsWith("#") ? text.substring(text.indexOf('\n') + 1) : text;
+        text = text.startsWith("#") ? text.substring(text.indexOf('\n') + 1) : text;
+        return text.lines().filter(l -> !l.startsWith("A\t") || !isPackagedFileAtom(l.substring(2)))
+                .collect(java.util.stream.Collectors.joining("\n"));
+    }
+
+    /** Later than v0.3.2: what an installed app carries beside its code, read only by tests that run one. */
+    private static boolean isPackagedFileAtom(String key) {
+        return key.startsWith("ENV:android") || key.startsWith("R:compose-file:");
     }
 }

@@ -4,6 +4,16 @@ title: Changelog
 
 # Changelog
 
+## v0.9.0
+
+### Compose edits select only the tests they reach, and device tests on APKSim get method-level witnesses
+- **A line added above a composable no longer looks like a change to it.** The Kotlin and Compose compilers write source positions into the code: the `SourceDebugExtension` and `DebugMetadata` class annotations, `FunctionKeyMeta`, the text passed to `sourceInformation` and `sourceInformationMarkerStart`, and the file and line in `traceEventStart`. Axiom hashed all of them, so one line near the top of a file changed every composable and class below it. They are now left out, as line numbers already were. Group keys and everything else the composable does still count. In a HomeSafe module with 2,507 atoms, a comment line at the top of its largest screen's file now changes none.
+- **Record tests that run inside APKSim.** The capture agent takes `env=android` and replaces `{pid}` in `out=`, so it can be passed to APKSim's app processes and records which methods, strings, drawables and files every device test used. See [the CLI reference](cli-reference.md). It maps D8's companion classes of interfaces (`Foo$-CC`) back to the compiled methods and checks resources served from an APK against the source file by content.
+- **Compose drawables, fonts and `files/` are tracked.** A drawable or font is part of `R:compose:<name>`, and a file read through `Res.readBytes` or `Res.getUri` is `R:compose-file:<path>`. A file's readers include every test that later runs code of the class that read it, because decoded files are usually kept.
+- **Record the baseline again after upgrading.** The hashes of Compose and coroutine code differ from v0.8.0's, so the first selection against an older golden store picks more tests than needed.
+
+---
+
 ## v0.8.0
 
 ### Faster selection, verified scoped Gradle preparation, and selectivity fixes
