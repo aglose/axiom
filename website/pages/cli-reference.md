@@ -224,6 +224,47 @@ On a change, build the same APKs and use the ordinary `axiom select --repo . --t
 
 The `apksim-*` commands below work from APKSim's own class-level recording instead and need no agent.
 
+### Incremental baseline promotion
+
+After a successful instrumented run, use `promote` for JVM tests or `apksim-promote` for Android instrumentation. Each command recomputes impact from the previous baseline and the current compiled checkout. It replaces fresh records, carries forward skipped tests, drops IDs absent from the current inventory and writes a new baseline directory. A new test needs a passing recording even if the previous selector did not know its ID.
+
+**CI inputs**
+
+- Start with a trusted full capture. Use the same variant, instrumentation settings and target throughout. Compile the complete target in a clean workspace with the [build status check](../ci-and-merge-queue/). Keep its outputs unchanged through promotion.
+- Export the **full current runnable inventory**, one exact recorded ID per line, including parameter suffixes. The inventory is authoritative. Passing a filtered test list would retire unrelated tests.
+- In the capture job, save `git rev-parse HEAD > capture/revision` alongside the results. Use fresh result directories. Only promote after the test job succeeds. The commands compare this file with the supplied target SHA and trust CI to bind the artifacts to that build. If the merge SHA differs, select and capture on the actual merge before promoting.
+- Use a fresh output directory. Publish the whole directory only on success, with serialized updates or a check that the baseline has not advanced since selection. On failure keep using the old baseline. Periodically compare against a full run.
+
+**JVM**
+
+Run the selected tests with the same recording agent used for the original snapshot. A plain list of passing tests lacks the dependency data needed for promotion. Include any new inventory IDs in the run. Supply a fresh manifest if the original snapshot used one. Each fresh test needs tagged results for all its applicable tasks in that mode.
+
+```bash
+axiom promote --repo . --golden base/golden.axb --target android \
+  --manifest classpaths.tsv --build-status build-status.txt \
+  --inventory all-jvm-ids.txt --witness-dir capture/witness \
+  --results-revision capture/revision --target-revision "$(git rev-parse HEAD)" \
+  --out next-jvm
+```
+
+The next selection uses `next-jvm/golden.axb`. For an empty selection, supply an empty witness directory. Retained witnesses keep their task bindings and dynamic lookups. Task-level optimizations that need raw recorder metadata may be disabled until the next full capture.
+
+**APKSim**
+
+Use the same validated base bundle, current inventory, required smoke list (if any) and full Git diff as selection. Record dependencies for the filtered run with `--record-deps` and collect only that run's XML shards. Every fresh ID must have one passing XML result. Omit both `--fresh-deps` and `--xml` when no tests ran.
+
+```bash
+head=$(git rev-parse HEAD)
+git diff "$base_sha" "$head" > changes.diff
+axiom apksim-promote --repo . --target android --variant debug \
+  --golden base/golden.axb --deps base/deps.json --baseline base/baseline.json \
+  --base-revision "$base_sha" --diff-file changes.diff --build-status build-status.txt \
+  --inventory all-android-ids.txt --fresh-deps capture/deps.json.gz --xml capture/xml \
+  --results-revision capture/revision --target-revision "$head" --out next-android
+```
+
+Use `golden.axb`, `deps.json` and `baseline.json` together from `next-android` and use its `revision` as the next base SHA. The merged v1 recording contains the class dictionary and test dependencies used by Axiom. It omits auxiliary APKSim fields such as source maps.
+
 ### APKSim baseline, selection and verification
 
 Use a clean build of one variant for both artifacts. At the base revision, compile the app and instrumentation APKs, run the full APKSim suite with probes, and snapshot the **same compiled classes**. Use a fresh empty witness directory for an APKSim-only snapshot. APKSim supplies the test dependencies.

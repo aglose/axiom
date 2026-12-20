@@ -1,0 +1,48 @@
+name: Promote Axiom baselines
+
+on:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      suites:
+        description: JSON array of JVM and APKSim suite configurations
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    # For a direct push, only run suites configured by this repository.
+    if: inputs.suites != '' || vars.AXIOM_PROMOTION_SUITES != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.suites || vars.AXIOM_PROMOTION_SUITES) }}
+    name: Promote ${{ matrix.suite.name }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.2'
+      - uses: aglose/axiom@main
+        with:
+          mode: ${{ matrix.suite.mode }}
+          baseline-name: ${{ matrix.suite.name }}
+          repo: ${{ matrix.suite.repo || '.' }}
+          target: ${{ matrix.suite.target }}
+          compile-tasks: ${{ matrix.suite.compile }}
+          inventory-command: ${{ matrix.suite.inventory }}
+          test-tasks: ${{ matrix.suite.tests }}
+          variant: ${{ matrix.suite.variant }}
+          apksim-capture: ${{ matrix.suite.capture }}
+          required: ${{ matrix.suite.required }}

@@ -286,4 +286,51 @@ class ApksimCliTest {
         Files.writeString(retry, "<!DOCTYPE testsuite [<!ENTITY x SYSTEM 'file:///invalid'>]>" + FIRST);
         assertThrows(IOException.class, () -> verify(0));
     }
+
+    @Test void promoteRemapsClassIndexesAndChecksFreshPasses() throws Exception {
+        bind();
+        Path out = root.resolve("next");
+        Path fresh = Files.writeString(root.resolve("fresh.json"), """
+                {"version":1,"classes":["app/New","app/Other"],"tests":{"A#one":[0],"C#crash":[1],"New#test":[0,1]}}
+                """);
+        Path status = Files.writeString(root.resolve("stamp"), "axiom-build-status 1\noutcome=success\nfinishedAtMs=" + System.currentTimeMillis());
+        String[] args = {"apksim-promote", "--repo", root.toString(), "--golden", golden.toString(),
+                "--deps", deps.toString(), "--baseline", baseline.toString(), "--base-revision", "base",
+                "--target", "android", "--variant", "debug", "--inventory", inventory.toString(),
+                "--fresh-deps", fresh.toString(), "--xml", xml.toString(), "--out", out.toString(),
+                "--target-revision", "head", "--results-revision", Files.writeString(root.resolve("revision"), "head").toString(),
+                "--diff-file", Files.createFile(root.resolve("diff")).toString(), "--build-status", status.toString()};
+        Files.writeString(xml.resolve("second.xml"), SECOND);
+        assertThrows(IOException.class, () -> AxiomMain.runCli(args));
+        Path first = Files.writeString(xml.resolve("first.xml"),
+                "<testsuite><testcase classname='A' name='one'><failure/></testcase></testsuite>");
+        assertThrows(IOException.class, () -> AxiomMain.runCli(args));
+        assertFalse(Files.exists(out));
+        Files.writeString(first, "<testsuite><testcase classname='A' name='one'/></testsuite>");
+        assertEquals(0, AxiomMain.runCli(args));
+        deps = out.resolve("deps.json");
+        golden = out.resolve("golden.axb");
+        var merged = ApksimBridge.readDeps(deps).testToClasses();
+        assertEquals(ApksimInputs.ids(inventory), merged.keySet());
+        assertEquals(Set.of("app/Other"), merged.get("A#two[0]"));
+        assertEquals(Set.of("app/New"), merged.get("A#one"));
+        assertEquals(ApksimInputs.Baseline.of(golden, deps, "head", "android", "debug"),
+                ApksimInputs.read(out.resolve("baseline.json"), ApksimInputs.Baseline.class));
+        assertTrue(ApksimBridge.select(root, golden, deps, "android").selectedTests().isEmpty());
+
+        // With no changes, the promoted bundle can advance again without a recording.
+        Path again = root.resolve("again");
+        Path diff = root.resolve("diff");
+        String[] replay = {"apksim-promote", "--repo", root.toString(), "--golden", golden.toString(),
+                "--deps", deps.toString(), "--baseline", out.resolve("baseline.json").toString(), "--base-revision", "head",
+                "--target", "android", "--variant", "debug", "--inventory", inventory.toString(),
+                "--target-revision", "next", "--results-revision", Files.writeString(root.resolve("revision"), "next").toString(),
+                "--diff-file", diff.toString(), "--build-status", status.toString(), "--out", again.toString()};
+        Files.writeString(diff, "diff --git a/build.gradle b/build.gradle\n");
+        assertThrows(IOException.class, () -> AxiomMain.runCli(replay));
+        assertFalse(Files.exists(again));
+        Files.writeString(diff, "");
+        assertEquals(0, AxiomMain.runCli(replay));
+        assertEquals(merged, ApksimBridge.readDeps(again.resolve("deps.json")).testToClasses());
+    }
 }

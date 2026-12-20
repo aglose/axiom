@@ -4,6 +4,15 @@ title: Changelog
 
 # Changelog
 
+## v0.10.0
+
+### Refresh JVM and APKSim test baselines after a merge
+- **Incremental promotion.** `axiom promote` and `axiom apksim-promote` combine passing recordings from the merged revision with dependencies for skipped tests. Missing required results, failed builds and revision mismatches block publication.
+- **Automatic test discovery.** The GitHub Action uses Gradle test discovery or APKSim listings by default. It can fall back to a full capture when Gradle IDs disagree or the APKSim launcher or APK pair is unavailable. Custom runners can still supply an inventory.
+- **Post-merge workflow.** The reusable workflow restores the first parent's baseline and caches successful updates by commit and suite. A missing parent cache triggers a full capture. The APKSim action uses class-level recordings and a project-provided capture script.
+
+---
+
 ## v0.9.0
 
 ### Compose edits select only the tests they reach, and device tests on APKSim get method-level witnesses

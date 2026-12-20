@@ -2,7 +2,13 @@ package dev.axiom.apksim;
 
 import dev.axiom.apksim.ApksimBridge.ApksimSelection;
 import dev.axiom.apksim.ApksimInputs.Baseline;
+import dev.axiom.cli.AxiomMain;
+import dev.axiom.cli.Promotion;
+import dev.axiom.hash.AxiomCanonicalHasher;
+import dev.axiom.store.AxiomBinaryStore;
 import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.TreeMap;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -111,6 +117,51 @@ public final class ApksimCli {
         }
         changes.add(oldPath.substring(2));
         changes.add(newPath.substring(2));
+    }
+
+    public static void promote(Promotion input, Map<String, String> flags, Path stage) throws IOException {
+        Path deps = file(flags, "deps");
+        Baseline baseline = identity(flags, input.golden(), deps);
+        if (!baseline.equals(ApksimInputs.read(file(flags, "baseline"), Baseline.class))) {
+            throw new IOException("APKSim baseline mismatch");
+        }
+        var old = ApksimInputs.recording(deps);
+        if (!old.versioned()) throw new IOException("Expected APKSim recording version 1");
+        for (String id : input.inventory()) ApksimInputs.testId(id);
+        Set<String> required = flags.containsKey("required") ? ApksimInputs.ids(file(flags, "required")) : Set.of();
+        if (!input.inventory().containsAll(required)) throw new IOException("Required test outside inventory");
+        var head = AxiomCanonicalHasher.hashRepository(input.repo(), input.target());
+        if (head.keySet().stream().noneMatch(k -> k.startsWith("H:"))) throw new IOException("No compiled classes at HEAD");
+        var selection = ApksimBridge.select(ApksimBridge.goldenAtoms(input.golden()), head, old,
+                changedFiles(file(flags, "diff-file")), input.inventory(), required);
+        var fresh = flags.containsKey("fresh-deps") ? ApksimInputs.recording(file(flags, "fresh-deps"))
+                : new ApksimInputs.Recording(true, List.of(), Map.of());
+        if (!fresh.versioned()) throw new IOException("Expected fresh APKSim recording version 1");
+        Set<String> reusable = new TreeSet<>(selection.skippedTests());
+        reusable.removeAll(required);
+        input.checkCoverage(fresh.tests().keySet(), reusable);
+        if (!fresh.tests().isEmpty() || flags.containsKey("xml")) {
+            ApksimVerifier.requirePassing(file(flags, "xml"), fresh.tests().keySet());
+        }
+
+        // Indexes are local to each recording. Rebuild one dictionary, dropping retired classes.
+        Map<String, Integer> dictionary = new LinkedHashMap<>();
+        Map<String, int[]> tests = new TreeMap<>();
+        for (String id : input.inventory()) {
+            var source = fresh.tests().containsKey(id) ? fresh : old;
+            int[] indexes = source.tests().get(id).clone();
+            for (int i = 0; i < indexes.length; i++) {
+                String name = source.classes().get(indexes[i]);
+                indexes[i] = dictionary.computeIfAbsent(name, ignored -> dictionary.size());
+            }
+            tests.put(id, indexes);
+        }
+        Path golden = stage.resolve("golden.axb");
+        Path merged = stage.resolve("deps.json");
+        AxiomBinaryStore.writeBinary(golden, new AxiomMain.GoldenStore(head, Map.of()));
+        ApksimInputs.write(merged, Map.of("version", 1, "classes", dictionary.keySet(), "tests", tests));
+        ApksimInputs.write(stage.resolve("baseline.json"),
+                Baseline.of(golden, merged, input.revision(), input.target(), baseline.variant()));
     }
 
     public static ApksimSelection select(Map<String, String> flags) throws IOException {

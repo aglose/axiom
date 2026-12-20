@@ -8,9 +8,9 @@ inputs:
   version:
     description: 'Axiom release tag (e.g. v0.3.5). Mode pr needs v0.3.4 or newer.'
     required: false
-    default: 'v0.9.0'
+    default: 'v0.10.0'
   mode:
-    description: 'Execution mode: install | pr | shadow | select | update-golden | merge-check'
+    description: 'Execution mode: install | pr | shadow | select | update-golden | promote | apksim-promote | merge-check'
     required: false
     default: 'install'
   repo:
@@ -105,6 +105,25 @@ inputs:
     description: 'pr mode: extra arguments for axiom run (for example --memory-budget 40g --max-workers 12)'
     required: false
     default: ''
+  baseline-name:
+    description: 'Promotion cache namespace. Use a separate name per suite, variant and instrumentation configuration.'
+    default: 'default'
+  inventory-command:
+    description: 'Optional override for automatic Gradle or APKSim discovery. Executable path relative to repo printing the complete test inventory, one exact ID per line.'
+    required: false
+    default: ''
+  test-tasks:
+    description: 'promote: Gradle test tasks covering the complete JVM inventory'
+    default: ''
+  variant:
+    description: 'apksim-promote: built Android variant name'
+    default: ''
+  apksim-capture:
+    description: 'apksim-promote: executable path relative to repo recording the requested tests to AXIOM_FRESH_DEPS and AXIOM_XML'
+    default: ''
+  required:
+    description: 'apksim-promote: optional smoke test IDs file relative to repo'
+    default: ''
   phase-log:
     description: 'File that every step of this action appends its cost to with axiom phase (wall time, memory by kind of process, what is still held afterwards). Wrap your own steps with `axiom phase --name <step> --log <file> -- <command>` to see them in the same table. Needs a release that has axiom phase; older ones run the steps unmeasured.'
     required: false
@@ -115,6 +134,15 @@ inputs:
     default: 'true'
 
 outputs:
+  baseline-dir:
+    description: 'Absolute path to the new baseline bundle after successful promotion'
+    value: ${{ steps.promote.outputs.baseline-dir }}
+  baseline-key:
+    description: 'Immutable cache key for this revision'
+    value: ${{ steps.prepare.outputs.key }}
+  full-capture:
+    description: 'Whether promotion bootstrapped without a parent cache'
+    value: ${{ steps.promote.outputs.full-capture }}
   axiom-bin:
     description: 'Path to installed axiom CLI binary'
     value: ${{ steps.install.outputs.axiom-bin }}
@@ -152,6 +180,46 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: Identify merged revision and parent
+      id: prepare
+      if: inputs.mode == 'promote' || inputs.mode == 'apksim-promote'
+      shell: bash
+      env:
+        SUITE: ${{ inputs.baseline-name }}
+        MODE: ${{ inputs.mode }}
+        REPO: ${{ inputs.repo }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] || {
+          echo "::error::Promote only on a push to the default branch"; exit 1;
+        }
+        [[ "$SUITE" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "::error::Invalid baseline-name"; exit 1; }
+        [[ $(git -C "$REPO" rev-parse HEAD) == "$GITHUB_SHA" ]] || exit 1
+        parent=$(git -C "$REPO" rev-parse --verify HEAD^1 2>/dev/null) || {
+          [[ $(git -C "$REPO" rev-parse --is-shallow-repository) == false ]] || {
+            echo "::error::Use actions/checkout with fetch-depth: 2 or deeper"; exit 1;
+          }
+          parent=root
+        }
+        prefix="axiom-v1-$RUNNER_OS-$MODE-$SUITE"
+        path=".axiom/$MODE-$SUITE"
+        [[ ! -e "$path" && ! -L .axiom && ! -L "$path" ]] || { echo "::error::Use a clean checkout for $path"; exit 1; }
+        {
+          echo "key=$prefix-$GITHUB_SHA"
+          echo "parent-key=$prefix-$parent"
+          echo "parent=$parent"
+          echo "path=$path"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore parent baseline
+      if: steps.prepare.outputs.key != ''
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.prepare.outputs.path }}
+        key: ${{ steps.prepare.outputs.parent-key }}
+
     - name: Install Axiom CLI bundle
       id: install
       shell: bash
@@ -192,7 +260,37 @@ runs:
           fi
         } >> "$GITHUB_OUTPUT"
 
+    - name: Capture and promote merged tests
+      id: promote
+      if: steps.prepare.outputs.key != ''
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        CACHE_PATH: ${{ steps.prepare.outputs.path }}
+        PARENT: ${{ steps.prepare.outputs.parent }}
+        IN_MODE: ${{ inputs.mode }}
+        IN_REPO: ${{ inputs.repo }}
+        IN_TARGET: ${{ inputs.target }}
+        IN_VARIANT: ${{ inputs.variant }}
+        IN_GRADLE_COMMAND: ${{ inputs.gradle-command }}
+        IN_GRADLE_ARGS: ${{ inputs.gradle-args }}
+        IN_COMPILE_TASKS: ${{ inputs.compile-tasks }}
+        IN_EXPORT_TASKS: ${{ inputs.export-tasks }}
+        IN_TEST_TASKS: ${{ inputs.test-tasks }}
+        IN_INVENTORY_COMMAND: ${{ inputs.inventory-command }}
+        IN_APKSIM_CAPTURE: ${{ inputs.apksim-capture }}
+        IN_REQUIRED: ${{ inputs.required }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/promote-action.sh"
+
+    - name: Publish merged baseline
+      if: steps.promote.outputs.baseline-dir != ''
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.prepare.outputs.path }}
+        key: ${{ steps.prepare.outputs.key }}
+
     - name: Execute Axiom mode
+      if: steps.prepare.outputs.key == ''
       id: run
       shell: bash
       env:

@@ -58,6 +58,23 @@ final class ApksimVerifier {
         suite.addAll(skipped);
         if (suite.isEmpty()) throw new IOException("No tests in selection report");
         for (String id : suite) ApksimInputs.testId(id);
+        ApksimVerifier verifier = load(input);
+        Result result = verifier.evaluate(selection, suite, compare, wallMs);
+        if (out != null) ApksimInputs.write(out, result);
+        else System.out.println(ApksimInputs.JSON.toJson(result));
+        if (!strict || result.safe()) return 0;
+        return result.missedFailures().isEmpty() ? 1 : 2;
+    }
+
+    static void requirePassing(Path input, Set<String> fresh) throws IOException {
+        ApksimVerifier verifier = load(input);
+        if (!verifier.inconsistent.isEmpty() || !verifier.outcomes.keySet().equals(fresh)
+                || verifier.outcomes.values().stream().anyMatch(outcome -> outcome != Outcome.PASS)) {
+            throw new IOException("Expected exactly one passing XML result per fresh APKSim recording");
+        }
+    }
+
+    private static ApksimVerifier load(Path input) throws IOException {
         ApksimVerifier verifier = new ApksimVerifier();
         if (Files.isDirectory(input)) {
             try (var paths = Files.walk(input)) {
@@ -66,11 +83,7 @@ final class ApksimVerifier {
                 }
             }
         } else verifier.read(input);
-        Result result = verifier.evaluate(selection, suite, compare, wallMs);
-        if (out != null) ApksimInputs.write(out, result);
-        else System.out.println(ApksimInputs.JSON.toJson(result));
-        if (!strict || result.safe()) return 0;
-        return result.missedFailures().isEmpty() ? 1 : 2;
+        return verifier;
     }
 
     private Result evaluate(ApksimCli.Report report, Set<String> suite, Path compare, Long wallMs) throws IOException {
