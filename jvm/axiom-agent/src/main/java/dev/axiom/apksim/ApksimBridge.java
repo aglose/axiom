@@ -115,7 +115,12 @@ public final class ApksimBridge {
 
     static ApksimSelection select(Path repoRoot, Path goldenFile, ApksimInputs.Recording deps, String target,
                                   List<String> changedFiles, Set<String> inventory, Set<String> required) throws IOException {
-        Map<String, String> base = goldenAtoms(goldenFile);
+        return select(goldenAtoms(goldenFile), AxiomCanonicalHasher.hashRepository(repoRoot, target),
+                deps, changedFiles, inventory, required);
+    }
+
+    static ApksimSelection select(Map<String, String> base, Map<String, String> head,
+            ApksimInputs.Recording deps, List<String> changedFiles, Set<String> inventory, Set<String> required) throws IOException {
         String fallback = null;
         if (changedFiles != null) {
             for (String f : changedFiles) {
@@ -126,9 +131,8 @@ public final class ApksimBridge {
                 }
             }
         }
-        Map<String, String> head = AxiomCanonicalHasher.hashRepository(repoRoot, target);
         if (fallback == null && head.keySet().stream().noneMatch(k -> k.startsWith("H:"))) {
-            throw new IOException("No compiled classes under " + repoRoot + ". Compile the requested target first.");
+            throw new IOException("No compiled classes at HEAD. Compile the requested target first.");
         }
         Set<String> known = deps.tests().keySet();
         if (inventory == null && !known.containsAll(required)) {

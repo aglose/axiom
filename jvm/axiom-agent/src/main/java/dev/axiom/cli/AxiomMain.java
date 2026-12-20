@@ -72,6 +72,28 @@ public final class AxiomMain {
         String target = flags.get("target");
         switch (cmd) {
             case "help", "--help", "-h" -> printUsage();
+            case "promote", "apksim-promote" -> {
+                if (!buildStatusAllows(Promotion.file(flags, "build-status"))) return BuildStatus.EXIT_BUILD_NOT_SOUND;
+                Promotion input = Promotion.read(flags);
+                Path out = Promotion.file(flags, "out").toAbsolutePath();
+                Files.createDirectories(out.getParent());
+                if (Files.exists(out)) throw new IOException("Promotion needs a new output directory: " + out);
+                Path stage = Files.createTempDirectory(out.getParent(), ".promote-");
+                try {
+                    if (cmd.equals("promote")) promote(input, flags, stage);
+                    else ApksimCli.promote(input, flags, stage);
+                    Files.writeString(stage.resolve("revision"), input.revision() + "\n");
+                    Files.move(stage, out, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                } finally {
+                    if (Files.exists(stage)) {
+                        try (var files = Files.list(stage)) {
+                            for (Path file : files.toList()) Files.delete(file);
+                        }
+                        Files.delete(stage);
+                    }
+                }
+                System.out.printf("[axiom] Promoted %d tests to %s%n", input.inventory().size(), out);
+            }
             case "snapshot" -> runSnapshot(
                     Path.of(require(flags, "repo")),
                     Path.of(require(flags, "witness-dir")),
@@ -446,6 +468,37 @@ public final class AxiomMain {
      */
     public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut,
             boolean createdCode, Path manifestFile) throws IOException {
+        snapshot(repo, witnessDir, outFile, target, unsealedOut, createdCode, manifestFile, null);
+    }
+
+    private static void promote(Promotion input, Map<String, String> flags, Path stage) throws IOException {
+        Path manifest = flags.containsKey("manifest") ? Promotion.file(flags, "manifest") : null;
+        var rows = manifest == null ? Map.<String, AxiomRunner.ModuleClasspath>of() : AxiomRunner.readManifest(manifest);
+        GoldenStore base = readGolden(input.golden());
+        if (base.tests().isEmpty() || base.atoms().keySet().stream().noneMatch(k -> k.startsWith("H:"))) {
+            throw new IOException("Expected a populated JVM baseline");
+        }
+        if ((manifest != null && rows.isEmpty())
+                || base.atoms().keySet().stream().anyMatch(TaskEnvironments::isTaskAtom) != (manifest != null)) {
+            throw new IOException("Use the same manifest mode as the baseline and a nonempty current manifest");
+        }
+        var selection = computeSelection(input.repo(), input.golden(), input.target(), rows);
+        // A selection for a bare method covers all its current parameterized invocations.
+        Set<String> reusable = new HashSet<>(selection.toSkip());
+        reusable.removeIf(id -> {
+            String method = baseMethodTestId(id);
+            return method != null && selection.toRun().contains(method);
+        });
+        Path witnesses = Promotion.file(flags, "witness-dir");
+        if (!Files.isDirectory(witnesses)) throw new IOException("Missing fresh witness directory");
+        snapshot(input.repo(), witnesses, stage.resolve("golden.axb"), input.target(), null, true, manifest,
+                new Refresh(input, reusable, base.tests()));
+    }
+
+    private record Refresh(Promotion input, Set<String> skipped, Map<String, WitnessRecord> previous) {}
+
+    private static void snapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut,
+            boolean createdCode, Path manifestFile, Refresh promotion) throws IOException {
         long t0 = System.nanoTime();
         Map<String, AxiomRunner.ModuleClasspath> manifestRows = Map.of();
         if (manifestFile != null) {
@@ -464,6 +517,23 @@ public final class AxiomMain {
         DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats);
         WitnessSet witnessSet = settleWitnesses(witnessDir, sources);
         Map<String, WitnessRecord> witnesses = witnessSet.records();
+        Map<String, WitnessRecord> carried = new TreeMap<>();
+        if (promotion != null) {
+            if (stats.classFileCount() == 0) throw new IOException("No compiled classes for promotion");
+            promotion.input().checkCoverage(witnesses.keySet(), promotion.skipped());
+            for (WitnessRecord record : witnesses.values()) {
+                if (!record.passed()) throw new IOException("Failed witness: " + record.testId());
+            }
+            var previous = promotion.previous();
+            for (String id : promotion.input().inventory()) {
+                if (witnesses.containsKey(id)) continue;
+                WitnessRecord record = previous.get(id);
+                carried.put(id, record);
+                for (String atom : record.atoms()) {
+                    if (DynamicAtoms.isDynamic(atom)) witnessSet.dynamicAtoms().add(atom);
+                }
+            }
+        }
         // Files, resources and services that tests looked up: hashed now, re-hashed from the working tree by `select`
         atoms.putAll(DynamicAtoms.compute(sources, witnessSet.dynamicAtoms(), stats));
         int fingerprintedTasks = 0;
@@ -472,13 +542,19 @@ public final class AxiomMain {
                     repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(), true, manifestCtx, null);
             atoms.putAll(taskEnv.atoms());
             fingerprintedTasks = taskEnv.rowKeyToAtom().size();
-            witnessSet = attachTaskEnvironments(witnessSet, taskEnv, manifestRows, atoms, manifestCtx);
+            witnessSet = attachTaskEnvironments(witnessSet, taskEnv, manifestRows, atoms, manifestCtx, carried);
+            if (promotion != null) checkFreshTasks(witnesses.keySet(), witnessSet, atoms, promotion.previous());
             witnesses = witnessSet.records();
             atoms.putAll(taskEnv.encodeMetadataAtoms(computeTaskWitnessCapability(witnessSet),
                     tasksWithoutArchUnit(witnessSet)));
         }
+        if (!carried.isEmpty() && manifestFile == null) witnesses.putAll(carried);
         if (createdCode) witnesses = withCreatedCode(witnesses, stats.enclosures(), atoms);
 
+        if (promotion != null) {
+            AxiomBinaryStore.writeBinary(outFile, new GoldenStore(atoms, witnesses));
+            return;
+        }
         if (outFile.getParent() != null) {
             Files.createDirectories(outFile.getParent());
         }
@@ -3598,6 +3674,35 @@ public final class AxiomMain {
                 testsWithUntaggedTask, testRecorderVersions, archUnitAbsent);
     }
 
+    private static void checkFreshTasks(Set<String> fresh, WitnessSet attached, Map<String, String> atoms,
+            Map<String, WitnessRecord> previous) throws IOException {
+        Map<String, Set<String>> memberships = new HashMap<>();
+        for (String key : atoms.keySet()) {
+            if (!key.startsWith(TaskEnvironments.TMEM_PREFIX)) continue;
+            int sep = key.indexOf('|');
+            String task = TaskEnvironments.TASK_PREFIX + key.substring(TaskEnvironments.TMEM_PREFIX.length(), sep);
+            memberships.computeIfAbsent(key.substring(sep + 1), ignored -> new HashSet<>()).add(task);
+        }
+        for (String id : fresh) {
+            WitnessRecord record = attached.records().get(id);
+            if (attached.testsWithUntaggedTask().contains(id)
+                    || attached.unsealedTests().getOrDefault(id, List.of()).stream().anyMatch(r -> r.startsWith("TASK_ENV_MISSING"))) {
+                throw new IOException("Expected explicit current task tags for " + id);
+            }
+            Set<String> expected = new HashSet<>(memberships.getOrDefault(id, Set.of()));
+            String method = baseMethodTestId(id);
+            if (method != null) expected.addAll(memberships.getOrDefault(method, Set.of()));
+            WitnessRecord old = previous.get(id);
+            if (old != null) {
+                for (String atom : old.atoms()) {
+                    if (TaskEnvironments.isTaskAtom(atom) && atoms.containsKey(atom)) expected.add(atom);
+                }
+            }
+            expected.removeAll(record.atoms());
+            if (!expected.isEmpty()) throw new IOException("Missing fresh results for " + id + " in " + expected);
+        }
+    }
+
     private static Set<String> tasksWithoutArchUnit(WitnessSet set) {
         Set<String> observed = new HashSet<>();
         Set<String> unknown = new HashSet<>();
@@ -3655,7 +3760,7 @@ public final class AxiomMain {
             TaskEnvironments.Computed taskEnv,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             Map<String, String> outAtoms,
-            TaskEnvironments.ManifestContext manifestCtx) {
+            TaskEnvironments.ManifestContext manifestCtx, Map<String, WitnessRecord> carried) {
         AxiomRunner.TestClassIndexes combinedIndexes = AxiomRunner.indexTestClassRowsCombined(manifestRows);
         Map<String, List<AxiomRunner.ClassLocation>> classIndex = combinedIndexes.runnerIndex();
         Map<String, WitnessRecord> updatedRecords = new TreeMap<>();
@@ -3730,6 +3835,8 @@ public final class AxiomMain {
                         rec.testId, rec.passed, sealed, rec.durationUs, new ArrayList<>(mergedAtoms)));
             }
         }
+        // Keep exact task bindings for skipped tests. Missing recorder metadata disables narrowing.
+        updatedRecords.putAll(carried);
         // Record per-method baseline runnable (task, testId) membership with discovery hashes via
         // the exact same helper used by `select`, covering direct, inherited, nested, and witnessed tests.
         outAtoms.putAll(computeTaskMemberships(
@@ -3894,6 +4001,11 @@ public final class AxiomMain {
             "      --agent-jar, --boot-jar     the recorder to attach (default: this installation's)",
             "      --worker-jvm-args=<args>    extra JVM arguments for every worker",
             "",
+            "  promote | apksim-promote --repo DIR --golden FILE --inventory IDS --build-status FILE",
+            "      --target-revision SHA --results-revision FILE --out NEW_DIR",
+            "      promote: --witness-dir DIR [--manifest FILE] [--target NAME]",
+            "      apksim-promote: --baseline FILE --deps FILE --target NAME --variant NAME --base-revision SHA",
+            "          --diff-file FILE [--fresh-deps FILE --xml FILE_OR_DIR] [--required IDS]",
             "  apksim-baseline --golden FILE --deps FILE --base-revision SHA --target NAME --variant NAME --out FILE",
             "  apksim-select --repo DIR --golden FILE --deps FILE [--inventory IDS] [--out FILTER]",
             "      [--baseline FILE --base-revision SHA --target NAME --variant NAME] [--report FILE --target-revision SHA]",

@@ -25,6 +25,12 @@ jobs:
           echo "Unrelocated dependency classes: $UNRELOCATED"
           test "$UNRELOCATED" -eq 0
 
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise post-merge promotion on successive revisions
+        run: |
+          cargo build --manifest-path crates/axiom-cli/Cargo.toml
+          bash scripts/test-promote-action.sh
+
   rust-cli:
     name: Native Rust CLI (crates/axiom-cli)
     runs-on: ubuntu-24.04

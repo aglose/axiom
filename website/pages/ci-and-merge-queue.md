@@ -34,7 +34,63 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
     target: android
 ```
 
-Supported modes: `install`, `shadow`, `select`, `update-golden`, and `merge-check`.
+Supported modes include `install`, `pr`, `shadow`, `select`, `update-golden`, `promote`, `apksim-promote` and `merge-check`.
+
+## Automatic promotion after merges
+
+Add this workflow to the application repository as `.github/workflows/axiom-main.yml`. Replace the task names and APKSim capture path with your project's, and remove any suite you don't run. The trigger covers every push to the default branch, including squash merges and direct pushes. Change `main` if your default branch has another name.
+
+```yaml
+name: Refresh test baselines
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  refresh:
+    uses: aglose/axiom/.github/workflows/promote.yml@main
+    with:
+      suites: |
+        [
+          {"name":"host","mode":"promote","target":"android",
+           "compile":":app:compileDebugUnitTestKotlin","tests":":app:testDebugUnitTest"},
+          {"name":"device","mode":"apksim-promote","target":"android","variant":"debug",
+           "compile":":app:assembleDebug :app:assembleDebugAndroidTest",
+           "capture":"./ci/capture-apksim"}
+        ]
+```
+
+Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@main` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiom's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
+
+The action discovers the inventory automatically. No inventory script is required.
+
+- **JVM discovery** uses the first full capture's recorded IDs and checks the execution count against fresh Gradle XML. On later pushes, a Gradle test dry run lists tests without executing test bodies. Newly selected tests can be added incrementally. If the listing disagrees with the combined recorded and selected IDs, the action runs a full capture. Removed tests, JUnit display names, disabled tests and dynamic tests can cause this fallback. Use `test-tasks` covering the entire suite, including all applicable flavors.
+- **APKSim discovery** looks for `apksim` on PATH or at `$APKSIM/apksim` and a single matching app and test APK pair in Gradle output metadata under `build/outputs/apk`. It lists the variant with `-e log true`. A failed or incomplete listing stops publication. When the launcher or a unique APK pair is unavailable, the action requests a full capture and gets the inventory from its XML. If your capture script installs APKSim privately, this happens on every push. To keep promotion incremental, make the launcher available before discovery.
+- **Optional override** for custom runners or filtered suites: set `inventory` in the suite JSON or `inventory-command` on the action. The executable runs in the Gradle root after compilation. Print the entire current runnable suite to stdout, one exact recorded ID per line. Send logs to stderr. A partial list can retire tests.
+- **APKSim** calls `apksim-capture` only when tests need to run. Use the APKs from the compile step. When `AXIOM_FULL_CAPTURE=true`, run the full inventory. Otherwise pass the contents of `$AXIOM_FILTER` as a single `-e class` argument. Write a version 1 recording with `--record-deps "$AXIOM_FRESH_DEPS"` and JUnit XML shards under `$AXIOM_XML`. Exit nonzero on failure. The script owns APKSim setup and execution. An optional `required` file lists mandatory smoke tests.
+- **Cache** uses separate immutable keys per runner OS, mode, suite name and commit SHA. Change the name when changing instrumentation, variant or suite scope. A missing first-parent cache (including eviction or overlapping jobs) starts a full capture. When discovery allows reuse, the action runs impacted tests against the merged checkout, validates the results, then saves the new bundle. A failed run leaves the parent cache intact. Outputs are `baseline-dir`, `baseline-key` and `full-capture`.
+
+Restore the exact base commit for a PR before running `mode: pr`. For example, for the host suite above, use these steps after checkout and toolchain setup.
+
+```yaml
+- uses: actions/cache/restore@v4
+  id: host
+  with:
+    path: .axiom/promote-host
+    key: axiom-v1-${{ runner.os }}-promote-host-${{ github.event.pull_request.base.sha }}
+- if: steps.host.outputs.cache-hit == 'true'
+  uses: aglose/axiom@main
+  with:
+    mode: pr
+    target: android
+    golden: .axiom/promote-host/golden.axb
+    compile-tasks: :app:compileDebugUnitTestKotlin
+- if: steps.host.outputs.cache-hit != 'true'
+  run: ./gradlew :app:testDebugUnitTest
+```
+
+For APKSim use `.axiom/apksim-promote-device` and the corresponding `axiom-v1-${{ runner.os }}-apksim-promote-device-${{ github.event.pull_request.base.sha }}` key. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](../cli-reference/#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
 
 ## Phase 1: Zero-Risk CI Shadow Mode (`axiom verify`)
 
@@ -84,7 +140,7 @@ jobs:
             --target android
 ```
 
-After `main` merges, refresh `.axiom/golden.axb` (or append a compact `.axd` commit delta) and upload it to your CI cache.
+After a merge, [promote the instrumented results](../cli-reference/#incremental-baseline-promotion) for the exact merged revision with `axiom promote` or `axiom apksim-promote`. Publish the resulting bundle to your CI cache. If you only have a pass list, keep the previous baseline until you can collect fresh dependencies.
 
 ## Measuring a job: time and memory by step
 

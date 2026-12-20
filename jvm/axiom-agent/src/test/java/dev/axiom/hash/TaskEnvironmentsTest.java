@@ -37,6 +37,40 @@ class TaskEnvironmentsTest {
     Path tmp;
 
     @Test
+    void promotionRequiresEachFlavorAndRetainsSkippedTaskBindings() throws Exception {
+        Path repo = tmp.resolve("repo");
+        Path classes = writeClass(repo, "app/build/classes/kotlin/test", "com/ex/FlavorTest", "t1");
+        Path other = writeClass(repo, "other/build/classes/kotlin/test", "com/ex/OtherTest", "t1");
+        Path manifest = tmp.resolve("manifest");
+        writeManifest(manifest, List.of(
+                row(":app", "testFree", repo.resolve("app"), List.of(classes), List.of(classes)),
+                row(":app", "testPaid", repo.resolve("app"), List.of(classes), List.of(classes)),
+                row(":other", "test", repo.resolve("other"), List.of(other), List.of(other))));
+        Path witnesses = Files.createDirectory(tmp.resolve("witness"));
+        String free = """
+                {"test":"com.ex.FlavorTest#t1","task_dir":"%s","task_name":"testFree","passed":true,"sealed":true,"atoms":["H:com/ex/FlavorTest"]}
+                """.formatted(repo.resolve("app"));
+        String both = free + free.replace("testFree", "testPaid");
+        Path file = Files.writeString(witnesses.resolve("all.jsonl"),
+                both + witness("com.ex.OtherTest#t1", List.of("H:com/ex/OtherTest")));
+        Path golden = tmp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, witnesses, golden, "android", null, true, manifest);
+        Path out = tmp.resolve("next");
+        String[] args = {"promote", "--repo", repo.toString(), "--golden", golden.toString(),
+                "--manifest", manifest.toString(), "--target", "android", "--witness-dir", witnesses.toString(),
+                "--inventory", Files.writeString(tmp.resolve("ids"), "com.ex.FlavorTest#t1\ncom.ex.OtherTest#t1").toString(),
+                "--results-revision", Files.writeString(tmp.resolve("revision"), "head").toString(),
+                "--target-revision", "head", "--out", out.toString(), "--build-status",
+                Files.writeString(tmp.resolve("status"), "axiom-build-status 1\noutcome=success\nfinishedAtMs=" + System.currentTimeMillis()).toString()};
+        Files.writeString(file, free);
+        org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () -> AxiomMain.runCli(args));
+        Files.writeString(file, both);
+        assertEquals(0, AxiomMain.runCli(args));
+        assertTrue(AxiomMain.computeSelection(repo, out.resolve("golden.axb"), "android",
+                AxiomRunner.readManifest(manifest)).toRun().isEmpty());
+    }
+
+    @Test
     void removingRJarFromOneModuleSelectsOnlyThatModuleNotUnaffectedOnes() throws Exception {
         // Exact shape of the Element X round-3 miss (a1f73b0f61a1):
         // androidResources.enable turned off for :appnav (which has tests, no res/), removing R.jar

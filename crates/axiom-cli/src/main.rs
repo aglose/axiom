@@ -8,7 +8,7 @@ use std::time::Instant;
 mod phase;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
-const VERSION: &str = "0.9.0";
+const VERSION: &str = "0.10.0";
 
 /// Init scripts `axiom path <name>` can locate, with the file each one names.
 const INIT_SCRIPTS: [(&str, &str); 5] = [
@@ -63,7 +63,7 @@ fn main() {
                 run_select(&golden, &current);
             }
         }
-        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "audit" | "delta" | "apply-delta" | "attest" | "apksim-baseline" | "apksim-select" | "apksim-verify" => {
+        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "audit" | "delta" | "apply-delta" | "attest" | "promote" | "apksim-promote" | "apksim-baseline" | "apksim-select" | "apksim-verify" => {
             delegate_to_jvm(&args[1..]);
         }
         other => {
@@ -640,6 +640,9 @@ fn print_usage() {
     println!("  axiom audit       --manifest <classpaths.tsv> --golden <golden.axb> [--sample 100] [--packages a.b] [--out <dir>]");
     println!("  axiom phase       --name <phase> [--log <file>] -- <command> [args...]   (records wall time and memory of one CI step)");
     println!("  axiom phase report [--log <file>] [--format text|markdown]");
+    println!("  axiom promote | apksim-promote --repo DIR --golden FILE --inventory IDS --build-status FILE --target-revision SHA --results-revision FILE --out NEW_DIR");
+    println!("      promote: --witness-dir DIR [--manifest FILE] [--target NAME]");
+    println!("      apksim-promote: --baseline FILE --deps FILE --target NAME --variant NAME --base-revision SHA --diff-file FILE [--fresh-deps FILE --xml FILE_OR_DIR] [--required IDS]");
     println!("  axiom apksim-baseline --golden FILE --deps FILE --base-revision SHA --target NAME --variant NAME --out FILE");
     println!("  axiom apksim-select --repo DIR --golden FILE --deps FILE [--inventory IDS] [--out FILTER] [--report FILE --target-revision SHA]");
     println!("                      [--baseline FILE --base-revision SHA --target NAME --variant NAME] [--strict-build-files --diff-file FILE]");

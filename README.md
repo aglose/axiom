@@ -10,6 +10,8 @@ Unlike probabilistic test selectors (such as Develocity Predictive Test Selectio
 
 **Full documentation, benchmarks, soundness proof, and CLI reference: [axiom-ci.web.app](https://axiom-ci.web.app)**
 
+[Set up automatic baseline promotion after merges](#automatic-baseline-promotion-after-merges) for JVM and APKSim tests with built-in inventory discovery.
+
 ## Quick start
 
 Install via Homebrew (macOS Apple Silicon & Linux x86_64):
@@ -22,7 +24,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.9.0/axiom-v0.9.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.10.0/axiom-v0.10.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -59,6 +61,39 @@ axiom run --manifest /tmp/axiom/pr-classpaths.tsv --tests @/tmp/axiom/selected.t
 ```
 
 See the [Quick start](https://axiom-ci.web.app/quickstart/) and [CI & Merge Queue guide](https://axiom-ci.web.app/ci-and-merge-queue/) for Shadow Mode (`axiom verify`), warm daemon mode (`axiom daemon`), and merge-queue proof reuse (`axiom merge-check`).
+
+## Automatic baseline promotion after merges
+
+Use this workflow when setting up Axiom in a consuming repository. It refreshes the baseline on each push to the default branch. **Test inventory discovery is automatic.** Leave `inventory-command` unset unless you have a custom runner or a filtered suite.
+
+Create `.github/workflows/axiom-main.yml`. Replace `main` with the default branch and the example tasks with the project's Gradle tasks. Keep only the suites the project runs.
+
+```yaml
+name: Refresh Axiom baselines
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  promote:
+    uses: aglose/axiom/.github/workflows/promote.yml@v0.10.0
+    with:
+      suites: |
+        [
+          {"name":"host","mode":"promote","target":"android",
+           "compile":":app:compileDebugUnitTestKotlin","tests":":app:testDebugUnitTest"},
+          {"name":"device","mode":"apksim-promote","target":"android","variant":"debug",
+           "compile":":app:assembleDebug :app:assembleDebugAndroidTest",
+           "capture":"./ci/capture-apksim"}
+        ]
+```
+
+- **JVM and Compose host tests** use `promote`. Supply compile and test tasks covering the whole suite. Omit `target` for a plain JVM project. Axiom checks Gradle's dry-run listing against recorded and selected IDs. If they disagree, it records the full suite.
+- **APKSim UI and E2E tests** use `apksim-promote` with class-level recordings. Supply an executable capture script. It runs all tests when `AXIOM_FULL_CAPTURE=true`, otherwise passes the contents of `$AXIOM_FILTER` as one `-e class` argument. Write dependencies to `$AXIOM_FRESH_DEPS` and JUnit XML under `$AXIOM_XML`. For incremental runs, make APKSim available before discovery and build one matching app/test APK pair. If either is unavailable, Axiom requests a full capture and reads its XML.
+- **PR jobs** should restore the cache for the PR's base SHA using the same suite name and runner OS. Follow the [cache restore example](website/pages/ci-and-merge-queue.md#automatic-promotion-after-merges). Run the full suite on a cache miss.
+
+The first push or a missing parent cache triggers a full capture. Later pushes reuse dependencies for skipped tests and publish a new cache entry under the merged SHA. Failed validation leaves the previous baseline intact. For custom CI, see the [CLI commands and required artifacts](website/pages/cli-reference.md#incremental-baseline-promotion).
 
 ## PR pilot job (v0.3.4)
 
@@ -100,7 +135,7 @@ jobs:
           path: .axiom/golden.axb
           key: axiom-golden-${{ github.sha }}
           restore-keys: axiom-golden-
-      - uses: aglose/axiom@v0.9.0
+      - uses: aglose/axiom@v0.10.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -110,7 +145,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # ... checkout, setup-java and cache restore as above ...
-      - uses: aglose/axiom@v0.9.0
+      - uses: aglose/axiom@v0.10.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
