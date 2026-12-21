@@ -149,7 +149,8 @@ class ExternalCodeTest {
         List<String> lines = Files.readAllLines(out);
         assertTrue(lines.get(0).contains("CLASS|java.util.ArrayList|"), lines.get(0));
         assertTrue(lines.get(0).contains("\"taints\":[]"), lines.get(0));
-        assertFalse(lines.get(0).contains("ext/two/ReflectiveLibrary#load"), "no method atom: " + lines.get(0).contains("M:ext"));
+        // The lookup names its call site; only an atom would make the method itself a dependency
+        assertFalse(lines.get(0).contains("M:ext/two"), lines.get(0));
         assertFalse(lines.get(0).contains("H:ext/two"), lines.get(0));
         // Only the Android framework may read the environment unnoticed
         assertTrue(lines.get(1).contains("ENV_VAR_LOOKUP:ext/two/ReflectiveLibrary#env"), lines.get(1));
