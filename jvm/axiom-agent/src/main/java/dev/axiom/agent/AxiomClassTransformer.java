@@ -45,13 +45,21 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
     private final boolean debug;
     /** {@code ENV:<env>}, recorded by every instrumented method; null: Robolectric's sandbox alone records one. */
     private final String environmentAtom;
+    /** Finds classes of downloaded artifacts, which need no {@code M:}/{@code H:} probes; null: probe every class. */
+    private final ExternalCode external;
 
     public AxiomClassTransformer(List<String> includePrefixes, boolean debug) {
-        this(includePrefixes, debug, null);
+        this(includePrefixes, debug, null, null);
     }
 
     /** @param env {@code android} when the tests run a packaged app ({@code ENV:android}); null otherwise */
     public AxiomClassTransformer(List<String> includePrefixes, boolean debug, String env) {
+        this(includePrefixes, debug, env, null);
+    }
+
+    /** @param external see {@link ExternalCode}; only for captures whose witnesses are cumulative */
+    public AxiomClassTransformer(List<String> includePrefixes, boolean debug, String env, ExternalCode external) {
+        this.external = external;
         this.includePrefixes = includePrefixes;
         this.debug = debug;
         this.environmentAtom = env == null || env.isBlank() ? null : "ENV:" + env.trim();
@@ -85,7 +93,13 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             }
             boolean inRobolectricSandbox = loader != null
                     && loader.getClass().getName().contains("SandboxClassLoader");
-            return instrumentAppClass(className, classfileBuffer, inRobolectricSandbox, loader);
+            ExternalCode.Origin origin = external == null || isComposeResourceAccessorClass(className)
+                    ? ExternalCode.Origin.UNKNOWN : external.originOf(loader, className, protectionDomain);
+            ClassReader cr = new ClassReader(classfileBuffer);
+            if (origin != ExternalCode.Origin.UNKNOWN && !needsLookupProbes(cr, loader)) {
+                return null;
+            }
+            return instrumentAppClass(className, cr, inRobolectricSandbox, loader, origin);
         } catch (Throwable t) {
             if (debug) {
                 System.err.println("[axiom] Skipping transform of " + className + ": " + t);
@@ -114,17 +128,107 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         return true;
     }
 
-    private byte[] instrumentAppClass(String className, byte[] bytecode, boolean inRobolectricSandbox, ClassLoader loader) {
-        ClassReader cr = new ClassReader(bytecode);
+    /**
+     * Whether external code contains anything {@link #instrumentAppClass} would put a lookup or taint
+     * probe on. Library code can reach the repository by name (a class it instantiates, a resource
+     * or file it opens, an {@code R} field the app overrides), so those probes stay; a class with
+     * no such reference in its constant pool is left alone, without parsing its methods.
+     * Uses the same predicates as the instrumentation and errs on the side of true.
+     */
+    static boolean needsLookupProbes(ClassReader cr, ClassLoader loader) {
+        char[] buf = new char[cr.getMaxStringLength()];
+        String self = cr.getClassName();
         String superName = cr.getSuperName();
-        java.util.Set<String> ownStaticFields = staticFieldsOf(cr);
+        for (int i = 1; i < cr.getItemCount(); i++) {
+            int at = cr.getItem(i);
+            if (at == 0) continue; // second slot of a long or double
+            switch (cr.readByte(at - 1)) {
+                case 9 -> { // Fieldref
+                    if (isAndroidRClass(cr.readClass(at, buf))) return true;
+                }
+                case 10, 11 -> { // Methodref, InterfaceMethodref
+                    int nameAndType = cr.getItem(cr.readUnsignedShort(at + 2));
+                    if (callNeedsProbe(cr.readClass(at, buf), cr.readUTF8(nameAndType, buf),
+                            cr.readUTF8(nameAndType + 2, buf), loader, self, superName)) {
+                        return true;
+                    }
+                }
+                case 15 -> { // MethodHandle
+                    int kind = cr.readByte(at);
+                    int ref = cr.getItem(cr.readUnsignedShort(at + 1));
+                    int nameAndType = cr.getItem(cr.readUnsignedShort(ref + 2));
+                    if (isDynamicLookupHandle(new org.objectweb.asm.Handle(kind, cr.readClass(ref, buf),
+                            cr.readUTF8(nameAndType, buf), cr.readUTF8(nameAndType + 2, buf), false),
+                            loader, self, superName)) {
+                        return true;
+                    }
+                }
+                case 17 -> { // Dynamic constant
+                    return true;
+                }
+                default -> { }
+            }
+        }
+        return false;
+    }
+
+    /** Over-approximates the call sites for which {@code visitMethodInsn} below emits a lookup or taint probe. */
+    private static boolean callNeedsProbe(
+            String owner, String name, String desc, ClassLoader loader, String self, String superName) {
+        switch (name) {
+            case "forName", "getResource", "getResourceAsStream", "loadClass", "findClass", "findSystemClass",
+                    "findLoadedClass", "findResource", "findResources", "getResources", "resources",
+                    "getSystemResource", "getSystemResources", "getSystemResourceAsStream",
+                    "fromMethodDescriptorString", "resolveConstantDesc", "getenv", "mismatch" -> {
+                return true;
+            }
+            case "findVirtual", "findStatic", "findSpecial", "findConstructor", "unreflect", "unreflectConstructor",
+                    "bind" -> {
+                if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)) return true;
+            }
+            case "invoke" -> {
+                if ("java/lang/reflect/Method".equals(owner)) return true;
+            }
+            case "newInstance" -> {
+                if ("java/lang/reflect/Constructor".equals(owner)) return true;
+            }
+            case "instantiate" -> {
+                if ("java/beans/Beans".equals(owner)) return true;
+            }
+            case "load" -> {
+                if ("java/util/ServiceLoader".equals(owner)) return true;
+            }
+            default -> { }
+        }
+        if (isDirectArchiveLookupCall(owner, name) || isFileReadCall(owner, name)) return true;
+        if (archiveMethodArity(name, desc) >= 0 && !isCommonNonArchiveInterface(owner, name)
+                && isArchiveType(owner, loader, self, superName)) {
+            return true;
+        }
+        if (archiveUrlCallKind(owner, name, desc, loader, self, superName) >= 0) return true;
+        for (int opcode : INVOKES) {
+            if (archivePathCallExtraArgs(opcode, owner, name, desc, loader, self, superName) >= 0) return true;
+        }
+        return false;
+    }
+
+    private static final int[] INVOKES = {
+        Opcodes.INVOKEVIRTUAL, Opcodes.INVOKESPECIAL, Opcodes.INVOKESTATIC, Opcodes.INVOKEINTERFACE
+    };
+
+    /** @param origin where the class comes from: code of a downloaded artifact gets lookup and taint probes only */
+    private byte[] instrumentAppClass(
+            String className, ClassReader cr, boolean inRobolectricSandbox, ClassLoader loader, ExternalCode.Origin origin) {
+        boolean lookupsOnly = origin != ExternalCode.Origin.UNKNOWN;
+        String superName = cr.getSuperName();
+        java.util.Set<String> ownStaticFields = lookupsOnly ? java.util.Set.of() : staticFieldsOf(cr);
         if ((cr.getAccess() & Opcodes.ACC_INTERFACE) != 0 && (cr.getAccess() & Opcodes.ACC_ABSTRACT) != 0) {
             // Still instrument default methods / companion static methods on interfaces below.
         }
         ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
-        int hierarchyAtomId = AxiomProbes.registerAtom(
+        int hierarchyAtomId = lookupsOnly ? -1 : AxiomProbes.registerAtom(
                 "H:" + (className.endsWith("$-CC") ? className.substring(0, className.length() - 4) : className));
-        registerSupers(hierarchyAtomId, cr);
+        if (!lookupsOnly) registerSupers(hierarchyAtomId, cr);
         int roboSandboxAtomId = environmentAtom != null ? AxiomProbes.registerAtom(environmentAtom)
                 : inRobolectricSandbox ? AxiomProbes.registerAtom("ENV:robolectric") : -1;
         boolean isComposeResClass = isComposeResourceAccessorClass(className);
@@ -197,7 +301,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     return mv;
                 }
 
-                int methodAtomId = isRoboBody ? -1
+                int methodAtomId = isRoboBody || lookupsOnly ? -1
                         : AxiomProbes.registerAtom(compiledMethodAtom(className, name, descriptor));
                 // Res.readBytes(path) and Res.getUri(path): the file named is what the caller depends on
                 boolean readsResourceFile = isComposeResClass && className.endsWith("/Res")
@@ -206,8 +310,8 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 // Record H:<className> on every non-trampoline method entry so even when <clinit> or
                 // fixture construction ran during an earlier test in the same JVM, this test still
                 // records a witness on H:<className> (which folds <clinit> + vtable + static fields).
-                boolean recordHierarchy = !isRoboBody;
-                boolean isClinit = "<clinit>".equals(name);
+                boolean recordHierarchy = !isRoboBody && !lookupsOnly;
+                boolean isClinit = !lookupsOnly && "<clinit>".equals(name);
                 // Robolectric moves the body of <clinit> to this method and calls it from <clinit>
                 boolean isStaticInit = isClinit || "__staticInitializer__".equals(name);
 
@@ -264,7 +368,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                     "recordResourceKey",
                                     "(Ljava/lang/String;)V",
                                     false);
-                        } else if (opcode == Opcodes.GETSTATIC && !"$jacocoData".equals(fName) && shouldInstrument(owner)) {
+                        } else if (opcode == Opcodes.GETSTATIC && !lookupsOnly && !"$jacocoData".equals(fName) && shouldInstrument(owner)) {
                             // Reading a static field of an app class depends on its <clinit> & static
                             // initializer even if <clinit> already executed in an earlier test in this JVM.
                             // The probe is per field: it counts as a use of the class (H:<owner>), and
@@ -278,7 +382,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                         // so is one an initializer writes into another class. Writes to the
                         // initializer's own class are what H:<class> stands for. `$`-prefixed fields
                         // are compiler and coverage bookkeeping ($jacocoData).
-                        if (opcode == Opcodes.PUTSTATIC && !fName.startsWith("$")) {
+                        if (opcode == Opcodes.PUTSTATIC && !lookupsOnly && !fName.startsWith("$")) {
                             String declaring = shouldInstrument(owner)
                                     ? staticFieldOwner(owner, fName, loader, className, ownStaticFields) : owner;
                             if (!isStaticInit || !declaring.equals(className)) {
@@ -295,7 +399,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                         // Soundness Trap #4: dynamic reflection, classpath resources and file reads.
                         // Where the looked-up name or path is on the operand stack in a shape we can
                         // copy, record it as an exact lookup; everything else stays a blanket taint.
-                        if (isLazyGetValue(opcode, owner, mName, mDesc)) {
+                        if (!lookupsOnly && isLazyGetValue(opcode, owner, mName, mDesc)) {
                             lazyRead(mv, () -> super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface));
                             return;
                         }
@@ -319,6 +423,14 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             if ("(Ljava/lang/String;)Ljava/lang/Class;".equals(mDesc)) {
                                 mv.visitInsn(Opcodes.DUP);
                                 lookupCall("recordClassLookup", "(Ljava/lang/String;Ljava/lang/String;)V", site);
+                            } else if ("(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;".equals(mDesc)) {
+                                // Stack: ..., name, initialize, loader (all category-1). Copy the name
+                                mv.visitInsn(Opcodes.DUP2_X1); // init, loader, name, init, loader
+                                mv.visitInsn(Opcodes.POP2);    // init, loader, name
+                                mv.visitInsn(Opcodes.DUP);     // init, loader, name, name
+                                lookupCall("recordClassLookup", "(Ljava/lang/String;Ljava/lang/String;)V", site);
+                                mv.visitInsn(Opcodes.DUP_X2);  // name, init, loader, name
+                                mv.visitInsn(Opcodes.POP);     // name, init, loader
                             } else {
                                 taint("REFLECTION_CLASS_FOR_NAME:" + site);
                             }
@@ -479,7 +591,9 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                         "(Ljava/lang/Object;ZLjava/lang/String;)V", false);
                             }
                         } else if ("java/lang/System".equals(owner) && "getenv".equals(mName)) {
-                            taint("ENV_VAR_LOOKUP:" + site);
+                            // The Android framework itself (ANDROID_ROOT, ANDROID_DATA, ...) is trusted
+                            // like the JDK and Robolectric, which read the environment too
+                            if (origin != ExternalCode.Origin.ANDROID_FRAMEWORK) taint("ENV_VAR_LOOKUP:" + site);
                         } else if (isFileReadCall(owner, mName)) {
                             // The file is always the first argument; copy it from under the rest
                             int extraArgs = referenceOrIntArgCount(mDesc) - 1;

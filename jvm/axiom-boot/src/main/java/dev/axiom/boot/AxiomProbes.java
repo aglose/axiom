@@ -166,6 +166,39 @@ public final class AxiomProbes {
     }
     private static final Object IO_LOCK = new Object();
 
+    /** Suffix of the file next to a witness file that lists {@link #externalJar} paths, one per line. */
+    public static final String EXTERNAL_JARS_SUFFIX = ".extjars";
+    /** Set when classes of downloaded artifacts get no {@code M:}/{@code H:} probes ({@code "ext":true}). */
+    private static volatile boolean externalUnprobed;
+    private static final Set<String> EXTERNAL_JARS = ConcurrentHashMap.newKeySet();
+    private static final java.util.concurrent.ConcurrentLinkedQueue<String> NEW_EXTERNAL_JARS =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    /**
+     * Witnesses no longer list the methods of downloaded artifacts that ran. {@code axiom snapshot
+     * --manifest} makes up for that with the content of every such jar in {@code TASK:}.
+     */
+    public static void externalCodeUnprobed() {
+        externalUnprobed = true;
+    }
+
+    /**
+     * A jar of a cache that may also hold build outputs of the repository (Gradle's artifact
+     * transforms), whose classes got no probes: a snapshot without a manifest must look into it.
+     */
+    public static void externalJar(String path) {
+        if (EXTERNAL_JARS.add(path)) NEW_EXTERNAL_JARS.add(path);
+    }
+
+    private static void append(Path file, String text) throws IOException {
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+                java.nio.channels.FileLock ignoredLock = ch.lock()) {
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8));
+            while (buf.hasRemaining()) ch.write(buf);
+        }
+    }
+
     static {
         phase = new Phase(null, gapBits);
         current = phase;
@@ -1274,7 +1307,9 @@ public final class AxiomProbes {
                     String n = c.getName();
                     if ("java.net.URLClassLoader".equals(n)
                             || "java.security.SecureClassLoader".equals(n)
-                            || n.startsWith("jdk.internal.loader.")) {
+                            || n.startsWith("jdk.internal.loader.")
+                            // Looks in its parent, then in the android-all jar; keeps no state
+                            || "org.robolectric.internal.bytecode.SandboxClassLoader".equals(n)) {
                         return Boolean.FALSE;
                     }
                     for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
@@ -1928,6 +1963,7 @@ public final class AxiomProbes {
         if (capV > 0) {
             sb.append(",\"rec_v\":").append(capV);
         }
+        if (externalUnprobed) sb.append(",\"ext\":true");
         sb.append(",\"duration_us\":").append(durationUs)
                 .append(",\"sealed\":").append(taints.isEmpty())
                 .append(",\"taints\":[");
@@ -1953,18 +1989,13 @@ public final class AxiomProbes {
         }
         sb.append("]}\n");
 
-        byte[] payload = sb.toString().getBytes(StandardCharsets.UTF_8);
         synchronized (IO_LOCK) {
-            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
-                    out,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                    StandardOpenOption.APPEND);
-                    java.nio.channels.FileLock ignoredLock = ch.lock()) {
-                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(payload);
-                while (buf.hasRemaining()) {
-                    ch.write(buf);
-                }
+            try {
+                // First the jars, so that no witness is without them
+                StringBuilder jars = new StringBuilder();
+                for (String jar; (jar = NEW_EXTERNAL_JARS.poll()) != null; ) jars.append(jar).append('\n');
+                if (jars.length() > 0) append(Path.of(out + EXTERNAL_JARS_SUFFIX), jars.toString());
+                append(out, sb.toString());
             } catch (IOException e) {
                 System.err.println("[axiom] Failed writing witness for " + testId + ": " + e.getMessage());
             }

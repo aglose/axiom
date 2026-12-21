@@ -13,7 +13,7 @@ gradle.lifecycle.beforeProject {
     val axiomPackages = System.getProperty("axiom.packages")
         ?: System.getenv("AXIOM_PACKAGES")
         ?: ""
-    // class (default): one test JVM per test class, and every witness keeps what ran before it
+    // class (default): a new test JVM every few test classes (axiom.classesPerJvm), and every witness keeps what ran before it
     // in that JVM, so a test depends on any value an earlier one left, however it is held.
     // jvm: the build's own forking; witnesses follow only static fields, class initializers and
     // kotlin.Lazy (faster capture, fewer tests selected; check it with `axiom audit`).
@@ -23,6 +23,14 @@ gradle.lifecycle.beforeProject {
     require(axiomIsolation == "class" || axiomIsolation == "jvm") {
         "axiom.isolation must be class or jvm, not '$axiomIsolation'"
     }
+    // Test classes per JVM with isolation=class. Starting one costs seconds of CPU for Robolectric
+    // and Compose tests, so a few classes share it: each witness then also holds what the classes
+    // before it in that JVM ran. As sound as one class per JVM, and the tests selected on top belong
+    // to a module that has to start a JVM for those earlier classes anyway. 1: fewest tests selected.
+    val axiomClassesPerJvm = (System.getProperty("axiom.classesPerJvm")
+        ?: System.getenv("AXIOM_CLASSES_PER_JVM")
+        ?: "4").trim().toLongOrNull()?.takeIf { it > 0L }
+        ?: error("axiom.classesPerJvm must be a positive number")
     val axiomDebug = System.getProperty("axiom.debug")
         ?: System.getenv("AXIOM_DEBUG")
         ?: "false"
@@ -37,6 +45,22 @@ gradle.lifecycle.beforeProject {
         "$axiomHome/jvm/axiom-agent/build/libs/axiom-agent-all.jar"
     ).map { java.io.File(it) }.firstOrNull { it.isFile }?.absolutePath
         ?: java.io.File("$axiomHome/libexec/axiom-agent-all.jar").absolutePath
+    // Where downloaded artifacts are: with one JVM per class the agent leaves their methods without
+    // probes, because `axiom snapshot --manifest` tracks each of those jars as a whole.
+    // -Daxiom.external=probe instruments them like the build's own code (slower, no other effect).
+    val axiomExternalRoots = if (axiomIsolation == "class" && System.getProperty("axiom.external") != "probe") {
+        listOfNotNull(
+            project.gradle.gradleUserHomeDir.resolve("caches").absolutePath,
+            System.getenv("GRADLE_RO_DEP_CACHE")?.takeIf { it.isNotBlank() },
+            System.getProperty("maven.repo.local") ?: "${System.getProperty("user.home")}/.m2/repository"
+        ).joinToString("\n")
+    } else {
+        ""
+    }
+    // A JVM that runs one test class ends before the optimizing compiler pays off, and with a JVM
+    // per core its compiler and collector threads only take CPU from the other tests.
+    // -Daxiom.jvm.tuning=false leaves the JVM's defaults.
+    val axiomTuning = axiomIsolation == "class" && System.getProperty("axiom.jvm.tuning") != "false"
     val safeModule = project.path.trim(':').replace(':', '_').ifEmpty { "root" }
     val dirHash = java.security.MessageDigest.getInstance("SHA-256")
         .digest(project.projectDir.absolutePath.toByteArray(Charsets.UTF_8))
@@ -70,6 +94,12 @@ gradle.lifecycle.beforeProject {
                 .withoutPadding()
                 .encodeToString(taskPayload.toByteArray(Charsets.UTF_8))
             append(",taskB64=").append(taskB64)
+            if (axiomExternalRoots.isNotEmpty()) {
+                append(",extB64=").append(
+                    java.util.Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(axiomExternalRoots.toByteArray(Charsets.UTF_8))
+                )
+            }
         }
         if (axiomIsolation == "class") {
             // At execution, so that it wins over the build's own setting, and only while the
@@ -82,12 +112,28 @@ gradle.lifecycle.beforeProject {
             doFirst {
                 val test = this as org.gradle.api.tasks.testing.Test
                 System.setProperty(buildForkEveryKey, test.forkEvery.toString())
-                test.forkEvery = 1
+                test.forkEvery = if (test.forkEvery > 0L) minOf(test.forkEvery, axiomClassesPerJvm) else axiomClassesPerJvm
             }
             doLast {
                 val test = this as org.gradle.api.tasks.testing.Test
                 System.getProperty(buildForkEveryKey)?.toLongOrNull()?.let { test.forkEvery = it }
                 System.clearProperty(buildForkEveryKey)
+            }
+        }
+        if (axiomTuning) {
+            // Also at execution, to see (and leave alone) what the build picks itself. The key tells
+            // axiomExportClasspath which arguments are not the build's.
+            val captureArgsKey = "axiom.captureJvmArgs.${project.projectDir.absolutePath}|$name"
+            doFirst {
+                val test = this as org.gradle.api.tasks.testing.Test
+                val own = test.allJvmArgs
+                val add = ArrayList<String>()
+                if (own.none { it.startsWith("-XX:TieredStopAtLevel") || it.contains("TieredCompilation") || it == "-Xint" || it == "-Xcomp" }) {
+                    add.add("-XX:TieredStopAtLevel=1")
+                }
+                if (own.none { it.startsWith("-XX:+Use") && it.endsWith("GC") }) add.add("-XX:+UseSerialGC")
+                System.setProperty(captureArgsKey, add.joinToString(" "))
+                test.jvmArgs(add)
             }
         }
         jvmArgs("-javaagent:$aPath=$agentArg")

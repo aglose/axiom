@@ -367,10 +367,10 @@ gradle.lifecycle.beforeProject {
                         warn(t, "javaLauncher", e)
                     }
                     try {
-                        // The capture init script (-Daxiom.isolation=class) sets forkEvery = 1
+                        // The capture init script (-Daxiom.isolation=class) lowers forkEvery
                         // while the task's tests run, and keeps the build's value here
                         val own = System.getProperty("axiom.buildForkEvery.$modDir|${t.name}")?.toLongOrNull()
-                        put("forkEvery", (if (own != null && t.forkEvery == 1L) own else t.forkEvery).toString())
+                        put("forkEvery", (own ?: t.forkEvery).toString())
                     } catch (e: Throwable) {
                         warn(t, "forkEvery", e)
                     }
@@ -479,6 +479,8 @@ gradle.lifecycle.beforeProject {
                         val sysPropKeys = HashSet<String>(t.systemProperties.keys)
                         val all = t.allJvmArgs
                         val kept = ArrayList<String>()
+                        // What the capture init script adds while the task's tests run
+                        val captureArgs = System.getProperty("axiom.captureJvmArgs.$modDir|${t.name}").orEmpty().split(' ')
                         var i = 0
                         while (i < all.size) {
                             val arg = all[i]
@@ -488,6 +490,7 @@ gradle.lifecycle.beforeProject {
                                 continue
                             }
                             if (arg.startsWith("--class-path=")) continue
+                            if (arg.isNotEmpty() && arg in captureArgs) continue
                             if (arg.startsWith("-Xmx") || arg.startsWith("-Xms")) continue
                             if (arg.startsWith("-agentlib:") || arg.startsWith("-agentpath:")) continue
                             // A Java agent the tests need (Mockito's inline mock maker) is kept;

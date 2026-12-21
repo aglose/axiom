@@ -515,7 +515,10 @@ public final class AxiomMain {
         Map<String, String> atoms = stats.atoms();
         // The walk that hashed the repository has listed its source files: no second and third walk
         DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats);
-        WitnessSet witnessSet = settleWitnesses(witnessDir, sources);
+        // With a manifest every external jar is part of TASK:. Without one, make sure that the capture
+        // did not take classes of this repository for library code (see ExternalCode)
+        WitnessSet witnessSet = settleWitnesses(witnessDir, sources,
+                manifestCtx != null ? file -> true : file -> externalJarsHoldNoneOf(file, atoms));
         Map<String, WitnessRecord> witnesses = witnessSet.records();
         Map<String, WitnessRecord> carried = new TreeMap<>();
         if (promotion != null) {
@@ -3232,6 +3235,8 @@ public final class AxiomMain {
         boolean hasEmptyExecution;
         int minRecorderVersion = Integer.MAX_VALUE;
         boolean archUnitAbsent = true;
+        /** Library code got no method probes ({@code "ext":true}): its jars must be tracked otherwise. */
+        boolean externalUnprobed;
     }
 
     /**
@@ -3290,6 +3295,7 @@ public final class AxiomMain {
                 if (durVal instanceof Number n) {
                     raw.durationUs = Math.max(raw.durationUs, n.longValue());
                 }
+                raw.externalUnprobed |= Boolean.TRUE.equals(obj.get("ext"));
                 Object recV = obj.get("rec_v");
                 int lineRecV = (recV instanceof Number n) ? n.intValue() : 0;
                 raw.minRecorderVersion = Math.min(raw.minRecorderVersion, lineRecV);
@@ -3567,7 +3573,38 @@ public final class AxiomMain {
         }
     }
 
+    /**
+     * Whether none of the jars listed next to {@code witnessFile} holds a class of the repository.
+     * False as well when the list is missing or a jar cannot be read.
+     */
+    private static boolean externalJarsHoldNoneOf(Path witnessFile, Map<String, String> repoAtoms) {
+        Path list = Path.of(witnessFile + dev.axiom.boot.AxiomProbes.EXTERNAL_JARS_SUFFIX);
+        try {
+            for (String jar : new TreeSet<>(Files.readAllLines(list, StandardCharsets.UTF_8))) {
+                if (jar.isBlank()) continue;
+                try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(jar)) {
+                    for (var e = zip.entries(); e.hasMoreElements(); ) {
+                        String name = e.nextElement().getName();
+                        if (name.endsWith(".class")
+                                && repoAtoms.containsKey("H:" + name.substring(0, name.length() - ".class".length()))) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index) throws IOException {
+        return settleWitnesses(witnessDir, index, file -> true);
+    }
+
+    /** @param externalTracked whether the library code that ran for a witness file without probes is tracked otherwise */
+    private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index,
+            java.util.function.Predicate<Path> externalTracked) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
         List<Path> files = witnessFiles(witnessDir);
         if (!files.isEmpty()) {
@@ -3578,7 +3615,13 @@ public final class AxiomMain {
                 perFile = files.parallelStream()
                         .map(f -> {
                             try {
-                                return readWitnessFile(f);
+                                Map<String, RawWitness> fileRaws = readWitnessFile(f);
+                                if (fileRaws.values().stream().anyMatch(w -> w.externalUnprobed) && !externalTracked.test(f)) {
+                                    for (RawWitness w : fileRaws.values()) {
+                                        if (w.externalUnprobed) w.taints.add("EXTERNAL_CODE_NEEDS_MANIFEST");
+                                    }
+                                }
+                                return fileRaws;
                             } catch (IOException e) {
                                 throw new java.io.UncheckedIOException(e);
                             }
