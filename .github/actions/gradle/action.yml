@@ -16,17 +16,27 @@ runs:
         java-version: '21'
     # Saved only when no archive has this exact key, so it never grows from run to run
     - uses: actions/cache@v4
+      id: own
       with:
         path: |
           ~/.gradle/caches
           ~/.gradle/dists
           .gradle/test-kit/caches
         key: gradle-${{ runner.os }}-${{ inputs.cache }}-${{ hashFiles('**/*.gradle.kts', '.github/actions/gradle/action.yml') }}
-        # Without an archive of its own a job starts from any other job's, which has most of the same dependencies:
-        # Maven Central answers 429 when several jobs download everything at once.
-        restore-keys: |
-          gradle-${{ runner.os }}-${{ inputs.cache }}-
-          gradle-${{ runner.os }}-
+        restore-keys: gradle-${{ runner.os }}-${{ inputs.cache }}-
+    # Without an archive of its own a job starts from any other job's, which has most of the same dependencies:
+    # Maven Central answers 429 when several jobs download everything at once. This is a step of its own because
+    # GitHub tries every restore key on the pull request before the first one on main: as a second restore key
+    # it would pick another job's new archive over this job's own from main.
+    - uses: actions/cache/restore@v4
+      if: steps.own.outputs.cache-hit == ''
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/dists
+          .gradle/test-kit/caches
+        key: gradle-${{ runner.os }}-any
+        restore-keys: gradle-${{ runner.os }}-
     - name: Put Gradle on the PATH
       shell: bash
       env:
