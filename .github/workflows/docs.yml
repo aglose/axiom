@@ -43,6 +43,8 @@ jobs:
   # Runs the site generator without the right to sign in to Google
   build:
     name: Build the site
+    # Without a status function, a job skipped earlier in release.yml would skip this one and the next
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.build.outputs.tag }}
@@ -79,16 +81,23 @@ jobs:
   deploy:
     name: Deploy the site
     needs: build
-    if: needs.build.outputs.tag != ''
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.tag != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
+      # Re-running only this job must not put an older site over a newer one
+      - name: Check that this is still the newest release
+        run: |
+          newest="$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+          [ "$TAG" = "$newest" ] || { echo "::error::$newest is out: its docs replace those of $TAG"; exit 1; }
       - uses: actions/download-artifact@v4
         with:
           name: site
@@ -101,6 +110,4 @@ jobs:
       - name: Deploy
         run: cd "$RUNNER_TEMP/site" && firebase deploy --only hosting --project axiom-ci --non-interactive
       - name: Check the live changelog
-        env:
-          TAG: ${{ needs.build.outputs.tag }}
         run: scripts/release.sh docs-check "$TAG"

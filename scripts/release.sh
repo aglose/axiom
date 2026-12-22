@@ -145,10 +145,10 @@ privacy_scan() {
 
 # ---------------------------------------------------------------------------------------------------
 
-# "pass|fail|pending<TAB>name" for each check of a commit; 1 if GitHub did not answer (gh prints the error as JSON)
+# "pass|fail|pending<TAB>name" for the newest run of each check of a commit (a cancelled CI run stays listed); 1 if GitHub did not answer (gh prints the error as JSON)
 pr_checks() {
   local out
-  out="$(gh api "repos/$REPO/commits/$1/check-runs?per_page=100" --jq '.check_runs[] | "\(
+  out="$(gh api "repos/$REPO/commits/$1/check-runs?per_page=100" --jq '.check_runs | group_by(.name) | map(max_by(.id)) | .[] | "\(
     if .status != "completed" then "pending"
     elif .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral" then "pass"
     else "fail" end)\t\(.name)"' 2>/dev/null)" || return 1
@@ -456,7 +456,7 @@ cmd_wait() {
   done
   if [ -z "$id" ]; then
     # Every CI run on main starts one, so the run of an old release is out of reach
-    [ "$(gh api "repos/$REPO/releases/tags/v$v" --jq '.assets | length' 2>/dev/null || true)" = 2 ] || die "no release.yml run for v$v (was the tag pushed? gh run list --workflow release.yml)"
+    [ "$(gh api "repos/$REPO/releases/tags/v$v" --jq '[.assets[] | select(.name | endswith(".tar.gz"))] | length' 2>/dev/null || true)" = 2 ] || die "no release.yml run for v$v (was the tag pushed? gh run list --workflow release.yml)"
     ok "v$v was published before; its release.yml run is not among the last 100"; return 0
   fi
   local last="" now status concl
@@ -492,7 +492,7 @@ asset() {
   gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$id" >"$3/$2"
 }
 
-# Download the release tarballs afresh (each is under 1 MB; a moved tag replaces them), print their directory.
+# Download the release tarballs afresh (not from a cache: a deleted release can come back with others), print their directory.
 tarballs() {
   local d="$CACHE/v$1"
   rm -rf "$d"; mkdir -p "$d"
@@ -671,6 +671,7 @@ cmd_ship() {
   time_left 90 tap;       say "== tap";    cmd_tap "$v" $opt
   say "== notes";          cmd_fill_notes "$v"
   say "== docs"
+  if [ "$(last_tag)" != "v$v" ]; then ok "maintenance release: docs stay at $(last_tag)"; say_shipped "$v"; return 0; fi
   if docs_live "$v"; then ok "$DOCS_URL/changelog/ shows v$v"; say_shipped "$v"; return 0; fi
   time_left 150 docs;     ( cmd_docs "$v" ) || warn "docs deploy failed (the release itself is done): scripts/release.sh docs $v"
   say_shipped "$v"

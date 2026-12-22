@@ -176,12 +176,17 @@ publish() {
   gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
     || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes ""
   # A tarball that is out stays as it is, and the formula gets its sha256: CI's jars differ from build to build.
-  local there f
+  local there f built
   there="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state=="uploaded") | .name')"
   for f in "$MAC" "$LINUX"; do
     if grep -qx "${f##*/}" <<<"$there"; then
       echo "${f##*/} is already on the release: keeping it"
       gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "${f##*/}" -D "$WORK" --clobber
+      # package gives every file the time of its commit
+      built="$(tar --utc --full-time -tvzf "$f" | awk 'NR==1 {print $4 " " $5}')"
+      if [ "$(date -u -d "$built" +%s)" != "$(git log -1 --format=%ct)" ]; then
+        echo "::error::${f##*/} on the release was built from another commit than $TAG: delete the release first"; exit 1
+      fi
     else
       gh release upload "$TAG" "$f" --clobber -R "$GITHUB_REPOSITORY"
     fi

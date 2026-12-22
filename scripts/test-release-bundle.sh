@@ -23,7 +23,9 @@ case "$1 ${2:-}" in
     [[ -z "${GH_FAILS:-}" ]] || exit 1
     case "$2" in
       */ci.yml/runs*"event=push&branch=main"*) sha=${2#*head_sha=}; cat "$STUB/runs/${sha%%&*}" 2>/dev/null || true ;;
-      */check-runs*) cat "$STUB/checks"; exit "$(cat "$STUB/checks-rc")" ;;
+      */check-runs*)
+        if [[ -e "$STUB/checks.json" ]]; then while [[ "$1" != --jq ]]; do shift; done; jq -r "$2" "$STUB/checks.json"; exit; fi
+        cat "$STUB/checks"; exit "$(cat "$STUB/checks-rc")" ;;
       */pulls/5) if [[ "$*" == *diff* ]]; then echo "+text"; else cat "$STUB/pull"; fi ;;
       -X) cat "$STUB/merged" ;;
       */releases/tags/*) cat "$STUB/notes" ;;
@@ -127,6 +129,9 @@ echo "# another build" | tee -a "$STUB"/ci/axiom-*/axiom > /dev/null
 publish v9.9.9
 is "a later CI build does not replace them" "$(sha256sum "$STUB"/assets/*.tar.gz)" "$(cat "$tmp/first")"
 is "publishing again adds no commit" "$(git -C "$tmp/origin.git" rev-list --count main)" 2
+sleep 1.1; commit moved.txt
+fails "tarballs of another commit" publish v9.9.9
+is "stay as they are too" "$(sha256sum "$STUB"/assets/*.tar.gz)" "$(cat "$tmp/first")"
 
 reset 10.0.0
 publish v9.9.9
@@ -220,6 +225,13 @@ fails "nor is an answer that is no check" pull '{"message":"Server Error"}' 0
 fails "a failed check" pull $'pass\ta\nfail\tb' 0
 fails "a pending check" pull $'pass\ta\npending\tb' 0
 is "none of them merges" "$(merges)" 0
+runs() { printf '{"check_runs":[{"id":1,"name":"a","status":"completed","conclusion":"%s"},{"id":2,"name":"a","status":"completed","conclusion":"%s"}]}' "$@" > "$STUB/checks.json"; }
+runs success failure
+fails "a check whose newest run failed" pull '' 0
+runs cancelled success
+pull '' 0
+is "a cancelled run that was replaced does not count" "$(merges)" 1
+rm "$STUB/checks.json"
 pull $'pass\ta\npass\tb' 0
 is "passed checks merge" "$(merges)" 1
 
