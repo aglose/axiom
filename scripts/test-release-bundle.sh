@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Exercise scripts/release-bundle.sh against real git remotes and a stub gh. release.yml runs only for a tag,
+# so this is where its publishing is tested. Offline, a few seconds.
+set -euo pipefail
+script="$PWD/scripts/release-bundle.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export RUNNER_TEMP="$tmp/runner" GITHUB_REPOSITORY=aglose/axiom GH_TOKEN=stub STUB="$tmp/stub" GH_LOG="$tmp/gh.log"
+export GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
+mkdir -p "$RUNNER_TEMP" "$STUB" "$tmp/bin"
+git config --global user.email ci@example.com
+git config --global user.name CI
+git config --global init.defaultBranch main
+
+# gh: runs/<sha> holds "id status conclusion", artifacts/<id> the names, ci/<id> the files.
+cat > "$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$GH_LOG"
+case "$1 ${2:-}" in
+  "api "*)
+    [[ -z "${GH_FAILS:-}" ]] || exit 1
+    case "$2" in
+      */ci.yml/runs*"event=push&branch=main"*) sha=${2#*head_sha=}; cat "$STUB/runs/${sha%%&*}" 2>/dev/null || true ;;
+      */artifacts*) id=${2%/artifacts*}; cat "$STUB/artifacts/${id##*/}" ;;
+      *) echo "stub gh: $*" >&2; exit 1 ;;
+    esac ;;
+  "run download") while [[ "$1" != -D ]]; do shift; done; mkdir -p "$2"; cp -R "$STUB/ci/." "$2/" ;;
+  "release view") [[ -e "$STUB/release" ]] ;;
+  "release create") touch "$STUB/release" ;;
+  "release upload") shift 3; for f; do case "$f" in /*) cp "$f" "$STUB/assets/" ;; esac; done ;;
+  *) echo "stub gh: $*" >&2; exit 1 ;;
+esac
+GH
+chmod +x "$tmp/bin/gh"
+export PATH="$tmp/bin:$PATH"
+
+# reset FORMULA_VERSION: a repository whose main CI built as 9.9.9 (run 7), its origin and its tap
+reset() {
+  rm -rf "$STUB" "$tmp"/{repo,origin.git,tap.git,seed}
+  mkdir -p "$STUB"/{runs,artifacts,assets,ci/jars/axiom-{boot,agent,dsl}/build/libs} "$tmp/seed/Formula"
+  touch "$STUB"/ci/jars/{axiom-boot/build/libs/axiom-boot,axiom-agent/build/libs/axiom-agent-all,axiom-dsl/build/libs/axiom-dsl-0.1}.jar
+  for a in axiom-aarch64-apple-darwin axiom-x86_64-unknown-linux-musl; do
+    mkdir "$STUB/ci/$a"
+    cat > "$STUB/ci/$a/axiom" <<'AXIOM'
+#!/usr/bin/env bash
+if [[ "$1" == --version ]]; then echo "axiom 9.9.9"; else echo "$(dirname "$0")/../gradle/axiom-${2%-init}.init.gradle.kts"; fi
+AXIOM
+    echo "# $a" >> "$STUB/ci/$a/axiom" # so that a swap shows
+  done
+  printf '  version "%s"\n' "$1" > "$tmp/seed/Formula/axiom.rb"
+  git init -q --bare "$tmp/tap.git"
+  (cd "$tmp/seed" && git init -q && git add . && git commit -qm tap && git push -q "$tmp/tap.git" HEAD:main)
+  git init -q --bare "$tmp/origin.git"
+  git clone -q "file://$tmp/origin.git" "$tmp/repo" 2>/dev/null
+  cd "$tmp/repo"
+  mkdir -p crates gradle Formula docs
+  touch crates/main.rs docs/guide.md
+  for i in shadow export graph filter build-status; do touch "gradle/axiom-$i.init.gradle.kts"; done
+  cp "$tmp/seed/Formula/axiom.rb" Formula/
+  git add . && git commit -qm source && git push -q origin HEAD:main
+  passed 7
+  : > "$GH_LOG"
+}
+passed() {
+  echo "$1 completed success" > "$STUB/runs/$(git rev-parse HEAD)"
+  printf '%s\n' jars axiom-aarch64-apple-darwin axiom-x86_64-unknown-linux-musl > "$STUB/artifacts/$1"
+}
+commit() { echo "$RANDOM" >> "$1"; git add "$1"; git commit -qm "$1"; }
+publish() { TAG="$1" TAP_TOKEN="${TAP_TOKEN-stub}" TAP_URL="file://$tmp/tap.git" "$script" publish 7 > "$tmp/out" 2>&1; }
+formula() { git -C "$tmp/$1.git" show main:Formula/axiom.rb | sed -n 's/^  version "\(.*\)"$/\1/p'; }
+is() { [[ "$2" == "$3" ]] || { echo "FAIL $1: got '$2', want '$3'"; cat "$tmp/out" 2>/dev/null; exit 1; }; echo "ok   $1"; }
+fails() { local what="$1"; shift; if "$@" > "$tmp/out" 2>&1; then echo "FAIL $what: it succeeded"; cat "$tmp/out"; exit 1; fi; echo "ok   $what"; }
+
+reset 9.9.8
+is "the run of the tagged commit" "$("$script" find)" 7
+commit Formula/axiom.rb; commit docs/guide.md
+is "commits without a run that leave the sources alone" "$("$script" find)" 7
+commit crates/main.rs
+is "sources that no run has built" "$("$script" find)" ""
+passed 8
+is "a newer run wins" "$("$script" find)" 8
+commit docs/guide.md
+echo "9 completed failure" > "$STUB/runs/$(git rev-parse HEAD)"
+is "a failed run is not replaced by an older one" "$("$script" find)" ""
+echo "9 in_progress null" > "$STUB/runs/$(git rev-parse HEAD)"
+is "a run that is still going" "$("$script" find)" ""
+passed 9
+echo jars > "$STUB/artifacts/9"
+is "a run whose binaries are gone" "$("$script" find)" ""
+export GH_FAILS=1; fails "an API error is not 'no run'" "$script" find; unset GH_FAILS
+
+reset 9.9.8
+publish v9.9.9
+is "both tarballs" "$(cd "$STUB/assets" && echo *)" "axiom-v9.9.9-aarch64-apple-darwin.tar.gz axiom-v9.9.9-x86_64-unknown-linux-gnu.tar.gz"
+for t in "$STUB"/assets/*.tar.gz; do
+  is "contents of ${t##*/}" "$(tar -tzf "$t" | grep -v '/$' | sort | tr '\n' ' ')" "./bin/axiom ./gradle/axiom-build-status.init.gradle.kts ./gradle/axiom-export.init.gradle.kts ./gradle/axiom-filter.init.gradle.kts ./gradle/axiom-graph.init.gradle.kts ./gradle/axiom-shadow.init.gradle.kts ./libexec/axiom-agent-all.jar ./libexec/axiom-boot.jar ./libexec/axiom-dsl-0.1.jar "
+  is "the binary is executable" "$(tar -tvzf "$t" ./bin/axiom | cut -c1-10)" "-rwxr-xr-x"
+  is "its sha256 follows its url in the formula" "$(git -C "$tmp/origin.git" show main:Formula/axiom.rb | grep -A1 "download/v9.9.9/${t##*/}\"" | tail -1)" \
+    "    sha256 \"$(sha256sum "$t" | cut -d' ' -f1)\""
+done
+is "macOS gets the macOS binary" "$(tar -xzOf "$STUB/assets/axiom-v9.9.9-aarch64-apple-darwin.tar.gz" ./bin/axiom | tail -1)" "# axiom-aarch64-apple-darwin"
+is "Linux gets the Linux binary" "$(tar -xzOf "$STUB/assets/axiom-v9.9.9-x86_64-unknown-linux-gnu.tar.gz" ./bin/axiom | tail -1)" "# axiom-x86_64-unknown-linux-musl"
+is "main has the formula" "$(formula origin)" 9.9.9
+is "one commit on main" "$(git -C "$tmp/origin.git" log --format='%s|%an' main | head -1)" "Update Formula/axiom.rb to v9.9.9|github-actions[bot]"
+is "the tap has the formula" "$(formula tap)" 9.9.9
+publish v9.9.9
+is "publishing again adds no commit" "$(git -C "$tmp/origin.git" rev-list --count main)" 2
+
+reset 10.0.0
+publish v9.9.9
+is "an older line leaves main alone" "$(formula origin)" 10.0.0
+is "and the tap" "$(formula tap)" 10.0.0
+
+reset 9.9.8
+TAP_TOKEN='' publish v9.9.9
+is "without a token the tap is left alone" "$(formula tap)" 9.9.8
+is "and the log says so" "$(grep -c 'HOMEBREW_TAP_TOKEN is not set' "$tmp/out")" 1
+
+reset 9.9.8
+printf '#!/bin/sh\n[ -e %s/moved ] || { touch %s/moved; exit 1; }\n' "$STUB" "$STUB" > "$tmp/origin.git/hooks/pre-receive"
+chmod +x "$tmp/origin.git/hooks/pre-receive"
+publish v9.9.9
+is "a refused push is tried again" "$(formula origin)" 9.9.9
+
+reset 9.9.8
+printf '#!/bin/sh\nexit 1\n' > "$tmp/origin.git/hooks/pre-receive"; chmod +x "$tmp/origin.git/hooks/pre-receive"
+publish v9.9.9
+is "a protected main gets the formula as an asset" "$(ls "$STUB/assets/axiom.rb")" "$STUB/assets/axiom.rb"
+is "with the warning that release.sh looks for" "$(grep -c '::warning::Could not push Formula' "$tmp/out")" 1
+
+reset 9.9.8
+rm -rf "$tmp/origin.git"
+fails "an unreachable origin" publish v9.9.9
+
+reset 9.9.8
+fails "a tag that is not the version in the binary" publish v9.9.7
+is "publishes nothing" "$(ls "$STUB/assets")" ""
+rm "$STUB/ci/jars/axiom-boot/build/libs/axiom-boot.jar"
+fails "a missing jar" publish v9.9.9
+is "publishes nothing either" "$(ls "$STUB/assets")" ""
+
+reset 9.9.8
+sed -i.bak 's/axiom 9.9.9/axiom 9.9.9-rc1/' "$STUB"/ci/axiom-*/axiom
+publish v9.9.9-rc1
+is "a prerelease has tarballs" "$(ls "$STUB/assets" | wc -l | tr -d ' ')" 2
+is "but no formula" "$(formula origin)" 9.9.8
+echo "release bundle: all checks passed"

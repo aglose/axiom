@@ -102,9 +102,10 @@ jobs:
         run: |
           cargo test --manifest-path crates/axiom-cli/Cargo.toml
           cargo build --release --target ${{ matrix.target }} --manifest-path crates/axiom-cli/Cargo.toml
-          mkdir -p dist/bin dist/gradle
+          mkdir -p dist/bin dist/libexec dist/gradle
           cp crates/axiom-cli/target/${{ matrix.target }}/release/axiom dist/bin/
           cp gradle/*.init.gradle.kts dist/gradle/
+          touch dist/libexec/axiom-agent-all.jar # stands in for the jar, which marks a bundle's home
           dist/bin/axiom --help
           # The bundle must find each of its init scripts the way an installed one does.
           for what in shadow-init export-init graph-init filter-init build-status-init; do
@@ -112,6 +113,9 @@ jobs:
             test -f "$script" || { echo "::error::axiom path $what -> $script does not exist"; exit 1; }
             echo "axiom path $what -> $script"
           done
+      - name: Exercise the release's packaging and publishing
+        if: runner.os == 'Linux'
+        run: bash scripts/test-release-bundle.sh
       - name: Keep the binary for a release
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
