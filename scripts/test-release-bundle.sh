@@ -234,7 +234,8 @@ is "a cancelled run that was replaced does not count" "$(merges)" 1
 rm "$STUB/checks.json"
 pull $'pass\ta\npass\tb' 0
 is "passed checks merge" "$(merges)" 1
-ADDED=someone@mail.test fails "a personal email in the diff" pull $'pass\ta' 0
+# In two parts: this file goes through the same scan
+ADDED='someone@''mail.test' fails "a personal email in the diff" pull $'pass\ta' 0
 is "stops the merge" "$(merges)" 0
 ADDED=docs@project.iam.gserviceaccount.com pull $'pass\ta' 0
 is "a service account is not a person" "$(merges)" 1
