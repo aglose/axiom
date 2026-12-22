@@ -487,6 +487,14 @@ public final class AxiomRunner {
             return launch.workingDir() != null ? launch.workingDir() : moduleDir;
         }
 
+        /**
+         * The task's JVM arguments, with each {@code @file} replaced by the arguments in it, as the java
+         * launcher does. One that is missing or not UTF-8 stays as it is.
+         */
+        public List<String> expandedJvmArgs() {
+            return WorkerLauncher.expandArgFiles(launch.jvmArgs(), WorkerLauncher.processDir(this));
+        }
+
         ModuleClasspath withKey(String newKey) {
             return new ModuleClasspath(moduleId, taskName, moduleDir, urls, rawEntries, systemProperties, maxHeap,
                     launch, newKey, missingEntries, envOverrides);

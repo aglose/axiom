@@ -353,6 +353,76 @@ class TaskEnvironmentsTest {
     }
 
     @Test
+    void optionsInAFileCountLikeTheOtherJvmArgumentsOfTheTask() throws Exception {
+        Path repo = tmp.resolve("runner-a/repo");
+        Path manifest = argFileRepo(repo);
+        Path golden = tmp.resolve("golden.axg");
+        Path witnesses = Files.createDirectories(tmp.resolve("witness"));
+        Files.writeString(witnesses.resolve("all.jsonl"),
+                witness("com.ex.PriceListTest#t1", List.of("H:com/ex/PriceListTest"))
+                        + witness("com.ex.OtherTest#t1", List.of("H:com/ex/OtherTest")));
+        AxiomMain.runSnapshot(repo, witnesses, golden, "android", null, true, manifest);
+        assertEquals(Set.of(), selected(repo, golden, manifest), "nothing changed");
+        Path elsewhere = tmp.resolve("runner-b/checkout");
+        assertEquals(Set.of(), selected(elsewhere, golden, argFileRepo(elsewhere)), "another checkout of the same files");
+
+        // Every edit is made to the files of the first snapshot, and undone before the next
+        Set<String> affected = Set.of("com.ex.PriceListTest#t1");
+        Path app = repo.resolve("app");
+        Path options = app.resolve("test-jvm.args");
+        String text = Files.readString(options);
+        Files.writeString(options, "# reworded\n\n" + text.replace("# prices\n", ""));
+        assertEquals(Set.of(), selected(repo, golden, manifest), "comments and blank lines are no options");
+        Files.writeString(options, text.replace("winter", "summer"));
+        assertEquals(affected, selected(repo, golden, manifest), "an option in the file changed");
+        Files.delete(options);
+        assertEquals(affected, selected(repo, golden, manifest), "the file is gone");
+        Files.writeString(options, text);
+
+        Path agent = app.resolve("agents/prices.jar");
+        byte[] jar = Files.readAllBytes(agent);
+        writeJar(agent, Map.of("agent/Premain.class", new byte[] {43}));
+        assertEquals(affected, selected(repo, golden, manifest), "the agent that the file names changed");
+        Files.write(agent, jar);
+
+        // Only the JVM reads this one, by rules of its own: any edit counts
+        Path vmOptions = app.resolve("vm.options");
+        Files.writeString(vmOptions, "-Dprice.color=#eee");
+        assertEquals(affected, selected(repo, golden, manifest), "the -XX:VMOptionsFile changed");
+        Files.writeString(vmOptions, "-Dprice.color=#fff");
+
+        // Two files that are not UTF-8 look the same once decoded
+        Path latin = app.resolve("latin1.args");
+        Files.write(latin, "-Dprice.city=Z\u00f6rich".getBytes(StandardCharsets.ISO_8859_1));
+        assertEquals(affected, selected(repo, golden, manifest), "a file in another encoding changed");
+        Files.write(latin, "-Dprice.city=Z\u00fcrich".getBytes(StandardCharsets.ISO_8859_1));
+        assertEquals(Set.of(), selected(repo, golden, manifest), "everything is as it was");
+    }
+
+    /** Two test tasks, one of them with files of JVM options; returns the manifest. */
+    private Path argFileRepo(Path repo) throws Exception {
+        Path app = Files.createDirectories(repo.resolve("app"));
+        Path classes = writeClass(repo, "app/build/classes/kotlin/test", "com/ex/PriceListTest", "t1");
+        Path other = writeClass(repo, "other/build/classes/kotlin/test", "com/ex/OtherTest", "t1");
+        writeJar(app.resolve("agents/prices.jar"), Map.of("agent/Premain.class", new byte[] {42}));
+        Files.writeString(app.resolve("test-jvm.args"),
+                "# prices\n-Dprice.list=\"winter sale\" -Dprice.dir=" + app + "\n-javaagent:agents/prices.jar=all\n");
+        Files.writeString(app.resolve("vm.options"), "-Dprice.color=#fff");
+        Files.write(app.resolve("latin1.args"), "-Dprice.city=Z\u00fcrich".getBytes(StandardCharsets.ISO_8859_1));
+        AxiomRunner.Launch launch = new AxiomRunner.Launch(app, null,
+                List.of("-ea", "@test-jvm.args", "@latin1.args", "-XX:VMOptionsFile=vm.options"), List.of(classes), 0L, null);
+        Path manifest = repo.resolveSibling("classpaths.tsv");
+        writeManifest(manifest, List.of(
+                row(":app", "test", app, List.of(classes), Map.of(), "2g", launch),
+                row(":other", "test", repo.resolve("other"), List.of(other), List.of(other))));
+        return manifest;
+    }
+
+    private static Set<String> selected(Path repo, Path golden, Path manifest) throws Exception {
+        return AxiomMain.computeSelection(repo, golden, "android", AxiomRunner.readManifest(manifest)).toRun();
+    }
+
+    @Test
     void internalModuleJarMethodEditStaysSurgicalWhileVendorOrAsmJarEditSelects() throws Exception {
         Path repo = tmp.resolve("repo");
         Path coreMain = writeClassWithReturn(repo, "core/build/classes/kotlin/main", "com/ex/CoreUtil", "used", 1, "unused", 1);

@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +58,8 @@ import org.objectweb.asm.Opcodes;
  *   <li>Every field and archive entry is length-prefixed to prevent framing ambiguity.</li>
  *   <li>Repository paths are normalized relative to {@code repoRoot} without altering non-path
  *       values (such as regex backslashes in system properties).</li>
+ *   <li>The options in a task's {@code @argfile} count like its other JVM arguments. A file that only the
+ *       JVM reads ({@code -XX:VMOptionsFile=}, {@code -XX:Flags=}) counts with its whole content.</li>
  *   <li>External and transformed JARs (including workspace-local {@code .gradle/} caches) are
  *       hashed by canonical ZIP content, accelerated by a content-addressed
  *       {@code (version, rawSHA256) -> canonicalZipDigest} disk cache.</li>
@@ -508,6 +511,8 @@ public final class TaskEnvironments {
         Map<String, String> jdkFingerprints = new ConcurrentHashMap<>();
 
         List<AxiomRunner.ModuleClasspath> rows = new ArrayList<>(manifestRows.values());
+        // Read once: both passes must see the same argument files
+        Map<AxiomRunner.ModuleClasspath, List<String>> jvmArgsByRow = new IdentityHashMap<>(rows.size() * 2);
         for (AxiomRunner.ModuleClasspath row : rows) {
             AxiomRunner.Launch launch = row.launch();
             if (launch.javaExecutable() != null) {
@@ -515,11 +520,13 @@ public final class TaskEnvironments {
                         exe -> fingerprintJdk(exe, repoPrefixes));
             }
             Path baseDir = row.workingDir();
-            for (String arg : launch.jvmArgs()) {
-                Path agentJar = resolveExistingJavaAgentJar(arg, baseDir);
-                if (agentJar != null) {
-                    Path realAgent = realPathCache.computeIfAbsent(agentJar, TaskEnvironments::realPath);
-                    uniqueJobs.add(new HashJob(EntryKind.EXTERNAL_CONTENT, realAgent, null, null));
+            List<String> jvmArgs = row.expandedJvmArgs();
+            jvmArgsByRow.put(row, jvmArgs);
+            for (String arg : jvmArgs) {
+                Path file = resolveExistingFileOfArgument(arg, baseDir);
+                if (file != null) {
+                    Path realFile = realPathCache.computeIfAbsent(file, TaskEnvironments::realPath);
+                    uniqueJobs.add(new HashJob(EntryKind.EXTERNAL_CONTENT, realFile, null, null));
                 }
             }
             for (String rawEntry : row.rawEntries()) {
@@ -614,17 +621,17 @@ public final class TaskEnvironments {
             }
 
             // JVM arguments (ordered)
-            for (String arg : launch.jvmArgs()) {
-                Path agentJar = resolveExistingJavaAgentJar(arg, workDir);
-                if (agentJar != null) {
-                    Path realAgent = realPathCache.computeIfAbsent(agentJar, TaskEnvironments::realPath);
-                    String agentHash = jobDigests.getOrDefault(
-                            new HashJob(EntryKind.EXTERNAL_CONTENT, realAgent, null, null), "");
+            for (String arg : jvmArgsByRow.get(row)) {
+                Path file = resolveExistingFileOfArgument(arg, workDir);
+                String fileHash = file == null ? null : jobDigests.getOrDefault(new HashJob(EntryKind.EXTERNAL_CONTENT,
+                        realPathCache.computeIfAbsent(file, TaskEnvironments::realPath), null, null), "");
+                if (file != null && arg.startsWith(JAVA_AGENT)) {
                     String opts = extractJavaAgentOptions(arg);
-                    updateBoth(md, launchMd, "jvmArgAgent", agentHash);
+                    updateBoth(md, launchMd, "jvmArgAgent", fileHash);
                     updateBoth(md, launchMd, "jvmArgAgentOpts", normalizeRepoText(opts, repoPrefixes));
                 } else {
                     updateBoth(md, launchMd, "jvmArg", normalizeRepoText(arg, repoPrefixes));
+                    if (file != null) updateBoth(md, launchMd, "jvmArgFile", fileHash);
                 }
             }
 
@@ -1781,14 +1788,24 @@ public final class TaskEnvironments {
         return "path:" + normalizeRepoText(javaExecutable, repoPrefixes);
     }
 
-    private static Path resolveExistingJavaAgentJar(String jvmArg, Path workingDir) {
-        if (jvmArg == null || !jvmArg.startsWith("-javaagent:")) return null;
-        String rest = jvmArg.substring("-javaagent:".length());
-        int eq = rest.indexOf('=');
-        String jarPathStr = eq < 0 ? rest : rest.substring(0, eq);
-        if (jarPathStr.isBlank()) return null;
+    private static final String JAVA_AGENT = "-javaagent:";
+    /** Arguments that name a file of more options. An {@code @file} is only here if it could not be expanded. */
+    private static final List<String> OPTION_FILES = List.of("@", "-XX:VMOptionsFile=", "-XX:Flags=");
+
+    /** The jar of a Java agent or a file of more options that a JVM argument names, if it exists. */
+    private static Path resolveExistingFileOfArgument(String jvmArg, Path workingDir) {
+        String name = null;
+        if (jvmArg.startsWith(JAVA_AGENT)) {
+            String rest = jvmArg.substring(JAVA_AGENT.length());
+            int eq = rest.indexOf('=');
+            name = eq < 0 ? rest : rest.substring(0, eq);
+        }
+        for (String option : OPTION_FILES) {
+            if (jvmArg.startsWith(option)) name = jvmArg.substring(option.length());
+        }
+        if (name == null || name.isBlank()) return null;
         try {
-            Path p = Path.of(jarPathStr);
+            Path p = Path.of(name);
             if (!p.isAbsolute() && workingDir != null) {
                 p = workingDir.resolve(p);
             }
@@ -1799,7 +1816,7 @@ public final class TaskEnvironments {
     }
 
     private static String extractJavaAgentOptions(String jvmArg) {
-        String rest = jvmArg.substring("-javaagent:".length());
+        String rest = jvmArg.substring(JAVA_AGENT.length());
         int eq = rest.indexOf('=');
         return eq < 0 ? "" : rest.substring(eq + 1);
     }

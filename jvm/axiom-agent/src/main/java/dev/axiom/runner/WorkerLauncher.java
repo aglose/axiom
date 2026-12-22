@@ -175,7 +175,7 @@ final class WorkerLauncher implements AutoCloseable {
         }
         // Everything below sees the arguments in the files, not the files
         Path dir = processDir(row);
-        AxiomRunner.Launch launch = row.launch().withJvmArgs(expandArgFiles(row.launch().jvmArgs(), dir));
+        AxiomRunner.Launch launch = row.launch().withJvmArgs(row.expandedJvmArgs());
         List<String> extraJvmArgs = expandArgFiles(this.extraJvmArgs, dir);
         // --worker-jvm-args come last and win. A collector is the exception the JVM does not
         // settle by order: two of them stop it from starting ("Multiple garbage collectors
@@ -234,7 +234,7 @@ final class WorkerLauncher implements AutoCloseable {
     }
 
     /** The directory a row's worker is started in, or null for this JVM's own. */
-    private static Path processDir(AxiomRunner.ModuleClasspath row) {
+    static Path processDir(AxiomRunner.ModuleClasspath row) {
         Path dir = row.workingDir();
         return dir != null && Files.isDirectory(dir) ? dir : null;
     }
@@ -242,21 +242,20 @@ final class WorkerLauncher implements AutoCloseable {
     /**
      * Replaces every {@code @file} by the arguments in it. A worker's arguments are in a file of
      * their own, and the launcher takes an {@code @file} inside another one for the main class.
-     * One that cannot be read stays, for {@link #start} to hand to the launcher.
+     * One that cannot be read, or is not UTF-8, stays for {@link #start} to hand to the launcher.
      *
      * @param dir what a relative path is resolved against, or null for this JVM's directory
      */
-    private static List<String> expandArgFiles(List<String> args, Path dir) {
+    static List<String> expandArgFiles(List<String> args, Path dir) {
         List<String> out = new ArrayList<>();
         for (String a : args) {
             if (a.startsWith("@")) {
                 try {
                     Path file = Path.of(a.substring(1));
-                    byte[] text = Files.readAllBytes(dir == null ? file : dir.resolve(file));
-                    out.addAll(parseArgFile(new String(text, StandardCharsets.UTF_8)));
+                    out.addAll(parseArgFile(Files.readString(dir == null ? file : dir.resolve(file))));
                     continue;
                 } catch (IOException | InvalidPathException e) {
-                    // the launcher says what is wrong with it
+                    // the launcher reads it, or says what is wrong with it
                 }
             }
             out.add(a);
@@ -300,8 +299,8 @@ final class WorkerLauncher implements AutoCloseable {
     }
 
     /**
-     * Flags that pick the compilers or lay out the code cache for them. A file of options may hold any of
-     * these and is not read here, so it counts as one.
+     * Flags that pick the compilers or lay out the code cache for them. A file of options that was not
+     * expanded may hold any of these, so it counts as one.
      */
     private static boolean hasCompilerFlag(List<String> args) {
         for (String a : args) {
@@ -481,7 +480,7 @@ final class WorkerLauncher implements AutoCloseable {
         int id = workerIds.incrementAndGet();
         List<String> command = new ArrayList<>(List.of(javaFor(row)));
         List<String> args = new ArrayList<>();
-        // An argument file that could not be read goes on the command line, where the launcher names it in its error
+        // An argument file that is still here goes on the command line, where the launcher reads it or names it in its error
         for (String a : jvmArgs(row, heap, id, kind)) (a.startsWith("@") ? command : args).add(a);
         args.add("-cp");
         args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + workerClasses());

@@ -49,6 +49,8 @@ Computes the exact proven `RUN` and `SKIP` test sets against a `.axb` or `.axg` 
 
 With `--manifest`, every selected test must be in a test task of the manifest. A selected test whose class was deleted at HEAD is left out (with a note). One whose class still exists but whose test task is not in the manifest (not exported, or its classpath could not be resolved) fails the step with exit code **4**: nothing would run it.
 
+A change to how a test task starts its JVM selects every test of the task. That includes the options in an argument file (`jvmArgs("@test-jvm.args")`), where comments do not count, and any edit to a `-XX:VMOptionsFile` or `-XX:Flags` file.
+
 ```bash
 axiom select \
   --repo <dir> \
@@ -134,7 +136,7 @@ axiom run \
 - **`--reconcile-out <file>`** writes that account as TSV: a header line with the tab-separated columns `id`, `outcome`, `tasks`, `invocations` and `detail`, then one row per line of `--tests`, in order, so it has as many rows as the selection. `tasks` is the number of test tasks the id ran in and `invocations` the number of test executions it stood for. Tabs, newlines and backslashes in a field are written as `\t`, `\n` and `\\`. The file is deleted when the run starts.
 - **`--strict-reconcile`** exits 1 if a requested id is `unmatched`, `invalid` or `unaccounted`, even with `--allow-unmatched`, and names the first five.
 - **`--in-process`** runs the tests inside Axiom's own JVM instead, through one class loader per task. That saves the start of a JVM, but the tests see Axiom's working directory and JVM arguments, not the task's; use it for pure-JVM tests on a developer machine only. `axiom daemon` works this way for small requests.
-- **Compiler.** Workers other than heavy ones run with `-XX:TieredStopAtLevel=1`: they live for seconds, too short for the optimizing compiler to pay off. On its own, level 1 would also shrink the JVM's code cache to 48 MB, so Axiom adds the usual `-XX:ReservedCodeCacheSize=240m` with it, unless the task, `--worker-jvm-args` or the environment (`JAVA_TOOL_OPTIONS` and the like) sets that size. Axiom adds neither if one of them has a compiler flag, a `CodeHeapSize` flag or a file of JVM options; pass `--worker-jvm-args "-XX:TieredStopAtLevel=4"` for a suite with minutes of computation in one class.
+- **Compiler.** Workers other than heavy ones run with `-XX:TieredStopAtLevel=1`: they live for seconds, too short for the optimizing compiler to pay off. On its own, level 1 would also shrink the JVM's code cache to 48 MB, so Axiom adds the usual `-XX:ReservedCodeCacheSize=240m` with it, unless the task, `--worker-jvm-args` or the environment (`JAVA_TOOL_OPTIONS` and the like) sets that size. Axiom adds neither if one of them has a compiler flag, a `CodeHeapSize` flag or a file that only the JVM reads (`-XX:VMOptionsFile`, `-XX:Flags`); pass `--worker-jvm-args "-XX:TieredStopAtLevel=4"` for a suite with minutes of computation in one class.
 - **`--worker-jvm-args "…"`** appends JVM arguments (separated by spaces) to every worker, after the task's own. Write `--worker-jvm-args=--add-opens=…` when the value itself starts with `--`.
 - **`--trace`** prints one line per finished chunk (when, how long, which task) and one per worker start, to show where the time goes.
 - **Failures are printed when they happen.** A failure is final long before a run ends that still waits for a slow class, so the first 20 are printed as `[axiom-runner] FAIL at 12.3 s: …` the moment they are final. Every failure is still listed at the end.
