@@ -1346,7 +1346,8 @@ public final class AxiomProbes {
     /**
      * {@code Class/ClassLoader.getResource*(name)}; {@code receiver} is the {@code Class} or
      * {@code ClassLoader} the call was made on, or null for {@code ClassLoader.getSystemResource*}.
-     * A resource that is not found stays a taint: there is no file whose appearance could be watched.
+     * A resource that is not found stays a taint: there is no file whose appearance could be watched
+     * (Android's own optional data excepted, {@link #isFrameworkOnlyResource}).
      * Custom {@link ClassLoader} overrides are conservatively tainted without re-invoking the loader
      * so stateful overrides execute exactly once.
      */
@@ -1398,7 +1399,7 @@ public final class AxiomProbes {
                     if (u != null) urls.append(served(u));
                 }
             }
-            if (urls.length() == 0) {
+            if (urls.length() == 0 && !isFrameworkOnlyResource(absolute, site)) {
                 recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
                 return;
             }
@@ -1408,6 +1409,47 @@ public final class AxiomProbes {
         } finally {
             IN_RESOURCE_PROBE.set(Boolean.FALSE);
         }
+    }
+
+    /**
+     * Android's ICU asks for optional locale data that no android-all jar has. Its package is the
+     * framework's own, so the snapshot can watch the repository for a file that would turn up there.
+     */
+    public static boolean isFrameworkOnlyResource(String name, String site) {
+        return name.startsWith(FRAMEWORK_RESOURCES) && site.startsWith(FRAMEWORK_RESOURCES);
+    }
+
+    /** Resources and classes of Android's own copy of ICU. */
+    public static final String FRAMEWORK_RESOURCES = "android/icu/";
+
+    /**
+     * Files that say what machine this is (Linux distribution, kernel, certificates). They are not
+     * the repository's, but their content can be compared: a test that read one runs again on a
+     * machine where it differs.
+     */
+    public static boolean isMachineDescription(String absolutePath) {
+        return absolutePath.startsWith("/etc/")
+                || absolutePath.equals("/proc/version")
+                || absolutePath.equals("/proc/cmdline");
+    }
+
+    /** What the test found at {@code file}; empty, which leaves the read untracked, if that cannot be told. */
+    private static String digestOf(Path file) {
+        try {
+            if (!java.nio.file.Files.exists(file)) return SERVED_DIGEST + "absent";
+            if (!java.nio.file.Files.isRegularFile(file)) return "";
+            return SERVED_DIGEST + sha256Hex(java.nio.file.Files.readAllBytes(file));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String sha256Hex(byte[] content) throws java.security.NoSuchAlgorithmException {
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : java.security.MessageDigest.getInstance("SHA-256").digest(content)) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
     }
 
     /**
@@ -1458,7 +1500,7 @@ public final class AxiomProbes {
             if (tmp != null && !tmp.isEmpty() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize())) {
                 return;
             }
-            addLookup("FILE", abs.toString(), "", site);
+            addLookup("FILE", abs.toString(), isMachineDescription(abs.toString()) ? digestOf(abs) : "", site);
         } catch (Throwable t) {
             recordTaint("FILESYSTEM_READ:" + site);
         }
@@ -1512,12 +1554,7 @@ public final class AxiomProbes {
         String text = url.toString();
         if (!"apksim".equals(url.getProtocol())) return text;
         try (java.io.InputStream in = url.openStream()) {
-            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(in.readAllBytes());
-            StringBuilder sb = new StringBuilder(text).append(SERVED_DIGEST);
-            for (byte b : d) {
-                sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
-            }
-            return sb.toString();
+            return text + SERVED_DIGEST + sha256Hex(in.readAllBytes());
         } catch (Exception e) {
             return text; // without a digest the lookup stays untracked
         }

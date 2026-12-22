@@ -165,6 +165,19 @@ public final class DynamicAtoms {
             return out;
         }
 
+        /** Source files below a directory {@code dir} (ends with {@code /}) anywhere in the repository, sorted. */
+        List<String> sourcesUnder(String dir) {
+            sourcesNamed(dir); // fills byFileName
+            List<String> out = new ArrayList<>();
+            for (List<String> files : byFileName.values()) {
+                for (String rel : files) {
+                    if (rel.startsWith(dir) || rel.contains("/" + dir)) out.add(rel);
+                }
+            }
+            Collections.sort(out);
+            return out;
+        }
+
         private static Map<String, List<String>> index(SourceFiles walked) {
             // A file of the walk is the root plus names: what relativize gives is the rest of its string
             String root = walked.root().toString();
@@ -228,7 +241,17 @@ public final class DynamicAtoms {
             }
             case "FILE": {
                 String rel = repoRelative(index.repo(), Path.of(lookup.target()));
-                if (rel == null) return Resolution.untracked("FILE_OUTSIDE_REPO");
+                if (rel == null) {
+                    // An absolute path: valueOf reads it from the machine that asks. The digest is of what
+                    // the test saw, and its absence or another content here leaves the read untracked
+                    if (AxiomProbes.isMachineDescription(lookup.target())
+                            && lookup.urls().startsWith(AxiomProbes.SERVED_DIGEST)
+                            && sameContent(lookup.urls().substring(AxiomProbes.SERVED_DIGEST.length()),
+                                    hashFile(Path.of(lookup.target())))) {
+                        return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(lookup.target()));
+                    }
+                    return Resolution.untracked("FILE_OUTSIDE_REPO");
+                }
                 if (hasUntrackedSegment(rel)) return Resolution.untracked("FILE_IN_BUILD_DIR");
                 return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(rel));
             }
@@ -249,6 +272,11 @@ public final class DynamicAtoms {
             default:
                 return Resolution.untracked("UNKNOWN_LOOKUP_" + lookup.kind());
         }
+    }
+
+    /** @param seen the SHA-256 a test JVM recorded, or {@code absent}; {@code here} the result of {@link #hashFile} */
+    private static boolean sameContent(String seen, String here) {
+        return seen.equals("absent") ? here.equals(ABSENT) : seen.length() == 64 && seen.startsWith(here);
     }
 
     /**
@@ -370,7 +398,10 @@ public final class DynamicAtoms {
         if (key.startsWith(FILE_PREFIX)) {
             return hashFile(index.repo().resolve(AxiomProbes.decodeField(key.substring(FILE_PREFIX.length()))));
         } else if (key.startsWith(RES_PREFIX)) {
-            List<String> sources = index.sourcesNamed(AxiomProbes.decodeField(key.substring(RES_PREFIX.length())));
+            String name = AxiomProbes.decodeField(key.substring(RES_PREFIX.length()));
+            // The framework also lists directories of its data: any file of the repository in its package counts
+            List<String> sources = name.startsWith(AxiomProbes.FRAMEWORK_RESOURCES)
+                    ? index.sourcesUnder(AxiomProbes.FRAMEWORK_RESOURCES) : index.sourcesNamed(name);
             if (sources.isEmpty()) {
                 return ABSENT;
             }
