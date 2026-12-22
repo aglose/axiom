@@ -281,7 +281,8 @@ cmd_merge() {
 
   local diff="$CACHE/pr-$n.diff"
   gh pr diff "$n" -R "$REPO" >"$CACHE/pr-$n.full" || die "could not read the diff of #$n: scan it by hand before merging"
-  grep '^+' "$CACHE/pr-$n.full" >"$diff" || true
+  # Without the diff's own "+", or an added "@AGENTS.md" line reads as the address "+@AGENTS.md".
+  sed -n 's/^+//p' "$CACHE/pr-$n.full" >"$diff"
   privacy_scan "$diff"
   ok "#$n diff: no personal email"
 
