@@ -33,10 +33,6 @@ jobs:
         run: >-
           gradle :jvm:axiom-agent:testLanes -Pshard=${{ strategy.job-index }}/${{ strategy.job-total }}
           --configuration-cache --console=plain
-      - uses: actions/upload-artifact@v4 # TEMPORARY: per-class times
-        with:
-          name: times-${{ matrix.shard }}
-          path: jvm/axiom-agent/build/test-results/testLane*/*.xml
 
   jars:
     name: Shaded JAR, DSL & APKSim promotion
@@ -56,7 +52,7 @@ jobs:
           test "$UNRELOCATED" -eq 0
           wait "$cargo"
       - name: Keep the jars for a release
-        if: true
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: jars
@@ -93,7 +89,7 @@ jobs:
         # What a release ships. Pull requests skip macOS, whose runners can queue for minutes.
         # musl links statically with rustc's own CRT: no GLIBC dependency, no musl-tools.
         include: >-
-          ${{ fromJSON(true
+          ${{ fromJSON(github.event_name == 'push'
           && '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-musl"},{"os":"macos-15","target":"aarch64-apple-darwin"}]'
           || '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-musl"}]') }}
     steps:
@@ -120,7 +116,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/test-release-bundle.sh
       - name: Keep the binary for a release
-        if: true
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: axiom-${{ matrix.target }}
