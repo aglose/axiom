@@ -8,8 +8,9 @@
 #                                              docs-site.py, README/action.yml "latest" refs, and a
 #                                              changelog stub (## vX.Y.Z with TODO lines to fill in)
 #   scripts/release.sh check [--no-test]       what CI does and what release.yml ships, here: versions agree,
-#                                              changelog filled in, Gradle tests + shadow JAR + ASM relocation,
-#                                              cargo test + release build, a host tarball packaged and checked
+#                                              changelog filled in, Gradle tests + shadow JAR + relocation,
+#                                              cargo test + release build, the promotion test, and a host
+#                                              tarball packaged and checked
 #   scripts/release.sh merge N                 wait for PR N's checks, squash-merge it with the noreply email
 #   scripts/release.sh tag X.Y.Z               check origin/main carries X.Y.Z and passed CI, push the annotated
 #                                              tag vX.Y.Z ("Release vX.Y.Z"), then wait for release.yml
@@ -235,9 +236,16 @@ cmd_check() {
   if wait $cpid; then ok "cargo $([ $test = 1 ] && echo 'test + ')build --release ($((SECONDS - t0))s)"
   else printf '  FAIL  cargo, log %s:\n' "$clog"; tail -n 40 "$clog" | sed 's/^/        /'; exit 1; fi
 
-  local asm; asm="$(unzip -Z1 jvm/axiom-agent/build/libs/axiom-agent-all.jar | grep -c '^org/objectweb/asm/' || true)"
-  [ "$asm" = 0 ] || die "axiom-agent-all.jar has $asm unrelocated ASM classes"
-  ok "shadow JAR: no unrelocated ASM classes"
+  local unrelocated; unrelocated="$(unzip -Z1 jvm/axiom-agent/build/libs/axiom-agent-all.jar | grep -cE '^(org/objectweb/asm|com/google/(gson|errorprone))/' || true)"
+  [ "$unrelocated" = 0 ] || die "axiom-agent-all.jar has $unrelocated unrelocated dependency classes"
+  ok "shadow JAR: no unrelocated dependency classes"
+  # Uses the debug binary; cargo test does not promise to leave an up-to-date one.
+  if [ $test = 1 ]; then
+    run "cargo build (debug)" cargo build -q --manifest-path crates/axiom-cli/Cargo.toml
+    # Its two modes share nothing, so they run side by side as in CI; both must pass.
+    run "test-promote-action.sh" bash -c 'bash scripts/test-promote-action.sh promote & jvm=$!
+      bash scripts/test-promote-action.sh apksim-promote; apksim=$?; wait $jvm && exit $apksim'
+  fi
 
   # Package exactly as release.yml does (scripts/release-bundle.sh), for this host.
   local bin=crates/axiom-cli/target/release/axiom dist="$CACHE/dist"
@@ -271,7 +279,8 @@ cmd_merge() {
 
   local diff="$CACHE/pr-$n.diff"
   gh pr diff "$n" -R "$REPO" >"$CACHE/pr-$n.full" || die "could not read the diff of #$n: scan it by hand before merging"
-  grep '^+' "$CACHE/pr-$n.full" >"$diff" || true
+  # Drop the diff's own "+": in front of an added CLAUDE.md import line it looks like an email address.
+  sed -n 's/^+//p' "$CACHE/pr-$n.full" >"$diff"
   privacy_scan "$diff"
   ok "#$n diff: no personal email"
 

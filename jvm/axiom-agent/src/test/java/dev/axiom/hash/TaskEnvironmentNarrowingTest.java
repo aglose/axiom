@@ -206,7 +206,7 @@ class TaskEnvironmentNarrowingTest {
 
     @Test
     void packagingOnlyAdditionOfExistingLooseClassStaysConservative() throws Exception {
-        // Astra P0 #1: demo/CoreKt already exists loose in another dir at baseline (so golden has H:demo/CoreKt),
+        // demo/CoreKt already exists loose in another dir at baseline (so golden has H:demo/CoreKt),
         // excluded from core.jar. Adding it to core.jar later is a packaging-only addition and MUST NOT narrow!
         Path repo = tmp.resolve("repo-pkg");
         Path coreClasses = repo.resolve("core/build/classes/kotlin/debug");
@@ -372,7 +372,7 @@ class TaskEnvironmentNarrowingTest {
 
     @Test
     void twoTaskAttestationRejectsWrongTaskAndUntaggedPassWhenOneTaskIsNarrowed() throws Exception {
-        // Astra P0 #2: test witnessed in Task A and Task B; only Task B gets narrowable CoreKt.
+        // test witnessed in Task A and Task B; only Task B gets narrowable CoreKt.
         // Passing only Task A (or untagged) MUST NOT be accepted as verified passing for PR attestation!
         Path repo = tmp.resolve("repo-twotask");
         Path coreClasses = repo.resolve("core/build/classes/kotlin/debug");
@@ -449,7 +449,7 @@ class TaskEnvironmentNarrowingTest {
                 row(":app", "testDebugUnitTest", repo.resolve("app"),
                         List.of(appTestClasses, coreJar), List.of(appTestClasses))));
 
-        // 1. Source JAR itself has unchanged `Class-Path: extra.jar` -> MUST block narrowing (Astra P0 #1)!
+        // 1. Source JAR itself has unchanged `Class-Path: extra.jar` -> MUST block narrowing!
         byte[] cpManifest = "Manifest-Version: 1.0\nClass-Path: extra.jar\n\n".getBytes(StandardCharsets.UTF_8);
         writeJar(coreJar, orderedMap("META-INF/MANIFEST.MF", cpManifest, "demo/Core.class", coreV1));
         Map<String, AxiomRunner.ModuleClasspath> rows = AxiomRunner.readManifest(manifest);
@@ -501,7 +501,7 @@ class TaskEnvironmentNarrowingTest {
                 "Source JAR with Multi-Release versioned entry must block narrowing");
         assertFalse(resMr.taskChanges().values().iterator().next().narrowed());
 
-        // 3. Old recorder witness (missing "rec_v") re-snapshotted by new CLI -> MUST block narrowing (Astra P0 #4)!
+        // 3. Old recorder witness (missing "rec_v") re-snapshotted by new CLI -> MUST block narrowing!
         Files.deleteIfExists(coreClasses.resolve("demo/CoreKt.class"));
         writeJar(coreJar, Map.of("demo/Core.class", coreV1));
         Path wLegacy = tmp.resolve("w-legacy");
@@ -541,7 +541,7 @@ class TaskEnvironmentNarrowingTest {
         Files.writeString(w.resolve("app.jsonl"),
                 witness("demo.AppTest#t1", List.of("H:demo/AppTest", "M:demo/AppTest#t1()V")));
 
-        // 1. Exploded ClassGraph directory on classpath (not a .jar!) -> blocks narrowing (Astra P1 #1)
+        // 1. Exploded ClassGraph directory on classpath (not a .jar!) -> blocks narrowing
         Path explodedScanner = tmp.resolve("exploded-cg");
         writeBytes(explodedScanner.resolve("io/github/classgraph/ClassGraph.class"), new byte[] {1, 2});
         Path mExploded = tmp.resolve("m-exploded.tsv");
@@ -557,7 +557,7 @@ class TaskEnvironmentNarrowingTest {
                 repo, gExploded, "android", AxiomRunner.readManifest(mExploded));
         assertEquals(Set.of("demo.AppTest#t1"), rExploded.toRun(), "Exploded ClassGraph dir must block narrowing");
 
-        // 2. `.zip` archive (not `.jar`) containing scanner marker -> blocks narrowing (Astra P1 #1)
+        // 2. `.zip` archive (not `.jar`) containing scanner marker -> blocks narrowing
         Files.deleteIfExists(coreClasses.resolve("demo/CoreKt.class"));
         Path zipScanner = tmp.resolve("deps/lib-archive.zip");
         writeJar(zipScanner, Map.of("org/reflections/Reflections.class", new byte[] {1, 2}));
@@ -574,7 +574,7 @@ class TaskEnvironmentNarrowingTest {
                 repo, gZip, "android", AxiomRunner.readManifest(mZip));
         assertEquals(Set.of("demo.AppTest#t1"), rZip.toRun(), ".zip archive with Reflections must block narrowing");
 
-        // 3. Java local subclass of Kotlin `Lambda` WITHOUT @kotlin.Metadata(k=3) -> blocks narrowing (Astra P1 #2)
+        // 3. Java local subclass of Kotlin `Lambda` WITHOUT @kotlin.Metadata(k=3) -> blocks narrowing
         Files.deleteIfExists(coreClasses.resolve("demo/CoreKt.class"));
         Path mClean = tmp.resolve("m-clean.tsv");
         writeManifest(mClean, List.of(
@@ -605,7 +605,7 @@ class TaskEnvironmentNarrowingTest {
         assertEquals(Set.of("demo.AppTest#t1"), rDup.toRun(),
                 "Duplicate .class entry in module JAR must NOT narrow");
 
-        // 5. Baseline with SVC: lookup -> blocks narrowing (Astra P1 #3)
+        // 5. Baseline with SVC: lookup -> blocks narrowing
         Files.deleteIfExists(coreClasses.resolve("demo/CoreKt.class"));
         writeJar(coreJar, Map.of("demo/Core.class", coreV1));
         Path wSvc = tmp.resolve("w-svc");

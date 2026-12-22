@@ -455,7 +455,7 @@ class TaskEnvironmentsTest {
         // Unchanged gplay manifest: skipped
         assertTrue(AxiomMain.computeSelection(repo, golden, "android", AxiomRunner.readManifest(gplayOnlyManifest)).toRun().isEmpty());
 
-        // Adding a second task (testFdroidDebugUnitTest) running the existing test class MUST schedule it (P0-2)
+        // Adding a second task (testFdroidDebugUnitTest) running the existing test class MUST schedule it
         Path bothManifest = tmp.resolve("both-classpaths.tsv");
         writeManifest(bothManifest, List.of(
                 row(":app", "testGplayDebugUnitTest", repo.resolve("app"), List.of(gplayClasses, depGplay), List.of(gplayClasses)),
