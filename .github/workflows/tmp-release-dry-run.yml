@@ -1,0 +1,28 @@
+# TEMPORARY: times release.yml's steps on a runner. Read-only token; release calls and the push go to stand-ins.
+name: TEMP release dry run
+on: pull_request
+permissions:
+  contents: read
+  actions: read
+jobs:
+  dry-run:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v0.10.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 16
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Stand-ins
+        run: |
+          git init -q --bare "$RUNNER_TEMP/push.git" && git -C "$RUNNER_TEMP/push.git" config receive.shallowUpdate true
+          git config remote.origin.pushurl "file://$RUNNER_TEMP/push.git"
+          mkdir "$RUNNER_TEMP/bin"
+          printf '#!/bin/bash\nif [ "$1" = release ]; then echo "[stand-in] gh $*"; [ "$2" != view ]; exit; fi\nexec %s "$@"\n' "$(command -v gh)" > "$RUNNER_TEMP/bin/gh"
+          chmod +x "$RUNNER_TEMP/bin/gh"; echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Find the CI run of this commit on main
+        run: echo "found '$(scripts/release-bundle.sh find)' (nothing expected, this is no commit of main)"
+      - name: Publish the release and the Homebrew formula
+        run: scripts/release-bundle.sh publish 50940877641
