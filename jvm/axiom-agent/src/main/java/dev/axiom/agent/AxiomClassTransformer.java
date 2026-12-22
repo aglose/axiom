@@ -47,6 +47,9 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
     private final String environmentAtom;
     /** Finds classes of downloaded artifacts, which need no {@code M:}/{@code H:} probes; null: probe every class. */
     private final ExternalCode external;
+    /** With {@link #external}: classes seen that may be the repository's, and types library classes refer to. */
+    private final java.util.Set<String> ownClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> namedByLibraries = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public AxiomClassTransformer(List<String> includePrefixes, boolean debug) {
         this(includePrefixes, debug, null, null);
@@ -96,6 +99,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             ExternalCode.Origin origin = external == null || isComposeResourceAccessorClass(className)
                     ? ExternalCode.Origin.UNKNOWN : external.originOf(loader, className, protectionDomain);
             ClassReader cr = new ClassReader(classfileBuffer);
+            if (external != null) noteUsesByLibraries(className, cr, origin);
             if (origin != ExternalCode.Origin.UNKNOWN && !needsLookupProbes(cr, loader)) {
                 return null;
             }
@@ -129,6 +133,36 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
     }
 
     /**
+     * A library class can extend or implement a type of the repository (a plugin compiled against
+     * its published API), or read a static field of one. It has no probes to say so, so the use is
+     * recorded when the later of the two classes loads: {@code H:} of the repository's class, for
+     * the open test and, as witnesses are cumulative, for every later one.
+     */
+    private void noteUsesByLibraries(String className, ClassReader cr, ExternalCode.Origin origin) {
+        if (origin == ExternalCode.Origin.UNKNOWN) {
+            ownClasses.add(className);
+            if (namedByLibraries.contains(className)) AxiomProbes.hit(AxiomProbes.registerAtom("H:" + className));
+        } else if (origin == ExternalCode.Origin.LIBRARY) {
+            if (cr.getSuperName() != null) usedByLibrary(cr.getSuperName());
+            for (String type : cr.getInterfaces()) usedByLibrary(type);
+            char[] buf = new char[cr.getMaxStringLength()];
+            for (int i = 1; i < cr.getItemCount(); i++) {
+                int at = cr.getItem(i);
+                if (at == 0 || cr.readByte(at - 1) != 9) continue; // Fieldref
+                String owner = cr.readClass(at, buf);
+                if (!className.equals(owner)) usedByLibrary(owner);
+            }
+        }
+    }
+
+    private void usedByLibrary(String type) {
+        // Whichever of the two classes loads last sees what the other one added
+        if (shouldInstrument(type) && namedByLibraries.add(type) && ownClasses.contains(type)) {
+            AxiomProbes.hit(AxiomProbes.registerAtom("H:" + type));
+        }
+    }
+
+    /**
      * Whether external code contains anything {@link #instrumentAppClass} would put a lookup or taint
      * probe on. Library code can reach the repository by name (a class it instantiates, a resource
      * or file it opens, an {@code R} field the app overrides), so those probes stay; a class with
@@ -149,7 +183,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 case 10, 11 -> { // Methodref, InterfaceMethodref
                     int nameAndType = cr.getItem(cr.readUnsignedShort(at + 2));
                     if (callNeedsProbe(cr.readClass(at, buf), cr.readUTF8(nameAndType, buf),
-                            cr.readUTF8(nameAndType + 2, buf), loader, self, superName)) {
+                            cr.readUTF8(nameAndType + 2, buf), cr.readByte(at - 1) == 11, loader, self, superName)) {
                         return true;
                     }
                 }
@@ -174,7 +208,8 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
     /** Over-approximates the call sites for which {@code visitMethodInsn} below emits a lookup or taint probe. */
     private static boolean callNeedsProbe(
-            String owner, String name, String desc, ClassLoader loader, String self, String superName) {
+            String owner, String name, String desc, boolean onInterface, ClassLoader loader, String self,
+            String superName) {
         switch (name) {
             case "forName", "getResource", "getResourceAsStream", "loadClass", "findClass", "findSystemClass",
                     "findLoadedClass", "findResource", "findResources", "getResources", "resources",
@@ -202,7 +237,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         }
         if (isDirectArchiveLookupCall(owner, name) || isFileReadCall(owner, name)) return true;
         if (archiveMethodArity(name, desc) >= 0 && !isCommonNonArchiveInterface(owner, name)
-                && isArchiveType(owner, loader, self, superName)) {
+                && (onInterface || isArchiveType(owner, loader, self, superName))) {
             return true;
         }
         if (archiveUrlCallKind(owner, name, desc, loader, self, superName) >= 0) return true;

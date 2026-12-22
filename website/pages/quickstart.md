@@ -47,12 +47,13 @@ The shadow init script makes every `Test` task it attaches to run again, whateve
 
 ## 4. Build and Pack the Golden Witness Store
 
-Hash compiled bytecode, XML string keys, manifests, assets, and `@Test` declarations into a compact `.axb` binary store (~34× smaller than raw text, `0.26 ms` query):
+Hash compiled bytecode, XML string keys, manifests, assets, and `@Test` declarations into a compact `.axb` binary store (~34× smaller than raw text, `0.26 ms` query). Pass the manifest exported above: a capture that exports one records nothing inside library jars, and without it no test can be skipped:
 
 ```bash
 axiom snapshot \
   --repo . \
   --witness-dir "$AXIOM_DIR/witness" \
+  --manifest "$AXIOM_DIR/classpaths.tsv" \
   --out "$AXIOM_DIR/golden.axg" \
   --target android
 

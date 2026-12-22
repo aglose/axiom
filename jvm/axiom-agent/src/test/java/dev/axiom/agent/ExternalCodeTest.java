@@ -52,6 +52,26 @@ class ExternalCodeTest {
         }
     }
 
+    /** Stand in for a type of the repository and a downloaded plugin compiled against it. */
+    public interface OwnType {
+        default String greet() {
+            return "a";
+        }
+    }
+
+    public static class Vendor implements OwnType {}
+
+    /** Stand in for a library type with the shape of an archive, and a library class that lists one through it. */
+    public interface ZipView {
+        java.util.Enumeration<?> entries();
+    }
+
+    public static class Lister {
+        public Object list(ZipView view) {
+            return view.entries();
+        }
+    }
+
     private static ExternalCode code(String... roots) {
         return ExternalCode.of(Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(String.join("\n", roots).getBytes(StandardCharsets.UTF_8)));
@@ -69,10 +89,13 @@ class ExternalCodeTest {
 
     /** The class as the transformer leaves it, renamed out of the packages the agent never instruments. */
     private static byte[] library(Class<?> c, String name) throws Exception {
+        return renamed(c, java.util.Map.of(c.getName().replace('.', '/'), name));
+    }
+
+    private static byte[] renamed(Class<?> c, java.util.Map<String, String> names) throws Exception {
         org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
-        String old = c.getName().replace('.', '/');
         new org.objectweb.asm.ClassReader(bytesOf(c)).accept(new org.objectweb.asm.commons.ClassRemapper(cw,
-                new org.objectweb.asm.commons.SimpleRemapper(old, name)), 0);
+                new org.objectweb.asm.commons.SimpleRemapper(names)), 0);
         return cw.toByteArray();
     }
 
@@ -168,20 +191,88 @@ class ExternalCodeTest {
         assertTrue(text.contains("recordClassLookup"));
     }
 
-    // ---- snapshot without a manifest ---------------------------------------------------------
+    @Test
+    void aRepositoryTypeThatALibraryClassExtendsIsRecordedWhicheverLoadsFirst(@TempDir Path temp) throws Exception {
+        for (boolean libraryFirst : new boolean[] {true, false}) {
+            String pkg = libraryFirst ? "ext/four/" : "ext/five/";
+            var names = java.util.Map.of(OwnType.class.getName().replace('.', '/'), pkg + "OwnType",
+                    Vendor.class.getName().replace('.', '/'), pkg + "Vendor");
+            byte[] own = renamed(OwnType.class, names);
+            byte[] vendor = renamed(Vendor.class, names);
+            AxiomClassTransformer transformer =
+                    new AxiomClassTransformer(List.of(), false, null, code("/home/u/.gradle/caches"));
+            ProtectionDomain jar = from("file:/home/u/.gradle/caches/modules-2/files-2.1/a/a.jar");
+
+            AxiomProbes.reset();
+            Path out = temp.resolve(libraryFirst + ".jsonl");
+            AxiomProbes.configureOutput(out);
+            AxiomProbes.beginTest("demo.LibTest#plugin");
+            if (libraryFirst) transformer.transform(new Loader(), pkg + "Vendor", null, jar, vendor);
+            transformer.transform(new Loader(), pkg + "OwnType", null, from("file:/work/a.jar"), own);
+            if (!libraryFirst) transformer.transform(new Loader(), pkg + "Vendor", null, jar, vendor);
+            AxiomProbes.endTest("demo.LibTest#plugin", true, 5L);
+
+            String line = Files.readString(out);
+            assertTrue(line.contains("\"H:" + pkg + "OwnType\""), line);
+            assertFalse(line.contains("H:" + pkg + "Vendor"), line);
+        }
+    }
 
     @Test
-    void aSnapshotWithoutAManifestDoesNotTrustJarsThatHoldRepositoryClasses(@TempDir Path temp) throws Exception {
+    void anArchiveListedThroughAnInterfaceOfALibraryKeepsItsProbe() throws Exception {
+        AxiomClassTransformer transformer =
+                new AxiomClassTransformer(List.of(), false, null, code("/home/u/.gradle/caches"));
+        byte[] out = transformer.transform(new Loader(), "ext/six/Lister", null,
+                from("file:/home/u/.gradle/caches/modules-2/files-2.1/a/a.jar"), library(Lister.class, "ext/six/Lister"));
+        assertTrue(out != null && new String(out, StandardCharsets.ISO_8859_1).contains("taintIfArchive"));
+    }
+
+    @Test
+    void aTestThatRanNoProbeIsNotSealedByWhatEarlierClassesLeft(@TempDir Path temp) throws Exception {
+        AxiomProbes.reset();
+        AxiomProbes.setCumulative(true);
+        try {
+            Path out = temp.resolve("w.jsonl");
+            AxiomProbes.configureOutput(out);
+            int atom = AxiomProbes.registerAtom("M:demo/A#a()V");
+            AxiomProbes.beginTest("demo.ATest#a");
+            AxiomProbes.hit(atom);
+            AxiomProbes.endTest("demo.ATest#a", true, 5L);
+            AxiomProbes.beginTest("demo.BTest#b");
+            AxiomProbes.endTest("demo.BTest#b", true, 5L);
+            AxiomProbes.beginTest("demo.CTest#c");
+            AxiomProbes.hit(atom);
+            AxiomProbes.endTest("demo.CTest#c", true, 5L);
+
+            List<String> lines = Files.readAllLines(out);
+            assertTrue(lines.get(0).contains("\"taints\":[]"), lines.get(0));
+            assertTrue(lines.get(1).contains("\"taints\":[\"NOTHING_RECORDED\"]"), lines.get(1));
+            assertTrue(lines.get(2).contains("\"taints\":[]"), lines.get(2));
+        } finally {
+            AxiomProbes.setCumulative(false);
+            AxiomProbes.reset();
+        }
+    }
+
+    // ---- snapshot -----------------------------------------------------------------------------
+
+    @Test
+    void aSnapshotSealsOnlyWithAManifestAndWithoutRepositoryClassesInCachedJars(@TempDir Path temp) throws Exception {
         Path repo = temp.resolve("repo");
         Path classes = Files.createDirectories(repo.resolve("app/build/classes/java/main/demo"));
         Files.write(classes.resolve("Own.class"), library(PlainLibrary.class, "demo/Own"));
         Path library = jar(temp.resolve("lib.jar"), "other/Lib.class");
         Path ownInCache = jar(temp.resolve("transformed-app.jar"), "demo/Own.class");
+        Path manifest = temp.resolve("classpaths.tsv");
+        Files.writeString(manifest, ":app\ttest\t" + repo.resolve("app") + "\t" + classes.getParent()
+                + java.io.File.pathSeparator + library + "\t\t\n");
 
-        assertEquals("1", sealed(repo, temp.resolve("a"), library.toString()));
-        assertEquals("0", sealed(repo, temp.resolve("b"), library + "\n" + ownInCache));
-        assertEquals("0", sealed(repo, temp.resolve("c"), temp.resolve("gone.jar").toString()));
-        assertEquals("0", sealed(repo, temp.resolve("d"), null), "a witness without its list of jars");
+        assertEquals("1", sealed(repo, temp.resolve("a"), library.toString(), manifest));
+        assertEquals("1", sealed(repo, temp.resolve("empty"), "", manifest), "nothing to list");
+        assertEquals("0", sealed(repo, temp.resolve("b"), library + "\n" + ownInCache, manifest));
+        assertEquals("0", sealed(repo, temp.resolve("c"), temp.resolve("gone.jar").toString(), manifest));
+        assertEquals("0", sealed(repo, temp.resolve("d"), null, manifest), "a witness without its list of jars");
+        assertEquals("0", sealed(repo, temp.resolve("e"), library.toString(), null), "nothing tracks the library jars");
     }
 
     private static Path jar(Path file, String entry) throws Exception {
@@ -192,13 +283,14 @@ class ExternalCodeTest {
         return file;
     }
 
-    private static String sealed(Path repo, Path dir, String jars) throws Exception {
+    private static String sealed(Path repo, Path dir, String jars, Path manifest) throws Exception {
         Files.createDirectories(dir);
-        Files.writeString(dir.resolve("w.jsonl"), "{\"test\":\"demo.T#t\",\"passed\":true,\"rec_v\":2,\"ext\":true,"
+        Files.writeString(dir.resolve("w.jsonl"), "{\"test\":\"demo.T#t\",\"task_dir\":\"" + repo.resolve("app")
+                + "\",\"task_name\":\"test\",\"passed\":true,\"rec_v\":2,\"ext\":true,"
                 + "\"duration_us\":5,\"sealed\":true,\"taints\":[],\"lookups\":[],\"atoms\":[\"H:demo/Own\"]}\n");
         if (jars != null) Files.writeString(dir.resolve("w.jsonl" + AxiomProbes.EXTERNAL_JARS_SUFFIX), jars + "\n");
         Path golden = dir.resolve("golden.axg");
-        AxiomMain.runSnapshot(repo, dir, golden, null);
+        AxiomMain.runSnapshot(repo, dir, golden, null, null, true, manifest);
         for (String line : Files.readAllLines(golden)) {
             String[] cols = line.split("\t");
             if (cols[0].equals("T") && cols[1].equals("demo.T#t")) return cols[3];

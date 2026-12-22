@@ -128,7 +128,6 @@ public final class AxiomProbes {
 
     /** Every witness also holds what ran before it in this JVM (see {@link #setCumulative}). */
     private static volatile boolean cumulative;
-    private static boolean warnedSharedJvm;
     /**
      * A test plan of this JVM may run classes in parallel. Without cumulative witnesses one class's
      * fixtures can then run inside another class's test, or be dropped at a class switch, even
@@ -170,6 +169,7 @@ public final class AxiomProbes {
     public static final String EXTERNAL_JARS_SUFFIX = ".extjars";
     /** Set when classes of downloaded artifacts get no {@code M:}/{@code H:} probes ({@code "ext":true}). */
     private static volatile boolean externalUnprobed;
+    private static boolean jarsListed;
     private static final Set<String> EXTERNAL_JARS = ConcurrentHashMap.newKeySet();
     private static final java.util.concurrent.ConcurrentLinkedQueue<String> NEW_EXTERNAL_JARS =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -462,7 +462,6 @@ public final class AxiomProbes {
     public static void setCumulative(boolean on) {
         synchronized (LOCK) {
             cumulative = on;
-            warnedSharedJvm = false;
         }
     }
 
@@ -1633,15 +1632,8 @@ public final class AxiomProbes {
             closeOpenCaptures();
             String testClass = testClassOf(testId);
             if (testClass != null && fixtureClass != null && !testClass.equals(fixtureClass)) {
-                if (!cumulative) {
-                    fixture.clear();
-                } else if (!warnedSharedJvm) {
-                    // Still sound: what the earlier classes ran stays in every later witness
-                    warnedSharedJvm = true;
-                    System.err.println("[axiom] -Daxiom.isolation=class expects one test class per JVM, but "
-                            + testClass + " follows " + fixtureClass + " (is forkEvery set by the build?). "
-                            + "Witnesses keep what every earlier class ran, so more tests are selected.");
-                }
+                // Cumulative witnesses keep what the earlier classes of this JVM ran
+                if (!cumulative) fixture.clear();
             }
             fixtureClass = testClass;
             lateTestHits();
@@ -1661,6 +1653,7 @@ public final class AxiomProbes {
         Result result;
         List<String> staticWrites;
         String resolvedId;
+        boolean nothingOwn = false;
         synchronized (LOCK) {
             Phase p = phase;
             resolvedId = testId != null ? testId : String.valueOf(p.testId);
@@ -1686,6 +1679,10 @@ public final class AxiomProbes {
                 staticWrites = new ArrayList<>(p.staticWrites);
                 write = p.written.add(resolvedId);
                 p.result = result;
+                // A test that hit no probe of its own (nothing it runs is instrumented) must not pass
+                // for a recorded one because of what earlier classes of this JVM left in the witness.
+                // Of this record only: the tests that follow know what they ran
+                nothingOwn = cumulative && ranNothing(p);
                 if (cumulative) keep(p);
                 p.bits = null;
                 openTests = 0;
@@ -1697,9 +1694,21 @@ public final class AxiomProbes {
         }
         Collections.sort(staticWrites);
         List<String> atoms = Arrays.asList(result.atoms);
-        writeWitnessRecord(resolvedId, passed, durationUs, Arrays.asList(result.taints), staticWrites,
+        List<String> taints = new ArrayList<>(Arrays.asList(result.taints));
+        if (nothingOwn && result.atoms.length > 0) taints.add("NOTHING_RECORDED");
+        writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites,
                 Arrays.asList(result.lookups), atoms);
         return atoms;
+    }
+
+    private static boolean ranNothing(Phase p) {
+        boolean[] bits = p.bits;
+        int count = Math.min(NEXT_ID.get(), bits.length);
+        for (int i = 0; i < count; i++) {
+            if (bits[i]) return false;
+        }
+        Extras x = p.extrasOrNull();
+        return x == null || x.dynamicAtoms.isEmpty();
     }
 
     /** Cumulative witnesses: what a finished test ran is part of every later test's witness. */
@@ -1994,7 +2003,11 @@ public final class AxiomProbes {
                 // First the jars, so that no witness is without them
                 StringBuilder jars = new StringBuilder();
                 for (String jar; (jar = NEW_EXTERNAL_JARS.poll()) != null; ) jars.append(jar).append('\n');
-                if (jars.length() > 0) append(Path.of(out + EXTERNAL_JARS_SUFFIX), jars.toString());
+                // Written even when empty: a list that is missing is a list that was lost
+                if (externalUnprobed && (jars.length() > 0 || !jarsListed)) {
+                    append(Path.of(out + EXTERNAL_JARS_SUFFIX), jars.toString());
+                    jarsListed = true;
+                }
                 append(out, sb.toString());
             } catch (IOException e) {
                 System.err.println("[axiom] Failed writing witness for " + testId + ": " + e.getMessage());

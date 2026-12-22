@@ -25,8 +25,8 @@ gradle.lifecycle.beforeProject {
     }
     // Test classes per JVM with isolation=class. Starting one costs seconds of CPU for Robolectric
     // and Compose tests, so a few classes share it: each witness then also holds what the classes
-    // before it in that JVM ran. As sound as one class per JVM, and the tests selected on top belong
-    // to a module that has to start a JVM for those earlier classes anyway. 1: fewest tests selected.
+    // before it in that JVM ran, and what keeps one of them unsealed. As sound as one class per JVM,
+    // with more tests selected. 1: fewest tests selected.
     val axiomClassesPerJvm = (System.getProperty("axiom.classesPerJvm")
         ?: System.getenv("AXIOM_CLASSES_PER_JVM")
         ?: "4").trim().toLongOrNull()?.takeIf { it > 0L }
@@ -45,10 +45,14 @@ gradle.lifecycle.beforeProject {
         "$axiomHome/jvm/axiom-agent/build/libs/axiom-agent-all.jar"
     ).map { java.io.File(it) }.firstOrNull { it.isFile }?.absolutePath
         ?: java.io.File("$axiomHome/libexec/axiom-agent-all.jar").absolutePath
-    // Where downloaded artifacts are: with one JVM per class the agent leaves their methods without
-    // probes, because `axiom snapshot --manifest` tracks each of those jars as a whole.
+    // Where downloaded artifacts are: with isolation=class the agent leaves their methods without
+    // probes, because `axiom snapshot --manifest` tracks each of those jars as a whole. Only when this
+    // build exports the manifest too; a snapshot of such a capture without it seals no test.
     // -Daxiom.external=probe instruments them like the build's own code (slower, no other effect).
-    val axiomExternalRoots = if (axiomIsolation == "class" && System.getProperty("axiom.external") != "probe") {
+    val axiomExportsManifest = System.getProperty("axiom.manifest") != null
+        || System.getProperty("axiom.export.file") != null || System.getenv("AXIOM_MANIFEST") != null
+    val axiomExternalRoots = if (axiomIsolation == "class" && axiomExportsManifest
+        && System.getProperty("axiom.external") != "probe") {
         listOfNotNull(
             project.gradle.gradleUserHomeDir.resolve("caches").absolutePath,
             System.getenv("GRADLE_RO_DEP_CACHE")?.takeIf { it.isNotBlank() },
@@ -57,7 +61,7 @@ gradle.lifecycle.beforeProject {
     } else {
         ""
     }
-    // A JVM that runs one test class ends before the optimizing compiler pays off, and with a JVM
+    // A JVM that runs a few test classes ends before the optimizing compiler pays off, and with a JVM
     // per core its compiler and collector threads only take CPU from the other tests.
     // -Daxiom.jvm.tuning=false leaves the JVM's defaults.
     val axiomTuning = axiomIsolation == "class" && System.getProperty("axiom.jvm.tuning") != "false"
@@ -75,6 +79,7 @@ gradle.lifecycle.beforeProject {
             val wf = java.io.File(witnessFilePath)
             wf.parentFile?.mkdirs()
             if (wf.exists()) wf.delete()
+            java.io.File("$witnessFilePath.extjars").delete()
             require(java.io.File(bPath).isFile) { "Missing axiom-boot.jar at $bPath" }
             require(java.io.File(aPath).isFile) { "Missing axiom-agent-all.jar at $aPath" }
         }
@@ -104,19 +109,29 @@ gradle.lifecycle.beforeProject {
         if (axiomIsolation == "class") {
             // At execution, so that it wins over the build's own setting, and only while the
             // tests run. The build's value stays readable to axiomExportClasspath, which exports
-            // how the build runs tests for `axiom run`. If something still runs two classes in
-            // one JVM, the agent keeps every earlier class in later witnesses: still sound,
-            // fewer tests skipped.
+            // how the build runs tests for `axiom run`.
             // Keyed by project directory: a task path repeats across the builds of a composite
             val buildForkEveryKey = "axiom.buildForkEvery.${project.projectDir.absolutePath}|$name"
             doFirst {
                 val test = this as org.gradle.api.tasks.testing.Test
-                System.setProperty(buildForkEveryKey, test.forkEvery.toString())
-                test.forkEvery = if (test.forkEvery > 0L) minOf(test.forkEvery, axiomClassesPerJvm) else axiomClassesPerJvm
+                val own = test.forkEvery
+                // JUnit runs the classes of one JVM at the same time if the build says so, and tests that
+                // overlap cannot be told apart: one class per JVM then
+                val parallelKey = "junit.jupiter.execution.parallel.enabled"
+                val parallel = test.systemProperties[parallelKey]?.toString().toBoolean()
+                    || test.allJvmArgs.any { it.equals("-D$parallelKey=true", ignoreCase = true) }
+                    || test.classpath.files.any { dir ->
+                        val config = java.io.File(dir, "junit-platform.properties")
+                        config.isFile && config.inputStream().use { java.util.Properties().apply { load(it) } }
+                            .getProperty(parallelKey)?.trim().toBoolean()
+                    }
+                val perJvm = if (parallel) 1L else axiomClassesPerJvm
+                test.forkEvery = if (own > 0L) minOf(own, perJvm) else perJvm
+                System.setProperty(buildForkEveryKey, "$own:${test.forkEvery}")
             }
             doLast {
                 val test = this as org.gradle.api.tasks.testing.Test
-                System.getProperty(buildForkEveryKey)?.toLongOrNull()?.let { test.forkEvery = it }
+                System.getProperty(buildForkEveryKey)?.substringBefore(':')?.toLongOrNull()?.let { test.forkEvery = it }
                 System.clearProperty(buildForkEveryKey)
             }
         }
@@ -126,7 +141,9 @@ gradle.lifecycle.beforeProject {
             val captureArgsKey = "axiom.captureJvmArgs.${project.projectDir.absolutePath}|$name"
             doFirst {
                 val test = this as org.gradle.api.tasks.testing.Test
-                val own = test.allJvmArgs
+                // Two collectors stop the JVM from starting, and it also reads options from the environment
+                val own = test.allJvmArgs + listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
+                    .flatMap { test.environment[it]?.toString().orEmpty().split(Regex("\\s+")) }
                 val add = ArrayList<String>()
                 if (own.none { it.startsWith("-XX:TieredStopAtLevel") || it.contains("TieredCompilation") || it == "-Xint" || it == "-Xcomp" }) {
                     add.add("-XX:TieredStopAtLevel=1")

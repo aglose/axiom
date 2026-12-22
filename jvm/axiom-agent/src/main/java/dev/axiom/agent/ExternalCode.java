@@ -118,7 +118,9 @@ final class ExternalCode {
         for (String root : roots) {
             if (!path.startsWith(root)) continue;
             if (path.contains("/org/robolectric/android-all")) return Origin.ANDROID_FRAMEWORK;
-            // Downloads are never the repository's own build outputs; other cached files can be
+            // What a transform left in the cache can be made from a build output of the repository, and a
+            // manifest row reused from an earlier build still names the old copy: the snapshot looks into
+            // these jars. A download or an artifact in Maven local keeps its path, and TASK: its content
             if (!path.contains("/modules-2/files-") && !path.contains("/.m2/repository/")) AxiomProbes.externalJar(path);
             return Origin.LIBRARY;
         }

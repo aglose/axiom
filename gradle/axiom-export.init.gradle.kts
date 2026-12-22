@@ -369,8 +369,9 @@ gradle.lifecycle.beforeProject {
                     try {
                         // The capture init script (-Daxiom.isolation=class) lowers forkEvery
                         // while the task's tests run, and keeps the build's value here
-                        val own = System.getProperty("axiom.buildForkEvery.$modDir|${t.name}")?.toLongOrNull()
-                        put("forkEvery", (own ?: t.forkEvery).toString())
+                        val (own, capture) = System.getProperty("axiom.buildForkEvery.$modDir|${t.name}")
+                            .orEmpty().split(':').let { it[0] to it.getOrNull(1) }
+                        put("forkEvery", if (t.forkEvery.toString() == capture) own else t.forkEvery.toString())
                     } catch (e: Throwable) {
                         warn(t, "forkEvery", e)
                     }
