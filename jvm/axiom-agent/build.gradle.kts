@@ -94,24 +94,25 @@ tasks.withType<Test>().configureEach {
 // or renamed test always runs. Same configuration cache = lanes of this project run in parallel:
 //
 //   gradle :jvm:axiom-agent:testLanes --configuration-cache                every test, all lanes
-//   gradle :jvm:axiom-agent:testLanes --configuration-cache -Pshard=0/3    a third of the lanes (CI)
-// Every third lane goes to the same CI runner. ExportInitScriptTest's first nested build needs the CPU to
-// itself more than the others do, so it shares a runner with the two lightest lanes.
+//   gradle :jvm:axiom-agent:testLanes --configuration-cache -Pshard=0/4    a quarter of the lanes (CI)
+//
+// CI has four runners, and every fourth lane goes to the same one. The first runner gets three lanes, two of
+// which mostly wait; the two lanes with nested Gradle builds, 1 and 2, need the CPU and get a runner each.
 val lanes: List<List<String>> = listOf(
+    listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
+    listOf("dev.axiom.ExportInitScriptTest"),
     listOf("dev.axiom.agent.JacocoAgentOrderTest"),
     listOf("dev.axiom.hash.NarrowingSoundnessOracleTest"),
-    listOf("dev.axiom.ExportInitScriptTest"),
-    listOf("dev.axiom.reference.SelectSpeedEquivalenceTest"),
-    listOf(
-        "dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest",
-        "dev.axiom.runner.MockitoMisuseTest",
-    ),
     listOf("dev.axiom.V033RegressionTest"),
+    listOf("dev.axiom.reference.SelectSpeedEquivalenceTest"),
     listOf(
         "dev.axiom.V031RegressionTest", "dev.axiom.V032RegressionTest", "dev.axiom.V034CliRegressionTest",
         "dev.axiom.runner.ReconciliationTest",
     ),
-    listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
+    listOf(
+        "dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest",
+        "dev.axiom.runner.MockitoMisuseTest",
+    ),
     listOf(), // everything else
 )
 val laneTasks = lanes.mapIndexed { i, tests ->
