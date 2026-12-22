@@ -111,14 +111,20 @@ changelog_section() {
 # The ci.yml run of a commit on main: prints "success", "pending", "failure" or "none". It covers every job, so
 # also the macOS and Linux binaries that release.yml publishes.
 ci_state() {
-  local run
+  local run lost
   run="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$1&event=push&branch=main&per_page=1" \
-    --jq '.workflow_runs[0] // empty | "\(.status) \(.conclusion)"' 2>/dev/null || true)"
+    --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion)"' 2>/dev/null || true)"
   case "$run" in
     "") printf none ;;
-    "completed success") printf success ;;
-    completed*) printf failure ;;
-    *) printf pending ;;
+    [0-9]*" completed success") printf success ;;
+    [0-9]*" completed "*) printf failure ;;
+    [0-9]*)
+      # A run goes on until its slowest job ends, which can be a queued macOS one. A failed job already decides it.
+      lost="$(gh api "repos/$REPO/actions/runs/${run%% *}/jobs?per_page=100" \
+        --jq '[.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped")] | length' \
+        2>/dev/null || true)"
+      case "$lost" in [1-9]*) printf failure ;; *) printf pending ;; esac ;;
+    *) printf pending ;; # an API error, which gh prints as JSON
   esac
 }
 
@@ -242,9 +248,11 @@ cmd_check() {
   # Uses the debug binary; cargo test does not promise to leave an up-to-date one.
   if [ $test = 1 ]; then
     run "cargo build (debug)" cargo build -q --manifest-path crates/axiom-cli/Cargo.toml
-    # Its two modes share nothing, so they run side by side as in CI; both must pass.
-    run "test-promote-action.sh" bash -c 'bash scripts/test-promote-action.sh promote & jvm=$!
-      bash scripts/test-promote-action.sh apksim-promote; apksim=$?; wait $jvm && exit $apksim'
+    # Side by side as in CI. Each has its own log, so that a failure shows the end of its own output.
+    local jvm apksim=0
+    run "test-promote-action.sh promote" bash scripts/test-promote-action.sh promote & jvm=$!
+    ( run "test-promote-action.sh apksim-promote" bash scripts/test-promote-action.sh apksim-promote ) || apksim=1
+    wait $jvm && [ $apksim = 0 ] || exit 1
   fi
 
   # Package exactly as release.yml does (scripts/release-bundle.sh), for this host.

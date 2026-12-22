@@ -22,7 +22,7 @@ gradle :jvm:axiom-agent:testLanes :jvm:axiom-dsl:test --configuration-cache  # a
 gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-dsl:test :jvm:axiom-agent:shadowJar  # the same in one JVM
 cargo test --manifest-path crates/axiom-cli/Cargo.toml
 bash scripts/test-promote-action.sh   # for action.yml or promotion changes; needs the shadow JAR and a cargo build
-bash scripts/test-release-bundle.sh   # for release.yml or release-bundle.sh changes; offline
+bash scripts/test-release-bundle.sh   # for release.yml or release-bundle.sh changes; offline, needs GNU tar
 ```
 
 Run the tests for what you changed while you work, and the full suites once at the end. Do not benchmark or rerun

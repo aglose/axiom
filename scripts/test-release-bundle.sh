@@ -4,7 +4,7 @@
 set -euo pipefail
 script="$PWD/scripts/release-bundle.sh"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap '[[ $? == 0 || ! -s "$tmp/out" ]] || { echo "--- output of the last command:"; cat "$tmp/out"; }; rm -rf "$tmp"' EXIT
 export RUNNER_TEMP="$tmp/runner" GITHUB_REPOSITORY=aglose/axiom GH_TOKEN=stub STUB="$tmp/stub" GH_LOG="$tmp/gh.log"
 export GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$RUNNER_TEMP" "$STUB" "$tmp/bin"
@@ -34,6 +34,14 @@ esac
 GH
 chmod +x "$tmp/bin/gh"
 export PATH="$tmp/bin:$PATH"
+# Releases are packaged on Ubuntu, with GNU tar and sha256sum. A Mac has the first as gtar and shasum for the second.
+if [[ "$(tar --version)" != *GNU* ]]; then
+  command -v gtar >/dev/null || { echo "This test needs GNU tar: brew install gnu-tar"; exit 1; }
+  ln -s "$(command -v gtar)" "$tmp/bin/tar"
+fi
+if ! command -v sha256sum >/dev/null; then
+  printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$tmp/bin/sha256sum"; chmod +x "$tmp/bin/sha256sum"
+fi
 
 # reset FORMULA_VERSION: a repository whose main CI built as 9.9.9 (run 7), its origin and its tap
 reset() {
@@ -69,8 +77,8 @@ passed() {
 commit() { echo "$RANDOM" >> "$1"; git add "$1"; git commit -qm "$1"; }
 publish() { TAG="$1" TAP_TOKEN="${TAP_TOKEN-stub}" TAP_URL="file://$tmp/tap.git" "$script" publish 7 > "$tmp/out" 2>&1; }
 formula() { git -C "$tmp/$1.git" show main:Formula/axiom.rb | sed -n 's/^  version "\(.*\)"$/\1/p'; }
-is() { [[ "$2" == "$3" ]] || { echo "FAIL $1: got '$2', want '$3'"; cat "$tmp/out" 2>/dev/null; exit 1; }; echo "ok   $1"; }
-fails() { local what="$1"; shift; if "$@" > "$tmp/out" 2>&1; then echo "FAIL $what: it succeeded"; cat "$tmp/out"; exit 1; fi; echo "ok   $what"; }
+is() { [[ "$2" == "$3" ]] || { echo "FAIL $1: got '$2', want '$3'"; exit 1; }; echo "ok   $1"; }
+fails() { local what="$1"; shift; if "$@" > "$tmp/out" 2>&1; then echo "FAIL $what: it succeeded"; exit 1; fi; echo "ok   $what"; }
 
 reset 9.9.8
 is "the run of the tagged commit" "$("$script" find)" 7
