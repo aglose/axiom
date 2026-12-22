@@ -196,6 +196,14 @@ public final class AxiomRunner {
                     includeGroups, excludeGroups, envOverridesHash, null);
         }
 
+        /** This launch with other JVM arguments. */
+        Launch withJvmArgs(List<String> args) {
+            return new Launch(workingDir, javaExecutable, args, testClassesDirs, forkEvery, tmpDir, excludes,
+                    otherTaskExcludes, testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines,
+                    incompleteFields, filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories,
+                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease);
+        }
+
         /**
          * Whether the task's exclude patterns let the class file at {@code relativePath} (with '/'
          * separators, relative to its test classes directory) through, as

@@ -10,6 +10,7 @@ import java.io.OutputStreamWriter;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -142,13 +143,18 @@ final class WorkerLauncher implements AutoCloseable {
      * The JVM arguments of a worker, in command-line order, without the classpath.
      *
      * <ol>
+     *   <li>the task's system properties, first as under Gradle: an argument file of the build
+     *       can set the same ones, and wins;</li>
      *   <li>the Gradle task's own arguments from the manifest (assertions, {@code --add-opens},
      *       encoding and locale, anything the build sets), minus heap sizes and agents; without
      *       them, what Gradle adds by default: {@code -ea};</li>
      *   <li>what the runner decides: heap, die at once when out of memory, and for a normal
      *       worker a small start-up footprint, the serial collector and the fast compiler only;</li>
-     *   <li>the task's system properties, then {@code --worker-jvm-args}, which therefore win.</li>
+     *   <li>{@code --worker-jvm-args}, which therefore win.</li>
      * </ol>
+     *
+     * <p>Argument files ({@code @file}) are replaced by the arguments in them, see
+     * {@link #expandArgFiles}.
      *
      * <p>A {@link Kind#HEAVY heavy} worker runs one class that holds a model of a whole
      * classpath in its heap (ArchUnit). It gets the JVM's own defaults for the collector and
@@ -164,12 +170,18 @@ final class WorkerLauncher implements AutoCloseable {
         List<String> args = new ArrayList<>();
         // A flag of another JDK version in the build's arguments must not stop the worker from starting
         args.add("-XX:+IgnoreUnrecognizedVMOptions");
-        AxiomRunner.Launch launch = row.launch();
+        for (Map.Entry<String, String> e : row.systemProperties().entrySet()) {
+            args.add("-D" + e.getKey() + "=" + e.getValue());
+        }
+        // Everything below sees the arguments in the files, not the files
+        Path dir = processDir(row);
+        AxiomRunner.Launch launch = row.launch().withJvmArgs(expandArgFiles(row.launch().jvmArgs(), dir));
+        List<String> extraJvmArgs = expandArgFiles(this.extraJvmArgs, dir);
         // --worker-jvm-args come last and win. A collector is the exception the JVM does not
         // settle by order: two of them stop it from starting ("Multiple garbage collectors
         // selected"), so one picked there replaces the build's.
         boolean ownGc = hasGcFlag(extraJvmArgs);
-        if (launch.jvmArgs().isEmpty()) {
+        if (row.launch().jvmArgs().isEmpty()) {
             args.add("-ea");
         } else {
             for (String a : launch.jvmArgs()) {
@@ -183,7 +195,7 @@ final class WorkerLauncher implements AutoCloseable {
             args.add("-Xms" + initialHeap(heap));
             // SerialGC avoids G1's per-worker GC thread pools and remembered-set RSS overhead across
             // many single-threaded workers; skipped if the build or --worker-jvm-args picks a GC.
-            List<String> fromEnvironment = environmentOptions(row.envOverrides());
+            List<String> fromEnvironment = expandArgFiles(environmentOptions(row.envOverrides()), dir);
             if (!hasGcFlag(launch.jvmArgs()) && !hasGcFlag(extraJvmArgs) && !hasGcFlag(fromEnvironment)) {
                 args.add("-XX:+UseSerialGC");
             }
@@ -199,9 +211,6 @@ final class WorkerLauncher implements AutoCloseable {
         // JVM that spins in GC until the CI runner goes down
         args.add("-XX:+ExitOnOutOfMemoryError");
         args.add("-XX:-UsePerfData");
-        for (Map.Entry<String, String> e : row.systemProperties().entrySet()) {
-            args.add("-D" + e.getKey() + "=" + e.getValue());
-        }
         for (Map.Entry<String, String> e : AxiomRunner.taskFilterSystemProperties(launch).entrySet()) {
             args.add("-D" + e.getKey() + "=" + e.getValue());
         }
@@ -216,6 +225,37 @@ final class WorkerLauncher implements AutoCloseable {
         }
         args.addAll(extraJvmArgs);
         return args;
+    }
+
+    /** The directory a row's worker is started in, or null for this JVM's own. */
+    private static Path processDir(AxiomRunner.ModuleClasspath row) {
+        Path dir = row.workingDir();
+        return dir != null && Files.isDirectory(dir) ? dir : null;
+    }
+
+    /**
+     * Replaces every {@code @file} by the arguments in it. A worker's arguments are in a file of
+     * their own, and the launcher takes an {@code @file} inside another one for the main class.
+     * One that cannot be read stays, for {@link #start} to hand to the launcher.
+     *
+     * @param dir what a relative path is resolved against, or null for this JVM's directory
+     */
+    private static List<String> expandArgFiles(List<String> args, Path dir) {
+        List<String> out = new ArrayList<>();
+        for (String a : args) {
+            if (a.startsWith("@")) {
+                try {
+                    Path file = Path.of(a.substring(1));
+                    byte[] text = Files.readAllBytes(dir == null ? file : dir.resolve(file));
+                    out.addAll(parseArgFile(new String(text, StandardCharsets.UTF_8)));
+                    continue;
+                } catch (IOException | InvalidPathException e) {
+                    // the launcher says what is wrong with it
+                }
+            }
+            out.add(a);
+        }
+        return out;
     }
 
     private static boolean isDropped(String arg) {
@@ -351,6 +391,64 @@ final class WorkerLauncher implements AutoCloseable {
         return sb.toString();
     }
 
+    /**
+     * The arguments in a JDK {@code @argfile}, split as the java launcher splits them (compared with
+     * JDK 21 on random files). White space separates them, {@code #} starts a comment, and quotes keep
+     * both. Only inside quotes a backslash escapes, or at the end of a line continues it on the next.
+     * A line end closes a quote that was left open.
+     */
+    static List<String> parseArgFile(String text) {
+        List<String> out = new ArrayList<>();
+        // The current argument up to its last quote or escape, and after it: a '#' drops only the second part
+        StringBuilder arg = new StringBuilder();
+        StringBuilder rest = new StringBuilder();
+        boolean inArg = false;
+        char quote = 0;
+        int n = text.length();
+        for (int i = 0; i < n; i++) {
+            char c = text.charAt(i);
+            if (c == '\n' || c == '\r' || (quote == 0 && (c == ' ' || c == '\t' || c == '\f'))) {
+                if (inArg) {
+                    out.add(arg.append(rest).toString());
+                    arg.setLength(0);
+                    rest.setLength(0);
+                }
+                inArg = false;
+                quote = 0;
+            } else if (quote == 0 && c == '#') {
+                while (i + 1 < n && text.charAt(i + 1) != '\n' && text.charAt(i + 1) != '\r') i++;
+                rest.setLength(0);
+                inArg = false;
+            } else if (quote == 0 ? c == '"' || c == '\'' : c == quote) {
+                arg.append(rest);
+                rest.setLength(0);
+                inArg = true;
+                quote = quote == 0 ? c : 0;
+            } else if (quote != 0 && c == '\\') {
+                arg.append(rest);
+                rest.setLength(0);
+                c = ++i < n ? text.charAt(i) : '\n';
+                if (c == '\n' || c == '\r') {
+                    while (i + 1 < n && " \t\f\n\r".indexOf(text.charAt(i + 1)) >= 0) i++;
+                    inArg = i + 1 < n;
+                } else {
+                    arg.append(switch (c) {
+                        case 'n' -> '\n';
+                        case 'r' -> '\r';
+                        case 't' -> '\t';
+                        case 'f' -> '\f';
+                        default -> c;
+                    });
+                }
+            } else {
+                rest.append(c);
+                inArg = true;
+            }
+        }
+        if (inArg && arg.append(rest).length() > 0) out.add(arg.toString());
+        return out;
+    }
+
     /** What a worker JVM is started for; it decides the collector and the initial heap. */
     enum Kind {
         /** One of many workers that run chunks of a task's classes. */
@@ -362,7 +460,10 @@ final class WorkerLauncher implements AutoCloseable {
     /** Starts a worker for {@code row} with the given max heap. */
     Worker start(AxiomRunner.ModuleClasspath row, String heap, Kind kind) throws IOException {
         int id = workerIds.incrementAndGet();
-        List<String> args = new ArrayList<>(jvmArgs(row, heap, id, kind));
+        List<String> command = new ArrayList<>(List.of(javaFor(row)));
+        List<String> args = new ArrayList<>();
+        // An argument file that could not be read goes on the command line, where the launcher names it in its error
+        for (String a : jvmArgs(row, heap, id, kind)) (a.startsWith("@") ? command : args).add(a);
         args.add("-cp");
         args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + workerClasses());
         args.add("dev.axiom.runner.AxiomWorkerMain");
@@ -371,12 +472,10 @@ final class WorkerLauncher implements AutoCloseable {
         Path argFile = runDir().resolve("worker-" + id + ".args");
         Files.writeString(argFile, argFileContent(args), StandardCharsets.UTF_8);
 
-        String java = javaFor(row);
-        ProcessBuilder pb = new ProcessBuilder(java, "@" + argFile);
-        Path cwd = row.workingDir();
-        if (cwd != null && Files.isDirectory(cwd)) {
-            pb.directory(cwd.toFile());
-        }
+        command.add("@" + argFile);
+        ProcessBuilder pb = new ProcessBuilder(command);
+        Path cwd = processDir(row);
+        if (cwd != null) pb.directory(cwd.toFile());
         // The environment is inherited as it is, as a Gradle test worker inherits the daemon's,
         // plus any task-configured overrides verified against Launch.envOverridesHash().
         Map<String, String> env = pb.environment();
@@ -396,8 +495,8 @@ final class WorkerLauncher implements AutoCloseable {
             env.putIfAbsent("MALLOC_ARENA_MAX", "2");
         }
         if (trace) {
-            System.err.printf("[axiom-trace] start worker %d for %s: %s @%s (cwd %s)%n",
-                    id, row.key(), java, argFile, pb.directory() == null ? "inherited" : pb.directory());
+            System.err.printf("[axiom-trace] start worker %d for %s: %s (cwd %s)%n",
+                    id, row.key(), String.join(" ", command), pb.directory() == null ? "inherited" : pb.directory());
         }
         Worker worker = new Worker(id, row.key(), heap, kind, pb.start(), argFile, stats);
         stats.started(kind);
