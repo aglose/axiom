@@ -1500,7 +1500,10 @@ public final class AxiomProbes {
             if (tmp != null && !tmp.isEmpty() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize())) {
                 return;
             }
-            addLookup("FILE", abs.toString(), isMachineDescription(abs.toString()) ? digestOf(abs) : "", site);
+            // normalize() takes "link/.." away without following the link: that can be another file than
+            // the one read, and its content must not vouch for the test
+            boolean exact = abs.equals(file.toPath().toAbsolutePath());
+            addLookup("FILE", abs.toString(), exact && isMachineDescription(abs.toString()) ? digestOf(abs) : "", site);
         } catch (Throwable t) {
             recordTaint("FILESYSTEM_READ:" + site);
         }

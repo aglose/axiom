@@ -124,17 +124,25 @@ public final class DynamicAtoms {
     public static final class RepoIndex {
         private final Path repo;
         private final SourceFiles walked;
+        private final boolean classpathTracked;
         private volatile Map<String, List<String>> byFileName;
 
         public RepoIndex(Path repo) {
-            this(repo, null);
+            this(repo, null, false);
+        }
+
+        public RepoIndex(Path repo, AxiomCanonicalHasher.HashStats stats) {
+            this(repo, stats, false);
         }
 
         /**
          * @param stats the hash of the same tree, or null; when it has the source files of
          *     {@code repo}, they are used instead of walking the repository again
+         * @param classpathTracked whether {@code TASK:} atoms hold the content of the jars and resource
+         *     directories the tests ran with, that is, whether there is a manifest
          */
-        public RepoIndex(Path repo, AxiomCanonicalHasher.HashStats stats) {
+        public RepoIndex(Path repo, AxiomCanonicalHasher.HashStats stats, boolean classpathTracked) {
+            this.classpathTracked = classpathTracked;
             this.repo = realPath(repo);
             SourceFiles known = stats != null ? stats.sourceFiles() : null;
             this.walked = known != null && known.root().equals(repo) ? known : null;
@@ -257,6 +265,11 @@ public final class DynamicAtoms {
             }
             case "RES": {
                 String name = lookup.target();
+                // Not found (the framework's optional data): a source file that appears is seen here, a
+                // generated one or one in a new jar only through TASK:
+                if (lookup.urls().isBlank() && !index.classpathTracked) {
+                    return Resolution.untracked("CLASSPATH_RESOURCE_LOOKUP");
+                }
                 String reason = untrackedResourceReason(name, lookup.urls(), index, "RESOURCE_HAS_NO_SOURCE_FILE");
                 if (reason != null) return Resolution.untracked(reason);
                 return Resolution.tracked(RES_PREFIX + AxiomProbes.encodeField(name));

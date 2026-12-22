@@ -183,13 +183,15 @@ final class WorkerLauncher implements AutoCloseable {
             args.add("-Xms" + initialHeap(heap));
             // SerialGC avoids G1's per-worker GC thread pools and remembered-set RSS overhead across
             // many single-threaded workers; skipped if the build or --worker-jvm-args picks a GC.
-            if (!hasGcFlag(launch.jvmArgs()) && !hasGcFlag(extraJvmArgs)) {
+            List<String> fromEnvironment = environmentOptions(row.envOverrides());
+            if (!hasGcFlag(launch.jvmArgs()) && !hasGcFlag(extraJvmArgs) && !hasGcFlag(fromEnvironment)) {
                 args.add("-XX:+UseSerialGC");
             }
             // A worker is gone before the optimizing compiler has paid for itself, and its threads take
             // CPU from the other workers: 473 s of CPU became 261 s for 868 tests, most of them Compose
             // on Robolectric. Whatever the build or --worker-jvm-args says about the compiler stands.
-            if (!hasCompilerFlag(launch.jvmArgs()) && !hasCompilerFlag(extraJvmArgs)) {
+            if (!hasCompilerFlag(launch.jvmArgs()) && !hasCompilerFlag(extraJvmArgs)
+                    && !hasCompilerFlag(fromEnvironment)) {
                 args.add("-XX:TieredStopAtLevel=1");
             }
         }
@@ -236,9 +238,24 @@ final class WorkerLauncher implements AutoCloseable {
         return false;
     }
 
+    /** Options the worker's JVM reads from its environment, before the ones on its command line. */
+    static List<String> environmentOptions(AxiomRunner.EnvOverrides overrides) {
+        List<String> out = new ArrayList<>();
+        for (String name : List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")) {
+            String value = System.getenv(name);
+            if (overrides != null) {
+                if (overrides.unset().contains(name)) value = null;
+                value = overrides.set().getOrDefault(name, value);
+            }
+            if (value != null) out.addAll(splitArgs(value));
+        }
+        return out;
+    }
+
     private static boolean hasCompilerFlag(List<String> args) {
         for (String a : args) {
-            if (a.startsWith("-XX:TieredStopAtLevel") || a.contains("TieredCompilation") || a.equals("-Xint")
+            if (a.startsWith("-XX:TieredStopAtLevel") || a.contains("TieredCompilation")
+                    || a.startsWith("-XX:CompilationMode") || a.equals("-Xint")
                     || a.equals("-Xcomp")) {
                 return true;
             }

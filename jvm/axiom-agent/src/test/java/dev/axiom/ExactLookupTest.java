@@ -154,6 +154,12 @@ class ExactLookupTest {
         AxiomProbes.recordFileRead(file.toString(), "org/lib/Os#name");
         AxiomProbes.recordFileRead("/etc/axiom-no-such-file", "org/lib/Os#name");
         AxiomProbes.endTest(TEST_ID, true, 10L);
+        // With a link before "..", the file read is not the one this path is shortened to
+        AxiomProbes.configureOutput(repo.resolve("dots.jsonl"));
+        AxiomProbes.beginTest(TEST_ID);
+        AxiomProbes.recordFileRead("/etc/ssl/../axiom-no-such-file", "org/lib/Os#name");
+        AxiomProbes.endTest(TEST_ID, true, 10L);
+        assertFalse(AxiomMain.readWitnesses(repo.resolve("dots.jsonl"), repo).records().get(TEST_ID).sealed());
         Path golden = snapshot(Files.readString(repo.resolve("rec.jsonl")));
         String stored = Files.readString(golden);
         assertTrue(stored.contains("A\t" + key + "\t"), stored);
@@ -179,11 +185,24 @@ class ExactLookupTest {
         AxiomProbes.recordResourceLookup(getClass().getClassLoader(), list, false, "android/icu/impl/ICUResourceBundle#addLocaleIDsFromListFile");
         AxiomProbes.recordResourceLookup(getClass().getClassLoader(), "android/icu/impl/data/icudt74b/", true, "android/icu/impl/ICUResourceBundle$2#run");
         AxiomProbes.endTest(TEST_ID, true, 10L);
-        Path golden = snapshot(Files.readString(repo.resolve("rec.jsonl")));
-        assertTrue(select(golden).toSkip().contains(TEST_ID));
+        // Without a manifest nothing watches the jars and generated resources of the test's classpath
+        assertFalse(AxiomMain.readWitnesses(repo.resolve("rec.jsonl"), repo).records().get(TEST_ID).sealed());
+        assertTrue(select(snapshot(Files.readString(repo.resolve("rec.jsonl")))).toRun().contains(TEST_ID));
+
+        Path resources = Files.createDirectories(repo.resolve("app/build/resources/test"));
+        Path manifest = write("app/build/classpaths.tsv", ":app\ttest\t" + repo.resolve("app") + "\t" + resources + "\n");
+        Path golden = repo.resolve("app/build/golden.axg");
+        AxiomMain.runSnapshot(repo, repo.resolve("rec.jsonl"), golden, null, null, true, manifest);
+        var rows = dev.axiom.runner.AxiomRunner.readManifest(manifest);
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toSkip().contains(TEST_ID));
+        // Generated: no source file says so, the task's classpath does
+        Path generated = write("app/build/resources/test/android/icu/impl/data/icudt74b/fullLocaleNames.lst", "x");
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toRun().contains(TEST_ID));
+        Files.delete(generated);
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toSkip().contains(TEST_ID));
         // The directory is listed, so a file of any name in it counts
         write("app/src/test/resources/android/icu/impl/data/icudt74b/xx.res", "x");
-        assertTrue(select(golden).toRun().contains(TEST_ID));
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toRun().contains(TEST_ID));
 
         for (String[] c : new String[][] {{"config/optional.json", "android/icu/impl/ICUData#get"}, {list, "com/demo/Locales#get"}}) {
             Path out = repo.resolve("taint" + c[0].length() + ".jsonl");

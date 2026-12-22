@@ -145,7 +145,7 @@ gradle.lifecycle.beforeProject {
                 val own = test.allJvmArgs + listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
                     .flatMap { test.environment[it]?.toString().orEmpty().split(Regex("\\s+")) }
                 val add = ArrayList<String>()
-                if (own.none { it.startsWith("-XX:TieredStopAtLevel") || it.contains("TieredCompilation") || it == "-Xint" || it == "-Xcomp" }) {
+                if (own.none { it.startsWith("-XX:TieredStopAtLevel") || it.contains("TieredCompilation") || it.startsWith("-XX:CompilationMode") || it == "-Xint" || it == "-Xcomp" }) {
                     add.add("-XX:TieredStopAtLevel=1")
                 }
                 if (own.none { it.startsWith("-XX:+Use") && it.endsWith("GC") }) add.add("-XX:+UseSerialGC")

@@ -109,6 +109,21 @@ class V034RunnerRegressionTest {
     }
 
     @Test
+    void aCompilerFlagOfTheBuildOrTheEnvironmentIsKept(@TempDir Path temp) {
+        WorkerLauncher launcher = new WorkerLauncher();
+        for (String own : List.of("-XX:TieredStopAtLevel=4", "-XX:-TieredCompilation", "-XX:CompilationMode=high-only", "-Xint")) {
+            List<String> args = launcher.jvmArgs(row(temp, List.of("-ea", own)), "2g", 1, WorkerLauncher.Kind.NORMAL);
+            assertTrue(args.contains(own) && !args.contains("-XX:TieredStopAtLevel=1"), own + ": " + args);
+        }
+        assertFalse(launcher.jvmArgs(row(temp, List.of("-ea")), "4g", 1, WorkerLauncher.Kind.HEAVY)
+                .contains("-XX:TieredStopAtLevel=1"));
+        AxiomRunner.EnvOverrides task = new AxiomRunner.EnvOverrides(
+                Map.of("JAVA_TOOL_OPTIONS", "-Dx=1 -XX:TieredStopAtLevel=4 -XX:+UseParallelGC"),
+                java.util.Set.of("_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"), false);
+        assertEquals(List.of("-Dx=1", "-XX:TieredStopAtLevel=4", "-XX:+UseParallelGC"), WorkerLauncher.environmentOptions(task));
+    }
+
+    @Test
     void onlyFlagsThatPickACollectorCountAsOne() {
         assertTrue(WorkerLauncher.isGcFlag("-XX:+UseShenandoahGC"));
         assertFalse(WorkerLauncher.isGcFlag("-XX:+UseAdaptiveSizePolicyWithSystemGC"), "tunes Parallel GC, picks nothing");

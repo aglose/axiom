@@ -514,7 +514,7 @@ public final class AxiomMain {
                 repo, target, manifestCoveredDirs);
         Map<String, String> atoms = stats.atoms();
         // The walk that hashed the repository has listed its source files: no second and third walk
-        DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats);
+        DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats, manifestCtx != null);
         // Library code runs without probes when the capture exports a manifest (see ExternalCode): each
         // external jar is then part of TASK:. That holds only with the manifest, and not for a jar with
         // this repository's classes, whose edits have to reach the test through its own witness

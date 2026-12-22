@@ -66,7 +66,7 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 - a file outside the repository, other than `/etc/*`, `/proc/version` and `/proc/cmdline`, whose content is compared between the capture, the snapshot and the PR; or under a `build` directory (`FILE_OUTSIDE_REPO`, `FILE_IN_BUILD_DIR`);
 - a classpath resource that exists only as build output, with no byte-identical source file: generated, or rewritten by resource filtering (`RESOURCE_HAS_NO_SOURCE_FILE`);
 - a service registration file that was generated when the test ran, for example by `@AutoService` (`SERVICE_FILE_GENERATED`);
-- a resource that was not found (except the optional locale data that Android's own ICU looks for), or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
+- a resource that was not found (except, with a manifest, the optional locale data that Android's own ICU looks for), or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
 - `ServiceLoader.load(ModuleLayer, ...)` (`REFLECTION_SERVICE_LOADER`) and `System.getenv` (`ENV_VAR_LOOKUP`), always.
 
 Files under `java.io.tmpdir` are scratch files the test wrote itself and are not recorded. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
