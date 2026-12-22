@@ -114,8 +114,9 @@ formula_to_main() {
   git worktree add -q --detach "$main"
   as_bot "$main"
   for _ in 1 2 3; do
-    # main may have moved since the last try: start again from its head.
-    git -C "$main" fetch -q --depth 1 origin main
+    # main may have moved since the last try: start again from its head. Not --depth 1: that would cut the history
+    # of the job's checkout too, which the release notes are made from.
+    git -C "$main" fetch -q origin main
     git -C "$main" checkout -q --detach FETCH_HEAD
     if older_than "$main/Formula/axiom.rb"; then
       echo "::notice::Formula/axiom.rb is at $(version_of "$main/Formula/axiom.rb"), newer than $VERSION: leaving it (and the tap) alone"
@@ -171,10 +172,20 @@ publish() {
   package aarch64-apple-darwin axiom-aarch64-apple-darwin
   package x86_64-unknown-linux-gnu axiom-x86_64-unknown-linux-musl
 
-  # No notes: scripts/release.sh writes them. A re-run replaces the tarballs.
+  # No notes: scripts/release.sh writes them.
   gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
     || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes ""
-  gh release upload "$TAG" "$MAC" "$LINUX" --clobber -R "$GITHUB_REPOSITORY"
+  # A tarball that is out stays as it is, and the formula gets its sha256: CI's jars differ from build to build.
+  local there f
+  there="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state=="uploaded") | .name')"
+  for f in "$MAC" "$LINUX"; do
+    if grep -qx "${f##*/}" <<<"$there"; then
+      echo "${f##*/} is already on the release: keeping it"
+      gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "${f##*/}" -D "$WORK" --clobber
+    else
+      gh release upload "$TAG" "$f" --clobber -R "$GITHUB_REPOSITORY"
+    fi
+  done
   echo "Released $TAG from CI run $1"
 
   # Prerelease tags (v1.2.3-rc1) stop here: Homebrew should only see final releases.

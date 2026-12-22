@@ -11,13 +11,18 @@ failing command prints its tail. `scripts/release.sh help` lists the commands. E
 already done, so re-running one is safe. **Exit 75 means still running: run the same command again** in the
 foreground (10-minute timeout). Never end the turn while a release run is in progress.
 
+**Merging the version bump is the release.** When CI passes on the merge commit, `release.yml` tags it, publishes the
+tarballs, the formula, the tap and the notes, and deploys the docs. So merge a bump only when the owner asked for a
+release, and nothing else until the tag is there: the first commit with the new version that passes CI is what gets
+released. Everything here works from a cloud session: it cannot push tags or edit releases, and does not need to.
+
 Rules:
 - Only the noreply email `7216340+aglose@users.noreply.github.com` goes into anything pushed. The script tags,
   merges and writes to the tap with it. GitHub refuses pushes whose commits carry the private email. Worktrees
   inherit it from this clone's config; a fresh clone needs `git config user.email <noreply>`.
 - Change `main` only through a squash-merged PR, with `merge N`: it waits for CI and scans the diff for personal
   emails, which `gh pr merge` does not. Branch protection blocks force pushes and deletion, not direct pushes.
-- Other sessions share `/Users/aglose/axiom`. Work in a worktree (`git worktree add .claude/worktrees/release-X.Y.Z
+- Other sessions can share the checkout. Work in a worktree (`git worktree add .claude/worktrees/release-X.Y.Z
   -b release-X.Y.Z origin/main`). Never switch branches or reset the shared checkout.
 - Do not name a branch `vX.Y.Z`: it collides with the tag. The script always uses full `refs/tags/` names.
 
@@ -28,7 +33,6 @@ scripts/release.sh survey
 It shows:
 - the last tag and the versions on main;
 - the tap version, and whether the last release has notes and a changelog entry;
-- whether `HOMEBREW_TAP_TOKEN` is set;
 - the CI state of main;
 - the commits since the tag and the open PRs.
 
@@ -56,7 +60,7 @@ Replace the stub's TODO lines in `website/pages/changelog.md`:
 - one bullet per change, with a **bold lead**, saying what changed, what it fixes and any measured numbers.
 
 Match the existing entries. Do not invent numbers. Base it on the
-commits or PR description (`git log --first-parent vLAST..HEAD`, `gh pr view N`), reading code only where a
+commits or PR description (`git log --first-parent vLAST..HEAD`, `gh api repos/aglose/axiom/pulls/N --jq .body`), reading code only where a
 commit message is unclear. This section also becomes the GitHub release notes.
 
 ## 4. Check, PR, merge
@@ -78,31 +82,30 @@ unexpectedly.
 ```bash
 scripts/release.sh ship X.Y.Z     # add --install to also brew upgrade + brew test here
 ```
-It runs these steps, each of which can also be run alone:
+It runs these steps, each of which can also be run alone. Where `release.yml` has already done the work, they only
+check it:
 1. `tag`: checks that `origin/main` carries X.Y.Z and its changelog, and that its whole CI run passed, the macOS
-   and Linux binaries included. A head with
-   only formula or docs commits on top of a passing commit also counts; GitHub runs no CI on the bot's formula
-   commits. It then pushes the annotated tag `vX.Y.Z` ("Release vX.Y.Z").
-2. `wait`: watches `release.yml`, which takes under a minute. It compiles nothing: it packages the jars and the
-   macOS arm64 and Linux musl binaries that the commit's CI run on main built, tested and kept, publishes both
-   tarballs and commits `Formula/axiom.rb` to main (`scripts/release-bundle.sh`). If there is no such run (a tag
-   off main, artifacts past their 90 days, CI not finished) it runs all of `ci.yml` for the tag first.
-3. `verify`: checks both tarballs' contents and sha256, runs the macOS binary's `--version` here, and checks
-   that the formula's URLs and hashes match.
-4. `tap`: writes the formula to `aglose/homebrew-tap` via the contents API (message "axiom X.Y.Z", noreply
-   author), then runs `brew fetch` from the tap. Only `HOMEBREW_TAP_TOKEN` would let `release.yml` do this
-   itself, and that secret is not set.
-5. `notes`: if the release has none, publishes the changelog section, the PR list and the install line.
-6. `docs`: deploys the docs site from the tag (`scripts/docs-site.py --deploy`, Firebase `axiom-ci`) and
-   checks that the live changelog shows vX.Y.Z. A docs failure only warns.
+   and Linux binaries included. Then it waits for `release.yml` to push the annotated tag `vX.Y.Z` (`autotag`). If
+   the macOS job was cancelled because no runner was free, re-run the failed jobs of that CI run: the tag follows.
+2. `wait`: watches `release.yml`. It compiles nothing: it packages the jars and the macOS arm64 and Linux musl
+   binaries that the commit's CI run on main built, tested and kept (`scripts/release-bundle.sh`), and commits
+   `Formula/axiom.rb` to main and, with the `HOMEBREW_TAP_TOKEN` secret, to `aglose/homebrew-tap`.
+3. `verify`: checks both tarballs' contents and sha256, runs the one for this machine (macOS arm64 or Linux
+   x86_64), and checks that the formula's URLs and hashes match.
+4. `tap`: compares the tap's formula and updates it if `release.yml` could not. Where there is a `brew`, it runs
+   `brew fetch` from the tap.
+5. `notes`: publishes the changelog section, the PR list and the install line if the release has no notes.
+6. `docs`: checks that the live changelog shows vX.Y.Z. If not, it deploys from here, which needs a Firebase login
+   (`scripts/docs-site.py --deploy`). Without one, run the Docs workflow again on GitHub. Its first lines say how its
+   access to Firebase is set up. A docs failure only warns.
 
 On exit 75, run `ship X.Y.Z` again: it resumes. **Stop** if `release.yml` fails. The script prints the failing log
-tail. Fix it through a PR. Move the tag only after the fix is on main, and tell the owner you are moving an
-unpublished tag: `gh release delete vX.Y.Z`, `git push origin :refs/tags/vX.Y.Z`, `git tag -d vX.Y.Z`, then
-`ship` again.
+tail. If a job stopped halfway, re-running it is safe. Otherwise fix it through a PR. A published tag stays where it
+is: release the fix as the next patch version. Only the owner can remove an unpublished tag, from a computer:
+`gh release delete vX.Y.Z`, `git push origin :refs/tags/vX.Y.Z`.
 
-A prerelease (`X.Y.Z-rc1`) gets tarballs only: no formula, tap or docs. A maintenance release of an older line
-(0.3.6 after 0.4.0) leaves the formula and tap at the newer version, on purpose.
+A prerelease (`X.Y.Z-rc1`) gets tarballs and notes only: no formula, tap or docs. A maintenance release of an older
+line (0.3.6 after 0.4.0) needs its tag pushed from a computer (`git push origin vX.Y.Z`), and leaves the formula, tap and docs at the newer version, on purpose.
 
 If `verify` warns that main refused the formula push, open a PR with the release's `axiom.rb` as
 `Formula/axiom.rb`. `tap` already used that file.
@@ -114,6 +117,6 @@ Report:
 - the tarball hashes, as `verify` printed them;
 - the tap and brew result;
 - whether the docs site updated;
-- anything not verified: the Linux tarball is only checked for contents, not run.
+- anything not verified: the tarball for the other system is only checked for contents, not run.
 
 Remove the worktrees you made: `git worktree remove`.

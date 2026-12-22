@@ -1,19 +1,58 @@
 name: Release
+# scripts/release.sh finds the run of a release by this title
+run-name: Release ${{ github.event.workflow_run.head_sha || github.sha }}
 
+# Merging a version bump is the release: when CI has passed a commit on main whose version has no tag yet, this
+# tags it and publishes. Pushing a tag by hand works too, for a maintenance branch or a prerelease.
 on:
   push:
     tags:
       - 'v*'
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
 
 # A release ships the jars and binaries that CI built, tested and kept on main (ci.yml), so tagging a commit
-# that passed only packages and publishes: scripts/release-bundle.sh. A tag whose commit has no such run (a
-# maintenance branch, expired artifacts, CI still going) goes through the whole of ci.yml first.
+# that passed only packages and publishes: scripts/release-bundle.sh. A tag pushed by hand whose commit has no such
+# run (a maintenance branch, expired artifacts, CI still going) goes through the whole of ci.yml first.
 jobs:
+  tag:
+    name: Tag a new version
+    # `branches` also matches a fork's main. Only a push event is this repository's own main.
+    if: >-
+      github.event_name == 'push'
+      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - id: tag
+        env:
+          PUSHED: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          tag="${PUSHED:-$(scripts/release.sh autotag)}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "${tag:-Nothing to release: the version on main is already tagged}"
+
   publish:
     name: Publish CI's bundle
+    needs: tag
+    if: needs.tag.outputs.tag != ''
+    # A tag pushed by hand and CI passing on the same commit can both get here
+    concurrency:
+      group: release-${{ needs.tag.outputs.tag }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -23,20 +62,29 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.tag.outputs.tag }}
     steps:
+      # The commit, not the tag: checkout would replace the annotated tag with a plain one
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 16
+          ref: ${{ needs.tag.outputs.sha }}
+          fetch-depth: 0
       - name: Find the CI run of this commit on main
         id: find
         run: |
           run="$(scripts/release-bundle.sh find)"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "${run:-None: building $TAG from source}"
+          # ci.yml would build the head of main here, which may have moved past the tag
+          if [ -z "$run" ] && [ "$GITHUB_EVENT_NAME" != push ]; then
+            echo "::error::No CI bundle for $TAG. Run CI again for its commit, then this job."; exit 1
+          fi
       - name: Publish the release and the Homebrew formula
         if: steps.find.outputs.run != ''
         run: scripts/release-bundle.sh publish "${{ steps.find.outputs.run }}"
+      - name: Release notes
+        if: steps.find.outputs.run != ''
+        run: scripts/release.sh fill-notes "$TAG"
 
   build:
     name: Build
@@ -46,7 +94,10 @@ jobs:
 
   publish-built:
     name: Publish this run's bundle
-    needs: build
+    needs: [tag, build]
+    # A tag pushed by hand and CI passing on the same commit can both get here
+    concurrency:
+      group: release-${{ needs.tag.outputs.tag }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -54,8 +105,27 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.tag.outputs.sha }}
+          fetch-depth: 0
       - name: Publish the release and the Homebrew formula
         run: scripts/release-bundle.sh publish "$GITHUB_RUN_ID"
+      - name: Release notes
+        run: scripts/release.sh fill-notes "$TAG"
+
+  docs:
+    name: Docs
+    needs: [tag, publish, publish-built]
+    # A prerelease and an older line (not the newest tag) leave the site alone: docs.yml checks the second
+    if: >-
+      !cancelled() && !contains(needs.tag.outputs.tag, '-')
+      && (needs.publish-built.result == 'success' || (needs.publish.result == 'success' && needs.publish.outputs.run != ''))
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}

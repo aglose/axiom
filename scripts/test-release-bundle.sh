@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Exercise scripts/release-bundle.sh against real git remotes and a stub gh. release.yml runs only for a tag,
-# so this is where its publishing is tested. Offline, a few seconds.
+# Exercise scripts/release-bundle.sh and the tagging and notes of scripts/release.sh against real git remotes and a
+# stub gh. release.yml runs only after a merge, so this is where its publishing is tested. Offline, a few seconds.
 set -euo pipefail
 script="$PWD/scripts/release-bundle.sh"
+release="$PWD/scripts/release.sh"
 tmp=$(mktemp -d)
 trap '[[ $? == 0 || ! -s "$tmp/out" ]] || { echo "--- output of the last command:"; cat "$tmp/out"; }; rm -rf "$tmp"' EXIT
 export RUNNER_TEMP="$tmp/runner" GITHUB_REPOSITORY=aglose/axiom GH_TOKEN=stub STUB="$tmp/stub" GH_LOG="$tmp/gh.log"
-export GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
+export TMPDIR="$tmp" GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$RUNNER_TEMP" "$STUB" "$tmp/bin"
 git config --global user.email ci@example.com
 git config --global user.name CI
@@ -22,12 +23,18 @@ case "$1 ${2:-}" in
     [[ -z "${GH_FAILS:-}" ]] || exit 1
     case "$2" in
       */ci.yml/runs*"event=push&branch=main"*) sha=${2#*head_sha=}; cat "$STUB/runs/${sha%%&*}" 2>/dev/null || true ;;
+      */check-runs*) cat "$STUB/checks"; exit "$(cat "$STUB/checks-rc")" ;;
+      */pulls/5) if [[ "$*" == *diff* ]]; then echo "+text"; else cat "$STUB/pull"; fi ;;
+      -X) cat "$STUB/merged" ;;
+      */releases/tags/*) cat "$STUB/notes" ;;
       */artifacts*) id=${2%/artifacts*}; cat "$STUB/artifacts/${id##*/}" ;;
       *) echo "stub gh: $*" >&2; exit 1 ;;
     esac ;;
   "run download") while [[ "$1" != -D ]]; do shift; done; mkdir -p "$2"; cp -R "$STUB/ci/." "$2/" ;;
-  "release view") [[ -e "$STUB/release" ]] ;;
+  "release view") [[ -e "$STUB/release" ]]; [[ "$*" != *assets* ]] || ls "$STUB/assets" ;;
+  "release download") while [[ "$1" != -p ]]; do shift; done; cp "$STUB/assets/$2" "$4/" ;;
   "release create") touch "$STUB/release" ;;
+  "release edit") while [[ "$1" != --notes-file ]]; do shift; done; cp "$2" "$STUB/notes" ;;
   "release upload") shift 3; for f; do case "$f" in /*) cp "$f" "$STUB/assets/" ;; esac; done ;;
   *) echo "stub gh: $*" >&2; exit 1 ;;
 esac
@@ -116,6 +123,9 @@ sha256sum "$STUB"/assets/*.tar.gz > "$tmp/first"
 sleep 1.1 # a tarball that records the time would differ now
 publish v9.9.9
 is "publishing again makes the same tarballs" "$(sha256sum "$STUB"/assets/*.tar.gz)" "$(cat "$tmp/first")"
+echo "# another build" | tee -a "$STUB"/ci/axiom-*/axiom > /dev/null
+publish v9.9.9
+is "a later CI build does not replace them" "$(sha256sum "$STUB"/assets/*.tar.gz)" "$(cat "$tmp/first")"
 is "publishing again adds no commit" "$(git -C "$tmp/origin.git" rev-list --count main)" 2
 
 reset 10.0.0
@@ -156,4 +166,74 @@ sed -i.bak 's/axiom 9.9.9/axiom 9.9.9-rc1/' "$STUB"/ci/axiom-*/axiom
 publish v9.9.9-rc1
 is "a prerelease has tarballs" "$(ls "$STUB/assets" | wc -l | tr -d ' ')" 2
 is "but no formula" "$(formula origin)" 9.9.8
+# version X.Y.Z [TEXT]: main at that version, with that text in its changelog section
+version() {
+  mkdir -p crates/axiom-cli/src scripts website/pages
+  echo "version = \"$1\"" > crates/axiom-cli/Cargo.toml
+  echo "const VERSION: &str = \"$1\";" > crates/axiom-cli/src/main.rs
+  echo "VERSION = \"$1\"" > scripts/docs-site.py
+  printf '# Changelog\n\n## v%s\n\n%s\n\n---\n\n## v1.0.0\n\nOld.\n' "$1" "${2:-See [it](guide.md#new) and [that](how-it-works.md).}" > website/pages/changelog.md
+  git add . && git commit -qm "Release $1" && git push -q origin HEAD:main
+}
+autotag() { "$release" autotag 2> "$tmp/out"; }
+tagged() { git ls-remote "file://$tmp/origin.git" "refs/tags/$1^{}" | cut -f1; }
+
+reset 9.9.8
+version 9.9.8; git tag -a v9.9.8 -m old; git push -q origin v9.9.8
+commit docs/guide.md; git push -q origin HEAD:main
+is "no new version, no tag" "$(autotag)" ""
+version 9.9.9
+is "a merged bump is tagged" "$(autotag)" v9.9.9
+is "on that commit, as an annotated tag" "$(tagged v9.9.9)" "$(git rev-parse HEAD)"
+is "by the bot" "$(git for-each-ref --format='%(taggername)|%(contents:subject)' refs/tags/v9.9.9)" "github-actions[bot]|Release v9.9.9"
+is "the same commit again goes on with its release" "$(autotag)" v9.9.9
+commit docs/guide.md; git push -q origin HEAD:main
+is "the next commit does not" "$(autotag)" ""
+
+: > "$STUB/notes"
+"$release" fill-notes v9.9.9 > "$tmp/out" 2>&1
+is "notes link to the site" "$(head -1 "$STUB/notes")" "See [it](https://axiom-ci.web.app/guide/#new) and [that](https://axiom-ci.web.app/how-it-works/)."
+echo mine > "$STUB/notes"
+"$release" fill-notes v9.9.9 > "$tmp/out" 2>&1
+is "notes that are there stay" "$(cat "$STUB/notes")" mine
+
+# As in release.yml: publishing first, then the notes, in one clone
+reset 9.9.8
+version 9.9.8; git tag -a v9.9.8 -m old; git push -q origin v9.9.8
+for n in 1 2 3; do commit docs/guide.md; done
+version 9.9.9; passed 7; autotag > /dev/null
+publish v9.9.9; : > "$STUB/notes"
+"$release" fill-notes v9.9.9 > "$tmp/out" 2>&1
+is "notes after publishing list every commit since the last release" "$(grep -c '^- ' "$STUB/notes")" 4
+
+# merge: only checks that are known to have passed count
+pull() { # what the check runs answer, and with which exit status
+  printf '%s\n' "$1" > "$STUB/checks"; echo "$2" > "$STUB/checks-rc"; : > "$GH_LOG"
+  RELEASE_WAIT_SECS=1 "$release" merge 5 > "$tmp/out" 2>&1
+}
+echo '{"merged":false,"state":"open","draft":false,"head":{"sha":"abc"},"title":"t","base":{"ref":"main"}}' > "$STUB/pull"
+merges() { grep -c 'pulls/5/merge' "$GH_LOG" || true; }
+git rev-parse HEAD > "$STUB/merged"
+fails "an API error is not a passed check" pull '{"message":"Server Error","status":"502"}' 1
+is "and merges nothing" "$(merges)" 0
+fails "nor is an answer that is no check" pull '{"message":"Server Error"}' 0
+fails "a failed check" pull $'pass\ta\nfail\tb' 0
+fails "a pending check" pull $'pass\ta\npending\tb' 0
+is "none of them merges" "$(merges)" 0
+pull $'pass\ta\npass\tb' 0
+is "passed checks merge" "$(merges)" 1
+
+git tag -d v9.9.9 > /dev/null; git push -q origin :refs/tags/v9.9.9
+git pull -q --rebase origin main # the formula commit
+version 9.9.10 "- TODO: one bullet"
+fails "an unfinished changelog" autotag
+version 9.9.10; echo 'VERSION = "9.9.9"' > scripts/docs-site.py; git commit -qam half; git push -q origin HEAD:main
+fails "a half-done bump" autotag
+version 9.9.7
+fails "a version older than the last tag" autotag
+git checkout -q -b side; version 9.9.11; git push -q --force origin HEAD~1:main
+fails "a commit that is not on main" autotag
+is "none of these left a tag" "$(git ls-remote --tags "file://$tmp/origin.git" | grep -c '\^{}')" 1
+mv "$tmp/origin.git" "$tmp/gone.git"
+fails "an unreachable origin is not 'no tag yet'" autotag
 echo "release bundle: all checks passed"
