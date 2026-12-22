@@ -46,9 +46,9 @@ jobs:
       - uses: ./.github/actions/gradle
         with:
           cache: jars
-      - uses: dtolnay/rust-toolchain@stable
       - name: Build, test, and verify dependency relocation
         run: |
+          # The debug CLI for the promotion test: the image's own stable Rust will do
           cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
           gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar :jvm:axiom-dsl:test --console=plain
           UNRELOCATED=$(jar tf jvm/axiom-agent/build/libs/axiom-agent-all.jar | awk '/^(org\/objectweb\/asm|com\/google\/(gson|errorprone))\// {n++} END {print n+0}')
@@ -76,7 +76,6 @@ jobs:
       - uses: ./.github/actions/gradle
         with:
           cache: promotion
-      - uses: dtolnay/rust-toolchain@stable
       - name: Build the jars and the CLI
         run: |
           cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!

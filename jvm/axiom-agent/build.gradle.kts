@@ -95,15 +95,23 @@ tasks.withType<Test>().configureEach {
 //
 //   gradle :jvm:axiom-agent:testLanes --configuration-cache                every test, all lanes
 //   gradle :jvm:axiom-agent:testLanes --configuration-cache -Pshard=0/3    a third of the lanes (CI)
+// Every third lane goes to the same CI runner. ExportInitScriptTest's first nested build needs the CPU to
+// itself more than the others do, so it shares a runner with the two lightest lanes.
 val lanes: List<List<String>> = listOf(
-    listOf("dev.axiom.ExportInitScriptTest"),
     listOf("dev.axiom.agent.JacocoAgentOrderTest"),
-    listOf("dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest"),
     listOf("dev.axiom.hash.NarrowingSoundnessOracleTest"),
+    listOf("dev.axiom.ExportInitScriptTest"),
     listOf("dev.axiom.reference.SelectSpeedEquivalenceTest"),
+    listOf(
+        "dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest",
+        "dev.axiom.runner.MockitoMisuseTest",
+    ),
     listOf("dev.axiom.V033RegressionTest"),
-    listOf("dev.axiom.runner.*"),
-    listOf("dev.axiom.V031RegressionTest", "dev.axiom.V032RegressionTest", "dev.axiom.V034CliRegressionTest"),
+    listOf(
+        "dev.axiom.V031RegressionTest", "dev.axiom.V032RegressionTest", "dev.axiom.V034CliRegressionTest",
+        "dev.axiom.runner.ReconciliationTest",
+    ),
+    listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
     listOf(), // everything else
 )
 val laneTasks = lanes.mapIndexed { i, tests ->
