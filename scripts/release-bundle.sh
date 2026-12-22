@@ -53,7 +53,9 @@ package() {
       test -f "$script" || { echo "::error::axiom path $what -> $script does not exist"; exit 1; }
     done
   fi
-  tar -czf "$WORK/axiom-$TAG-$1.tar.gz" -C "$dist" .
+  # The same bytes every time, so publishing a tag again cannot change a sha256 that the formula already has
+  tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner -cf - -C "$dist" . \
+    | gzip -n9 >"$WORK/axiom-$TAG-$1.tar.gz"
 }
 
 version_of() { sed -n 's/^  version "\(.*\)"$/\1/p' "$1" 2>/dev/null | head -n1; }

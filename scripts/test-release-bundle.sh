@@ -104,7 +104,10 @@ is "Linux gets the Linux binary" "$(tar -xzOf "$STUB/assets/axiom-v9.9.9-x86_64-
 is "main has the formula" "$(formula origin)" 9.9.9
 is "one commit on main" "$(git -C "$tmp/origin.git" log --format='%s|%an' main | head -1)" "Update Formula/axiom.rb to v9.9.9|github-actions[bot]"
 is "the tap has the formula" "$(formula tap)" 9.9.9
+sha256sum "$STUB"/assets/*.tar.gz > "$tmp/first"
+sleep 1.1 # a tarball that records the time would differ now
 publish v9.9.9
+is "publishing again makes the same tarballs" "$(sha256sum "$STUB"/assets/*.tar.gz)" "$(cat "$tmp/first")"
 is "publishing again adds no commit" "$(git -C "$tmp/origin.git" rev-list --count main)" 2
 
 reset 10.0.0
