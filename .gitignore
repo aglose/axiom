@@ -12,3 +12,5 @@ target/
 local.properties
 work/
 crates/axiom-cli/Cargo.lock
+.claude/worktrees/
+.claude/settings.local.json
