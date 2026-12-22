@@ -1,0 +1,113 @@
+name: Docs
+# Deploys https://axiom-ci.web.app from a release's tag. release.yml calls it; run it by hand to deploy again.
+#
+# There is no key to store: Google trusts this repository's runs on main and on v* tags (Workload Identity
+# Federation). It knows the repository by its id, because someone else could take over its name. Set up once by a
+# project owner, for example in https://shell.cloud.google.com:
+#
+#   P=axiom-ci R=1488732680; gcloud config set project $P
+#   N=$(gcloud projects describe $P --format='value(projectNumber)')
+#   gcloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com
+#   gcloud iam service-accounts create docs-deploy --display-name='Docs deploy from GitHub Actions'
+#   for role in roles/firebasehosting.admin roles/serviceusage.apiKeysViewer; do
+#     gcloud projects add-iam-policy-binding $P --member=serviceAccount:docs-deploy@$P.iam.gserviceaccount.com --role=$role --condition=None
+#   done
+#   gcloud iam workload-identity-pools create github --location=global
+#   gcloud iam workload-identity-pools providers create-oidc axiom --location=global --workload-identity-pool=github \
+#     --issuer-uri=https://token.actions.githubusercontent.com \
+#     --attribute-mapping=google.subject=assertion.sub,attribute.repository_id=assertion.repository_id \
+#     --attribute-condition="assertion.repository_id=='$R' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
+#   gcloud iam service-accounts add-iam-policy-binding docs-deploy@$P.iam.gserviceaccount.com \
+#     --role=roles/iam.workloadIdentityUser \
+#     --member="principalSet://iam.googleapis.com/projects/$N/locations/global/workloadIdentityPools/github/attribute.repository_id/$R"
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to deploy, by default the newest release
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs
+
+jobs:
+  # Runs the site generator without the right to sign in to Google
+  build:
+    name: Build the site
+    # Without a status function, a job skipped earlier in release.yml would skip this one and the next
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.build.outputs.tag }}
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - id: build
+        run: |
+          newest="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+          if [ -n "$TAG" ] && [ "$TAG" != "$newest" ]; then
+            echo "::notice::$TAG is not the newest release ($newest): leaving the site alone"; exit 0
+          fi
+          git worktree add -q --detach "$RUNNER_TEMP/tag" "refs/tags/$newest"
+          cd "$RUNNER_TEMP/tag"
+          python3 -m venv work/site-venv
+          work/site-venv/bin/pip install -q -r website/requirements.txt
+          python3 scripts/docs-site.py
+          mv work/site "$RUNNER_TEMP/site"
+          echo "tag=$newest" >> "$GITHUB_OUTPUT"
+      - if: steps.build.outputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: |
+            ${{ runner.temp }}/site/out
+            ${{ runner.temp }}/site/firebase.json
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy the site
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.tag != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      # Re-running only this job must not put an older site over a newer one
+      - name: Check that this is still the newest release
+        run: |
+          newest="$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+          [ "$TAG" = "$newest" ] || { echo "::error::$newest is out: its docs replace those of $TAG"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+      - run: npm install -g --silent --ignore-scripts firebase-tools@16.0.1
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/880690653394/locations/global/workloadIdentityPools/github/providers/axiom
+          service_account: docs-deploy@axiom-ci.iam.gserviceaccount.com
+      - name: Deploy
+        run: cd "$RUNNER_TEMP/site" && firebase deploy --only hosting --project axiom-ci --non-interactive
+      - name: Check the live changelog
+        run: scripts/release.sh docs-check "$TAG"
