@@ -35,7 +35,7 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 - **Memoized statics:** a static field written outside a static initializer (a hand-written cache, a lazily created singleton, a fixture stored by `@BeforeAll`) is state one test leaves for the next. A test that reads it without writing it first inherits the whole witness of the test that wrote it.
 - **When it cannot be known:** tests that overlap on different threads of one JVM, a finish without a start, and readers of a class whose initializer was still running when a test ended are marked `[UNSEALED]` and never skipped.
 - **Code a method creates without running it:** a lambda, a coroutine body, a local or anonymous class, a method reference. When it runs is up to whoever holds it, and that can be after the test ended. A test that ran the method depends on that code too (`axiom snapshot` adds it, transitively, from the class files' `EnclosingMethod` and `invokedynamic` method handles).
-- **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture runs every test class in a JVM of its own, and every witness also holds everything that ran earlier in that JVM: the class's fixtures and its earlier tests. That covers any value, however it is held, for about twice as many tests selected and three times the capture time on HomeSafe. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow. Under the JUnit Platform, Gradle starts a JVM for every class file in the test classes dirs, test class or not, which is part of that capture cost. Where one JVM still runs more than one class, witnesses keep the earlier ones: sound, and more tests are selected.
+- **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture starts a new JVM every few test classes (4, or `-Daxiom.classesPerJvm`), and every witness also holds everything that ran earlier in that JVM: fixtures, earlier tests and earlier classes. That covers any value, however it is held, at the price of more tests selected; with one class per JVM fewer are, and the capture takes longer. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow.
 
 ### Canonical Semantic Atoms
 
@@ -63,10 +63,10 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 
 `axiom snapshot` settles each lookup against the repository. A lookup that cannot be watched keeps its test `sealed=false`, and such a test is **never skipped**:
 
-- a file outside the repository, or under a `build` directory (`FILE_OUTSIDE_REPO`, `FILE_IN_BUILD_DIR`);
+- a file outside the repository, other than `/etc/*`, `/proc/version` and `/proc/cmdline`, whose content is compared between the capture, the snapshot and the PR; or under a `build` directory (`FILE_OUTSIDE_REPO`, `FILE_IN_BUILD_DIR`);
 - a classpath resource that exists only as build output, with no byte-identical source file: generated, or rewritten by resource filtering (`RESOURCE_HAS_NO_SOURCE_FILE`);
 - a service registration file that was generated when the test ran, for example by `@AutoService` (`SERVICE_FILE_GENERATED`);
-- a resource that was not found, or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
+- a resource that was not found (except, with a manifest, the optional locale data that Android's own ICU looks for), or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
 - `ServiceLoader.load(ModuleLayer, ...)` (`REFLECTION_SERVICE_LOADER`) and `System.getenv` (`ENV_VAR_LOOKUP`), always.
 
 Files under `java.io.tmpdir` are scratch files the test wrote itself and are not recorded. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.

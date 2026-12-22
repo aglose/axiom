@@ -143,6 +143,87 @@ class ExactLookupTest {
     }
 
     @Test
+    void aFileThatDescribesTheMachineIsTrackedByWhatTheTestSawInIt() throws Exception {
+        Path file = Path.of("/etc/passwd"); // on Linux and macOS alike
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.isReadable(file));
+        String key = "FILE:" + AxiomProbes.encodeField(file.toString());
+
+        // As the probe records it
+        AxiomProbes.configureOutput(repo.resolve("rec.jsonl"));
+        AxiomProbes.beginTest(TEST_ID);
+        AxiomProbes.recordFileRead(file.toString(), "org/lib/Os#name");
+        AxiomProbes.recordFileRead("/etc/axiom-no-such-file", "org/lib/Os#name");
+        AxiomProbes.endTest(TEST_ID, true, 10L);
+        // With a link before "..", the file read is not the one this path is shortened to
+        AxiomProbes.configureOutput(repo.resolve("dots.jsonl"));
+        AxiomProbes.beginTest(TEST_ID);
+        AxiomProbes.recordFileRead("/etc/ssl/../axiom-no-such-file", "org/lib/Os#name");
+        AxiomProbes.endTest(TEST_ID, true, 10L);
+        assertFalse(AxiomMain.readWitnesses(repo.resolve("dots.jsonl"), repo).records().get(TEST_ID).sealed());
+        Path golden = snapshot(Files.readString(repo.resolve("rec.jsonl")));
+        String stored = Files.readString(golden);
+        assertTrue(stored.contains("A\t" + key + "\t"), stored);
+        assertTrue(stored.contains("A\tFILE:/etc/axiom-no-such-file\tabsent"), stored);
+        assertTrue(select(golden).toSkip().contains(TEST_ID));
+
+        // Another machine: the content differs from the baseline's
+        String value = stored.substring(stored.indexOf("A\t" + key + "\t") + key.length() + 3).split("\n", 2)[0];
+        Files.writeString(golden, stored.replace(key + "\t" + value, key + "\t0123456789abcdef"));
+        assertEquals(List.of(key), select(golden).reasons().get(TEST_ID));
+
+        // The snapshot runs on another machine than the capture did: not what the test saw
+        assertUnsealed(lookup("FILE", file.toString(), AxiomProbes.SERVED_DIGEST + "0".repeat(64)), "FILE_OUTSIDE_REPO");
+        assertUnsealed(lookup("FILE", file.toString(), AxiomProbes.SERVED_DIGEST + "absent"), "FILE_OUTSIDE_REPO");
+        assertUnsealed(lookup("FILE", "/usr/share/dict/words", AxiomProbes.SERVED_DIGEST + "absent"), "FILE_OUTSIDE_REPO");
+    }
+
+    @Test
+    void onlyAndroidsOwnOptionalDataMayBeMissingWithoutUnsealingTheTest() throws Exception {
+        String list = "android/icu/impl/data/icudt74b/fullLocaleNames.lst";
+        AxiomProbes.configureOutput(repo.resolve("rec.jsonl"));
+        AxiomProbes.beginTest(TEST_ID);
+        AxiomProbes.hit(AxiomProbes.registerAtom("M:com/demo/FixtureTest#reads()V"));
+        AxiomProbes.recordResourceLookup(getClass().getClassLoader(), list, false, "android/icu/impl/ICUResourceBundle#addLocaleIDsFromListFile");
+        AxiomProbes.recordResourceLookup(getClass().getClassLoader(), "android/icu/impl/data/icudt74b/", true, "android/icu/impl/ICUResourceBundle$2#run");
+        AxiomProbes.endTest(TEST_ID, true, 10L);
+        // Without a manifest nothing watches the jars and generated resources of the test's classpath
+        assertEquals(java.util.Set.of("CLASSPATH_RESOURCE_LOOKUP @ android/icu/impl/ICUResourceBundle#addLocaleIDsFromListFile",
+                        "CLASSPATH_RESOURCE_LOOKUP @ android/icu/impl/ICUResourceBundle$2#run"),
+                java.util.Set.copyOf(AxiomMain.readWitnesses(repo.resolve("rec.jsonl"), repo).unsealedTests().get(TEST_ID)));
+        assertTrue(select(snapshot(Files.readString(repo.resolve("rec.jsonl")))).toRun().contains(TEST_ID));
+
+        Path resources = Files.createDirectories(repo.resolve("app/build/resources/test"));
+        Path classes = Files.createDirectories(repo.resolve("app/build/classes/kotlin/test"));
+        Files.createDirectories(classes.resolve("com/demo"));
+        Files.write(classes.resolve("com/demo/FixtureTest.class"), testClass("com/demo/FixtureTest", "reads"));
+        String launch = java.util.Base64.getEncoder().encodeToString(("testClassesDir=" + classes).getBytes(StandardCharsets.UTF_8));
+        Path manifest = write("app/build/classpaths.tsv", ":app\ttest\t" + repo.resolve("app") + "\t" + classes
+                + File.pathSeparator + resources + "\t\t\t" + launch + "\n");
+        Path golden = repo.resolve("app/build/golden.axg");
+        AxiomMain.runSnapshot(repo, repo.resolve("rec.jsonl"), golden, null, null, true, manifest);
+        var rows = dev.axiom.runner.AxiomRunner.readManifest(manifest);
+        assertNull(AxiomMain.computeSelection(repo, golden, null, rows).reasons().get(TEST_ID));
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toSkip().contains(TEST_ID));
+        // Generated: no source file says so, the task's classpath does
+        Path generated = write("app/build/resources/test/android/icu/impl/data/icudt74b/fullLocaleNames.lst", "x");
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toRun().contains(TEST_ID));
+        Files.delete(generated);
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toSkip().contains(TEST_ID));
+        // The directory is listed, so a file of any name in it counts
+        write("app/src/test/resources/android/icu/impl/data/icudt74b/xx.res", "x");
+        assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toRun().contains(TEST_ID));
+
+        for (String[] c : new String[][] {{"config/optional.json", "android/icu/impl/ICUData#get"}, {list, "com/demo/Locales#get"}}) {
+            Path out = repo.resolve("taint" + c[0].length() + ".jsonl");
+            AxiomProbes.configureOutput(out);
+            AxiomProbes.beginTest(TEST_ID);
+            AxiomProbes.recordResourceLookup(getClass().getClassLoader(), c[0], false, c[1]);
+            AxiomProbes.endTest(TEST_ID, true, 10L);
+            assertTrue(Files.readString(out).contains("CLASSPATH_RESOURCE_LOOKUP:" + c[1]), c[0]);
+        }
+    }
+
+    @Test
     void aHardTaintIsNeverLiftedByALookupOnTheSameTest() throws Exception {
         Path fixture = write("app/src/test/resources/fixtures/a.json", "{}");
         String line = "{\"test\":\"" + TEST_ID + "\",\"passed\":true,\"duration_us\":5,\"sealed\":false,"
@@ -497,6 +578,19 @@ class ExactLookupTest {
             m.visitMaxs(0, 0);
             m.visitEnd();
         }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] testClass(String internalName, String method) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC, method, "()V", null, null);
+        m.visitAnnotation("Lorg/junit/Test;", true).visitEnd();
+        m.visitCode();
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 1);
+        m.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
     }

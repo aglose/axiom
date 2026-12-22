@@ -514,8 +514,13 @@ public final class AxiomMain {
                 repo, target, manifestCoveredDirs);
         Map<String, String> atoms = stats.atoms();
         // The walk that hashed the repository has listed its source files: no second and third walk
-        DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats);
-        WitnessSet witnessSet = settleWitnesses(witnessDir, sources);
+        DynamicAtoms.RepoIndex sources = new DynamicAtoms.RepoIndex(repo, stats, manifestCtx != null);
+        // Library code runs without probes when the capture exports a manifest (see ExternalCode): each
+        // external jar is then part of TASK:. That holds only with the manifest, and not for a jar with
+        // this repository's classes, whose edits have to reach the test through its own witness
+        Map<String, Boolean> jarsWithOwnClasses = new java.util.concurrent.ConcurrentHashMap<>();
+        WitnessSet witnessSet = settleWitnesses(witnessDir, sources,
+                file -> manifestCtx != null && externalJarsHoldNoneOf(file, atoms, jarsWithOwnClasses));
         Map<String, WitnessRecord> witnesses = witnessSet.records();
         Map<String, WitnessRecord> carried = new TreeMap<>();
         if (promotion != null) {
@@ -1297,9 +1302,7 @@ public final class AxiomMain {
             static final RawClassMeta EMPTY = new RawClassMeta(0, null, List.of(), List.of(), List.of(), List.of());
         }
 
-        private record AnnotationSummary(boolean isTestMeta, boolean isEnvConditional, String transitiveDigest) {
-            static final AnnotationSummary NONE = new AnnotationSummary(false, false, "");
-        }
+        private record AnnotationSummary(boolean isTestMeta, boolean isEnvConditional, String transitiveDigest) {}
 
         record ParentSummary(
                 List<String> parents,
@@ -1392,7 +1395,7 @@ public final class AxiomMain {
             boolean classEnvCond = false;
             List<String> selfMetaParts = new ArrayList<>(self.classAnnPayloads);
             for (String aDesc : self.classAnnDescs) {
-                AnnotationSummary as = resolveAnnotation(aDesc, row, new HashSet<>());
+                AnnotationSummary as = resolveAnnotation(aDesc, row);
                 if (as.isEnvConditional) classEnvCond = true;
                 if (!as.transitiveDigest.isEmpty()) selfMetaParts.add("META:" + aDesc + "=" + as.transitiveDigest);
             }
@@ -1408,7 +1411,7 @@ public final class AxiomMain {
                 boolean mEnvCond = false;
                 List<String> mAnns = new ArrayList<>(m.annPayloads);
                 for (String aDesc : m.annDescs) {
-                    AnnotationSummary as = resolveAnnotation(aDesc, row, new HashSet<>());
+                    AnnotationSummary as = resolveAnnotation(aDesc, row);
                     if (as.isTestMeta) isTest = true;
                     if (as.isEnvConditional) mEnvCond = true;
                     if (!as.transitiveDigest.isEmpty()) {
@@ -1538,7 +1541,7 @@ public final class AxiomMain {
             List<String> classAnns = new ArrayList<>(raw.classAnnPayloads);
             boolean classEnvCond = false;
             for (String aDesc : raw.classAnnDescs) {
-                AnnotationSummary as = resolveAnnotation(aDesc, row, new HashSet<>());
+                AnnotationSummary as = resolveAnnotation(aDesc, row);
                 if (as.isEnvConditional) classEnvCond = true;
                 if (!as.transitiveDigest.isEmpty()) classAnns.add("META:" + aDesc + "=" + as.transitiveDigest);
             }
@@ -1551,7 +1554,7 @@ public final class AxiomMain {
                 boolean mEnvCond = false;
                 List<String> mAnns = new ArrayList<>(m.annPayloads);
                 for (String aDesc : m.annDescs) {
-                    AnnotationSummary as = resolveAnnotation(aDesc, row, new HashSet<>());
+                    AnnotationSummary as = resolveAnnotation(aDesc, row);
                     if (as.isTestMeta) isTest = true;
                     if (as.isEnvConditional) mEnvCond = true;
                     if (!as.transitiveDigest.isEmpty()) mAnns.add("META:" + aDesc + "=" + as.transitiveDigest);
@@ -1578,16 +1581,16 @@ public final class AxiomMain {
             return summary;
         }
 
-        private AnnotationSummary resolveAnnotation(
-                String annDesc, AxiomRunner.ModuleClasspath row, Set<String> visiting) {
-            if (annDesc == null || !annDesc.startsWith("L") || !annDesc.endsWith(";")) {
-                return AnnotationSummary.NONE;
-            }
-            boolean directTest = AxiomCanonicalHasher.isTestAnnotation(annDesc)
+        private static boolean isTestAnnotation(String annDesc) {
+            return AxiomCanonicalHasher.isTestAnnotation(annDesc)
                     || "Lorg/junit/platform/commons/annotation/Testable;".equals(annDesc);
-            boolean directEnv = ENV_CONDITIONAL_ANNOTATIONS.contains(annDesc);
+        }
+
+        /** An annotation whose own annotations say nothing about which tests run (or that is no class at all). */
+        private static boolean isKnownAnnotation(String annDesc) {
+            if (!annDesc.startsWith("L") || !annDesc.endsWith(";")) return true;
             String internalName = annDesc.substring(1, annDesc.length() - 1);
-            if (internalName.startsWith("java/")
+            return internalName.startsWith("java/")
                     || internalName.startsWith("javax/")
                     || "kotlin/Metadata".equals(internalName)
                     || internalName.startsWith("org/jetbrains/annotations/")
@@ -1597,35 +1600,40 @@ public final class AxiomMain {
                     || internalName.startsWith("org/junit/jupiter/api/condition/")
                     || "org/junit/Test".equals(internalName)
                     || "org/junit/Ignore".equals(internalName)
-                    || "kotlin/test/Test".equals(internalName)) {
-                return new AnnotationSummary(directTest, directEnv, "");
-            }
+                    || "kotlin/test/Test".equals(internalName);
+        }
+
+        private AnnotationSummary resolveAnnotation(String annDesc, AxiomRunner.ModuleClasspath row) {
+            boolean directTest = isTestAnnotation(annDesc);
+            boolean directEnv = ENV_CONDITIONAL_ANNOTATIONS.contains(annDesc);
+            if (isKnownAnnotation(annDesc)) return new AnnotationSummary(directTest, directEnv, "");
 
             String rowKey = row != null ? row.key() : "";
             String cacheKey = rowKey + "|" + annDesc;
             AnnotationSummary cached = annByRowAndDesc.get(cacheKey);
             if (cached != null) return cached;
-            if (!visiting.add(annDesc)) return new AnnotationSummary(directTest, directEnv, "");
-
-            RawClassMeta meta = lookupRawMeta(internalName, row);
+            // Over the set of annotations reachable from it: they can refer to each other in a circle
+            // (kotlin's @Target and @Retention do), and a digest built from the digests of others would
+            // then depend on which of them a thread happened to ask for first
             boolean isTest = directTest;
             boolean isEnv = directEnv;
-            String digest = "";
-            if (meta != RawClassMeta.EMPTY) {
-                List<String> parts = new ArrayList<>(meta.classAnnPayloads);
+            List<String> parts = new ArrayList<>();
+            Set<String> seen = new HashSet<>(Set.of(annDesc));
+            java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>(seen);
+            while (!queue.isEmpty()) {
+                String cur = queue.poll();
+                RawClassMeta meta = lookupRawMeta(cur.substring(1, cur.length() - 1), row);
+                for (String payload : meta.classAnnPayloads) parts.add(cur + "=" + payload);
                 for (String metaDesc : meta.classAnnDescs) {
-                    if (metaDesc.startsWith("Ljava/lang/annotation/")) continue;
-                    AnnotationSummary sub = resolveAnnotation(metaDesc, row, visiting);
-                    if (sub.isTestMeta) isTest = true;
-                    if (sub.isEnvConditional) isEnv = true;
-                    if (!sub.transitiveDigest.isEmpty()) parts.add("SUB:" + metaDesc + "=" + sub.transitiveDigest);
-                }
-                Collections.sort(parts);
-                if (!parts.isEmpty()) {
-                    digest = AxiomCanonicalHasher.sha256Hex16(String.join(";", parts).getBytes(StandardCharsets.UTF_8));
+                    if (metaDesc.startsWith("Ljava/lang/annotation/") || !seen.add(metaDesc)) continue;
+                    if (isTestAnnotation(metaDesc)) isTest = true;
+                    if (ENV_CONDITIONAL_ANNOTATIONS.contains(metaDesc)) isEnv = true;
+                    if (!isKnownAnnotation(metaDesc)) queue.add(metaDesc);
                 }
             }
-            visiting.remove(annDesc);
+            Collections.sort(parts);
+            String digest = parts.isEmpty()
+                    ? "" : AxiomCanonicalHasher.sha256Hex16(String.join(";", parts).getBytes(StandardCharsets.UTF_8));
             AnnotationSummary res = new AnnotationSummary(isTest, isEnv, digest);
             annByRowAndDesc.put(cacheKey, res);
             return res;
@@ -3232,6 +3240,8 @@ public final class AxiomMain {
         boolean hasEmptyExecution;
         int minRecorderVersion = Integer.MAX_VALUE;
         boolean archUnitAbsent = true;
+        /** Library code got no method probes ({@code "ext":true}): its jars must be tracked otherwise. */
+        boolean externalUnprobed;
     }
 
     /**
@@ -3290,6 +3300,7 @@ public final class AxiomMain {
                 if (durVal instanceof Number n) {
                     raw.durationUs = Math.max(raw.durationUs, n.longValue());
                 }
+                raw.externalUnprobed |= Boolean.TRUE.equals(obj.get("ext"));
                 Object recV = obj.get("rec_v");
                 int lineRecV = (recV instanceof Number n) ? n.intValue() : 0;
                 raw.minRecorderVersion = Math.min(raw.minRecorderVersion, lineRecV);
@@ -3567,7 +3578,45 @@ public final class AxiomMain {
         }
     }
 
+    /**
+     * Whether none of the jars listed next to {@code witnessFile} holds a class of the repository.
+     * False as well when the list is missing or a jar cannot be read.
+     */
+    private static boolean externalJarsHoldNoneOf(
+            Path witnessFile, Map<String, String> repoAtoms, Map<String, Boolean> seen) {
+        Path list = Path.of(witnessFile + dev.axiom.boot.AxiomProbes.EXTERNAL_JARS_SUFFIX);
+        try {
+            for (String jar : new TreeSet<>(Files.readAllLines(list, StandardCharsets.UTF_8))) {
+                if (!jar.isBlank() && seen.computeIfAbsent(jar, j -> mayHoldClassOf(j, repoAtoms))) return false;
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean mayHoldClassOf(String jar, Map<String, String> repoAtoms) {
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(jar)) {
+            for (var e = zip.entries(); e.hasMoreElements(); ) {
+                String name = e.nextElement().getName();
+                if (name.endsWith(".class")
+                        && repoAtoms.containsKey("H:" + name.substring(0, name.length() - ".class".length()))) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
     private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index) throws IOException {
+        return settleWitnesses(witnessDir, index, file -> true);
+    }
+
+    /** @param externalTracked whether the library code that ran for a witness file without probes is tracked otherwise */
+    private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index,
+            java.util.function.Predicate<Path> externalTracked) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
         List<Path> files = witnessFiles(witnessDir);
         if (!files.isEmpty()) {
@@ -3578,7 +3627,13 @@ public final class AxiomMain {
                 perFile = files.parallelStream()
                         .map(f -> {
                             try {
-                                return readWitnessFile(f);
+                                Map<String, RawWitness> fileRaws = readWitnessFile(f);
+                                if (fileRaws.values().stream().anyMatch(w -> w.externalUnprobed) && !externalTracked.test(f)) {
+                                    for (RawWitness w : fileRaws.values()) {
+                                        if (w.externalUnprobed) w.taints.add("EXTERNAL_CODE_NEEDS_MANIFEST");
+                                    }
+                                }
+                                return fileRaws;
                             } catch (IOException e) {
                                 throw new java.io.UncheckedIOException(e);
                             }

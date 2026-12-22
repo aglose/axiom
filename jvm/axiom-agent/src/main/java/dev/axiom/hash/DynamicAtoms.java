@@ -124,17 +124,25 @@ public final class DynamicAtoms {
     public static final class RepoIndex {
         private final Path repo;
         private final SourceFiles walked;
+        private final boolean classpathTracked;
         private volatile Map<String, List<String>> byFileName;
 
         public RepoIndex(Path repo) {
-            this(repo, null);
+            this(repo, null, false);
+        }
+
+        public RepoIndex(Path repo, AxiomCanonicalHasher.HashStats stats) {
+            this(repo, stats, false);
         }
 
         /**
          * @param stats the hash of the same tree, or null; when it has the source files of
          *     {@code repo}, they are used instead of walking the repository again
+         * @param classpathTracked whether {@code TASK:} atoms hold the content of the jars and resource
+         *     directories the tests ran with, that is, whether there is a manifest
          */
-        public RepoIndex(Path repo, AxiomCanonicalHasher.HashStats stats) {
+        public RepoIndex(Path repo, AxiomCanonicalHasher.HashStats stats, boolean classpathTracked) {
+            this.classpathTracked = classpathTracked;
             this.repo = realPath(repo);
             SourceFiles known = stats != null ? stats.sourceFiles() : null;
             this.walked = known != null && known.root().equals(repo) ? known : null;
@@ -160,6 +168,19 @@ public final class DynamicAtoms {
             List<String> out = new ArrayList<>();
             for (String rel : byName.getOrDefault(last, List.of())) {
                 if (rel.equals(name) || rel.endsWith("/" + name)) out.add(rel);
+            }
+            Collections.sort(out);
+            return out;
+        }
+
+        /** Source files below a directory {@code dir} (ends with {@code /}) anywhere in the repository, sorted. */
+        List<String> sourcesUnder(String dir) {
+            sourcesNamed(dir); // fills byFileName
+            List<String> out = new ArrayList<>();
+            for (List<String> files : byFileName.values()) {
+                for (String rel : files) {
+                    if (rel.startsWith(dir) || rel.contains("/" + dir)) out.add(rel);
+                }
             }
             Collections.sort(out);
             return out;
@@ -228,12 +249,27 @@ public final class DynamicAtoms {
             }
             case "FILE": {
                 String rel = repoRelative(index.repo(), Path.of(lookup.target()));
-                if (rel == null) return Resolution.untracked("FILE_OUTSIDE_REPO");
+                if (rel == null) {
+                    // An absolute path: valueOf reads it from the machine that asks. The digest is of what
+                    // the test saw, and its absence or another content here leaves the read untracked
+                    if (AxiomProbes.isMachineDescription(lookup.target())
+                            && lookup.urls().startsWith(AxiomProbes.SERVED_DIGEST)
+                            && sameContent(lookup.urls().substring(AxiomProbes.SERVED_DIGEST.length()),
+                                    hashFile(Path.of(lookup.target())))) {
+                        return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(lookup.target()));
+                    }
+                    return Resolution.untracked("FILE_OUTSIDE_REPO");
+                }
                 if (hasUntrackedSegment(rel)) return Resolution.untracked("FILE_IN_BUILD_DIR");
                 return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(rel));
             }
             case "RES": {
                 String name = lookup.target();
+                // Not found (the framework's optional data): a source file that appears is seen here, a
+                // generated one or one in a new jar only through TASK:
+                if (lookup.urls().isBlank() && !index.classpathTracked) {
+                    return Resolution.untracked("CLASSPATH_RESOURCE_LOOKUP");
+                }
                 String reason = untrackedResourceReason(name, lookup.urls(), index, "RESOURCE_HAS_NO_SOURCE_FILE");
                 if (reason != null) return Resolution.untracked(reason);
                 return Resolution.tracked(RES_PREFIX + AxiomProbes.encodeField(name));
@@ -249,6 +285,11 @@ public final class DynamicAtoms {
             default:
                 return Resolution.untracked("UNKNOWN_LOOKUP_" + lookup.kind());
         }
+    }
+
+    /** @param seen the SHA-256 a test JVM recorded, or {@code absent}; {@code here} the result of {@link #hashFile} */
+    private static boolean sameContent(String seen, String here) {
+        return seen.equals("absent") ? here.equals(ABSENT) : seen.length() == 64 && seen.startsWith(here);
     }
 
     /**
@@ -370,7 +411,10 @@ public final class DynamicAtoms {
         if (key.startsWith(FILE_PREFIX)) {
             return hashFile(index.repo().resolve(AxiomProbes.decodeField(key.substring(FILE_PREFIX.length()))));
         } else if (key.startsWith(RES_PREFIX)) {
-            List<String> sources = index.sourcesNamed(AxiomProbes.decodeField(key.substring(RES_PREFIX.length())));
+            String name = AxiomProbes.decodeField(key.substring(RES_PREFIX.length()));
+            // The framework also lists directories of its data: any file of the repository in its package counts
+            List<String> sources = name.startsWith(AxiomProbes.FRAMEWORK_RESOURCES)
+                    ? index.sourcesUnder(AxiomProbes.FRAMEWORK_RESOURCES) : index.sourcesNamed(name);
             if (sources.isEmpty()) {
                 return ABSENT;
             }

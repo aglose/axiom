@@ -80,8 +80,13 @@ public final class AxiomAgent {
         // Register as retransform-capable when supported so JVM transformer chaining runs
         // non-retransform-capable agents (such as JaCoCo's CoverageTransformer) first on the
         // original class bytes, preserving JaCoCo's CRC64 class IDs regardless of -javaagent order.
+        // Code of downloaded artifacts needs no method probes when each witness also holds what ran
+        // before it in the JVM: nothing then depends on following state through library statics.
+        ExternalCode external = "class".equalsIgnoreCase(isolation.trim()) && includePrefixes.isEmpty()
+                ? ExternalCode.of(opts.get("extB64")) : null;
+        if (external != null) AxiomProbes.externalCodeUnprobed();
         inst.addTransformer(
-                new AxiomClassTransformer(includePrefixes, debug, opts.get("env")),
+                new AxiomClassTransformer(includePrefixes, debug, opts.get("env"), external),
                 inst.isRetransformClassesSupported());
 
         // Only isolated, unfiltered captures can attest that an optional ArchUnit dependency

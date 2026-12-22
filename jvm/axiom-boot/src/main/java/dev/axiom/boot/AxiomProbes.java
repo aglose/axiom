@@ -128,7 +128,6 @@ public final class AxiomProbes {
 
     /** Every witness also holds what ran before it in this JVM (see {@link #setCumulative}). */
     private static volatile boolean cumulative;
-    private static boolean warnedSharedJvm;
     /**
      * A test plan of this JVM may run classes in parallel. Without cumulative witnesses one class's
      * fixtures can then run inside another class's test, or be dropped at a class switch, even
@@ -165,6 +164,40 @@ public final class AxiomProbes {
         loadedArchUnit = true;
     }
     private static final Object IO_LOCK = new Object();
+
+    /** Suffix of the file next to a witness file that lists {@link #externalJar} paths, one per line. */
+    public static final String EXTERNAL_JARS_SUFFIX = ".extjars";
+    /** Set when classes of downloaded artifacts get no {@code M:}/{@code H:} probes ({@code "ext":true}). */
+    private static volatile boolean externalUnprobed;
+    private static boolean jarsListed;
+    private static final Set<String> EXTERNAL_JARS = ConcurrentHashMap.newKeySet();
+    private static final java.util.concurrent.ConcurrentLinkedQueue<String> NEW_EXTERNAL_JARS =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    /**
+     * Witnesses no longer list the methods of downloaded artifacts that ran. {@code axiom snapshot
+     * --manifest} makes up for that with the content of every such jar in {@code TASK:}.
+     */
+    public static void externalCodeUnprobed() {
+        externalUnprobed = true;
+    }
+
+    /**
+     * A jar of a cache that may also hold build outputs of the repository (Gradle's artifact
+     * transforms), whose classes got no probes: a snapshot without a manifest must look into it.
+     */
+    public static void externalJar(String path) {
+        if (EXTERNAL_JARS.add(path)) NEW_EXTERNAL_JARS.add(path);
+    }
+
+    private static void append(Path file, String text) throws IOException {
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+                java.nio.channels.FileLock ignoredLock = ch.lock()) {
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8));
+            while (buf.hasRemaining()) ch.write(buf);
+        }
+    }
 
     static {
         phase = new Phase(null, gapBits);
@@ -429,7 +462,6 @@ public final class AxiomProbes {
     public static void setCumulative(boolean on) {
         synchronized (LOCK) {
             cumulative = on;
-            warnedSharedJvm = false;
         }
     }
 
@@ -1274,7 +1306,9 @@ public final class AxiomProbes {
                     String n = c.getName();
                     if ("java.net.URLClassLoader".equals(n)
                             || "java.security.SecureClassLoader".equals(n)
-                            || n.startsWith("jdk.internal.loader.")) {
+                            || n.startsWith("jdk.internal.loader.")
+                            // Looks in its parent, then in the android-all jar; keeps no state
+                            || "org.robolectric.internal.bytecode.SandboxClassLoader".equals(n)) {
                         return Boolean.FALSE;
                     }
                     for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
@@ -1312,7 +1346,8 @@ public final class AxiomProbes {
     /**
      * {@code Class/ClassLoader.getResource*(name)}; {@code receiver} is the {@code Class} or
      * {@code ClassLoader} the call was made on, or null for {@code ClassLoader.getSystemResource*}.
-     * A resource that is not found stays a taint: there is no file whose appearance could be watched.
+     * A resource that is not found stays a taint: there is no file whose appearance could be watched
+     * (Android's own optional data excepted, {@link #isFrameworkOnlyResource}).
      * Custom {@link ClassLoader} overrides are conservatively tainted without re-invoking the loader
      * so stateful overrides execute exactly once.
      */
@@ -1364,7 +1399,7 @@ public final class AxiomProbes {
                     if (u != null) urls.append(served(u));
                 }
             }
-            if (urls.length() == 0) {
+            if (urls.length() == 0 && !isFrameworkOnlyResource(absolute, site)) {
                 recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
                 return;
             }
@@ -1374,6 +1409,47 @@ public final class AxiomProbes {
         } finally {
             IN_RESOURCE_PROBE.set(Boolean.FALSE);
         }
+    }
+
+    /**
+     * Android's ICU asks for optional locale data that no android-all jar has. Its package is the
+     * framework's own, so the snapshot can watch the repository for a file that would turn up there.
+     */
+    public static boolean isFrameworkOnlyResource(String name, String site) {
+        return name.startsWith(FRAMEWORK_RESOURCES) && site.startsWith(FRAMEWORK_RESOURCES);
+    }
+
+    /** Resources and classes of Android's own copy of ICU. */
+    public static final String FRAMEWORK_RESOURCES = "android/icu/";
+
+    /**
+     * Files that say what machine this is (Linux distribution, kernel, certificates). They are not
+     * the repository's, but their content can be compared: a test that read one runs again on a
+     * machine where it differs.
+     */
+    public static boolean isMachineDescription(String absolutePath) {
+        return absolutePath.startsWith("/etc/")
+                || absolutePath.equals("/proc/version")
+                || absolutePath.equals("/proc/cmdline");
+    }
+
+    /** What the test found at {@code file}; empty, which leaves the read untracked, if that cannot be told. */
+    private static String digestOf(Path file) {
+        try {
+            if (!java.nio.file.Files.exists(file)) return SERVED_DIGEST + "absent";
+            if (!java.nio.file.Files.isRegularFile(file)) return "";
+            return SERVED_DIGEST + sha256Hex(java.nio.file.Files.readAllBytes(file));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String sha256Hex(byte[] content) throws java.security.NoSuchAlgorithmException {
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : java.security.MessageDigest.getInstance("SHA-256").digest(content)) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
     }
 
     /**
@@ -1424,7 +1500,10 @@ public final class AxiomProbes {
             if (tmp != null && !tmp.isEmpty() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize())) {
                 return;
             }
-            addLookup("FILE", abs.toString(), "", site);
+            // normalize() takes "link/.." away without following the link: that can be another file than
+            // the one read, and its content must not vouch for the test
+            boolean exact = abs.equals(file.toPath().toAbsolutePath());
+            addLookup("FILE", abs.toString(), exact && isMachineDescription(abs.toString()) ? digestOf(abs) : "", site);
         } catch (Throwable t) {
             recordTaint("FILESYSTEM_READ:" + site);
         }
@@ -1478,12 +1557,7 @@ public final class AxiomProbes {
         String text = url.toString();
         if (!"apksim".equals(url.getProtocol())) return text;
         try (java.io.InputStream in = url.openStream()) {
-            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(in.readAllBytes());
-            StringBuilder sb = new StringBuilder(text).append(SERVED_DIGEST);
-            for (byte b : d) {
-                sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
-            }
-            return sb.toString();
+            return text + SERVED_DIGEST + sha256Hex(in.readAllBytes());
         } catch (Exception e) {
             return text; // without a digest the lookup stays untracked
         }
@@ -1598,15 +1672,8 @@ public final class AxiomProbes {
             closeOpenCaptures();
             String testClass = testClassOf(testId);
             if (testClass != null && fixtureClass != null && !testClass.equals(fixtureClass)) {
-                if (!cumulative) {
-                    fixture.clear();
-                } else if (!warnedSharedJvm) {
-                    // Still sound: what the earlier classes ran stays in every later witness
-                    warnedSharedJvm = true;
-                    System.err.println("[axiom] -Daxiom.isolation=class expects one test class per JVM, but "
-                            + testClass + " follows " + fixtureClass + " (is forkEvery set by the build?). "
-                            + "Witnesses keep what every earlier class ran, so more tests are selected.");
-                }
+                // Cumulative witnesses keep what the earlier classes of this JVM ran
+                if (!cumulative) fixture.clear();
             }
             fixtureClass = testClass;
             lateTestHits();
@@ -1626,6 +1693,7 @@ public final class AxiomProbes {
         Result result;
         List<String> staticWrites;
         String resolvedId;
+        boolean nothingOwn = false;
         synchronized (LOCK) {
             Phase p = phase;
             resolvedId = testId != null ? testId : String.valueOf(p.testId);
@@ -1651,6 +1719,10 @@ public final class AxiomProbes {
                 staticWrites = new ArrayList<>(p.staticWrites);
                 write = p.written.add(resolvedId);
                 p.result = result;
+                // A test that hit no probe of its own (nothing it runs is instrumented) must not pass
+                // for a recorded one because of what earlier classes of this JVM left in the witness.
+                // Of this record only: the tests that follow know what they ran
+                nothingOwn = cumulative && ranNothing(p);
                 if (cumulative) keep(p);
                 p.bits = null;
                 openTests = 0;
@@ -1662,9 +1734,21 @@ public final class AxiomProbes {
         }
         Collections.sort(staticWrites);
         List<String> atoms = Arrays.asList(result.atoms);
-        writeWitnessRecord(resolvedId, passed, durationUs, Arrays.asList(result.taints), staticWrites,
+        List<String> taints = new ArrayList<>(Arrays.asList(result.taints));
+        if (nothingOwn && result.atoms.length > 0) taints.add("NOTHING_RECORDED");
+        writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites,
                 Arrays.asList(result.lookups), atoms);
         return atoms;
+    }
+
+    private static boolean ranNothing(Phase p) {
+        boolean[] bits = p.bits;
+        int count = Math.min(NEXT_ID.get(), bits.length);
+        for (int i = 0; i < count; i++) {
+            if (bits[i]) return false;
+        }
+        Extras x = p.extrasOrNull();
+        return x == null || x.dynamicAtoms.isEmpty();
     }
 
     /** Cumulative witnesses: what a finished test ran is part of every later test's witness. */
@@ -1928,6 +2012,7 @@ public final class AxiomProbes {
         if (capV > 0) {
             sb.append(",\"rec_v\":").append(capV);
         }
+        if (externalUnprobed) sb.append(",\"ext\":true");
         sb.append(",\"duration_us\":").append(durationUs)
                 .append(",\"sealed\":").append(taints.isEmpty())
                 .append(",\"taints\":[");
@@ -1953,18 +2038,17 @@ public final class AxiomProbes {
         }
         sb.append("]}\n");
 
-        byte[] payload = sb.toString().getBytes(StandardCharsets.UTF_8);
         synchronized (IO_LOCK) {
-            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
-                    out,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                    StandardOpenOption.APPEND);
-                    java.nio.channels.FileLock ignoredLock = ch.lock()) {
-                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(payload);
-                while (buf.hasRemaining()) {
-                    ch.write(buf);
+            try {
+                // First the jars, so that no witness is without them
+                StringBuilder jars = new StringBuilder();
+                for (String jar; (jar = NEW_EXTERNAL_JARS.poll()) != null; ) jars.append(jar).append('\n');
+                // Written even when empty: a list that is missing is a list that was lost
+                if (externalUnprobed && (jars.length() > 0 || !jarsListed)) {
+                    append(Path.of(out + EXTERNAL_JARS_SUFFIX), jars.toString());
+                    jarsListed = true;
                 }
+                append(out, sb.toString());
             } catch (IOException e) {
                 System.err.println("[axiom] Failed writing witness for " + testId + ": " + e.getMessage());
             }

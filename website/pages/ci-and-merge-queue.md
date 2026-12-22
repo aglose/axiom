@@ -157,7 +157,7 @@ Before changing a default (worker count, stopping daemons, one job or two lanes)
       testDebugUnitTest axiomExportClasspath
 - name: Snapshot, pack and replay
   run: |
-    axiom phase --name snapshot -- axiom snapshot --repo . --witness-dir .axiom/witness --out .axiom/golden.axg
+    axiom phase --name snapshot -- axiom snapshot --repo . --witness-dir .axiom/witness --manifest .axiom/classpaths.tsv --out .axiom/golden.axg
     axiom phase --name pack     -- axiom pack --golden .axiom/golden.axg --out .axiom/golden.axb
     axiom phase --name replay   -- axiom run --manifest .axiom/classpaths.tsv --golden .axiom/golden.axb \
       --tests ALL --metrics-out .axiom/replay.metrics
