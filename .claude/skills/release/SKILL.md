@@ -13,9 +13,10 @@ foreground (10-minute timeout). Never end the turn while a release run is in pro
 
 Rules:
 - Only the noreply email `7216340+aglose@users.noreply.github.com` goes into anything pushed. The script tags,
-  merges and writes to the tap with it. Set it in any new worktree: `git config user.email <noreply>`. GitHub
-  refuses pushes whose commits carry the private email.
-- `main` is protected: no force-push, no deletion. Change it only through a squash-merged PR (`merge N`).
+  merges and writes to the tap with it. GitHub refuses pushes whose commits carry the private email. Worktrees
+  inherit it from this clone's config; a fresh clone needs `git config user.email <noreply>`.
+- Change `main` only through a squash-merged PR, with `merge N`: it waits for CI and scans the diff for personal
+  emails, which `gh pr merge` does not. Branch protection blocks force pushes and deletion, not direct pushes.
 - Other sessions share `/Users/aglose/axiom`. Work in a worktree (`git worktree add .claude/worktrees/release-X.Y.Z
   -b release-X.Y.Z origin/main`). Never switch branches or reset the shared checkout.
 - Do not name a branch `vX.Y.Z`: it collides with the tag. The script always uses full `refs/tags/` names.
@@ -60,9 +61,9 @@ commit message is unclear. This section also becomes the GitHub release notes.
 
 ## 4. Check, PR, merge
 ```bash
-scripts/release.sh check          # versions agree, changelog done, Gradle tests + shadow JAR + ASM, cargo, host tarball
+scripts/release.sh check          # versions agree, changelog done, Gradle tests + shadow JAR, cargo, promotion test, host tarball
 ```
-`check` takes about 1 min warm. On failure fix it and re-run. Then:
+`check` takes about 90 s warm. On failure fix it and re-run. Then:
 1. Commit with the noreply email and push the branch.
 2. Open the PR. For a version-only PR the title is "Release vX.Y.Z: headline"; otherwise the PR's own title,
    prefixed "vX.Y.Z: ".
