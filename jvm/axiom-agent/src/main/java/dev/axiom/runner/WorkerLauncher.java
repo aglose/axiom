@@ -193,6 +193,12 @@ final class WorkerLauncher implements AutoCloseable {
             if (!hasCompilerFlag(launch.jvmArgs()) && !hasCompilerFlag(extraJvmArgs)
                     && !hasCompilerFlag(fromEnvironment)) {
                 args.add("-XX:TieredStopAtLevel=1");
+                // On its own that flag cuts the code cache from 240 MB to 48 MB, too little for tests that run a
+                // compiler, say. The size is address space: memory is used only for code that gets compiled.
+                if (!hasCodeCacheSize(launch.jvmArgs()) && !hasCodeCacheSize(extraJvmArgs)
+                        && !hasCodeCacheSize(fromEnvironment)) {
+                    args.add("-XX:ReservedCodeCacheSize=240m");
+                }
             }
         }
         // Die at once on OOM so the coordinator retries the class with more heap, instead of a
@@ -247,18 +253,31 @@ final class WorkerLauncher implements AutoCloseable {
                 if (overrides.unset().contains(name)) value = null;
                 value = overrides.set().getOrDefault(name, value);
             }
-            if (value != null) out.addAll(splitArgs(value));
+            // The JVM takes the quotes off an option
+            if (value != null) out.addAll(splitArgs(value.replaceAll("[\"']", "")));
         }
         return out;
     }
 
+    /**
+     * Flags that pick the compilers or lay out the code cache for them. A file of options may hold any of
+     * these and is not read here, so it counts as one.
+     */
     private static boolean hasCompilerFlag(List<String> args) {
         for (String a : args) {
             if (a.startsWith("-XX:TieredStopAtLevel") || a.contains("TieredCompilation")
                     || a.startsWith("-XX:CompilationMode") || a.equals("-Xint")
-                    || a.equals("-Xcomp")) {
+                    || a.equals("-Xcomp") || a.contains("CodeHeapSize=") || a.startsWith("@")
+                    || a.startsWith("-XX:Flags=") || a.startsWith("-XX:VMOptionsFile=")) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    private static boolean hasCodeCacheSize(List<String> args) {
+        for (String a : args) {
+            if (a.startsWith("-XX:ReservedCodeCacheSize") || a.startsWith("-Xmaxjitcodesize")) return true;
         }
         return false;
     }

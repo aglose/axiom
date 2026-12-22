@@ -41,6 +41,7 @@ class ShadowInitCaptureTest {
         assertEquals(2, jvms(project).size(), "4 classes in the first JVM, 1 in the second");
         for (String args : jvmArgs(project)) {
             assertTrue(args.contains("-XX:TieredStopAtLevel=1"), args);
+            assertTrue(args.contains("-XX:ReservedCodeCacheSize=240m"), args);
             assertTrue(args.contains("-XX:+UseSerialGC"), args);
         }
         String[] row = Files.readAllLines(manifest).stream()
@@ -48,14 +49,15 @@ class ShadowInitCaptureTest {
         String launch = new String(Base64.getDecoder().decode(row[6]), StandardCharsets.UTF_8);
         assertTrue(launch.contains("forkEvery=0"), launch);
         assertFalse(launch.contains("TieredStopAtLevel"), launch);
+        assertFalse(launch.contains("CodeCacheSize"), launch);
         assertFalse(launch.contains("UseSerialGC"), launch);
     }
 
     @Test
-    void parallelClassesGetAJvmEachAndACollectorFromTheEnvironmentIsKept() throws Exception {
+    void parallelClassesGetAJvmEachAndOptionsFromTheEnvironmentAreKept() throws Exception {
         Path project = project("""
                 systemProperty 'junit.jupiter.execution.parallel.enabled', 'true'
-                environment 'JAVA_TOOL_OPTIONS', '-XX:+UseParallelGC'
+                environment 'JAVA_TOOL_OPTIONS', '-XX:+UseParallelGC "-XX:ReservedCodeCacheSize=128m"'
                 """);
         List<String> witnesses = capture(project);
 
@@ -63,7 +65,26 @@ class ShadowInitCaptureTest {
         // Without an exported manifest nothing else would track the library jars: their code is probed
         for (String line : witnesses) assertFalse(line.contains("\"ext\":true"), line);
         assertEquals(CLASSES, jvms(project).size());
-        for (String args : jvmArgs(project)) assertFalse(args.contains("UseSerialGC"), args);
+        for (String args : jvmArgs(project)) {
+            assertFalse(args.contains("UseSerialGC"), args);
+            assertTrue(args.contains("-XX:TieredStopAtLevel=1"), args);
+            assertFalse(args.contains("-XX:ReservedCodeCacheSize=240m"), args);
+        }
+    }
+
+    @Test
+    void aBuildThatKeepsItsJvmOptionsInAFileGetsTheJvmsDefaults() throws Exception {
+        // A second collector, or a code cache smaller than its initial size, stops the JVM from starting
+        Path options = Files.writeString(tmp.resolve("jvm.options"),
+                "-XX:+UseParallelGC -XX:ReservedCodeCacheSize=512m -XX:InitialCodeCacheSize=256m");
+        Path project = project("jvmArgs '-XX:VMOptionsFile=" + options + "'");
+
+        assertEquals(CLASSES, capture(project).size());
+        for (String args : jvmArgs(project)) {
+            assertFalse(args.contains("UseSerialGC"), args);
+            assertFalse(args.contains("TieredStopAtLevel"), args);
+            assertFalse(args.contains("-XX:ReservedCodeCacheSize=240m"), args);
+        }
     }
 
     private List<String> capture(Path project, String... more) throws Exception {

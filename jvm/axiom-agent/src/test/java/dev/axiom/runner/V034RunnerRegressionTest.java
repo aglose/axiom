@@ -118,9 +118,38 @@ class V034RunnerRegressionTest {
         assertFalse(launcher.jvmArgs(row(temp, List.of("-ea")), "4g", 1, WorkerLauncher.Kind.HEAVY)
                 .contains("-XX:TieredStopAtLevel=1"));
         AxiomRunner.EnvOverrides task = new AxiomRunner.EnvOverrides(
-                Map.of("JAVA_TOOL_OPTIONS", "-Dx=1 -XX:TieredStopAtLevel=4 -XX:+UseParallelGC"),
+                Map.of("JAVA_TOOL_OPTIONS", "-Dx=1 '-XX:TieredStopAtLevel=4' \"-XX:+UseParallelGC\""),
                 java.util.Set.of("_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"), false);
         assertEquals(List.of("-Dx=1", "-XX:TieredStopAtLevel=4", "-XX:+UseParallelGC"), WorkerLauncher.environmentOptions(task));
+    }
+
+    @Test
+    void theFastCompilerDoesNotShrinkTheCodeCacheUnlessTheBuildSizesIt(@TempDir Path temp) {
+        // TieredStopAtLevel=1 alone cuts it from 240 MB to 48 MB
+        String fast = "-XX:TieredStopAtLevel=1";
+        String size = "-XX:ReservedCodeCacheSize=240m";
+        WorkerLauncher launcher = new WorkerLauncher();
+        List<String> plain = launcher.jvmArgs(row(temp, List.of("-ea")), "2g", 1, WorkerLauncher.Kind.NORMAL);
+        assertTrue(plain.contains(fast) && plain.contains(size), plain.toString());
+        for (String own : List.of("-XX:ReservedCodeCacheSize=512m", "-Xmaxjitcodesize512m")) {
+            List<String> args = launcher.jvmArgs(row(temp, List.of("-ea", own)), "2g", 1, WorkerLauncher.Kind.NORMAL);
+            assertTrue(args.contains(own) && args.contains(fast) && !args.contains(size), args.toString());
+        }
+        // The parts of a code cache are laid out for the build's compilers, and an options file can hold anything
+        for (String own : List.of("-XX:TieredStopAtLevel=4", "-XX:NonProfiledCodeHeapSize=100m",
+                "-XX:VMOptionsFile=jvm.options", "-XX:Flags=jvm.flags", "@jvm.args")) {
+            List<String> args = launcher.jvmArgs(row(temp, List.of("-ea", own)), "2g", 1, WorkerLauncher.Kind.NORMAL);
+            assertTrue(args.contains(own) && !args.contains(fast) && !args.contains(size), args.toString());
+        }
+        assertFalse(launcher.jvmArgs(row(temp, List.of("-ea")), "4g", 1, WorkerLauncher.Kind.HEAVY).contains(size));
+
+        System.setProperty("axiom.worker.jvmargs", "-XX:ReservedCodeCacheSize=128m");
+        try {
+            List<String> args = new WorkerLauncher().jvmArgs(row(temp, List.of("-ea")), "2g", 1, WorkerLauncher.Kind.NORMAL);
+            assertTrue(args.contains("-XX:ReservedCodeCacheSize=128m") && !args.contains(size), args.toString());
+        } finally {
+            System.clearProperty("axiom.worker.jvmargs");
+        }
     }
 
     @Test
