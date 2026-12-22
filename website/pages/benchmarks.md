@@ -160,3 +160,55 @@ Use a dedicated checkout at the revision above, with the Android SDK and JDK con
 scripts/bench/matched.sh "$ELEMENT" :libraries:core "$OUTPUT" 3
 python3 scripts/bench/greenlight.py "$ELEMENT" 3
 ```
+
+## 5. Nightly Capture and Pull Requests on a Large App (Element X Android)
+
+What v0.11.0 changes on a project with thousands of Compose, Robolectric and plain unit tests: [Element X Android at 79b83b25](https://github.com/element-hq/element-x-android/commit/79b83b25962c3c209395c9f0e85010cdece2ff1b), 4,895 recorded tests. Its Konsist suite was left out of every capture.
+
+- **Machine:** a shared Linux x86_64 cloud container, 4 CPUs, 16 GB of memory. The same build varies by about 10% from run to run, and more from one day to the next.
+- **Runs:** every figure is a single run, except where a range is given. Compare the ratios, not the seconds.
+- **Settings:** Axiom's defaults, `--max-workers 4`, a 6 GB Gradle heap.
+
+### Nightly: capture, snapshot and pack
+
+All runs were on the same day.
+
+| Version | Total | Cut | Capture | Snapshot and pack |
+|---|---:|---:|---:|---:|
+| v0.10.0 | **1,603 s** | | 1,539 s | 64 s |
+| [#47](https://github.com/aglose/axiom/pull/47), three runs | **362 to 388 s** | **76 to 77%** | 335 to 364 s | 25 to 27 s |
+| v0.11.0: also [#52](https://github.com/aglose/axiom/pull/52), [#53](https://github.com/aglose/axiom/pull/53) | **387 s** | **76%** | 360 s | 27 s |
+
+The project was compiled beforehand and the Gradle build cache was off during the capture. Nine tests fail on this machine with and without Axiom.
+
+### Six merged pull requests
+
+Each pull request's Kotlin, XML and build files were changed back on the recorded revision, then the steps of the action's `mode: pr` ran: compile and export, `select`, and `run --stop-build-daemons`, with a cold Gradle. Measured with #47.
+
+| Pull request | Whole job | Cut | Select and run | Cut |
+|---|---:|---:|---:|---:|
+| 1 | 332 → 72 s | **78%** | 274 → 13 s | **95%** |
+| 2 | 375 → 93 s | **75%** | 310 → 20 s | **94%** |
+| 3 | 455 → 155 s | **66%** | 357 → 68 s | **81%** |
+| 4 | 495 → 157 s | **68%** | 352 → 52 s | **85%** |
+| 5 | 529 → 134 s | **75%** | 386 → 28 s | **93%** |
+| 6 | 544 → 74 s | **86%** | 453 → 16 s | **96%** |
+
+What is left is mostly Gradle compiling the project, 58 to 106 s of each job, which Axiom does not change. [Keeping Gradle's configuration cache](ci-and-merge-queue.md#keep-gradles-configuration-cache-between-jobs) cut that step from about 58 s to 32 s for a small pull request.
+
+### Test classes per capture JVM
+
+`-Daxiom.classesPerJvm` trades nightly time for tests selected on a pull request. The default is 4.
+
+| | 4 classes per JVM | 1 class per JVM |
+|---|---|---|
+| Nightly, two runs each | 440 and 534 s | 588 and 646 s |
+| Tests that run on every pull request | 60 | 23 |
+| Selected on the six pull requests | 60, 171, 702, 1,500, 804, 133 | 45, 123, 400, 1,131, 763, 96 |
+| `axiom run` on the six pull requests | 7, 14, 63, 46, 21, 11 s | 5, 12, 59, 28, 14, 8 s |
+
+These nightlies ran on a slower day than the table above; compare them with each other. Choose `1` if pull request time matters more to you than the nightly's.
+
+### Deliberate changes: did any failing test go unselected?
+
+207 breaking changes in seven rounds. After each round every recorded test ran, and each newly failing test was looked up in Axiom's selection. **None was missing**, with either number of classes per JVM. See the [soundness page](soundness.md#2-207-change-audit-on-element-x-android) for the rounds and for what this does not show.

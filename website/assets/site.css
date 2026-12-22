@@ -196,7 +196,8 @@
 .md-typeset table:not([class]) td:first-child code {
   font-weight: 500;
 }
-.md-typeset table:not([class]) td:last-child {
+/* The last column usually explains the row; one of numbers (right-aligned) needs no room for that. */
+.md-typeset table:not([class]) td:last-child:not([style*="right"]) {
   min-width: 18rem;
 }
 /* An option breaks only at its spaces and after a | of its alternatives; the last column's code may break anywhere. */

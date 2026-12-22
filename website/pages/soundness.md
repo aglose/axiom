@@ -40,7 +40,32 @@ Mutations covered forward conditional branch inversions (`BRANCH_FLIP`), arithme
 | `shared` | `AnthropicApi$MessageAssembler#accept` | `CONST_STR` | **5** | 18 | 99.5% | **0** |
 | `car3d` | `LittleEndianReader#tag` | `ARITH_FLIP` | **3** | 15 | 99.6% | **0** |
 
-## 2. 12-Class Automated Adversarial Soundness Suite
+## 2. 207-Change Audit on Element X Android
+
+A second audit on a much larger project: [Element X Android at 79b83b25](https://github.com/element-hq/element-x-android/commit/79b83b25962c3c209395c9f0e85010cdece2ff1b), 4,895 recorded tests, many of them Compose UI tests on Robolectric. The changes were made in the source and compiled by Gradle, several at once. In each round Axiom selected first, then **every** recorded test ran.
+
+| Round | Changes | New failures | Selected (4) | Selected (1) | Missed |
+|---|---:|---:|---:|---:|---:|
+| Constants, default values, equality | 14 | 58 | 2,425 | 1,617 | **0** |
+| New overrides, dependency injection, serialized names, shared fakes | 14 | 54 | 1,258 | 839 | **0** |
+| Strings, one translation, Android manifest, shared fixture | 12 | 43 | 2,722 | 1,744 | **0** |
+| `BuildConfig` fields in build scripts | 2 | 8 | 114 | 56 | **0** |
+| Functions that throw | 45 | 503 | 1,003 | 646 | **0** |
+| Random logic flips, first set | 60 | 3,106 | 4,027 | 3,619 | **0** |
+| Random logic flips, second set | 60 | 3,048 | 4,059 | 3,514 | **0** |
+| **All** | **207** | **6,820** | | | **0** |
+
+*Selected* is the number of tests Axiom chose with 4 and with 1 test class per capture JVM (`-Daxiom.classesPerJvm`). 3,319 different tests failed at least once. Each of the 42 hand-written changes (the first four rows) broke at least one test that it was written to break. A round without changes gave the nine failures this machine always has, and no others.
+
+What it does not show:
+
+- **Changes were tested together.** A test that one change should have selected may have been selected because of another. The two rounds of logic flips are the weakest evidence: most tests were selected there.
+- **Not covered:** library upgrades, and the project's Konsist suite, which was not recorded.
+- **Version:** it ran on [#47](https://github.com/aglose/axiom/pull/47), before two later changes to JVM options ([#52](https://github.com/aglose/axiom/pull/52), [#53](https://github.com/aglose/axiom/pull/53)).
+
+---
+
+## 3. 12-Class Automated Adversarial Soundness Suite
 
 Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java) in CI covering 12 classic test-selection failure modes:
 
@@ -70,7 +95,7 @@ Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom
 
 `axiom audit` measures this on your own repository: it runs a sample of tests each alone in a fresh JVM and reports code a test ran that its recorded witness lacks (see the [CLI reference](cli-reference.md)). On HomeSafe, of 120 sampled tests it reports 118 for witnesses recorded by v0.3.5, 3 for witnesses recorded in a shared JVM (`-Daxiom.isolation=jvm`; generated `kotlinx.serialization` code whose result the library caches) and 0 with one JVM per test class.
 
-## 3. Honest Limitations & Recommended Rollout
+## 4. Honest Limitations & Recommended Rollout
 
 Before switching any internal repository from Shadow Mode to Enforcement Mode, keep these boundaries in mind:
 

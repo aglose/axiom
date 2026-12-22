@@ -4,6 +4,22 @@ title: Changelog
 
 # Changelog
 
+## v0.11.0
+
+### Nightly captures and pull requests take about a quarter of the time on a large app
+- **Record the baseline again after upgrading.** Pass the same manifest to the capture (`-Daxiom.manifest`) and to `axiom snapshot --manifest`.
+- **Measured on Element X Android (4,895 tests, 4 CPUs).** Capture, snapshot and pack went from 1,603 s to between 362 and 388 s (76 to 77% less). Six merged pull requests took 66 to 86% less as whole jobs, and 81 to 96% less for selecting and running. Compiling the project is most of what is left. See [Benchmarks](benchmarks.md#5-nightly-capture-and-pull-requests-on-a-large-app-element-x-android).
+- **Library code gets no method probes ([#47](https://github.com/aglose/axiom/pull/47)).** With a manifest, each library jar is already hashed whole into the test task, so the capture no longer instruments it. Lookups of resources, files and classes in libraries are still recorded. If the snapshot gets no manifest, or a listed cached jar holds this repository's classes, those tests stay unsealed and always run. `-Daxiom.external=probe` brings the probes back.
+- **Up to four test classes share a capture JVM ([#47](https://github.com/aglose/axiom/pull/47)).** Before, each class got its own. `-Daxiom.classesPerJvm=1` goes back to that: fewer tests selected on a pull request, and a slower nightly.
+- **Capture JVMs and normal `axiom run` workers use only the JVM's fast compiler ([#47](https://github.com/aglose/axiom/pull/47), [#52](https://github.com/aglose/axiom/pull/52)).** Capture JVMs also use the serial collector. A compiler, collector or code cache flag from the build or the environment is kept. `-Daxiom.jvm.tuning=false` turns this off for captures.
+- **Fewer tests rerun on every pull request ([#47](https://github.com/aglose/axiom/pull/47)).** Reads of `/etc/*`, `/proc/version` and `/proc/cmdline` are compared by content instead of leaving the test unsealed. With a manifest, optional data that Android's ICU looks for and does not find is tracked too.
+- **Annotations no longer select unrelated tests at random ([#47](https://github.com/aglose/axiom/pull/47)).** Their digests depended on hash order.
+- **Fixed: a changed JVM options file could be missed ([#53](https://github.com/aglose/axiom/pull/53)).** For a test task with `jvmArgs("@file")`, `axiom select` did not notice an edit to the file and could skip a test that the edit made fail, and `axiom run` could not start its workers. The options in the file now count, and are passed on, like the task's other JVM arguments. Files named by `-XX:VMOptionsFile=` and `-XX:Flags=` are hashed with their whole content.
+- **New guide:** [keeping Gradle's configuration cache between CI jobs](ci-and-merge-queue.md#keep-gradles-configuration-cache-between-jobs), which cut the compile step of a small Element X pull request from about 58 s to 32 s.
+- **Checked with 207 deliberate changes** to Element X Android, before #52 and #53: 6,820 test failures in seven rounds, and every failing test had been selected. See [Soundness Proof](soundness.md#2-207-change-audit-on-element-x-android), which also says what this does not cover.
+
+---
+
 ## v0.10.0
 
 ### Refresh JVM and APKSim test baselines after a merge
