@@ -69,7 +69,7 @@ scripts/release.sh check          # versions agree, changelog done, Gradle tests
    prefixed "vX.Y.Z: ".
 3. Run:
 ```bash
-scripts/release.sh merge N        # waits for both CI checks, privacy-scans the diff, squash-merges as noreply
+scripts/release.sh merge N        # waits for the CI checks, privacy-scans the diff, squash-merges as noreply
 ```
 **Stop** and ask if a check fails for a reason you cannot fix or the diff touches secrets or `release.yml`
 unexpectedly.
@@ -79,11 +79,14 @@ unexpectedly.
 scripts/release.sh ship X.Y.Z     # add --install to also brew upgrade + brew test here
 ```
 It runs these steps, each of which can also be run alone:
-1. `tag`: checks that `origin/main` carries X.Y.Z and its changelog, and that CI passed on it. A head with
+1. `tag`: checks that `origin/main` carries X.Y.Z and its changelog, and that its whole CI run passed, the macOS
+   and Linux binaries included. A head with
    only formula or docs commits on top of a passing commit also counts; GitHub runs no CI on the bot's formula
    commits. It then pushes the annotated tag `vX.Y.Z` ("Release vX.Y.Z").
-2. `wait`: watches `release.yml`, which takes about 5-10 min. It builds the macOS arm64 and Linux musl tarballs
-   and commits `Formula/axiom.rb` to main.
+2. `wait`: watches `release.yml`, which takes under a minute. It compiles nothing: it packages the jars and the
+   macOS arm64 and Linux musl binaries that the commit's CI run on main built, tested and kept, publishes both
+   tarballs and commits `Formula/axiom.rb` to main (`scripts/release-bundle.sh`). If there is no such run (a tag
+   off main, artifacts past their 90 days, CI not finished) it runs all of `ci.yml` for the tag first.
 3. `verify`: checks both tarballs' contents and sha256, runs the macOS binary's `--version` here, and checks
    that the formula's URLs and hashes match.
 4. `tap`: writes the formula to `aglose/homebrew-tap` via the contents API (message "axiom X.Y.Z", noreply

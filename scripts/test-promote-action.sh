@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Exercise the composite action against real git commits, Gradle and the built CLI.
+#   scripts/test-promote-action.sh [promote|apksim-promote]    one mode, or both; each keeps its own baseline
 set -euo pipefail
+modes="${1:-promote apksim-promote}"
+case "$modes" in promote|apksim-promote|"promote apksim-promote") ;; *) echo "unknown mode: $modes" >&2; exit 2 ;; esac
 export GITHUB_ACTION_PATH="$PWD"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -64,7 +67,7 @@ export IN_VARIANT=debug IN_APKSIM_CAPTURE=./capture IN_REQUIRED='' AXIOM_PACKAGE
 export PARENT=root CACHE_HIT=false GITHUB_SHA IN_MODE IN_TARGET CACHE_PATH
 for step in initial change noop; do
   GITHUB_SHA=$(git rev-parse HEAD)
-  for IN_MODE in promote apksim-promote; do
+  for IN_MODE in $modes; do
     IN_TARGET=''
     if [[ "$IN_MODE" == apksim-promote ]]; then IN_TARGET=android; fi
     CACHE_PATH=".axiom/$IN_MODE-demo"
@@ -87,13 +90,15 @@ for step in initial change noop; do
     git commit --allow-empty -qm noop
   fi
 done
-# A failed listing cannot retire cached tests or silently switch to full capture.
-git commit --allow-empty -qm truncated
-GITHUB_SHA=$(git rev-parse HEAD)
-if TRUNCATED=true bash "$GITHUB_ACTION_PATH/scripts/promote-action.sh"; then exit 1; fi
-[[ $(cat "$CACHE_PATH/revision") == "$PARENT" ]]
+if [[ "$modes" == *apksim-promote ]]; then
+  # A failed listing cannot retire cached tests or silently switch to full capture.
+  git commit --allow-empty -qm truncated
+  GITHUB_SHA=$(git rev-parse HEAD)
+  if TRUNCATED=true bash "$GITHUB_ACTION_PATH/scripts/promote-action.sh"; then exit 1; fi
+  [[ $(cat "$CACHE_PATH/revision") == "$PARENT" ]]
+fi
 # A new ordinary JVM test needs only its own capture.
-(
+[[ "$modes" == apksim-promote ]] || (
   echo 'package demo; public class Third { @org.junit.Test public void added() {} }' > src/test/java/demo/Third.java
   git add src/test/java/demo/Third.java
   git commit -qm addition
@@ -102,6 +107,7 @@ if TRUNCATED=true bash "$GITHUB_ACTION_PATH/scripts/promote-action.sh"; then exi
   grep -Fxq 'demo.Third#added' .axiom/promote-demo/inventory
   [[ $(tail -1 "$GITHUB_OUTPUT") == full-capture=false ]]
 )
+if [[ "$modes" == promote ]]; then exit 0; fi
 GITHUB_SHA=$(git rev-parse HEAD)
 # A missing APK pair forces a full run. Its XML is the inventory.
 rm -f app/build/outputs/apk/debug/app.apk

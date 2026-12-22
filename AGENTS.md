@@ -18,9 +18,11 @@ There is no Gradle wrapper. Use an installed `gradle` (CI uses 8.14.2) from the 
 
 ```bash
 gradle :jvm:axiom-agent:test --tests 'dev.axiom.hash.TaskEnvironmentsTest'   # one class
-gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-dsl:test :jvm:axiom-agent:shadowJar
+gradle :jvm:axiom-agent:testLanes :jvm:axiom-dsl:test --configuration-cache  # all tests, in parallel JVMs as in CI
+gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-dsl:test :jvm:axiom-agent:shadowJar  # the same in one JVM
 cargo test --manifest-path crates/axiom-cli/Cargo.toml
 bash scripts/test-promote-action.sh   # for action.yml or promotion changes; needs the shadow JAR and a cargo build
+bash scripts/test-release-bundle.sh   # for release.yml or release-bundle.sh changes; offline, needs GNU tar
 ```
 
 Run the tests for what you changed while you work, and the full suites once at the end. Do not benchmark or rerun

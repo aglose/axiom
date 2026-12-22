@@ -7,7 +7,7 @@
 #   scripts/release.sh bump X.Y.Z|patch|minor  set the version in this checkout: Cargo.toml, main.rs,
 #                                              docs-site.py, README/action.yml "latest" refs, and a
 #                                              changelog stub (## vX.Y.Z with TODO lines to fill in)
-#   scripts/release.sh check [--no-test]       what CI and release.yml do, on this checkout: versions agree,
+#   scripts/release.sh check [--no-test]       what CI does and what release.yml ships, here: versions agree,
 #                                              changelog filled in, Gradle tests + shadow JAR + relocation,
 #                                              cargo test + release build, the promotion test, and a host
 #                                              tarball packaged and checked
@@ -37,8 +37,8 @@ DOCS_URL="https://axiom-ci.web.app"
 WAIT_SECS="${RELEASE_WAIT_SECS:-540}"
 # One deadline for the whole invocation, so ship (several waits in a row) still returns before a 10-min timeout.
 DEADLINE=$((SECONDS + WAIT_SECS))
-# CI jobs (ci.yml) that must pass on the commit being tagged.
-CI_JOBS=("JVM agent, soundness suite & shaded JAR" "Native Rust CLI (crates/axiom-cli)")
+# Seconds between two looks at GitHub while waiting for a run that takes about a minute.
+POLL_SECS=5
 # Paths that may change on main after a CI-passing commit without needing a new CI run before tagging.
 DOCS_ONLY_RE='^(Formula/|website/|docs/|\.claude/|README\.md$|LICENSE$|[^/]*\.md$)'
 
@@ -108,23 +108,24 @@ changelog_section() {
     f {print}' | sed -e '/^---$/d' | awk 'NF{p=1} p' | awk '{a[NR]=$0} END{n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) print a[i]}'
 }
 
-# Check runs of a commit for the CI jobs: prints "success", "pending", "failure" or "none".
+# The ci.yml run of a commit on main: prints "success", "pending", "failure" or "none". It covers every job, so
+# also the macOS and Linux binaries that release.yml publishes.
 ci_state() {
-  local sha="$1" out job state="success" seen=0
-  out="$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv' 2>/dev/null || true)"
-  for job in "${CI_JOBS[@]}"; do
-    local line
-    line="$(printf '%s\n' "$out" | awk -F'\t' -v j="$job" '$1==j' | head -n1)"
-    if [ -z "$line" ]; then [ "$state" = success ] && state=none; continue; fi
-    seen=1
-    case "$line" in
-      *$'\t'completed$'\t'success) ;;
-      *$'\t'completed$'\t'*) state=failure ;;
-      *) [ "$state" != failure ] && state=pending ;;
-    esac
-  done
-  [ $seen = 0 ] && state=none
-  printf '%s' "$state"
+  local run lost
+  run="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$1&event=push&branch=main&per_page=1" \
+    --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion)"' 2>/dev/null || true)"
+  case "$run" in
+    "") printf none ;;
+    [0-9]*" completed success") printf success ;;
+    [0-9]*" completed "*) printf failure ;;
+    [0-9]*)
+      # A run goes on until its slowest job ends, which can be a queued macOS one. A failed job already decides it.
+      lost="$(gh api "repos/$REPO/actions/runs/${run%% *}/jobs?per_page=100" \
+        --jq '[.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped")] | length' \
+        2>/dev/null || true)"
+      case "$lost" in [1-9]*) printf failure ;; *) printf pending ;; esac ;;
+    *) printf pending ;; # an API error, which gh prints as JSON
+  esac
 }
 
 # Emails in a text that are not GitHub noreply addresses, plus the committer's own email if present.
@@ -229,9 +230,10 @@ cmd_check() {
   ! printf '%s\n' "$sec" | grep -q TODO || die "the ## v$v changelog section still has TODO lines"
   ok "version $v in Cargo.toml, main.rs, docs-site.py; changelog section present"
 
-  # Gradle and cargo in parallel: different tools, separate output dirs.
+  # Gradle and cargo in parallel: different tools, separate output dirs. The configuration cache lets the
+  # agent's test lanes (all of its tests) run side by side.
   local gtasks=(:jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar)
-  [ $test = 1 ] && gtasks+=(:jvm:axiom-agent:test :jvm:axiom-dsl:test)
+  [ $test = 1 ] && gtasks+=(:jvm:axiom-agent:testLanes :jvm:axiom-dsl:test --configuration-cache)
   local clog="$CACHE/cargo.log"
   ( { [ $test = 0 ] || cargo test -q --manifest-path crates/axiom-cli/Cargo.toml; } &&
       cargo build -q --release --manifest-path crates/axiom-cli/Cargo.toml ) >"$clog" 2>&1 &
@@ -246,10 +248,14 @@ cmd_check() {
   # Uses the debug binary; cargo test does not promise to leave an up-to-date one.
   if [ $test = 1 ]; then
     run "cargo build (debug)" cargo build -q --manifest-path crates/axiom-cli/Cargo.toml
-    run "test-promote-action.sh" bash scripts/test-promote-action.sh
+    # Side by side as in CI. Each has its own log, so that a failure shows the end of its own output.
+    local jvm apksim=0
+    run "test-promote-action.sh promote" bash scripts/test-promote-action.sh promote & jvm=$!
+    ( run "test-promote-action.sh apksim-promote" bash scripts/test-promote-action.sh apksim-promote ) || apksim=1
+    wait $jvm && [ $apksim = 0 ] || exit 1
   fi
 
-  # Package exactly as release.yml does, for this host.
+  # Package exactly as release.yml does (scripts/release-bundle.sh), for this host.
   local bin=crates/axiom-cli/target/release/axiom dist="$CACHE/dist"
   [ "$("$bin" --version)" = "axiom $v" ] || die "$bin --version says '$("$bin" --version)', want 'axiom $v'"
   rm -rf "$dist"; mkdir -p "$dist/bin" "$dist/libexec" "$dist/gradle"
@@ -291,14 +297,14 @@ cmd_merge() {
     checks="$(gh pr checks "$n" -R "$REPO" --json name,bucket --jq '.[] | "\(.bucket)\t\(.name)"' 2>/dev/null || true)"
     if [ -z "$checks" ]; then
       [ $((SECONDS - start)) -lt 90 ] || die "#$n has no checks (CI runs on every PR: is it queued?)"
-      sleep 10; continue
+      sleep $POLL_SECS; continue
     fi
     fail="$(printf '%s\n' "$checks" | awk -F'\t' '$1=="fail"||$1=="cancel"{print $2}')"
     [ -z "$fail" ] || die "#$n checks failed: $(echo $fail) (gh pr checks $n)"
     pend="$(printf '%s\n' "$checks" | awk -F'\t' '$1=="pending"{print $2}')"
     [ -n "$pend" ] || break
     [ $SECONDS -lt $deadline ] || still_running "#$n checks pending: $(echo $pend)"
-    sleep 20
+    sleep $POLL_SECS
   done
   ok "#$n checks passed: $(printf '%s\n' "$checks" | cut -f2 | paste -sd, -)"
   [ "$(gh pr view "$n" -R "$REPO" --json headRefOid --jq .headRefOid)" = "$head" ] || die "#$n got new commits while waiting: run merge again"
@@ -354,7 +360,7 @@ cmd_tag() {
       rc=0; ci_ok_for "$main" || rc=$?
       [ $rc = 0 ] && break
       [ $SECONDS -lt $DEADLINE ] || still_running "CI still running on origin/main $(git log -1 --format=%h "$main")"
-      sleep 30
+      sleep $POLL_SECS
     done
     if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
       [ "$(git rev-list -n1 "refs/tags/v$v")" = "$main" ] || die "a local tag v$v points elsewhere: git tag -d v$v"
@@ -376,23 +382,23 @@ cmd_wait() {
   sha="$(git ls-remote origin "refs/tags/v$v" "refs/tags/v$v^{}" | sort -k2 | tail -n1 | cut -f1)"
   [ -n "$sha" ] || die "tag v$v is not on origin"
   [ -f "$CACHE/v$v.pushed" ] && since="$(cat "$CACHE/v$v.pushed")"
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  for i in $(seq 30); do
     id="$(gh run list -R "$REPO" --workflow release.yml --limit 30 --json databaseId,headBranch,headSha,event,createdAt \
       --jq "[.[] | select(.headBranch==\"v$v\" and .event==\"push\" and .headSha==\"$sha\" and .createdAt>=\"$since\")][0].databaseId // empty")"
     [ -n "$id" ] && break
-    sleep 5
+    sleep 2
   done
   [ -n "$id" ] || die "no release.yml run for v$v (was the tag pushed? gh run list --workflow release.yml)"
   local last="" now status concl
   while :; do
     now="$(gh run view "$id" -R "$REPO" --json status,conclusion,jobs \
-      --jq '"\(.status)|\(.conclusion)|" + ([.jobs[] | "\(.name | sub("Build release bundle "; "") | sub("Update Homebrew formula"; "formula")): \(if .status=="completed" then .conclusion else .status end)"] | join(", "))')"
+      --jq '"\(.status)|\(.conclusion)|" + ([.jobs[] | "\(.name): \(if .status=="completed" then .conclusion else .status end)"] | join(", "))')"
     status="${now%%|*}"; concl="$(cut -d'|' -f2 <<<"$now")"
     [ "$now" != "$last" ] && say "  run $id: ${now##*|}"
     last="$now"
     [ "$status" = completed ] && break
     [ $SECONDS -lt $DEADLINE ] || still_running "release.yml run $id for v$v (https://github.com/$REPO/actions/runs/$id)"
-    sleep 30
+    sleep $POLL_SECS
   done
   if [ "$concl" != success ]; then
     say "release.yml run $id: $concl. Failed steps:"
