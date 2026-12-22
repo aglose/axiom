@@ -50,6 +50,7 @@ class V034RunnerRegressionTest {
 
         List<String> normal = launcher.jvmArgs(row, "2g", 1, WorkerLauncher.Kind.NORMAL);
         assertTrue(normal.contains("-XX:+UseSerialGC"), normal.toString());
+        assertTrue(normal.contains("-XX:TieredStopAtLevel=1"), normal.toString());
         assertTrue(normal.contains("-Xms64m"), normal.toString());
         assertTrue(normal.contains("-Xmx2g"), normal.toString());
         assertTrue(normal.contains("-XX:+ExitOnOutOfMemoryError"), normal.toString());

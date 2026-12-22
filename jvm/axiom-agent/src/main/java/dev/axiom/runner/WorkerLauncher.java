@@ -146,7 +146,7 @@ final class WorkerLauncher implements AutoCloseable {
      *       encoding and locale, anything the build sets), minus heap sizes and agents; without
      *       them, what Gradle adds by default: {@code -ea};</li>
      *   <li>what the runner decides: heap, die at once when out of memory, and for a normal
-     *       worker a small start-up footprint and the serial collector;</li>
+     *       worker a small start-up footprint, the serial collector and the fast compiler only;</li>
      *   <li>the task's system properties, then {@code --worker-jvm-args}, which therefore win.</li>
      * </ol>
      *
@@ -185,6 +185,12 @@ final class WorkerLauncher implements AutoCloseable {
             // many single-threaded workers; skipped if the build or --worker-jvm-args picks a GC.
             if (!hasGcFlag(launch.jvmArgs()) && !hasGcFlag(extraJvmArgs)) {
                 args.add("-XX:+UseSerialGC");
+            }
+            // A worker is gone before the optimizing compiler has paid for itself, and its threads take
+            // CPU from the other workers: 473 s of CPU became 261 s for 868 tests, most of them Compose
+            // on Robolectric. Whatever the build or --worker-jvm-args says about the compiler stands.
+            if (!hasCompilerFlag(launch.jvmArgs()) && !hasCompilerFlag(extraJvmArgs)) {
+                args.add("-XX:TieredStopAtLevel=1");
             }
         }
         // Die at once on OOM so the coordinator retries the class with more heap, instead of a
@@ -226,6 +232,16 @@ final class WorkerLauncher implements AutoCloseable {
     private static boolean hasGcFlag(List<String> args) {
         for (String a : args) {
             if (isGcFlag(a)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasCompilerFlag(List<String> args) {
+        for (String a : args) {
+            if (a.startsWith("-XX:TieredStopAtLevel") || a.contains("TieredCompilation") || a.equals("-Xint")
+                    || a.equals("-Xcomp")) {
+                return true;
+            }
         }
         return false;
     }
