@@ -90,7 +90,43 @@ Restore the exact base commit for a PR before running `mode: pr`. For example, f
   run: ./gradlew :app:testDebugUnitTest
 ```
 
-For APKSim use `.axiom/apksim-promote-device` and the corresponding `axiom-v1-${{ runner.os }}-apksim-promote-device-${{ github.event.pull_request.base.sha }}` key. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](../cli-reference/#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
+For APKSim use `.axiom/apksim-promote-device` and the corresponding `axiom-v1-${{ runner.os }}-apksim-promote-device-${{ github.event.pull_request.base.sha }}` key. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](cli-reference.md#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
+
+## Keep Gradle's configuration cache between jobs
+
+On a large project most of a pull request job can be Gradle's: configuring the build and compiling. A job that starts with a stored [configuration cache](https://docs.gradle.org/current/userguide/configuration_cache.html) skips the configuring. On [Element X Android](benchmarks.md#5-nightly-capture-and-pull-requests-on-a-large-app-element-x-android) the compile and export step of a small pull request took 31 to 32 s with it and 57 to 59 s without (three runs each, a fresh clone every time, with Gradle's user home and build cache in place).
+
+Gradle uses the stored entry only if all of this holds. Otherwise it configures the build as usual and says why in the first lines of its output:
+
+- **The build output of included builds is restored too.** This is easy to miss. A fresh checkout has no compiled build logic, and without it Gradle rejects the entry (`an input to task ':plugins:compilePluginsBlocks' has changed` in our test). Cache `build` and `.gradle` of `buildSrc` or of your included build, `build-logic` below.
+- **The encryption key is the same.** Gradle encrypts the entry because it can hold secrets. Create a key once with `openssl rand -base64 16`, store it as a repository secret and pass it as `GRADLE_ENCRYPTION_KEY`. Pull requests from forks do not get secrets, so they configure as usual.
+- **The invocation is the same:** the same tasks, init scripts and `-Daxiom.*` paths, in a checkout at the same path. The action's defaults are fixed paths.
+- **The Gradle user home is restored,** for example by `gradle/actions/setup-gradle`.
+- **The build scripts and the other inputs of the configuration did not change.**
+
+On a pull request, restore the entry before `mode: pr`:
+
+```yaml
+- uses: actions/cache/restore@v4
+  with:
+    path: |
+      .gradle/configuration-cache
+      build-logic/build
+      build-logic/.gradle
+    key: gradle-cc-${{ runner.os }}-${{ github.sha }}
+    restore-keys: gradle-cc-${{ runner.os }}-
+- uses: aglose/axiom@main
+  env:
+    GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+  with:
+    mode: pr
+    target: android
+    golden: .axiom/promote-host/golden.axb
+    compile-tasks: :app:compileDebugUnitTestKotlin
+    gradle-args: --configuration-cache
+```
+
+Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. We measured the Gradle part between two clones on one machine; these workflow steps themselves have not been run.
 
 ## Phase 1: Zero-Risk CI Shadow Mode (`axiom verify`)
 
@@ -140,7 +176,7 @@ jobs:
             --target android
 ```
 
-After a merge, [promote the instrumented results](../cli-reference/#incremental-baseline-promotion) for the exact merged revision with `axiom promote` or `axiom apksim-promote`. Publish the resulting bundle to your CI cache. If you only have a pass list, keep the previous baseline until you can collect fresh dependencies.
+After a merge, [promote the instrumented results](cli-reference.md#incremental-baseline-promotion) for the exact merged revision with `axiom promote` or `axiom apksim-promote`. Publish the resulting bundle to your CI cache. If you only have a pass list, keep the previous baseline until you can collect fresh dependencies.
 
 ## Measuring a job: time and memory by step
 
