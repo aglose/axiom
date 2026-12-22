@@ -196,6 +196,14 @@ public final class AxiomRunner {
                     includeGroups, excludeGroups, envOverridesHash, null);
         }
 
+        /** This launch with other JVM arguments. */
+        Launch withJvmArgs(List<String> args) {
+            return new Launch(workingDir, javaExecutable, args, testClassesDirs, forkEvery, tmpDir, excludes,
+                    otherTaskExcludes, testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines,
+                    incompleteFields, filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories,
+                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease);
+        }
+
         /**
          * Whether the task's exclude patterns let the class file at {@code relativePath} (with '/'
          * separators, relative to its test classes directory) through, as
@@ -477,6 +485,14 @@ public final class AxiomRunner {
         /** The directory the task's test JVM runs in: Gradle's default is the project directory. */
         public Path workingDir() {
             return launch.workingDir() != null ? launch.workingDir() : moduleDir;
+        }
+
+        /**
+         * The task's JVM arguments, with each {@code @file} replaced by the arguments in it, as the java
+         * launcher does. One that is missing or not UTF-8 stays as it is.
+         */
+        public List<String> expandedJvmArgs() {
+            return WorkerLauncher.expandArgFiles(launch.jvmArgs(), WorkerLauncher.processDir(this));
         }
 
         ModuleClasspath withKey(String newKey) {

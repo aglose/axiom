@@ -99,6 +99,7 @@ final class ForkedRun {
     private static final String[] LAUNCH_FAILURES = {
         "Could not create the Java Virtual Machine",
         "Could not find or load main class",
+        "Error: could not open `", // an @argfile
         "Error occurred during initialization of VM",
         "Unable to access jarfile"
     };
