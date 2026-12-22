@@ -26,7 +26,7 @@ case "$1 ${2:-}" in
       */check-runs*)
         if [[ -e "$STUB/checks.json" ]]; then while [[ "$1" != --jq ]]; do shift; done; jq -r "$2" "$STUB/checks.json"; exit; fi
         cat "$STUB/checks"; exit "$(cat "$STUB/checks-rc")" ;;
-      */pulls/5) if [[ "$*" == *diff* ]]; then echo "+text"; else cat "$STUB/pull"; fi ;;
+      */pulls/5) if [[ "$*" == *diff* ]]; then echo "+${ADDED:-text}"; else cat "$STUB/pull"; fi ;;
       -X) cat "$STUB/merged" ;;
       */releases/tags/*) cat "$STUB/notes" ;;
       */artifacts*) id=${2%/artifacts*}; cat "$STUB/artifacts/${id##*/}" ;;
@@ -234,6 +234,10 @@ is "a cancelled run that was replaced does not count" "$(merges)" 1
 rm "$STUB/checks.json"
 pull $'pass\ta\npass\tb' 0
 is "passed checks merge" "$(merges)" 1
+ADDED=someone@mail.test fails "a personal email in the diff" pull $'pass\ta' 0
+is "stops the merge" "$(merges)" 0
+ADDED=docs@project.iam.gserviceaccount.com pull $'pass\ta' 0
+is "a service account is not a person" "$(merges)" 1
 
 git tag -d v9.9.9 > /dev/null; git push -q origin :refs/tags/v9.9.9
 git pull -q --rebase origin main # the formula commit

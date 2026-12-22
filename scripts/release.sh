@@ -137,7 +137,7 @@ ci_state() {
 privacy_scan() {
   local file="$1" own hits
   own="$(git config --global user.email 2>/dev/null || true)"
-  hits="$(grep -Eio '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$file" | grep -viE 'noreply|@example\.' | sort -u || true)"
+  hits="$(grep -Eio '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$file" | grep -viE 'noreply|@example\.|\.iam\.gserviceaccount\.com$' | sort -u || true)"
   # A noreply address (a cloud session's) is not personal
   if [ -n "$own" ] && [[ "$own" != *noreply* ]] && grep -qiF "$own" "$file"; then hits="$hits $own"; fi
   [ -z "${hits// /}" ] || die "personal email in $file: $(echo $hits)"
