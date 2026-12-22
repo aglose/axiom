@@ -52,7 +52,7 @@ jobs:
           test "$UNRELOCATED" -eq 0
           wait "$cargo"
       - name: Keep the jars for a release
-        if: github.event_name == 'push'
+        if: true
         uses: actions/upload-artifact@v4
         with:
           name: jars
@@ -90,7 +90,7 @@ jobs:
         # What a release ships. Pull requests skip macOS, whose runners can queue for minutes.
         # musl links statically with rustc's own CRT: no GLIBC dependency, no musl-tools.
         include: >-
-          ${{ fromJSON(github.event_name == 'push'
+          ${{ fromJSON(true
           && '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-musl"},{"os":"macos-15","target":"aarch64-apple-darwin"}]'
           || '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-musl"}]') }}
     steps:
@@ -117,7 +117,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/test-release-bundle.sh
       - name: Keep the binary for a release
-        if: github.event_name == 'push'
+        if: true
         uses: actions/upload-artifact@v4
         with:
           name: axiom-${{ matrix.target }}
