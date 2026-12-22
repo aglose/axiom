@@ -44,7 +44,10 @@ runs:
         fi
         echo "$home/bin" >> "$GITHUB_PATH"
         # A CI daemon lives for one short build: C1 only, and no file watching. Tests get neither setting.
+        # C1 only would also cut the code cache from 240 MB to 48, and compiling the init scripts can fill that:
+        # the daemon then dies ("Out of space in CodeCache").
         # A refused download is tried 7 times over a minute, not 3 times over 3 seconds.
-        printf '%s\n' 'org.gradle.jvmargs=-Xmx2g -XX:TieredStopAtLevel=1 -XX:+UseParallelGC' 'org.gradle.vfs.watch=false' \
+        printf '%s\n' 'org.gradle.jvmargs=-Xmx2g -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=240m -XX:+UseParallelGC' \
+          'org.gradle.vfs.watch=false' \
           'systemProp.org.gradle.internal.repository.max.tentatives=7' \
           >> "$HOME/.gradle/gradle.properties"
