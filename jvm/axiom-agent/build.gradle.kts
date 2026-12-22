@@ -49,7 +49,10 @@ dependencies {
     vintageEngine("org.junit.vintage:junit-vintage-engine:5.11.3") { isTransitive = false }
 }
 
-tasks.test {
+// `test` runs every test in one JVM. The lanes below run the same tests side by side.
+val initScripts = layout.projectDirectory.dir("../../gradle")
+val testKitHome = layout.projectDirectory.dir("../../.gradle/test-kit")
+tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     val compilerFiles: FileCollection = kotlinCompiler
     inputs.files(compilerFiles).withPropertyName("kotlinCompiler").withNormalizer(ClasspathNormalizer::class)
@@ -72,14 +75,54 @@ tasks.test {
     dependsOn(tasks.shadowJar, bootJar)
     val agentJarFile = tasks.shadowJar.flatMap { it.archiveFile }
     val bootJarFile = bootJar.flatMap { it.archiveFile }
+    jvmArgumentProviders.add(CommandLineArgumentProvider {
+        listOf(
+            "-Daxiom.test.agentJar=" + agentJarFile.get().asFile.absolutePath,
+            "-Daxiom.test.bootJar=" + bootJarFile.get().asFile.absolutePath,
+        )
+    })
     // The init scripts that tests run in nested Gradle builds
-    val initScripts = rootProject.layout.projectDirectory.dir("gradle")
     inputs.dir(initScripts).withPropertyName("initScripts").withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("axiom.test.initScripts", initScripts.asFile.absolutePath)
-    doFirst {
-        systemProperty("axiom.test.agentJar", agentJarFile.get().asFile.absolutePath)
-        systemProperty("axiom.test.bootJar", bootJarFile.get().asFile.absolutePath)
+    // The nested builds' own Gradle home. An empty one costs about 40 s, so it outlives `clean` and CI caches it.
+    systemProperty("org.gradle.testkit.dir", testKitHome.asFile.absolutePath)
+}
+
+// Test lanes: the tests of `test`, split so that a lane is one JVM (tests set system properties, so
+// they cannot share one) and the lanes take about as long as each other. A lane names whole classes
+// or single methods. The last lane has no list: it runs whatever the others do not name, so a new
+// or renamed test always runs. Same configuration cache = lanes of this project run in parallel:
+//
+//   gradle :jvm:axiom-agent:testLanes --configuration-cache                every test, all lanes
+//   gradle :jvm:axiom-agent:testLanes --configuration-cache -Pshard=0/3    a third of the lanes (CI)
+val lanes: List<List<String>> = listOf(
+    listOf("dev.axiom.ExportInitScriptTest"),
+    listOf("dev.axiom.agent.JacocoAgentOrderTest"),
+    listOf("dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest"),
+    listOf("dev.axiom.hash.NarrowingSoundnessOracleTest"),
+    listOf("dev.axiom.reference.SelectSpeedEquivalenceTest"),
+    listOf("dev.axiom.V033RegressionTest"),
+    listOf("dev.axiom.runner.*"),
+    listOf("dev.axiom.V031RegressionTest", "dev.axiom.V032RegressionTest", "dev.axiom.V034CliRegressionTest"),
+    listOf(), // everything else
+)
+val laneTasks = lanes.mapIndexed { i, tests ->
+    tasks.register<Test>("testLane$i") {
+        description = "Runs " + (if (tests.isEmpty()) "the tests that no other lane names" else tests.joinToString()) + "."
+        testClassesDirs = sourceSets.test.get().output.classesDirs
+        classpath = sourceSets.test.get().runtimeClasspath
+        filter {
+            tests.forEach { includeTestsMatching(it) }
+            if (tests.isEmpty()) lanes.flatten().forEach { excludeTestsMatching(it) }
+        }
     }
+}
+tasks.register("testLanes") {
+    group = "verification"
+    description = "Runs every test in parallel lanes, or with -Pshard=I/N the lanes of shard I of N."
+    val (shard, shards) = (findProperty("shard") as String? ?: "0/1").split("/").map(String::toInt)
+    require(shard in 0 until shards) { "-Pshard=I/N needs 0 <= I < N" }
+    dependsOn(laneTasks.filterIndexed { i, _ -> i % shards == shard })
 }
 
 // Self-contained agent + CLI jar with relocated ASM (`dev.axiom.shadow.asm.*`) so it NEVER

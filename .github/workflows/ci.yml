@@ -4,41 +4,118 @@ on:
   pull_request:
   push:
     branches: [main]
+  # release.yml builds a tag this way when no run on main has built and passed its commit
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its running checks. Every commit on main keeps its own run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
-  jvm:
-    name: JVM agent, soundness suite & shaded JAR
+  jvm-tests:
+    name: JVM tests (${{ matrix.shard }}/3)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gradle
+        with:
+          cache: tests-${{ matrix.shard }}
+      # job-index/job-total rather than numbers of our own: the shards always add up to every lane
+      - name: Agent tests and soundness suite
+        run: >-
+          gradle :jvm:axiom-agent:testLanes -Pshard=${{ strategy.job-index }}/${{ strategy.job-total }}
+          --configuration-cache --console=plain
+
+  jars:
+    name: Shaded JAR, DSL & APKSim promotion
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/gradle
         with:
-          distribution: temurin
-          java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.14.2'
+          cache: jars
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build, test, and verify dependency relocation
         run: |
-          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-dsl:test :jvm:axiom-agent:shadowJar --console=plain
+          cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar :jvm:axiom-dsl:test --console=plain
           UNRELOCATED=$(jar tf jvm/axiom-agent/build/libs/axiom-agent-all.jar | awk '/^(org\/objectweb\/asm|com\/google\/(gson|errorprone))\// {n++} END {print n+0}')
           echo "Unrelocated dependency classes: $UNRELOCATED"
           test "$UNRELOCATED" -eq 0
+          wait "$cargo"
+      - name: Keep the jars for a release
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jars
+          path: |
+            jvm/axiom-boot/build/libs/axiom-boot.jar
+            jvm/axiom-agent/build/libs/axiom-agent-all.jar
+            jvm/axiom-dsl/build/libs/axiom-dsl-*.jar
+          if-no-files-found: error
+      - name: Exercise post-merge APKSim promotion on successive revisions
+        run: bash scripts/test-promote-action.sh apksim-promote
 
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Exercise post-merge promotion on successive revisions
-        run: |
-          cargo build --manifest-path crates/axiom-cli/Cargo.toml
-          bash scripts/test-promote-action.sh
-
-  rust-cli:
-    name: Native Rust CLI (crates/axiom-cli)
+  promotion:
+    name: JVM promotion
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/gradle
+        with:
+          cache: promotion
       - uses: dtolnay/rust-toolchain@stable
+      - name: Build the jars and the CLI
+        run: |
+          cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain
+          wait "$cargo"
+      - name: Exercise post-merge JVM promotion on successive revisions
+        run: bash scripts/test-promote-action.sh promote
+
+  rust-cli:
+    name: Native Rust CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # What a release ships. Pull requests skip macOS, whose runners can queue for minutes.
+        # musl links statically with rustc's own CRT: no GLIBC dependency, no musl-tools.
+        include: >-
+          ${{ fromJSON(github.event_name == 'push'
+          && '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-musl"},{"os":"macos-15","target":"aarch64-apple-darwin"}]'
+          || '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-musl"}]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - name: Build, test & check axiom-cli
         run: |
           cargo test --manifest-path crates/axiom-cli/Cargo.toml
-          cargo build --release --manifest-path crates/axiom-cli/Cargo.toml
-          ./crates/axiom-cli/target/release/axiom --help
+          cargo build --release --target ${{ matrix.target }} --manifest-path crates/axiom-cli/Cargo.toml
+          mkdir -p dist/bin dist/gradle
+          cp crates/axiom-cli/target/${{ matrix.target }}/release/axiom dist/bin/
+          cp gradle/*.init.gradle.kts dist/gradle/
+          dist/bin/axiom --help
+          # The bundle must find each of its init scripts the way an installed one does.
+          for what in shadow-init export-init graph-init filter-init build-status-init; do
+            script="$(env -u AXIOM_HOME dist/bin/axiom path "$what")"
+            test -f "$script" || { echo "::error::axiom path $what -> $script does not exist"; exit 1; }
+            echo "axiom path $what -> $script"
+          done
+      - name: Keep the binary for a release
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiom-${{ matrix.target }}
+          path: dist/bin/axiom
+          if-no-files-found: error
