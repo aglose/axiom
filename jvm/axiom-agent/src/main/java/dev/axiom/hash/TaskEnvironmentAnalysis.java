@@ -1882,7 +1882,7 @@ public final class TaskEnvironmentAnalysis {
 
                 String sourceRelIfSelf = sourceRealToRel.get(entryReal);
                 if (sourceRelIfSelf != null) {
-                    // P0 #1: ALWAYS inspect the source archive's own manifest (Class-Path!) and
+                    // ALWAYS inspect the source archive's own manifest (Class-Path!) and
                     // Multi-Release versioned entries before skipping its own newly added root entries!
                     ArchiveInfo selfInfo = inspectArchive(entryReal);
                     if (selfInfo.unreadable()) {

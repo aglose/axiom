@@ -13,9 +13,10 @@ foreground (10-minute timeout). Never end the turn while a release run is in pro
 
 Rules:
 - Only the noreply email `7216340+aglose@users.noreply.github.com` goes into anything pushed. The script tags,
-  merges and writes to the tap with it. Set it in any new worktree: `git config user.email <noreply>`. GitHub
-  refuses pushes whose commits carry the private email.
-- `main` is protected: no force-push, no deletion. Change it only through a squash-merged PR (`merge N`).
+  merges and writes to the tap with it. GitHub refuses pushes whose commits carry the private email. Worktrees
+  inherit it from this clone's config; a fresh clone needs `git config user.email <noreply>`.
+- Change `main` only through a squash-merged PR, with `merge N`: it waits for CI and scans the diff for personal
+  emails, which `gh pr merge` does not. Branch protection blocks force pushes and deletion, not direct pushes.
 - Other sessions share `/Users/aglose/axiom`. Work in a worktree (`git worktree add .claude/worktrees/release-X.Y.Z
   -b release-X.Y.Z origin/main`). Never switch branches or reset the shared checkout.
 - Do not name a branch `vX.Y.Z`: it collides with the tag. The script always uses full `refs/tags/` names.
@@ -60,15 +61,15 @@ commit message is unclear. This section also becomes the GitHub release notes.
 
 ## 4. Check, PR, merge
 ```bash
-scripts/release.sh check          # versions agree, changelog done, Gradle tests + shadow JAR + ASM, cargo, host tarball
+scripts/release.sh check          # versions agree, changelog done, Gradle tests + shadow JAR, cargo, promotion test, host tarball
 ```
-`check` takes about 1 min warm. On failure fix it and re-run. Then:
+`check` takes about 90 s warm. On failure fix it and re-run. Then:
 1. Commit with the noreply email and push the branch.
 2. Open the PR. For a version-only PR the title is "Release vX.Y.Z: headline"; otherwise the PR's own title,
    prefixed "vX.Y.Z: ".
 3. Run:
 ```bash
-scripts/release.sh merge N        # waits for both CI checks, privacy-scans the diff, squash-merges as noreply
+scripts/release.sh merge N        # waits for the CI checks, privacy-scans the diff, squash-merges as noreply
 ```
 **Stop** and ask if a check fails for a reason you cannot fix or the diff touches secrets or `release.yml`
 unexpectedly.
@@ -78,11 +79,14 @@ unexpectedly.
 scripts/release.sh ship X.Y.Z     # add --install to also brew upgrade + brew test here
 ```
 It runs these steps, each of which can also be run alone:
-1. `tag`: checks that `origin/main` carries X.Y.Z and its changelog, and that CI passed on it. A head with
+1. `tag`: checks that `origin/main` carries X.Y.Z and its changelog, and that its whole CI run passed, the macOS
+   and Linux binaries included. A head with
    only formula or docs commits on top of a passing commit also counts; GitHub runs no CI on the bot's formula
    commits. It then pushes the annotated tag `vX.Y.Z` ("Release vX.Y.Z").
-2. `wait`: watches `release.yml`, which takes about 5-10 min. It builds the macOS arm64 and Linux musl tarballs
-   and commits `Formula/axiom.rb` to main.
+2. `wait`: watches `release.yml`, which takes under a minute. It compiles nothing: it packages the jars and the
+   macOS arm64 and Linux musl binaries that the commit's CI run on main built, tested and kept, publishes both
+   tarballs and commits `Formula/axiom.rb` to main (`scripts/release-bundle.sh`). If there is no such run (a tag
+   off main, artifacts past their 90 days, CI not finished) it runs all of `ci.yml` for the tag first.
 3. `verify`: checks both tarballs' contents and sha256, runs the macOS binary's `--version` here, and checks
    that the formula's URLs and hashes match.
 4. `tap`: writes the formula to `aglose/homebrew-tap` via the contents API (message "axiom X.Y.Z", noreply
