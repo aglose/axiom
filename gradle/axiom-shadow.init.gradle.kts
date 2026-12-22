@@ -141,14 +141,22 @@ gradle.lifecycle.beforeProject {
             val captureArgsKey = "axiom.captureJvmArgs.${project.projectDir.absolutePath}|$name"
             doFirst {
                 val test = this as org.gradle.api.tasks.testing.Test
-                // Two collectors stop the JVM from starting, and it also reads options from the environment
+                // Two collectors stop the JVM from starting, and it also reads options from the environment,
+                // where it takes the quotes off
                 val own = test.allJvmArgs + listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
-                    .flatMap { test.environment[it]?.toString().orEmpty().split(Regex("\\s+")) }
+                    .flatMap { test.environment[it]?.toString().orEmpty().replace(Regex("[\"']"), "").split(Regex("\\s+")) }
                 val add = ArrayList<String>()
-                if (own.none { it.startsWith("-XX:TieredStopAtLevel") || it.contains("TieredCompilation") || it.startsWith("-XX:CompilationMode") || it == "-Xint" || it == "-Xcomp" }) {
-                    add.add("-XX:TieredStopAtLevel=1")
+                // A file of options may pick anything: the JVM keeps its defaults then
+                if (own.none { it.startsWith("@") || it.startsWith("-XX:Flags=") || it.startsWith("-XX:VMOptionsFile=") }) {
+                    if (own.none { it.startsWith("-XX:TieredStopAtLevel") || it.contains("TieredCompilation") || it.startsWith("-XX:CompilationMode") || it == "-Xint" || it == "-Xcomp" || it.contains("CodeHeapSize=") }) {
+                        add.add("-XX:TieredStopAtLevel=1")
+                        // On its own that flag cuts the code cache from 240 MB to 48 MB
+                        if (own.none { it.startsWith("-XX:ReservedCodeCacheSize") || it.startsWith("-Xmaxjitcodesize") }) {
+                            add.add("-XX:ReservedCodeCacheSize=240m")
+                        }
+                    }
+                    if (own.none { it.startsWith("-XX:+Use") && it.endsWith("GC") }) add.add("-XX:+UseSerialGC")
                 }
-                if (own.none { it.startsWith("-XX:+Use") && it.endsWith("GC") }) add.add("-XX:+UseSerialGC")
                 System.setProperty(captureArgsKey, add.joinToString(" "))
                 test.jvmArgs(add)
             }
