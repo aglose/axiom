@@ -182,18 +182,27 @@ class ExactLookupTest {
         String list = "android/icu/impl/data/icudt74b/fullLocaleNames.lst";
         AxiomProbes.configureOutput(repo.resolve("rec.jsonl"));
         AxiomProbes.beginTest(TEST_ID);
+        AxiomProbes.hit(AxiomProbes.registerAtom("M:com/demo/FixtureTest#reads()V"));
         AxiomProbes.recordResourceLookup(getClass().getClassLoader(), list, false, "android/icu/impl/ICUResourceBundle#addLocaleIDsFromListFile");
         AxiomProbes.recordResourceLookup(getClass().getClassLoader(), "android/icu/impl/data/icudt74b/", true, "android/icu/impl/ICUResourceBundle$2#run");
         AxiomProbes.endTest(TEST_ID, true, 10L);
         // Without a manifest nothing watches the jars and generated resources of the test's classpath
-        assertFalse(AxiomMain.readWitnesses(repo.resolve("rec.jsonl"), repo).records().get(TEST_ID).sealed());
+        assertEquals(java.util.Set.of("CLASSPATH_RESOURCE_LOOKUP @ android/icu/impl/ICUResourceBundle#addLocaleIDsFromListFile",
+                        "CLASSPATH_RESOURCE_LOOKUP @ android/icu/impl/ICUResourceBundle$2#run"),
+                java.util.Set.copyOf(AxiomMain.readWitnesses(repo.resolve("rec.jsonl"), repo).unsealedTests().get(TEST_ID)));
         assertTrue(select(snapshot(Files.readString(repo.resolve("rec.jsonl")))).toRun().contains(TEST_ID));
 
         Path resources = Files.createDirectories(repo.resolve("app/build/resources/test"));
-        Path manifest = write("app/build/classpaths.tsv", ":app\ttest\t" + repo.resolve("app") + "\t" + resources + "\n");
+        Path classes = Files.createDirectories(repo.resolve("app/build/classes/kotlin/test"));
+        Files.createDirectories(classes.resolve("com/demo"));
+        Files.write(classes.resolve("com/demo/FixtureTest.class"), testClass("com/demo/FixtureTest", "reads"));
+        String launch = java.util.Base64.getEncoder().encodeToString(("testClassesDir=" + classes).getBytes(StandardCharsets.UTF_8));
+        Path manifest = write("app/build/classpaths.tsv", ":app\ttest\t" + repo.resolve("app") + "\t" + classes
+                + File.pathSeparator + resources + "\t\t\t" + launch + "\n");
         Path golden = repo.resolve("app/build/golden.axg");
         AxiomMain.runSnapshot(repo, repo.resolve("rec.jsonl"), golden, null, null, true, manifest);
         var rows = dev.axiom.runner.AxiomRunner.readManifest(manifest);
+        assertNull(AxiomMain.computeSelection(repo, golden, null, rows).reasons().get(TEST_ID));
         assertTrue(AxiomMain.computeSelection(repo, golden, null, rows).toSkip().contains(TEST_ID));
         // Generated: no source file says so, the task's classpath does
         Path generated = write("app/build/resources/test/android/icu/impl/data/icudt74b/fullLocaleNames.lst", "x");
@@ -569,6 +578,19 @@ class ExactLookupTest {
             m.visitMaxs(0, 0);
             m.visitEnd();
         }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] testClass(String internalName, String method) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC, method, "()V", null, null);
+        m.visitAnnotation("Lorg/junit/Test;", true).visitEnd();
+        m.visitCode();
+        m.visitInsn(Opcodes.RETURN);
+        m.visitMaxs(0, 1);
+        m.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
     }
