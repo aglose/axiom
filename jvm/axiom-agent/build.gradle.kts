@@ -97,7 +97,8 @@ tasks.withType<Test>().configureEach {
 //   gradle :jvm:axiom-agent:testLanes --configuration-cache -Pshard=0/4    a quarter of the lanes (CI)
 //
 // CI has four runners, and every fourth lane goes to the same one. The first runner gets three lanes, two of
-// which mostly wait; the two lanes with nested Gradle builds, 1 and 2, need the CPU and get a runner each.
+// which mostly wait. Lanes 1, 2 and 6 run nested Gradle builds and need the CPU: 1 shares its runner with one
+// other lane, and 2 and 6 share the one that was least busy.
 val lanes: List<List<String>> = listOf(
     listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
     listOf("dev.axiom.ExportInitScriptTest"),
@@ -107,7 +108,7 @@ val lanes: List<List<String>> = listOf(
     listOf("dev.axiom.reference.SelectSpeedEquivalenceTest"),
     listOf(
         "dev.axiom.V031RegressionTest", "dev.axiom.V032RegressionTest", "dev.axiom.V034CliRegressionTest",
-        "dev.axiom.runner.ReconciliationTest",
+        "dev.axiom.runner.ReconciliationTest", "dev.axiom.agent.ShadowInitCaptureTest",
     ),
     listOf(
         "dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest",
