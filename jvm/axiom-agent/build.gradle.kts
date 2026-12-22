@@ -96,23 +96,23 @@ tasks.withType<Test>().configureEach {
 //   gradle :jvm:axiom-agent:testLanes --configuration-cache                every test, all lanes
 //   gradle :jvm:axiom-agent:testLanes --configuration-cache -Pshard=0/4    a quarter of the lanes (CI)
 //
-// CI has four runners, and every fourth lane goes to the same one. The first runner gets three lanes, two of
-// which mostly wait. Lanes 1, 2 and 6 run nested Gradle builds and need the CPU: 1 shares its runner with one
-// other lane, and 2 and 6 share the one that was least busy.
+// CI has four runners, and every fourth lane goes to the same one. Lanes 2, 3 and 6 run nested Gradle builds
+// and need the CPU: 2 and 6 have a runner to themselves, and 3 shares one with one other lane.
 val lanes: List<List<String>> = listOf(
-    listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
-    listOf("dev.axiom.ExportInitScriptTest"),
-    listOf("dev.axiom.agent.JacocoAgentOrderTest"),
     listOf("dev.axiom.hash.NarrowingSoundnessOracleTest"),
-    listOf("dev.axiom.V033RegressionTest"),
-    listOf("dev.axiom.reference.SelectSpeedEquivalenceTest"),
-    listOf(
-        "dev.axiom.V031RegressionTest", "dev.axiom.V032RegressionTest", "dev.axiom.V034CliRegressionTest",
-        "dev.axiom.runner.ReconciliationTest", "dev.axiom.agent.ShadowInitCaptureTest",
-    ),
+    listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
+    listOf("dev.axiom.agent.JacocoAgentOrderTest"),
+    listOf("dev.axiom.ExportInitScriptTest"),
     listOf(
         "dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest",
         "dev.axiom.runner.MockitoMisuseTest",
+    ),
+    listOf("dev.axiom.V033RegressionTest"),
+    listOf("dev.axiom.agent.ShadowInitCaptureTest"),
+    listOf("dev.axiom.reference.SelectSpeedEquivalenceTest"),
+    listOf(
+        "dev.axiom.V031RegressionTest", "dev.axiom.V032RegressionTest", "dev.axiom.V034CliRegressionTest",
+        "dev.axiom.runner.ReconciliationTest",
     ),
     listOf(), // everything else
 )
