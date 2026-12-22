@@ -22,7 +22,11 @@ runs:
           ~/.gradle/dists
           .gradle/test-kit/caches
         key: gradle-${{ runner.os }}-${{ inputs.cache }}-${{ hashFiles('**/*.gradle.kts', '.github/actions/gradle/action.yml') }}
-        restore-keys: gradle-${{ runner.os }}-${{ inputs.cache }}-
+        # Without an archive of its own a job starts from any other job's, which has most of the same dependencies:
+        # Maven Central answers 429 when several jobs download everything at once.
+        restore-keys: |
+          gradle-${{ runner.os }}-${{ inputs.cache }}-
+          gradle-${{ runner.os }}-
     - name: Put Gradle on the PATH
       shell: bash
       env:
@@ -40,5 +44,7 @@ runs:
         fi
         echo "$home/bin" >> "$GITHUB_PATH"
         # A CI daemon lives for one short build: C1 only, and no file watching. Tests get neither setting.
+        # A refused download is tried 7 times over a minute, not 3 times over 3 seconds.
         printf '%s\n' 'org.gradle.jvmargs=-Xmx2g -XX:TieredStopAtLevel=1 -XX:+UseParallelGC' 'org.gradle.vfs.watch=false' \
+          'systemProp.org.gradle.internal.repository.max.tentatives=7' \
           >> "$HOME/.gradle/gradle.properties"
