@@ -174,6 +174,37 @@ class ExportInitScriptTest {
         assertEquals(sortedLines(second), sortedLines(first));
     }
 
+    /**
+     * Gradle 8 runs such a build with the launcher of its own installation. Without a launcher `axiom run` failed
+     * every parameterized test of the task and ran no @BeforeAll.
+     */
+    @Test
+    void aJUnitPlatformTaskWithoutALauncherGetsGradlesOwn(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, false);
+        String jars = java.util.Arrays.stream(System.getProperty("java.class.path").split(File.pathSeparator))
+                .filter(e -> e.matches(".*/(junit-jupiter|junit-platform|opentest4j|apiguardian)[^/]*\\.jar"))
+                .map(e -> "'" + e + "'").collect(java.util.stream.Collectors.joining(", "));
+        assertTrue(jars.contains("junit-platform-launcher"), jars);
+        Files.writeString(project.resolve("settings.gradle"), "include 'named', 'unnamed'\n", java.nio.file.StandardOpenOption.APPEND);
+        for (String name : List.of("named", "unnamed")) {
+            write(project.resolve(name + "/build.gradle"), "plugins { id 'java' }\ntest { useJUnitPlatform() }\n"
+                    + "dependencies { testImplementation files([" + jars + "]"
+                    + (name.equals("named") ? "" : ".findAll { !it.contains('platform-launcher') }") + ") }\n");
+            write(project.resolve(name + "/src/test/java/fixture/app/ThingTest.java"), TEST_CLASS);
+        }
+        Path manifest = temp.resolve("launchers.tsv");
+        export(project, manifest, "--configuration-cache").build();
+        for (String name : List.of("named", "unnamed", "plain")) {
+            String[] classpath = rows(manifest).get(":" + name + "|test")[3].split(File.pathSeparator);
+            List<String> launchers = java.util.Arrays.stream(classpath).filter(e -> e.contains("junit-platform-launcher")).toList();
+            assertEquals(name.equals("plain") ? 0 : 1, launchers.size(), name + launchers);
+            if (name.equals("unnamed")) {
+                assertTrue(launchers.get(0).contains("/lib/plugins/") && launchers.get(0).equals(classpath[classpath.length - 1]),
+                        launchers.toString());
+            }
+        }
+    }
+
     @Test
     void aClasspathThatCannotBeResolvedFailsTheExportUnlessItIsAllowed(@TempDir Path temp) throws Exception {
         Path project = fixture(temp, true);

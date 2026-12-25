@@ -218,6 +218,10 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.Internal
     abstract val allowUnresolved: org.gradle.api.provider.Property<Boolean>
 
+    /** The Gradle installation, for the JUnit Platform launcher that it lends to a build that has none. */
+    @get:org.gradle.api.tasks.Internal
+    abstract val gradleHome: org.gradle.api.provider.Property<String>
+
     @get:org.gradle.api.tasks.Internal
     abstract val outFilePath: org.gradle.api.provider.Property<String>
 
@@ -269,6 +273,10 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                 }
                 continue
             }
+            // Gradle 8 runs a build that names no junit-platform-launcher with its own. Without it axiom run
+            // could only call plain @Test methods: no @BeforeAll, no parameters and no extensions.
+            val launcher = if (frameworks[i] != "platform" || cpFiles.any { File(it).name.startsWith("junit-platform-launcher") }) null
+                else File(gradleHome.getOrElse(""), "lib/plugins").listFiles()?.firstOrNull { it.name.startsWith("junit-platform-launcher-") }
             val launch = StringBuilder(launches[i])
             // Record a local toolchain release fingerprint (ignored by older readers and TaskEnvironments)
             // so verified manifest reuse detects in-place JDK upgrades even at the same binary path.
@@ -296,7 +304,7 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
             }
             val launchB64 = java.util.Base64.getEncoder()
                 .encodeToString(launch.toString().toByteArray(Charsets.UTF_8))
-            out.add("${heads[i]}\t${cpFiles.joinToString(java.io.File.pathSeparator)}\t${tails[i]}\t$launchB64")
+            out.add("${heads[i]}\t${(cpFiles + listOfNotNull(launcher?.absolutePath)).joinToString(java.io.File.pathSeparator)}\t${tails[i]}\t$launchB64")
             if (envLines[i].isNotEmpty()) {
                 envOut.add(envLines[i])
             }
@@ -511,6 +519,7 @@ gradle.lifecycle.beforeProject {
             }
         )
         classpaths.set(project.provider { matched.map { it.classpath } })
+        project.gradle.gradleHomeDir?.let { gradleHome.set(it.absolutePath) }
         testClassesDirs.set(project.provider { matched.map { it.testClassesDirs } })
         tails.set(
             project.provider {
