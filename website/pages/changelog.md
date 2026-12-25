@@ -4,6 +4,28 @@ title: Changelog
 
 # Changelog
 
+## v0.12.1
+
+### Changes that only reflection sees now select their tests
+
+**Before you upgrade**
+
+- **Record every baseline again.** An older baseline still loads, but every class looks changed, so everything runs until a new one exists. `axiom snapshot` refuses a capture made by an older version.
+
+**Fixed**
+
+- **A test that should have failed could be skipped when a class was only read by reflection.** Renaming the value of `@JsonProperty` on a field, for example, selected nothing, although the tests that use the mapper failed. All versions up to v0.12.0 are affected. Now `H:<class>` also covers what reflection sees: every field with its annotations and its order, generic types, parameter names, method annotations, record components, nested classes and Kotlin's metadata.
+- **A class counts for a test when it is loaded, not only when its code runs.** By default this includes what was loaded earlier in the same JVM. So does naming it as `Type.class`. Test classes that JUnit loads only to look for tests are left out. With `-Daxiom.isolation=jvm`, a class that was loaded before the test and that the test neither runs nor names is not followed: see the [limits](soundness.md#4-honest-limitations--recommended-rollout).
+- **An annotation value close to 64 KB or longer** was left out of the hash without a message.
+
+**Cost**
+
+- **Some changes select more tests:** those to the fields, annotations or signatures of classes that a test loads. A change inside a method selects the same tests as before.
+- **In json-path, 23 of 25 changes selected as many tests as with v0.12.0.** A new superclass selected 711 instead of 443, a changed test base class 662 instead of 596. The audit found no missed failure.
+- **`axiom snapshot` takes about 6% longer to hash:** 1.24 s instead of 1.17 s for 26,626 classes (medians of 12 runs).
+
+---
+
 ## v0.12.0
 
 ### Missed tests fixed, selection of TestNG, Spock and Kotest classes, and signed merge queue results
