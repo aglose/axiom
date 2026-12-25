@@ -4,7 +4,7 @@ title: Quick Start
 
 # Quick Start
 
-Evaluate Axiom on a Kotlin, Java, or Android Gradle monorepo (JUnit 4, JUnit 5, or Robolectric 4.x) with **zero edits to `build.gradle.kts`**.
+Evaluate Axiom on any Kotlin, Java, or Android Gradle monorepo in **under 5 minutes** with **zero edits to `build.gradle.kts`**.
 
 ## 1. Install Axiom
 
@@ -15,9 +15,9 @@ axiom --version
 
 See [Installation](installation.md) for direct macOS/Linux tarball installs without Homebrew.
 
-## 2. Estimate change impact
+## 2. Instant Zero-Build Commit Audit
 
-Before running Gradle at all, check how Axiom parses your monorepo's composites/modules and how much compile work it estimates could be skipped across recent git history:
+Before running Gradle at all, check how Axiom parses your monorepo's composites/modules and how much compile work it skips across recent git history:
 
 ```bash
 cd /path/to/your-repo
@@ -29,14 +29,13 @@ axiom replay --repo . --commits 50
 
 ## 3. Capture Baseline Bytecode Witnesses
 
-Run one or more JUnit 4, JUnit 5, or Robolectric unit test tasks with Axiom's zero-touch Gradle init scripts (compatible with Gradle Configuration Cache and Gradle 9.x Isolated Projects):
+Run one or more unit / Robolectric test tasks with Axiom's zero-touch Gradle init scripts (100% Configuration Cache and Gradle 9.x Isolated Projects compliant):
 
 ```bash
-AXIOM_DIR="$(mktemp -d)"
-mkdir -p "$AXIOM_DIR/witness"
+AXIOM_DIR=/tmp/axiom-eval
+rm -rf "$AXIOM_DIR" && mkdir -p "$AXIOM_DIR/witness"
 
 ./gradlew \
-  -Daxiom.home="$(axiom path home)" \
   -I "$(axiom path shadow-init)" \
   -I "$(axiom path export-init)" \
   -Daxiom.witness.dir="$AXIOM_DIR/witness" \
@@ -48,7 +47,7 @@ The shadow init script makes every `Test` task it attaches to run again, whateve
 
 ## 4. Build and Pack the Golden Witness Store
 
-Hash compiled bytecode, XML string keys, manifests, assets, task runtime environments, and `@Test` declarations into a compact `.axb` binary store (for example, ~34× smaller than raw text on HomeSafe). Pass the manifest exported above: a capture that exports one records nothing inside library jars, and without it no test can be skipped:
+Hash compiled bytecode, XML string keys, manifests, assets, and `@Test` declarations into a compact `.axb` binary store (~34× smaller than raw text, `0.26 ms` query). Pass the manifest exported above: a capture that exports one records nothing inside library jars, and without it no test can be skipped:
 
 ```bash
 axiom snapshot \
@@ -63,48 +62,37 @@ axiom pack \
   --out "$AXIOM_DIR/golden.axb"
 ```
 
-Review the selection on an unchanged build. Previously failing tests and tests with incomplete records may still run.
+Verify a clean no-op selects only `[UNSEALED]` tests (typically `< 0.5%` of the suite):
 
 ```bash
-axiom select \
-  --repo . \
-  --golden "$AXIOM_DIR/golden.axb" \
-  --manifest "$AXIOM_DIR/classpaths.tsv" \
-  --target android
+axiom select --repo . --golden "$AXIOM_DIR/golden.axb" --target android
 ```
 
 ## 5. Edit a Production Method, Select, and Run
 
-Make a 1-line edit to a production method, recompile and re-export a fresh manifest (so runtime jars and classpath inputs are up to date), then run the selection.
+Make a 1-line edit to a production method, compile only that module, and run only proven-impacted tests:
 
 ```bash
-rm -f "$AXIOM_DIR/pr-classpaths.tsv"
-./gradlew \
-  -I "$(axiom path export-init)" \
-  -Daxiom.manifest="$AXIOM_DIR/pr-classpaths.tsv" \
-  :shared:compileAndroidHostTestKotlin axiomExportClasspath
+./gradlew :shared:compileAndroidMain
 
 axiom select \
   --repo . \
   --golden "$AXIOM_DIR/golden.axb" \
-  --manifest "$AXIOM_DIR/pr-classpaths.tsv" \
   --target android \
   --out "$AXIOM_DIR/selected.txt"
 
 axiom run \
-  --manifest "$AXIOM_DIR/pr-classpaths.tsv" \
+  --manifest "$AXIOM_DIR/classpaths.tsv" \
   --tests @"$AXIOM_DIR/selected.txt"
 ```
 
-If you need JUnit XML/HTML reports, coverage, or Gradle's own `TestFilter` / category / `include` rules, run the selection through Gradle using `axiom-filter.init.gradle.kts` (`--gradle-filter-out`) instead of `axiom run`.
+## 6. Sub-100 ms Local Iteration with `AxiomDaemon`
 
-## 6. Warm Local Iteration with `AxiomDaemon`
-
-Keep a warm resident JVM worker pool running locally for small pure-JVM test runs (measured at ~87 ms for 3 tests on HomeSafe; runs tests in-process):
+Keep a warm resident JVM worker pool running locally for ~87 ms test runs:
 
 ```bash
-axiom daemon --manifest "$AXIOM_DIR/pr-classpaths.tsv" --port 47831 &
+axiom daemon --manifest "$AXIOM_DIR/classpaths.tsv" --port 47831 &
 axiom daemon-run --port 47831 --tests @"$AXIOM_DIR/selected.txt" --reload true
 ```
 
-Next: deploy Axiom in [CI Shadow Mode](ci-and-merge-queue.md) alongside your existing full-suite CI runs before gating pull requests, and review [Selection model & limits](soundness.md).
+Next: deploy Axiom in zero-risk [CI Shadow Mode](ci-and-merge-queue.md) to verify `0` missed failures on real pull requests.

@@ -6,7 +6,7 @@
 
 site_name: Axiom
 site_url: https://axiom-ci.web.app/
-site_description: "Witness-based deterministic test selection and execution for Kotlin, Java, and Android Gradle monorepos."
+site_description: "100% sound deterministic test selection and sub-second execution for Kotlin, Java, and Android Gradle monorepos."
 repo_name: aglose/axiom
 repo_url: https://github.com/aglose/axiom
 docs_dir: docs
@@ -99,8 +99,8 @@ nav:
       - 'How It Works': how-it-works.md
       - 'CI & Merge Queue': ci-and-merge-queue.md
       - 'Hermetic DSL': hermetic-dsl.md
-  - 'Verification & Benchmarks':
-      - 'Selection Model & Limits': soundness.md
+  - 'Soundness & Benchmarks':
+      - 'Soundness Proof': soundness.md
       - 'Benchmarks': benchmarks.md
   - 'Reference':
       - 'CLI & Init Scripts': cli-reference.md

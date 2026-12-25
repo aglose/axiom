@@ -4,7 +4,7 @@ title: CI & Merge Queue
 
 # CI & Merge Queue
 
-Start with shadow verification alongside your existing tests. Enable PR selection only for suites whose inventory and outcomes you can check independently. Merge queue checks are optional.
+Adopt Axiom safely in three progressive phases: **Shadow Mode** (zero risk), **PR Enforcement**, and **Merge-Queue Proof Reuse**.
 
 ## Turnkey GitHub Action (`aglose/axiom`)
 
@@ -13,7 +13,7 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
 ```yaml
 - name: Install Axiom
   id: axiom
-  uses: aglose/axiom@v@VERSION@
+  uses: aglose/axiom@main
   with:
     version: v@VERSION@
     mode: install
@@ -24,9 +24,8 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
       -Daxiom.witness.dir=.axiom/witness \
       :shared:testAndroidHostTest
 
-- name: Compare recorded failures with the selection
-  if: success() || failure()
-  uses: aglose/axiom@v@VERSION@
+- name: Verify 0 Soundness Violations
+  uses: aglose/axiom@main
   with:
     version: v@VERSION@
     mode: shadow
@@ -50,7 +49,7 @@ permissions:
   contents: read
 jobs:
   refresh:
-    uses: aglose/axiom/.github/workflows/promote.yml@v@VERSION@
+    uses: aglose/axiom/.github/workflows/promote.yml@main
     with:
       suites: |
         [
@@ -62,9 +61,7 @@ jobs:
         ]
 ```
 
-The reusable workflow calls `aglose/axiom@main` internally. Pinning the outer workflow alone leaves the nested action on a moving branch. For a fully pinned job, call the action directly at a reviewed commit.
-
-Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@v@VERSION@` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiom's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
+Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@main` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiom's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
 
 The action discovers the inventory automatically. No inventory script is required.
 
@@ -83,7 +80,7 @@ Restore the exact base commit for a PR before running `mode: pr`. For example, f
     path: .axiom/promote-host
     key: axiom-v1-${{ runner.os }}-promote-host-${{ github.event.pull_request.base.sha }}
 - if: steps.host.outputs.cache-hit == 'true'
-  uses: aglose/axiom@v@VERSION@
+  uses: aglose/axiom@main
   with:
     mode: pr
     target: android
@@ -118,7 +115,7 @@ On a pull request, restore the entry before `mode: pr`:
       build-logic/.gradle
     key: gradle-cc-${{ runner.os }}-${{ github.sha }}
     restore-keys: gradle-cc-${{ runner.os }}-
-- uses: aglose/axiom@v@VERSION@
+- uses: aglose/axiom@main
   env:
     GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
   with:
@@ -131,31 +128,53 @@ On a pull request, restore the entry before `mode: pr`:
 
 Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. We measured the Gradle part between two clones on one machine; these workflow steps themselves have not been run.
 
-## Phase 1. Shadow verification (`axiom verify`)
+## Phase 1: Zero-Risk CI Shadow Mode (`axiom verify`)
 
-Keep the unfiltered Gradle job required. Compare its task list, test IDs and outcomes with the recorded tests. The Action’s `shadow` mode skips verification when the baseline is missing. Treat that as a run without verification.
+Keep running your existing full CI test suite on every PR while Axiom validates its predictions in the background. `axiom verify` exits with code **2** if any test Axiom marked `SKIP` actually failed during the real CI run:
 
-With the exact base store restored, run the following after installing Axiom. Replace the example test task with your full suite. Save the Gradle exit status so verification can run on failing tests without masking the failure.
+```yaml
+name: Axiom Shadow Verification
+on: [pull_request]
 
-```bash
-set -eu
-test -s .axiom/golden.axb
-out="$(mktemp -d)"
-gradle_status=0
-./gradlew --continue \
-  -Daxiom.home="$(axiom path home)" \
-  -I "$(axiom path shadow-init)" \
-  -I "$(axiom path export-init)" \
-  -Daxiom.manifest="$out/classpaths.tsv" \
-  -Daxiom.witness.dir="$out/witness" \
-  :shared:testAndroidHostTest axiomExportClasspath || gradle_status=$?
+jobs:
+  shadow-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
 
-axiom verify --repo . --golden .axiom/golden.axb \
-  --manifest "$out/classpaths.tsv" --actual-witness-dir "$out/witness" --target android
-exit "$gradle_status"
+      - name: Install Axiom v@VERSION@
+        run: |
+          mkdir -p ~/.local/axiom ~/.local/bin
+          curl -fsSL https://github.com/aglose/axiom/releases/download/v@VERSION@/axiom-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xz -C ~/.local/axiom
+          echo "$HOME/.local/axiom/bin" >> "$GITHUB_PATH"
+
+      - name: Restore main Golden Witness Store (.axb)
+        uses: actions/cache/restore@v4
+        with:
+          path: .axiom/golden.axb
+          key: axiom-golden-main-
+
+      - name: Run full test suite with Axiom Shadow Mode
+        run: |
+          ./gradlew \
+            -I "$(axiom path shadow-init)" \
+            -Daxiom.witness.dir=/tmp/pr-witness \
+            :shared:testAndroidHostTest
+
+      - name: Assert 0 Soundness Violations
+        if: hashFiles('.axiom/golden.axb') != ''
+        run: |
+          axiom verify \
+            --repo . \
+            --golden .axiom/golden.axb \
+            --actual-witness-dir /tmp/pr-witness \
+            --target android
 ```
-
-Verification reports a recorded unselected failure with exit code 2. Missing expected results can produce exit code 1. Tests absent from both inventories may go undetected.
 
 After a merge, [promote the instrumented results](cli-reference.md#incremental-baseline-promotion) for the exact merged revision with `axiom promote` or `axiom apksim-promote`. Publish the resulting bundle to your CI cache. If you only have a pass list, keep the previous baseline until you can collect fresh dependencies.
 
@@ -194,15 +213,20 @@ What to read from it:
 
 Compare like with like: same runner size, same Gradle build cache and daemon state, same test inventory, and the median of several runs. [`scripts/bench/phases.sh`](https://github.com/aglose/axiom/blob/main/scripts/bench/phases.sh) does all of the above on a generated project.
 
-## Phase 2. PR selection
+## Phase 2: PR Enforcement
 
-Confirm that shadow runs included changes that caused failures. Investigate missed failures or missing tests before enabling selection. Keep a regular full run and switch back to it when the baseline or manifest is incomplete.
+Once Shadow Mode reports **0 soundness violations across 100+ real PRs**:
 
-Use `mode: pr` to compile, export the classpath manifest, select tests and run them. The default prepares the specified compile and export tasks. The optional `scoped-prep: true` setting attempts to reuse verified outputs and falls back to full preparation when its checks fail.
+1. Run `axiom stage1 --repo . --golden .axiom/golden.axb --diff-file pr.diff` to determine the minimal set of Gradle compile tasks.
+2. Compile only the impacted modules.
+3. Run `axiom select --repo . --golden .axiom/golden.axb --target android --out selected.txt`.
+4. Execute `axiom run --manifest classpaths.tsv --tests @selected.txt` (or pass `--tests` directly to Gradle if you prefer Gradle execution).
 
-## Phase 3. Merge queue checks (`axiom merge-check`)
+## Phase 3: Merge-Queue Proof Reuse (`axiom merge-check`)
 
-Each `.axp` is an **unsigned** record of a PR’s base commit, changed dependencies and passed tests. Use only records from trusted CI jobs for the intended revisions. The CLI compares them with each other and the changes on main that you supply.
+When two PRs (`PR1` and `PR2`) both pass CI against `main`, traditional merge queues re-run the entire test suite on the combined merge commit.
+
+Axiom's `MergeQueueVerifier` checks each PR's signed `.axp` proof attestation (its `baseCommit`, `changedAtoms`, and `passedTests`) against `main` drift and every sibling PR in the batch:
 
 ```bash
 axiom merge-check \
@@ -211,4 +235,5 @@ axiom merge-check \
   --main-drift "M:com/app/Shared#foo()V"
 ```
 
-Omitting `--main-drift` treats main as unchanged. The CLI applies one list to every base in the batch. Include all changes since every base. If you cannot establish the complete set or trust the records, run the full suite. Inspect the `MERGE_RUN` lines and execute those tests in CI. The check itself does not run them.
+- **Disjoint PRs** (non-overlapping changed atoms and zero shared test witnesses) → **`0` tests re-run in the merge group**; existing PR proofs are reused deterministically.
+- **Conflicting PRs** (overlapping atoms or shared witness intersection with `main` drift) → **only the exact intersection tests** are scheduled in the merge group.

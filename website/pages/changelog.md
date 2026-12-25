@@ -16,7 +16,7 @@ title: Changelog
 - **Annotations no longer select unrelated tests at random ([#47](https://github.com/aglose/axiom/pull/47)).** Their digests depended on hash order.
 - **Fixed: a changed JVM options file could be missed ([#53](https://github.com/aglose/axiom/pull/53)).** For a test task with `jvmArgs("@file")`, `axiom select` did not notice an edit to the file and could skip a test that the edit made fail, and `axiom run` could not start its workers. The options in the file now count, and are passed on, like the task's other JVM arguments. Files named by `-XX:VMOptionsFile=` and `-XX:Flags=` are hashed with their whole content.
 - **New guide:** [keeping Gradle's configuration cache between CI jobs](ci-and-merge-queue.md#keep-gradles-configuration-cache-between-jobs), which cut the compile step of a small Element X pull request from about 58 s to 32 s.
-- **Checked with 207 deliberate changes** to Element X Android, before #52 and #53: 6,820 test failures in seven rounds, and every failing test had been selected. See [Selection Model & Limits](soundness.md#2-207-change-audit-on-element-x-android), which also says what this does not cover.
+- **Checked with 207 deliberate changes** to Element X Android, before #52 and #53: 6,820 test failures in seven rounds, and every failing test had been selected. See [Soundness Proof](soundness.md#2-207-change-audit-on-element-x-android), which also says what this does not cover.
 
 ---
 
@@ -311,4 +311,4 @@ Initial public release of Axiom:
 - **Stage-1 Out-of-Band Pre-Compile Planner** supporting single-root and rootless multi-composite Gradle builds, `TYPESAFE_PROJECT_ACCESSORS`, multi-line `include(...)`, and dynamic `eachFile` module discovery.
 - **Bytecode Witness Engine** (`axiom-boot` + shaded `axiom-agent-all.jar`) with JUnit 4, JUnit 5, and Robolectric 4.x `SandboxClassLoader` auto-hooks and per-key Compose/Android XML resource tracking.
 - **Gradle 9.x Isolated Projects & Configuration Cache compliant init scripts** (`axiom-shadow.init.gradle.kts`, `axiom-export.init.gradle.kts`).
-- **Compact `.axb` binary store & `.axd` commit deltas**, **`AxiomRunner`** (isolated per-worker `URLClassLoader` pools + LPT sharding), **`AxiomDaemon`**, **`CommitReplayOracle`**, **`MergeQueueVerifier`**, **`axiom-dsl`**, and **native Rust CLI** distributed via `aglose/homebrew-tap`.
+- **Compact `.axb` binary store & `.axd` commit deltas**, **`AxiomRunner`** (isolated per-worker `URLClassLoader` pools + LPT sharding + JDK 25 Project Leyden AOT), **`AxiomDaemon`**, **`CommitReplayOracle`**, **`MergeQueueVerifier`**, **`axiom-dsl`**, and **native Rust CLI** distributed via `aglose/homebrew-tap`.
