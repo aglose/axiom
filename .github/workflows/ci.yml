@@ -104,6 +104,11 @@ jobs:
         run: bash scripts/test-merge-check.sh
       - name: Compare scoped and full preparation on a two-module Gradle project
         run: bash scripts/test-scoped-preparation.sh
+      # Without it every run downloads all plugins again, and Maven Central refuses clients that ask too often
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-${{ hashFiles('scripts/test-maven.sh') }}
       - name: Capture, select and filter a multi-module Maven build
         run: bash scripts/test-maven.sh
 

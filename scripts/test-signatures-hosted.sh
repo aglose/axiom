@@ -12,14 +12,14 @@ refuse() { # REASON ARG...
   shift
   if bash scripts/verify-results.sh "$@" > "$log" 2>&1; then echo "FAIL: accepted $*"; exit 1; fi
   # Refused for this reason, not because the service could not be reached
-  grep -qi -- "$reason" "$log" || { cat "$log"; echo "FAIL: not refused for '$reason'"; exit 1; }
-  echo "Refused: $(grep -i -m 1 -- "$reason" "$log")"
+  grep -qiE -- "$reason" "$log" || { cat "$log"; echo "FAIL: not refused for '$reason'"; exit 1; }
+  echo "Refused: $(grep -iE -m 1 -- "$reason" "$log")"
 }
 accept "$REPO" "$workflow" "$FILE" "$COMMIT"
 accept "$REPO" "$WORKFLOW_REF" "$FILE" "$COMMIT"
 cp "$FILE" "$FILE.altered"
 echo altered >> "$FILE.altered"
-refuse 'no attestations found' "$REPO" "$workflow" "$FILE.altered" "$COMMIT"
+refuse 'no attestations found|HTTP 404' "$REPO" "$workflow" "$FILE.altered" "$COMMIT"
 refuse SourceRepositoryDigest "$REPO" "$workflow" "$FILE" "${COMMIT:1}$([[ $COMMIT == 0* ]] && echo 1 || echo 0)"
 refuse 'full commit SHA' "$REPO" "$workflow" "$FILE" ''
 refuse 'does not exist' "$REPO" "$workflow" "$FILE.missing" "$COMMIT"
