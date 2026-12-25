@@ -26,6 +26,7 @@ dependencies {
     // Optional test-framework listener hooks (compile-only so target repo versions are never overridden)
     compileOnly("junit:junit:4.13.2")
     compileOnly("org.junit.platform:junit-platform-launcher:1.11.3")
+    compileOnly("org.testng:testng:7.10.2")
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.11.3")

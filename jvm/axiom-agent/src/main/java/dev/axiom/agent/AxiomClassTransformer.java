@@ -38,7 +38,16 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         "kotlin/", "kotlinx/", "org/jetbrains/kotlin/", "_COROUTINE/", // the last: kotlinx.coroutines' stack-trace frames
         "org/robolectric/", "net/bytebuddy/", "io/mockk/", "org/mockito/",
         "androidx/test/", "com/android/tools/", "org/hamcrest/",
-        "org/slf4j/", "ch/qos/logback/"
+        "org/slf4j/", "ch/qos/logback/",
+        "org/testng/", "org/spockframework/", "spock/",
+        // Not Kotest's matchers and extensions, which read files and the environment for a test
+        "io/kotest/core/", "io/kotest/engine/", "io/kotest/runner/", "io/kotest/framework/", "io/kotest/common/",
+        "io/kotest/mpp/",
+        // How Groovy finds the method to call. Its helpers that read files for a test are elsewhere
+        "org/codehaus/groovy/reflection/", "org/codehaus/groovy/vmplugin/", "org/codehaus/groovy/runtime/m12n/",
+        "org/codehaus/groovy/runtime/callsite/", "groovy/lang/GroovyClassLoader",
+        // Kotest 5 looks for test classes with it in every run. A call from other code is a taint, see isClassGraph
+        "io/github/classgraph/", "nonapi/io/github/classgraph/"
     };
 
     private final List<String> includePrefixes;
@@ -81,6 +90,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         if (className == null || classfileBuffer == null) {
             return null;
         }
+        GroovyCalls.sawClass(className);
         ExternalCode.Origin origin = ExternalCode.Origin.UNKNOWN;
         try {
             if ("org/junit/runner/notification/RunNotifier".equals(className)) {
@@ -101,6 +111,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     : external == null || isComposeResourceAccessorClass(className)
                     ? ExternalCode.Origin.UNKNOWN : external.originOf(loader, className, protectionDomain);
             ClassReader cr = new ClassReader(classfileBuffer);
+            if (GroovyCalls.isMadeByGroovy(cr)) origin = ExternalCode.Origin.LIBRARY; // a call to `Table.value`, in `Table$value`
             if (external != null) noteUsesByLibraries(className, cr, origin);
             if (origin != ExternalCode.Origin.UNKNOWN && !needsLookupProbes(cr, loader, origin)) {
                 return null;
@@ -144,7 +155,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         if (isKotlinFileHelper(className)) return includePrefixes.isEmpty();
         for (String ignored : IGNORED_PREFIXES) {
             if (className.startsWith(ignored)) {
-                return false;
+                return className.startsWith("org/spockframework/mock/"); // makes proxies of the repository's types
             }
         }
         if (className.contains("$$Lambda") || className.contains("$MockitoMock$") || className.contains("$Subclass")) {
@@ -916,7 +927,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             }
         };
 
-        cr.accept(cv, 0);
+        cr.accept(ownCode && GroovyCalls.isGroovy(cr) ? new GroovyCalls(cv, cr) : cv, 0);
         return cw.toByteArray();
     }
 
@@ -1068,7 +1079,13 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 && (owner.startsWith("java/") || owner.startsWith("kotlin/"));
     }
 
+    /** Scans whole archives, so its caller cannot be told what it depends on. */
+    private static boolean isClassGraph(String owner) {
+        return "io/github/classgraph/ClassGraph".equals(owner);
+    }
+
     private static boolean isDirectArchiveLookupCall(String owner, String mName) {
+        if (isClassGraph(owner)) return true;
         if ("java/util/jar/JarFile".equals(owner) || "java/util/zip/ZipFile".equals(owner)) {
             return "entries".equals(mName)
                     || "stream".equals(mName)
