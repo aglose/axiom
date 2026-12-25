@@ -4,7 +4,7 @@ title: How It Works
 
 # How It Works
 
-Axiom replaces guesswork with a **3-stage deterministic proof pipeline** spanning pre-compile module planning, exact JVM bytecode witnessing, and warm isolated execution.
+Axiom uses a **3-stage witness-based pipeline** spanning pre-compile module planning, JVM bytecode and task-environment witnessing, and forked or Gradle-filtered test execution.
 
 [![Axiom architecture](architecture.svg)](architecture.svg)
 
@@ -14,16 +14,17 @@ Before invoking Gradle, `Stage1Selector` parses `settings.gradle(.kts)` and `bui
 
 - Supports multi-line `include(...)`, shared `projectDir`, `TYPESAFE_PROJECT_ACCESSORS`, dynamic `eachFile` module discovery (e.g., DuckDuckGo's 206 modules), and Groovy `project(':...')`.
 - Classifies every changed file conservatively (`NO_OP_NON_CODE`, `NO_OP_COMMENT_ONLY`, `BODY_ONLY_SAFE`, `ABI_OR_INLINE_PROPAGATE`, `RESOURCE_ONLY`, `BUILD_CONFIG_GLOBAL`).
-- Skips compiling downstream modules and unaffected peer composites unless an ABI signature, `inline fun`, `const val`, or build script changed.
+- Proposes which modules to prepare. The GitHub Action uses full preparation by default. Set `scoped-prep: true` to try the narrower plan with fallback checks.
 
-## Stage 2: Exact Bytecode Witness Engine
+## Stage 2: Bytecode & Environment Witness Engine
 
-Axiom injects a **5.3 KB zero-dependency bootstrap bridge** (`axiom-boot.jar`) into the JVM Bootstrap ClassLoader and attaches a **308 KB shaded ASM agent** (`axiom-agent-all.jar`, relocating `org.objectweb.asm` → `dev.axiom.shadow.asm` with `0` classpath clashes).
+Axiom injects a zero-dependency bootstrap bridge (`axiom-boot.jar`) into the JVM Bootstrap ClassLoader and attaches a shaded ASM agent (`axiom-agent-all.jar`, relocating `org.objectweb.asm` → `dev.axiom.shadow.asm` to avoid classpath clashes).
 
 ### Automatic Test Framework Hooks
 - **JUnit 4 & Robolectric 4.x:** Automatically instruments `RunNotifier` (`fireTestStarted`, `fireTestFailure`, `fireTestFinished`) and hooks `InstrumentationConfiguration$Builder.build()` to call `doNotAcquirePackage("dev.axiom.")`. Skips synthetic `$$robo$$*` trampoline entry probes while scanning moved bodies for `R$*`, `PUTSTATIC`, and taints.
-- **JUnit 5:** Registers a `TestExecutionListener` automatically via `META-INF/services`.
-- **Multi-thread / Coroutine Capture:** `AxiomProbes` uses a JVM-wide probe array, capturing method and resource hits from spawned `Dispatchers.IO`, `Dispatchers.Default`, and executor threads at L1-cache speed (~1 ns per hit).
+- **JUnit 5 / JUnit Platform:** Registers a `TestExecutionListener` automatically via `META-INF/services`.
+- **Unsupported engines:** TestNG and custom non-JUnit test runners that do not report through JUnit 4 `RunNotifier` or JUnit Platform `TestExecutionListener` are not hooked.
+- **Multi-thread / Coroutine Capture:** `AxiomProbes` uses a JVM-wide probe array, capturing method and resource hits from spawned `Dispatchers.IO`, `Dispatchers.Default`, and executor threads.
 
 ### Values Computed Once, Read by Later Tests
 
@@ -35,20 +36,21 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 - **Memoized statics:** a static field written outside a static initializer (a hand-written cache, a lazily created singleton, a fixture stored by `@BeforeAll`) is state one test leaves for the next. A test that reads it without writing it first inherits the whole witness of the test that wrote it.
 - **When it cannot be known:** tests that overlap on different threads of one JVM, a finish without a start, and readers of a class whose initializer was still running when a test ended are marked `[UNSEALED]` and never skipped.
 - **Code a method creates without running it:** a lambda, a coroutine body, a local or anonymous class, a method reference. When it runs is up to whoever holds it, and that can be after the test ended. A test that ran the method depends on that code too (`axiom snapshot` adds it, transitively, from the class files' `EnclosingMethod` and `invokedynamic` method handles).
-- **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture starts a new JVM every few test classes (4, or `-Daxiom.classesPerJvm`), and every witness also holds everything that ran earlier in that JVM: fixtures, earlier tests and earlier classes. That covers any value, however it is held, at the price of more tests selected; with one class per JVM fewer are, and the capture takes longer. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow.
+- **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture starts a new JVM every few test classes (4, or `-Daxiom.classesPerJvm`), and every witness also holds everything that ran earlier in that JVM: fixtures, earlier tests and earlier classes. That captures additional dependencies at the price of more tests selected; with one class per JVM fewer are, and the capture takes longer. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow.
 
 ### Canonical Semantic Atoms
 
-`AxiomCanonicalHasher` strips compiler noise (`LineNumberTable`, `LocalVariableTable`, constant-pool indices, timestamps) and hashes six semantic atom classes:
+`AxiomCanonicalHasher` strips compiler noise (`LineNumberTable`, `LocalVariableTable`, Kotlin `SourceDebugExtension`/`DebugMetadata`, Compose source-info metadata, constant-pool indices, timestamps) and hashes semantic atom classes:
 
 | Prefix | Meaning | What It Catches |
 |---|---|---|
-| `M:<cls>#<name><desc>` | Normalized method bytecode, control flow, try/catch, annotations | Any behavioral change inside an executed method (including `const val` / `inline fun` caller expansion) |
-| `H:<cls>` | Superclass, interfaces, modifiers, sorted vtable, `<clinit>` hash, static fields | Newly added subclass overrides, interface changes, and cached `<clinit>` static-initializer mutations across tests via `GETSTATIC` |
+| `M:<cls>#<name><desc>` | Normalized method bytecode, control flow, try/catch, annotations | Behavioral changes inside an executed method (including `const val` / `inline fun` caller expansion) |
+| `H:<cls>` | Superclass, interfaces, modifiers, sorted vtable, `<clinit>` hash, static fields, class annotations | Newly added subclass overrides, interface changes, and cached `<clinit>` static-initializer mutations across tests via `GETSTATIC` |
 | `F:<cls>#<field>` | Field descriptor, modifiers, constant initial value | Field layout and compile-time constant edits |
-| `R:compose:<key>` / `R:android:<type>:<key>` | Per-key XML values across all locales | Single string/plural edits without invalidating unrelated UI tests |
-| `ENV:robolectric` | All `AndroidManifest.xml`, `res/raw/*`, `assets/*`, and `composeResources/files/*` digests | Manifest and binary/JSON asset changes for Robolectric tests |
-| `TDECL:<fqcn>#<method>` | Concrete `@Test` declarations (JUnit 4/5, parameterized, `kotlin.test`) | Newly added or renamed tests in a PR (`NEW_TEST`) |
+| `R:compose:<key>` / `R:android:<type>:<key>` / `R:compose-file:<path>` | Per-key XML/drawable/font resources and Compose file reads | Single string/resource edits without invalidating unrelated UI tests |
+| `ENV:robolectric` / `ENV:android` | `AndroidManifest.xml`, `res/raw/*`, `assets/*`, and `composeResources/files/*` digests | Manifest and binary/JSON asset changes for Robolectric and APKSim agent captures |
+| `TASK:<id>` / `TASK_RES:<id>` | Per-task runtime classpath, library JARs, `R.jar` schema, launch JVM args/properties, env-override digest, and task filters | Dependency upgrades, JVM option edits, and Gradle test-task configuration changes (when `--manifest` is supplied) |
+| `TDECL:<fqcn>#<method>` / `TMEM:<task>\|<test>` | Concrete `@Test` declarations and per-task test membership | Newly added, renamed, inherited, or newly enabled tests (`NEW_TEST` / `NEW_TASK_MEMBER`) |
 
 ### Exact lookups, and taints for what cannot be tracked (`[UNSEALED]`)
 
@@ -58,10 +60,10 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 |---|---|---|
 | `Class.forName(name)` | `H:<class>` | The class is added, removed or changes shape. Classes outside the repository are trusted like any library code. |
 | `Class/ClassLoader.getResource*(name)`, `getSystemResource*` | `RES:<resource name>` | Any source file in the repository whose path ends with that name changes, appears or disappears (so a file that would shadow the resource counts too). |
-| `Files.read*` / `newInputStream` / `newBufferedReader` / `lines`, `FileInputStream`, `FileReader`, Kotlin `File.readText` / `readBytes` / `readLines` | `FILE:<repo path>` | The file's content changes, or it appears or disappears. |
+| `Files.readString` / `readAllLines` / `readAllBytes` / `newInputStream` / `newBufferedReader` / `lines`, `FileInputStream`, `FileReader`, Kotlin `File.readText` / `readBytes` / `readLines` | `FILE:<repo path>` | The file's content changes, or it appears or disappears. |
 | `ServiceLoader.load(service)` / `load(service, loader)` | `RES:META-INF/services/<service>` and `SVC:<service>` | A hand-written registration file for the service changes, appears or disappears, or the set of repository classes registered for it changes in any `META-INF/services/<service>` file, source or build output (so a registration generated by an annotation processor counts). Providers from libraries are trusted like any library code; a provider's own code is covered by its `M:`/`H:` atoms once it is instantiated. |
 
-`axiom snapshot` settles each lookup against the repository. A lookup that cannot be watched keeps its test `sealed=false`, and such a test is **never skipped**:
+`axiom snapshot` settles each lookup against the repository. An observed lookup that Axiom flags as untrackable keeps its test `sealed=false`, and such a test is **never skipped**:
 
 - a file outside the repository, other than `/etc/*`, `/proc/version` and `/proc/cmdline`, whose content is compared between the capture, the snapshot and the PR; or under a `build` directory (`FILE_OUTSIDE_REPO`, `FILE_IN_BUILD_DIR`);
 - a classpath resource that exists only as build output, with no byte-identical source file: generated, or rewritten by resource filtering (`RESOURCE_HAS_NO_SOURCE_FILE`);
@@ -69,9 +71,11 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 - a resource that was not found (except, with a manifest, the optional locale data that Android's own ICU looks for), or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
 - `ServiceLoader.load(ModuleLayer, ...)` (`REFLECTION_SERVICE_LOADER`) and `System.getenv` (`ENV_VAR_LOOKUP`), always.
 
-Files under `java.io.tmpdir` are scratch files the test wrote itself and are not recorded. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
+Files under `java.io.tmpdir` are treated as scratch files the test wrote itself and are not recorded. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
 
 Any previously failed test (`PREVIOUSLY_FAILED`) or zero-atom test (`EMPTY_WITNESS`) is likewise never skipped.
+
+Because instrumentation only hooks a finite set of JDK/Kotlin APIs and tracks in-JVM state, reads through unmodeled file APIs, uninstrumented reflection/proxies, external state, or unsupported engines can still miss changes. See [Selection Model & Limits](soundness.md#4-honest-limitations--recommended-rollout).
 
 ## Compact Binary Store (`.axb`) & Commit Deltas (`.axd`)
 
@@ -81,12 +85,15 @@ Any previously failed test (`PREVIOUSLY_FAILED`) or zero-atom test (`EMPTY_WITNE
 - **Load + Query:** **`109 ms`** load + **`0.26 ms` (`257 µs`)** `BitSet` union query.
 - **Atomic Main Advances:** `.axd` commit deltas store only upserted/removed atoms and re-run witnesses per merge commit.
 
-## Stage 3: Warm Isolated Execution (`AxiomRunner` & `AxiomDaemon`)
+## Stage 3: Forked Worker Runner, Local Daemon, or Gradle Filter
 
-Gradle `Test` tasks incur seconds of daemon coordination and worker startup even for 3 tests. `AxiomRunner` executes JUnit 4 and JUnit 5 tests directly from the exported `classpaths.tsv` manifest:
+Gradle `Test` tasks add daemon coordination and task-startup overhead even when only a few tests are selected. Axiom offers three ways to run selected tests:
 
-- **Worker JVMs launched like Gradle's:** one worker per `Test` task, started in the task's working directory with its classpath as the application class path and its system properties and JVM arguments, so relative paths, `getSystemResource`, ArchUnit freeze stores and `-ea` behave as under Gradle.
-- **LPT (Longest Processing Time) class-batch sharding** balances workers using recorded `duration_us` witnesses.
-- **Memory-aware:** workers are sized from the memory that is free, and paused or stopped while the run is short of it.
-- **Order-dependent classes** that fail after other classes in the same JVM are run again alone before they count as failed.
-- **Project Leyden `-XX:AOTCache` (JDK 25)** cuts cold selected runs to **`335–381 ms`**; **`AxiomDaemon`** keeps workers hot in memory for **`87 ms`** runs.
+- **`axiom run` (`AxiomRunner`):** Executes JUnit 4 (including Robolectric 4.x and JUnit 3) and JUnit 5 / JUnit Platform tests (including ArchUnit `@ArchTest` fields and `[engine:...]` unique IDs) directly from `classpaths.tsv`:
+  - **Worker JVMs launched like Gradle's:** one worker per `Test` task, started in the task's working directory with its classpath as the application class path, its system properties and JVM arguments, and hash-verified environment overrides from the owner-only `0600` `<manifest>.env` sidecar.
+  - **LPT (Longest Processing Time) class-batch sharding** balances workers using recorded `duration_us` witnesses.
+  - **Memory-aware:** workers are sized from available memory (and cgroup limits on Linux), and paused or preempted under memory pressure. Heavy classes (such as ArchUnit) run on a dedicated heavy heap.
+  - **Order-dependent retries:** classes that fail after other classes in the same JVM are retried alone before counting as failed.
+  - **Limits:** `axiom run` does not run TestNG, does not enforce Gradle `Test.include`, `TestFilter` include/exclude patterns, JUnit 4 categories, or closure `Spec`s (only `Test.exclude` and JUnit Platform tag/engine filters), and emits console logs, `--reconcile-out` TSV, and `--metrics-out` metrics rather than JUnit XML or HTML reports.
+- **`axiom daemon` / `axiom daemon-run` (`AxiomDaemon`):** Keeps per-task class loaders warm in-process on localhost for fast local edit-test loops on pure-JVM modules (measured at ~87 ms for 3 tests on HomeSafe; uses the daemon's own working directory and JVM arguments, so prefer `axiom run` in CI).
+- **Gradle-native filtering (`axiom-filter.init.gradle.kts`):** Runs selected tests inside Gradle's own `Test` tasks (`--gradle-filter-out` / `--gradle-tasks-out`) when you need JUnit XML/HTML reports, coverage, or Gradle's own test filters and listeners.

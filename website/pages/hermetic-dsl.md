@@ -4,7 +4,7 @@ title: Hermetic DSL
 
 # Opt-In Hermetic DSL (`axiom-dsl`)
 
-Axiom works on **existing Kotlin, Java, JUnit 4, JUnit 5, and Robolectric tests with zero code changes**. For new unit tests where you want deterministic clocks, zero-ByteBuddy interface fakes, and sub-millisecond cold startup, `jvm/axiom-dsl` provides a lightweight opt-in DSL (`8 KB` JAR).
+Axiom works on **existing Kotlin, Java, JUnit 4, JUnit 5, and Robolectric tests with zero code changes**. For new unit tests where you want deterministic clocks and zero-ByteBuddy interface fakes without mocking-framework startup overhead, `jvm/axiom-dsl` provides a lightweight opt-in DSL (`axiom-dsl` JAR).
 
 ## `@UnitProof` & `AxiomClock`
 
@@ -46,4 +46,4 @@ assertEquals(72, api.currentTempF("19103"))
 assertEquals(1, fake.callCount("currentTempF"))
 ```
 
-Because `AxiomFakes` uses standard `java.lang.reflect.Proxy` with no runtime bytecode generation, tests stay hermetic, AOT-cache friendly, and execute in single-digit milliseconds.
+Because `AxiomFakes` uses standard `java.lang.reflect.Proxy` with no runtime bytecode generation, tests stay lightweight and avoid mocking-framework class-generation overhead.
