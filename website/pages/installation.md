@@ -7,16 +7,16 @@ title: Installation
 Axiom ships as a single self-contained bundle containing:
 
 - `bin/axiom` — zero-dependency native Rust CLI
-- `libexec/axiom-agent-all.jar` — 308 KB shaded ASM bytecode agent + runner + store
-- `libexec/axiom-boot.jar` — 5.3 KB Bootstrap-ClassLoader probe bridge
+- `libexec/axiom-agent-all.jar` — shaded ASM bytecode agent, selector, store, and test runner
+- `libexec/axiom-boot.jar` — Bootstrap-ClassLoader probe bridge
 - `libexec/axiom-dsl-*.jar` — optional `@UnitProof` / `AxiomFakes` hermetic DSL
 - `gradle/*.init.gradle.kts` — zero-touch Gradle init scripts
 
 ## Requirements
 
-- **JVM:** JDK 17+ (JDK 21+ recommended; **JDK 25** enables Project Leyden `-XX:AOTCache` for ~335 ms cold test runs)
+- **JVM:** JDK 17+ (JDK 21+ recommended)
 - **OS:** macOS Apple Silicon (`aarch64-apple-darwin`) or Linux x86_64 (`x86_64-unknown-linux-gnu`)
-- **Gradle:** Gradle 7.x, 8.x, or 9.x (including Configuration Cache and Isolated Projects)
+- **Gradle:** CI uses 8.14.2. Check the init scripts with your project’s Gradle version and plugins before enabling selection. The build-status script requires Gradle 8.1 or later.
 
 ## Homebrew (macOS & Linux)
 
