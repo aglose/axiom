@@ -124,7 +124,8 @@ class CaptureInventoryTest {
                 """.formatted(jar("org.jacoco.agent.rt.RT"), root.resolve("partial.exec")), java.nio.file.StandardOpenOption.APPEND);
         Path ids = root.resolve("ids");
         Files.writeString(ids, ":test\texample.RateTest#price\n");
-        String[] args = {"-I", script("filter"), "-Daxiom.selected.file=" + ids, "test"};
+        String[] args = {"-I", script("filter"), "-Daxiom.selected.file=" + ids, "test",
+                "-Daxiom.filter.strict=true", "-Daxiom.filter.requireAll=true"};
         String output = gradle(args).build().getOutput();
         assertTrue(output.contains("partial run"), output);
         assertTrue(output.contains("observed price"), output);
@@ -134,7 +135,7 @@ class CaptureInventoryTest {
         assertTrue(xml.contains("tests=\"2\""), xml);
         assertFalse(xml.contains("tax"), xml);
         Files.writeString(ids, ":test\texample.RateTest#price\n:test\texample.RateTest#missing\n");
-        assertTrue(gradle(args).buildAndFail().getOutput().contains("Gradle did not report requested tests"));
+        assertTrue(gradle(args).buildAndFail().getOutput().contains("Gradle did not report 1 selected test(s)"));
         Files.writeString(ids, ":test\texample.RateTest#missing\n");
         assertTrue(gradle(args).buildAndFail().getOutput().contains("missing"));
         Files.writeString(ids, ":absentTask\texample.RateTest#price\n");
@@ -178,7 +179,7 @@ class CaptureInventoryTest {
                 test { useTestNG() }
                 """, java.nio.file.StandardOpenOption.APPEND);
         String[] args = {"-I", script("filter"), "-Daxiom.selected.file=" + ids, "test"};
-        assertTrue(gradle(args).buildAndFail().getOutput().contains("TestNG"));
+        assertTrue(gradle(args).build().getOutput().contains("test framework TestNG, which Axiom does not support. Running all"));
         Files.writeString(root.resolve("build.gradle"), "test { useJUnitPlatform() }\n",
                 java.nio.file.StandardOpenOption.APPEND);
         Path services = Files.createDirectories(root.resolve("src/test/resources/META-INF/services"));
