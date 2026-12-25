@@ -106,6 +106,8 @@ class SelectSpeedEquivalenceTest {
     private static int sameAtoms(byte[] bytecode, String what) {
         String text = new String(bytecode, StandardCharsets.ISO_8859_1);
         if (text.contains("SourceDebugExtension;") || text.contains("DebugMetadata;")) return 0;
+        // Later versions also hash these two attributes (see CaptureBoundariesTest)
+        if (text.contains("RuntimeVisibleParameterAnnotations") || text.contains("AnnotationDefault")) return 0;
         Map<String, String> expected = new LinkedHashMap<>();
         Throwable expectedFailure = null;
         try {

@@ -54,21 +54,6 @@ class ShadowInitCaptureTest {
     }
 
     @Test
-    void captureHistorySeparatesClassesWhoseWitnessesInheritedEarlierClasses() throws Exception {
-        Path project = project("");
-        Path history = Files.createDirectory(tmp.resolve("history"));
-        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
-                .digest(project.toRealPath().toString().getBytes(StandardCharsets.UTF_8)), 0, 4);
-        Files.writeString(history.resolve("root_" + hash + "_test.jsonl"), """
-                {"test":"app.C0Test#runs","atoms":["H:app/C0Test"]}
-                {"test":"app.C1Test#runs","atoms":["H:app/C0Test","H:app/C1Test"]}
-                """);
-        assertEquals(CLASSES, capture(project, "-Daxiom.capture.history=" + history).size());
-        assertEquals(CLASSES, jvms(project).size());
-        assertEquals(CLASSES, dev.axiom.cli.AxiomMain.readWitnesses(tmp.resolve("witness"), null).records().size());
-    }
-
-    @Test
     void parallelClassesGetAJvmEachAndOptionsFromTheEnvironmentAreKept() throws Exception {
         Path project = project("""
                 systemProperty 'junit.jupiter.execution.parallel.enabled', 'true'
@@ -100,6 +85,184 @@ class ShadowInitCaptureTest {
             assertFalse(args.contains("TieredStopAtLevel"), args);
             assertFalse(args.contains("-XX:ReservedCodeCacheSize=240m"), args);
         }
+    }
+
+    /**
+     * One build, captured once: a module whose tests look at files, a directory and a proxy that a
+     * downloaded library makes, one under the Vintage engine, and one that runs in parallel.
+     */
+    @Test
+    void aCaptureSealsEveryTestAndEachChangeSelectsTheTestsThatSawIt() throws Exception {
+        Path m2 = tmp.resolve("m2");
+        Path framework = library(m2.resolve("org/robolectric/android-all/14/android-all-14.jar"), "android.content.Context", """
+                package android.content;
+                import java.io.File;
+                public class Context {
+                    public static int packages() {
+                        Runnable r = (Runnable) java.lang.reflect.Proxy.newProxyInstance(Context.class.getClassLoader(),
+                                new Class<?>[] {Runnable.class}, (p, m, a) -> null);
+                        r.run();
+                        new File("build/generated").listFiles();
+                        return new File("/apex").exists() ? new File("/apex").listFiles().length : 0;
+                    }
+                }
+                """);
+        Path client = library(m2.resolve("com/example/client/1/client-1.jar"), "client.Client", """
+                package client;
+                import java.lang.annotation.*;
+                public class Client {
+                    @Retention(RetentionPolicy.RUNTIME) public @interface Get { String value(); }
+                    @SuppressWarnings("unchecked") public static <T> T create(Class<T> api) {
+                        return (T) java.lang.reflect.Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[] {api},
+                                (p, m, a) -> m.getAnnotation(Get.class).value());
+                    }
+                }
+                """);
+        Path root = Files.createDirectories(tmp.resolve("project"));
+        Files.writeString(root.resolve("settings.gradle"), "include 'app', 'old', 'par'\n");
+        String jupiter = jars("jupiter", "junit-platform", "opentest4j", "apiguardian");
+        String junit4 = jars("junit-4", "hamcrest");
+        Path app = module(root, "app", jupiter + ", '" + framework + "', '" + client + "'", "useJUnitPlatform()");
+        module(root, "old", jars("junit-platform", "opentest4j", "apiguardian") + ", " + junit4 + ", '"
+                + System.getProperty("axiom.test.vintageEngine") + "'", "useJUnitPlatform()");
+        module(root, "par", jupiter, "useJUnitPlatform()\n"
+                + "systemProperty 'junit.jupiter.execution.parallel.enabled', 'true'\n"
+                + "systemProperty 'junit.jupiter.execution.parallel.mode.default', 'concurrent'\n");
+        Files.writeString(Files.createDirectories(app.resolve("config")).resolve("rates.txt"), "1");
+        Files.createDirectories(app.resolve("build/generated"));
+        String api = "package app; public interface Api { @client.Client.Get(\"/rates\") String rates(); }\n";
+        source(root, "app", "Api", api);
+        source(root, "app", "ScratchTest", """
+                package app;
+                import java.nio.file.*;
+                class ScratchTest {
+                    @org.junit.jupiter.api.io.TempDir Path dir;
+                    @org.junit.jupiter.api.Test void t() throws Exception {
+                        Path f = Files.writeString(dir.resolve("a"), "x");
+                        if (!Files.exists(f) || !Files.readString(f).equals("x") || f.toFile().length() != 1
+                                || dir.toFile().listFiles().length != 1) throw new AssertionError();
+                    }
+                }
+                """);
+        source(root, "app", "ConfigTest", """
+                package app;
+                import java.nio.file.*;
+                class ConfigTest {
+                    @org.junit.jupiter.api.Test void t() throws Exception {
+                        if (Files.exists(Path.of("config/rates.txt"))) Files.readString(Path.of("./config/rates.txt"));
+                    }
+                }
+                """);
+        source(root, "app", "ListingTest", """
+                package app;
+                class ListingTest {
+                    @org.junit.jupiter.api.Test void t() { new java.io.File("config").listFiles(java.io.File::isFile); }
+                }
+                """);
+        source(root, "app", "ClientTest", """
+                package app;
+                class ClientTest {
+                    @org.junit.jupiter.api.Test void t() {
+                        if (client.Client.create(Api.class).rates().isEmpty()) throw new AssertionError();
+                    }
+                }
+                """);
+        source(root, "app", "FrameworkTest", """
+                package app;
+                class FrameworkTest { @org.junit.jupiter.api.Test void t() { android.content.Context.packages(); } }
+                """);
+        source(root, "old", "PriceTest", """
+                package app;
+                import org.junit.runners.Parameterized;
+                @org.junit.runner.RunWith(Parameterized.class)
+                public class PriceTest {
+                    @Parameterized.Parameters(name = "{0}") public static Object[] names() { return new Object[] {"a", "b"}; }
+                    public PriceTest(String name) { }
+                    @org.junit.Test public void t() { }
+                }
+                """);
+        source(root, "par", "TogetherTest", """
+                package app;
+                import java.util.concurrent.*;
+                class TogetherTest {
+                    static final CyclicBarrier ALL = new CyclicBarrier(2);
+                    @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2})
+                    void t(int i) throws Exception { ALL.await(60, TimeUnit.SECONDS); }
+                }
+                """);
+
+        Path manifest = tmp.resolve("classpaths.tsv");
+        List<String> witnesses = capture(root, "-I", initScript("axiom-export.init.gradle.kts").toString(),
+                "-Dmaven.repo.local=" + m2, "-Daxiom.classesPerJvm=1", "-Daxiom.manifest=" + manifest, "axiomExportClasspath");
+
+        // One record per invocation, whoever reported it, and one per invocation that overlapped another
+        List<String> ids = witnesses.stream().map(l -> l.substring(9, l.indexOf('"', 9))).sorted().toList();
+        assertEquals(List.of("app.ClientTest#t", "app.ConfigTest#t", "app.FrameworkTest#t", "app.ListingTest#t",
+                "app.PriceTest#t[a]", "app.PriceTest#t[b]", "app.ScratchTest#t", "app.TogetherTest#t", "app.TogetherTest#t"), ids);
+
+        Path golden = tmp.resolve("golden.axg");
+        Path unsealed = tmp.resolve("unsealed.tsv");
+        dev.axiom.cli.AxiomMain.runSnapshot(root, tmp.resolve("witness"), golden, null, unsealed, true, manifest);
+        for (String line : Files.readAllLines(unsealed)) {
+            assertTrue(line.startsWith("app.TogetherTest#t") || line.startsWith("#") || !line.contains("app."), line);
+        }
+        var rows = dev.axiom.runner.AxiomRunner.readManifest(manifest);
+        assertEquals(Set.of("app.TogetherTest#t"), selected(root, golden, rows));
+
+        Path rates = app.resolve("config/rates.txt");
+        Files.writeString(rates, "2");
+        assertEquals(Set.of("app.TogetherTest#t", "app.ConfigTest#t"), selected(root, golden, rows));
+        Files.writeString(rates, "1");
+        Files.writeString(app.resolve("config/more.txt"), "");
+        assertEquals(Set.of("app.TogetherTest#t", "app.ListingTest#t"), selected(root, golden, rows));
+        Files.delete(app.resolve("config/more.txt"));
+        Path changed = Files.writeString(Files.createDirectories(tmp.resolve("changed")).resolve("Api.java"), api.replace("/rates", "/prices"));
+        assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null, "-cp", client.toString(),
+                "-d", app.resolve("build/classes/java/test").toString(), changed.toString()));
+        assertEquals(Set.of("app.TogetherTest#t", "app.ClientTest#t"), selected(root, golden, rows));
+    }
+
+    private static Set<String> selected(Path root, Path golden, java.util.Map<String, dev.axiom.runner.AxiomRunner.ModuleClasspath> rows)
+            throws Exception {
+        return Set.copyOf(dev.axiom.cli.AxiomMain.computeSelection(root, golden, null, rows).toRun());
+    }
+
+    private static void source(Path root, String module, String name, String text) throws Exception {
+        Files.writeString(Files.createDirectories(root.resolve(module + "/src/test/java/app")).resolve(name + ".java"), text);
+    }
+
+    private static Path module(Path root, String name, String jars, String testConfig) throws Exception {
+        Path dir = Files.createDirectories(root.resolve(name));
+        Files.writeString(dir.resolve("build.gradle"), """
+                plugins { id 'java' }
+                dependencies { testImplementation files(%s) }
+                tasks.named('test', Test) {
+                %s
+                }
+                """.formatted(jars, testConfig));
+        return dir;
+    }
+
+    /** The jars of this JVM's class path whose file name starts with one of {@code names}, as arguments of files(). */
+    private static String jars(String... names) {
+        return Stream.of(System.getProperty("java.class.path").split(java.io.File.pathSeparator))
+                .filter(p -> Stream.of(names).anyMatch(n -> Path.of(p).getFileName().toString().contains(n) && p.endsWith(".jar")))
+                .map(p -> "'" + p + "'").collect(java.util.stream.Collectors.joining(", "));
+    }
+
+    private Path library(Path jar, String type, String text) throws Exception {
+        Path dir = Files.createDirectories(tmp.resolve("library-" + type));
+        String name = type.substring(type.lastIndexOf('.') + 1) + ".java";
+        assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null, "--release", "17",
+                "-d", dir.toString(), Files.writeString(tmp.resolve(name), text).toString()));
+        Files.createDirectories(jar.getParent());
+        try (var out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar)); Stream<Path> files = Files.walk(dir)) {
+            for (Path f : files.filter(Files::isRegularFile).toList()) {
+                out.putNextEntry(new java.util.zip.ZipEntry(dir.relativize(f).toString()));
+                Files.copy(f, out);
+            }
+        }
+        return jar;
     }
 
     private List<String> capture(Path project, String... more) throws Exception {

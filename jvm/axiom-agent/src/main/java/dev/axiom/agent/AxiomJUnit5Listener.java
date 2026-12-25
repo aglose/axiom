@@ -13,12 +13,16 @@ import org.junit.platform.launcher.TestPlan;
  */
 public final class AxiomJUnit5Listener implements TestExecutionListener {
 
+    /** By unique id: invocations of a parameterized test share the id their witness is written under. */
     private final ConcurrentHashMap<String, Long> startNanos = new ConcurrentHashMap<>();
+    /** This listener belongs to a launcher that a test started: its tests are part of that test. */
+    private volatile boolean nested;
 
     @Override
     public void testPlanExecutionStarted(TestPlan testPlan) {
         // Discovery is over: test code it ran belongs to every test of the plan
-        AxiomProbes.beginPlan();
+        nested = !AxiomProbes.beginPlan();
+        if (nested) return;
         if (parallelEnabled(testPlan)) AxiomProbes.markConcurrent();
     }
 
@@ -36,25 +40,27 @@ public final class AxiomJUnit5Listener implements TestExecutionListener {
 
     @Override
     public void testPlanExecutionFinished(TestPlan testPlan) {
-        AxiomProbes.endPlan();
+        if (!nested) AxiomProbes.endPlan();
     }
 
     @Override
     public void executionStarted(TestIdentifier id) {
-        if (!id.isTest()) return;
-        String key = canonicalId(id);
-        startNanos.put(key, System.nanoTime());
-        AxiomProbes.beginTest(key);
+        if (!id.isTest() || nested) return;
+        // The Vintage engine passes on what the RunNotifier hook has reported, with the parameters of
+        // the test left out of its name: one test, one witness
+        if (id.getUniqueId().contains("[engine:junit-vintage]") && AxiomJUnit4Bridge.reportsCurrentTest()) return;
+        startNanos.put(id.getUniqueId(), System.nanoTime());
+        AxiomProbes.beginTest(canonicalId(id));
     }
 
     @Override
     public void executionFinished(TestIdentifier id, TestExecutionResult result) {
         if (!id.isTest()) return;
-        String key = canonicalId(id);
-        Long start = startNanos.remove(key);
-        long durationUs = start != null ? Math.max(1L, (System.nanoTime() - start) / 1_000L) : 0L;
+        Long start = startNanos.remove(id.getUniqueId());
+        if (start == null) return; // not started here, see executionStarted
+        long durationUs = Math.max(1L, (System.nanoTime() - start) / 1_000L);
         boolean passed = result.getStatus() == TestExecutionResult.Status.SUCCESSFUL;
-        AxiomProbes.endTest(key, passed, durationUs);
+        AxiomProbes.endTest(canonicalId(id), passed, durationUs);
     }
 
     private static String canonicalId(TestIdentifier id) {

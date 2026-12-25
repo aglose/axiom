@@ -286,7 +286,8 @@ class AxiomSoundnessSuiteTest {
         assertTrue(json.contains("\"sealed\":false"));
         assertTrue(json.contains("CLASSPATH_RESOURCE_LOOKUP"), "a resource that is not found has nothing to track: taint");
         assertTrue(json.contains("ENV_VAR_LOOKUP"));
-        assertTrue(json.contains("FILE|"), "temporary reads must be settled against the checkout");
+        assertFalse(json.contains("FILESYSTEM_READ"), "a scratch file under java.io.tmpdir is not a dependency");
+        assertFalse(json.contains("\"lookups\":[\""), "and is not recorded as a lookup either");
 
         // AxiomMain NEVER skips a tainted test, even with 0 changed atoms
         Path repo = temp.resolve("repo");

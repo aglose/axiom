@@ -471,6 +471,15 @@ public final class Stage1Selector {
             }
         }
 
+        // Directories whose listing a test depends on, as a prefix of the paths below them
+        for (String key : indexedGolden != null ? java.util.Arrays.asList(indexedGolden.atomKeys)
+                : golden != null ? golden.atoms().keySet() : Set.<String>of()) {
+            if (key.startsWith("TYPE:")) dynamicResourceOrFilePaths.add(key.substring(5));
+            if (key.startsWith("DIR:") || key.startsWith("TREE:")) {
+                dynamicResourceOrFilePaths.add(key.substring(key.indexOf(':') + 1) + "/");
+            }
+        }
+
         boolean globalInvalidation = false;
         if (graph.modules().isEmpty()) {
             globalInvalidation = true;
@@ -897,6 +906,7 @@ public final class Stage1Selector {
                 if (!tracked.isEmpty() && (norm.endsWith("/" + tracked) || norm.equals(tracked))) {
                     return false;
                 }
+                if (tracked.endsWith("/") && (tracked.equals("./") || norm.startsWith(tracked))) return false;
             }
         }
         return lower.endsWith(".md")

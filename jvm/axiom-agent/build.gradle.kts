@@ -14,8 +14,8 @@ dependencies {
         // Keep compile-time annotations off the target application's class path.
         exclude(group = "com.google.errorprone", module = "error_prone_annotations")
     }
-    implementation("org.ow2.asm:asm:9.7.1")
-    implementation("org.ow2.asm:asm-commons:9.7.1")
+    implementation("org.ow2.asm:asm:9.11.1")
+    implementation("org.ow2.asm:asm-commons:9.11.1")
 
     // Optional test-framework listener hooks (compile-only so target repo versions are never overridden)
     compileOnly("junit:junit:4.13.2")

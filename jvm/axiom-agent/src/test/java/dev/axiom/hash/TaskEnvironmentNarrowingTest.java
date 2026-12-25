@@ -1178,7 +1178,7 @@ class TaskEnvironmentNarrowingTest {
             assertTrue(rawJarBytes.length > 0);
             AxiomProbes.endTest("demo.ProbeCaller#tReadAllBytesTmpJar", true, 100L);
 
-            // Case 26: Deeply nested DAG ConstantDynamic (9 levels x 3 shared refs) must NOT trigger
+            // Case 26: Deeply nested DAG ConstantDynamic (9 levels x 2 shared refs) must NOT trigger
             // MethodTooLargeException, must emit a single taint, and must execute cleanly
             AxiomProbes.beginTest("demo.ProbeCaller#tDeepCondy");
             Object condyResult = callerCls.getMethod("callDeepCondy").invoke(null);
@@ -2048,7 +2048,8 @@ class TaskEnvironmentNarrowingTest {
         condyBsmMethod.visitMaxs(0, 0);
         condyBsmMethod.visitEnd();
 
-        // callDeepCondy() -> Object (9-level 3-way shared-DAG ConstantDynamic wrapping a sensitive handle)
+        // callDeepCondy() -> Object (9-level 2-way shared-DAG ConstantDynamic wrapping a sensitive handle).
+        // ASM refuses a constant that expands to more than 4096 nested ones
         MethodVisitor m29 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callDeepCondy",
                 "()Ljava/lang/Object;", null, null);
         m29.visitCode();
@@ -2059,7 +2060,7 @@ class TaskEnvironmentNarrowingTest {
                 "(Ljava/io/File;Ljava/lang/String;)V", false);
         for (int i = 0; i < 9; i++) {
             nested = new org.objectweb.asm.ConstantDynamic(
-                    "c" + i, "Ljava/lang/Object;", condyBsm, nested, nested, nested);
+                    "c" + i, "Ljava/lang/Object;", condyBsm, nested, nested, "leaf");
         }
         m29.visitLdcInsn(nested);
         m29.visitInsn(Opcodes.ARETURN);

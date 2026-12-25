@@ -86,9 +86,9 @@ public final class AxiomAgent {
         ExternalCode external = "class".equalsIgnoreCase(isolation.trim()) && includePrefixes.isEmpty()
                 ? ExternalCode.of(opts.get("extB64")) : null;
         if (external != null) AxiomProbes.externalCodeUnprobed();
-        inst.addTransformer(
-                new AxiomClassTransformer(includePrefixes, debug, opts.get("env"), external),
-                inst.isRetransformClassesSupported());
+        AxiomClassTransformer transformer = new AxiomClassTransformer(includePrefixes, debug, opts.get("env"), external);
+        AxiomProbes.configureContracts(transformer::contractOf);
+        inst.addTransformer(transformer, inst.isRetransformClassesSupported());
 
         // Only isolated, unfiltered captures can attest that an optional ArchUnit dependency
         // stayed dormant. Register the transformer before inspecting already-loaded classes.

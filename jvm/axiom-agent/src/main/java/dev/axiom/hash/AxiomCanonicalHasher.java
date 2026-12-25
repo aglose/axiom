@@ -1470,6 +1470,21 @@ public final class AxiomCanonicalHasher {
                         return deterministicAnnotationVisitor(out);
                     }
 
+                    // What a proxy's handler reads of the interface (Retrofit's @Query), and an annotation's
+                    // default. Annotations that reflection does not see, such as nullability, stay out
+                    @Override
+                    public AnnotationVisitor visitParameterAnnotation(int parameter, String desc, boolean visible) {
+                        if (!visible) return null;
+                        writeStr("PANN:" + parameter + ":" + desc);
+                        return deterministicAnnotationVisitor(out);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitAnnotationDefault() {
+                        writeStr("ANN_DEFAULT");
+                        return deterministicAnnotationVisitor(out);
+                    }
+
                     @Override public void visitInsn(int opcode) { writeInt(opcode); }
                     @Override public void visitIntInsn(int opcode, int operand) { writeInt(opcode); writeInt(operand); }
                     @Override public void visitVarInsn(int opcode, int varIndex) { writeInt(opcode); writeInt(varIndex); }

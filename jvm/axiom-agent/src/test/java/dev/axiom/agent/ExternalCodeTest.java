@@ -52,6 +52,10 @@ class ExternalCodeTest {
                     new Class<?>[]{Runnable.class}, (proxy, method, args) -> method.getDeclaredAnnotations());
         }
 
+        public boolean hasCache() {
+            return new java.io.File("/data/cache").exists();
+        }
+
         public String env() {
             return System.getenv("AXIOM_NO_SUCH_VARIABLE");
         }
@@ -176,7 +180,7 @@ class ExternalCodeTest {
         AxiomProbes.beginTest("demo.LibTest#proxy");
         lib.getClass().getMethod("proxy").invoke(lib);
         AxiomProbes.endTest("demo.LibTest#proxy", true, 5L);
-        assertTrue(Files.readAllLines(out).get(2).contains("DYNAMIC_PROXY"));
+        assertTrue(Files.readAllLines(out).get(2).contains("\"taints\":[]"), "a proxy of a JDK interface needs nothing");
         assertEquals(java.util.ArrayList.class, loaded, "the arguments of Class.forName are unchanged");
         List<String> lines = Files.readAllLines(out);
         assertTrue(lines.get(0).contains("CLASS|java.util.ArrayList|"), lines.get(0));
@@ -198,6 +202,7 @@ class ExternalCodeTest {
         String text = new String(instrumented, StandardCharsets.ISO_8859_1);
         assertFalse(text.contains("ENV_VAR_LOOKUP"));
         assertTrue(text.contains("recordClassLookup"));
+        assertFalse(text.contains("recordProxy") || text.contains("recordFile"));
     }
 
     @Test

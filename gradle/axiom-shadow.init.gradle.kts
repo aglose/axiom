@@ -28,33 +28,6 @@ class AxiomResults(private val file: File, directory: String, task: String) :
     }
 }
 
-// Read the previous capture, never the current run. If at least half the observed test classes
-// inherited witnesses from other classes, separate their workers. Unknown history keeps the
-// configured cap. This never drops dependencies from a witness or increases the build's cap.
-class AxiomCaptureHistory {
-    fun limit(file: File, cap: Long): Long {
-        if (!file.isFile || cap <= 1) return cap
-        val classes = mutableSetOf<String>()
-        val inherited = mutableSetOf<String>()
-        val id = Regex(""""test":"([^"#]+)#""")
-        val header = Regex(""""H:([^"]+)"""")
-        return try {
-            file.forEachLine { line ->
-                val owner = id.find(line)?.groupValues?.get(1)?.replace('.', '/') ?: return@forEachLine
-                if (classes.add(owner) && header.findAll(line).any {
-                        val observed = it.groupValues[1]
-                        observed != owner && observed in classes
-                    }) {
-                    inherited.add(owner)
-                }
-            }
-            if (classes.size >= 2 && inherited.size * 2 >= classes.size) 1L else cap
-        } catch (e: java.io.IOException) {
-            cap
-        }
-    }
-}
-
 gradle.lifecycle.beforeProject {
     val axiomHome = System.getProperty("axiom.home")
         ?: System.getenv("AXIOM_HOME")
@@ -83,7 +56,6 @@ gradle.lifecycle.beforeProject {
         ?: System.getenv("AXIOM_CLASSES_PER_JVM")
         ?: "4").trim().toLongOrNull()?.takeIf { it > 0L }
         ?: error("axiom.classesPerJvm must be a positive number")
-    val history = System.getProperty("axiom.capture.history") ?: System.getenv("AXIOM_CAPTURE_HISTORY")
     val moduleDir = project.projectDir.absolutePath
     val axiomDebug = System.getProperty("axiom.debug")
         ?: System.getenv("AXIOM_DEBUG")
@@ -199,11 +171,7 @@ gradle.lifecycle.beforeProject {
                         config.isFile && config.inputStream().use { java.util.Properties().apply { load(it) } }
                             .getProperty(parallelKey)?.trim().toBoolean()
                     }
-                val perJvm = when {
-                    parallel -> 1L
-                    history.isNullOrBlank() -> axiomClassesPerJvm
-                    else -> AxiomCaptureHistory().limit(File(history, File(witnessFilePath).name), axiomClassesPerJvm)
-                }
+                val perJvm = if (parallel) 1L else axiomClassesPerJvm
                 test.forkEvery = if (own > 0L) minOf(own, perJvm) else perJvm
                 System.setProperty(buildForkEveryKey, "$own:${test.forkEvery}")
             }

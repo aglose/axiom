@@ -157,7 +157,8 @@ class ExactLookupTest {
         // With a link before "..", the file read is not the one this path is shortened to
         AxiomProbes.configureOutput(repo.resolve("dots.jsonl"));
         AxiomProbes.beginTest(TEST_ID);
-        AxiomProbes.recordFileRead("/etc/ssl/../axiom-no-such-file", "org/lib/Os#name");
+        Path link = Files.createSymbolicLink(repo.resolve("ssl"), Path.of("/etc/ssl"));
+        AxiomProbes.recordFileRead(link + "/../axiom-no-such-file", "org/lib/Os#name");
         AxiomProbes.endTest(TEST_ID, true, 10L);
         assertFalse(AxiomMain.readWitnesses(repo.resolve("dots.jsonl"), repo).records().get(TEST_ID).sealed());
         Path golden = snapshot(Files.readString(repo.resolve("rec.jsonl")));
