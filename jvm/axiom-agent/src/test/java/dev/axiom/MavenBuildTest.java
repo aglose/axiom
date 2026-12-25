@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import dev.axiom.boot.AxiomProbes;
 import dev.axiom.cli.AxiomMain;
 import dev.axiom.hash.AxiomCanonicalHasher;
+import dev.axiom.hash.DynamicAtoms;
 import dev.axiom.hash.TaskEnvironments;
 import dev.axiom.runner.AxiomRunner;
 import java.nio.charset.StandardCharsets;
@@ -90,6 +91,23 @@ class MavenBuildTest {
         assertTrue(sealed("rates/table.txt"));
         Files.delete(repo.resolve("rates/pom.xml"));
         assertTrue(sealed("rates/target/generated.txt"), "a source directory that is named target");
+    }
+
+    /** Gradle builds have these too: such a file or directory was tracked before there was support for Maven. */
+    @Test
+    void theMavenProjectThatIsTestDataHasNoBuildOutput() throws Exception {
+        for (String sample : List.of("rates/src/test/resources/sample", "rates/src/integrationTest/resources/sample")) {
+            Path target = Files.createDirectories(repo.resolve(sample).resolve("target"));
+            Files.writeString(target.resolveSibling("pom.xml"), "<project/>");
+            Files.writeString(target.resolve("table.txt"), "1");
+            assertTrue(sealed(sample + "/target/table.txt"));
+
+            String tree = "TREE:" + AxiomProbes.encodeField(sample);
+            var stats = AxiomCanonicalHasher.hashRepositoryWithStats(repo, null);
+            var before = DynamicAtoms.compute(repo, List.of(tree), stats);
+            Files.writeString(target.resolve("added.txt"), "1");
+            assertNotEquals(before, DynamicAtoms.compute(repo, List.of(tree), stats), "a test that lists the sample sees the new file");
+        }
     }
 
     private boolean sealed(String file) throws Exception {

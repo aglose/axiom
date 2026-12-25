@@ -24,6 +24,7 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.RecursiveAction;
 import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
@@ -371,11 +372,16 @@ public final class AxiomCanonicalHasher {
 
     /**
      * Whether {@code dir} holds the build outputs of a Maven module: a {@code target} directory beside a
-     * {@code pom.xml}. Any other directory of that name can be source.
+     * {@code pom.xml}. Any other directory of that name can be source, and so is one in a project that is test
+     * data ({@code src/test/resources/sample/pom.xml}).
      */
     static boolean isMavenOutputDir(Path dir) {
-        return dir.endsWith("target") && Files.isRegularFile(dir.resolveSibling("pom.xml"));
+        if (!dir.endsWith("target") || !Files.isRegularFile(dir.resolveSibling("pom.xml"))) return false;
+        String path = dir.toString().replace('\\', '/');
+        return !path.contains("/src/test/") && !MAVEN_TEST_DATA.matcher(path).find();
     }
+
+    private static final Pattern MAVEN_TEST_DATA = Pattern.compile("/src/[^/]+/resources/");
 
     /** The two directories that Maven compiles into, below {@link #isMavenOutputDir}. */
     static boolean isMavenClassesDir(Path dir) {
