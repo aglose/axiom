@@ -126,7 +126,7 @@ Runs the out-of-band Stage-1 pre-compile planner for a unified git diff or comma
 axiom stage1 --repo <dir> [--golden <golden.axb>] [--graph <module-graph.tsv>] [--diff-file <pr.diff> | --changed <csv>]
 ```
 
-A changed file that belongs to no module, such as `CHANGELOG.md` or `config/rates.json`, prepares every module: any of them may copy it. See the [limits](soundness.md#4-honest-limitations-recommended-rollout).
+A changed file that belongs to no module, such as `CHANGELOG.md` or `config/rates.json`, prepares every module: any of them may copy it. So does `services/config/rates.json` if there is a module `services:rates`. See the [limits](soundness.md#4-honest-limitations-recommended-rollout).
 
 ### `axiom run`
 Executes selected tests (or `ALL`) on forked worker JVMs that are started the way Gradle starts the test JVM of each `Test` task. Supports JUnit 4, Robolectric 4.x, JUnit 5, ArchUnit `@ArchTest` fields, and JUnit Platform `[engine:...]` unique IDs. Fails closed if `0` requested tests match the manifest, and exits 1 if any requested test is on no module classpath (it did not run) unless `--allow-unmatched` is passed.
