@@ -41,14 +41,18 @@ If nothing is on main since the last tag and no PR is ready, say so and stop.
 ## 2. Version
 Pick X.Y.Z with semver from the commits: new features or flags → minor; fixes only → patch. Below 1.0 a
 breaking change is a minor bump, and the report says so. If the work sits in an open PR, bump on that PR's branch
-(in its worktree). Otherwise bump in a fresh `release-X.Y.Z` worktree off `origin/main`:
+(in its worktree), or merge it first and release with a version-only PR: both work with squash merges. Otherwise bump in a fresh `release-X.Y.Z` worktree off `origin/main`:
 ```bash
 scripts/release.sh bump patch|minor|X.Y.Z
 ```
 The script sets these in the worktree:
 - `Cargo.toml`, `main.rs` `VERSION` and `docs-site.py` `VERSION`;
-- the "latest release" references in `README.md`, `website/pages/*.md` and the `action.yml` default (the
-  changelog's old entries are left alone);
+- the "latest release" references in `README.md` and `website/pages/*.md` (the changelog's old entries are left
+  alone);
+- `ACTION_RELEASE` in `action.yml` and the release that `.github/workflows/promote.yml` calls, by tag. All of them are
+  one release, because they share the format of the cached baseline. `scripts/check-distribution.py` fails if they
+  differ, in CI and before tagging. Until the tag is out, `promote.yml` on main names a tag that does not exist yet:
+  consumers use it from a tag, so only a release that stops halfway matters;
 - a `## vX.Y.Z` stub with TODO lines at the top of `website/pages/changelog.md`.
 
 It then lists the other mentions of the old version. Change only those that mean "the latest release". Leave

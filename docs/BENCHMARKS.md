@@ -4,6 +4,8 @@ These historical measurements describe specific builds and a generated fixture. 
 
 ## 1. Six-Project Android / KMP Monorepo Validation Matrix
 
+The replay figures were measured before v0.12.0. Since then, documentation, scripts and configuration files count as changes, because a build can copy them into test resources. Zero-compile and skip percentages are lower now: on this repository's own last 94 commits, 4.3% of commits needed no compiling instead of 9.6%.
+
 | Repository | Architecture & Gradle Version | Modules / Composites | Stage-1 Replay Speed & Module Skip | Shadow mode and selection observations |
 |---|---|---|---|---|
 | **[HomeSafe](https://github.com/aglose/HomeSafe)** | KMP + Compose + Metro DI + Room (Gradle 9.9.1, Config Cache) | 14 modules (`:shared` + 7 features + `:fake-frigate`) | **100 commits in 6.4s:** **36.0%** zero-compile, **50.9%** avg module skip, **96.7%** avg unit-test skip across 57 code commits | **3,679 / 3,679** tests captured (`100%` sealed, `98.8%` zero-`PUTSTATIC`). `:shared` edit -> **99.7%–99.9% skipped**; live injected `"404"->"403"` bug caught in **3s** (3 RUN / 3,676 SKIP). Dual-side `:app:desktopTest` captured Compose UI + ViewModel + `FakeFrigateServer` atoms (`100%` skip on pure UI when server changes). |

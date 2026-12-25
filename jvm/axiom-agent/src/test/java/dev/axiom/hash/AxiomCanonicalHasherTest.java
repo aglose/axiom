@@ -78,4 +78,26 @@ class AxiomCanonicalHasherTest {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    /** The path of the checkout says nothing about the files in it. */
+    @org.junit.jupiter.api.Test
+    void aCheckoutBelowADirectoryCalledBuildIsHashedLikeAnyOther(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
+            throws Exception {
+        java.util.List<java.util.Map<String, String>> atoms = new java.util.ArrayList<>();
+        for (String checkout : java.util.List.of("plain/shop", "build/shop")) {
+            java.nio.file.Path repo = temp.toRealPath().resolve(checkout);
+            for (String file : java.util.List.of("app/src/main/res/raw/prices.json", "app/src/main/assets/rates.json",
+                    "app/build/intermediates/assets/copy.json", "app/src/commonMain/composeResources/files/table.json")) {
+                java.nio.file.Files.createDirectories(repo.resolve(file).getParent());
+                java.nio.file.Files.writeString(repo.resolve(file), "{}");
+            }
+            java.nio.file.Files.createDirectories(repo.resolve("app/src/main/res/values"));
+            java.nio.file.Files.writeString(repo.resolve("app/src/main/res/values/strings.xml"),
+                    "<resources><string name=\"total\">Total</string></resources>");
+            java.nio.file.Files.writeString(repo.resolve("app/src/main/AndroidManifest.xml"), "<manifest/>");
+            atoms.add(AxiomCanonicalHasher.hashRepository(repo));
+        }
+        org.junit.jupiter.api.Assertions.assertFalse(atoms.get(0).isEmpty());
+        org.junit.jupiter.api.Assertions.assertEquals(atoms.get(0), atoms.get(1));
+    }
 }

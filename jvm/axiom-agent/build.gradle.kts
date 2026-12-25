@@ -8,18 +8,25 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
+// String concatenation through invokedynamic builds its method handles again in every JVM, and Axiom
+// runs in many short ones: the CLI, each worker and each test JVM of a capture.
+tasks.compileJava {
+    options.compilerArgs.add("-XDstringConcat=inline")
+}
+
 dependencies {
     implementation(project(":jvm:axiom-boot"))
     implementation("com.google.code.gson:gson:2.13.2") {
         // Keep compile-time annotations off the target application's class path.
         exclude(group = "com.google.errorprone", module = "error_prone_annotations")
     }
-    implementation("org.ow2.asm:asm:9.7.1")
-    implementation("org.ow2.asm:asm-commons:9.7.1")
+    implementation("org.ow2.asm:asm:9.11.1")
+    implementation("org.ow2.asm:asm-commons:9.11.1")
 
     // Optional test-framework listener hooks (compile-only so target repo versions are never overridden)
     compileOnly("junit:junit:4.13.2")
     compileOnly("org.junit.platform:junit-platform-launcher:1.11.3")
+    compileOnly("org.testng:testng:7.10.2")
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.11.3")
@@ -33,7 +40,7 @@ dependencies {
     // Fixture-only: real JaCoCo offline instrumentation for off-classpath vs runtime coverage regression tests
     testImplementation("org.jacoco:org.jacoco.core:0.8.14")
     testImplementation("org.jacoco:org.jacoco.agent:0.8.14:runtime")
-    // The init scripts under gradle/ run in nested builds of generated projects (ExportInitScriptTest)
+    // The init scripts under gradle/ run in nested builds of generated projects (ExportInitScriptTest, FilterInitScriptTest)
     testImplementation(gradleTestKit())
 }
 
@@ -102,7 +109,7 @@ val lanes: List<List<String>> = listOf(
     listOf("dev.axiom.hash.NarrowingSoundnessOracleTest"),
     listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
     listOf("dev.axiom.agent.JacocoAgentOrderTest"),
-    listOf("dev.axiom.ExportInitScriptTest"),
+    listOf("dev.axiom.ExportInitScriptTest", "dev.axiom.FilterInitScriptTest"),
     listOf(
         "dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest",
         "dev.axiom.runner.MockitoMisuseTest",

@@ -24,6 +24,7 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.RecursiveAction;
 import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
@@ -369,6 +370,27 @@ public final class AxiomCanonicalHasher {
                 || normPath.contains("/intermediates/jacoco/");
     }
 
+    /**
+     * Whether {@code dir} holds the build outputs of a Maven module: a {@code target} directory beside a
+     * {@code pom.xml}. Any other directory of that name can be source, and so is one in a project that is test
+     * data ({@code src/test/resources/sample/pom.xml}).
+     *
+     * @param root the repository: where it was checked out ({@code /home/ci/src/test/shop}) does not matter
+     */
+    static boolean isMavenOutputDir(Path root, Path dir) {
+        if (!dir.endsWith("target") || !Files.isRegularFile(dir.resolveSibling("pom.xml"))) return false;
+        String path = "/" + (dir.startsWith(root) ? root.relativize(dir) : dir).toString().replace('\\', '/');
+        return !path.contains("/src/test/") && !MAVEN_TEST_DATA.matcher(path).find();
+    }
+
+    private static final Pattern MAVEN_TEST_DATA = Pattern.compile("/src/[^/]+/resources/");
+
+    /** The two directories that Maven compiles into, below {@link #isMavenOutputDir}. */
+    static boolean isMavenClassesDir(Path root, Path dir) {
+        return (dir.endsWith("target/classes") || dir.endsWith("target/test-classes"))
+                && isMavenOutputDir(root, dir.getParent());
+    }
+
     // ---- Repository walk --------------------------------------------------------------------
 
     /**
@@ -385,6 +407,8 @@ public final class AxiomCanonicalHasher {
         final String targetFilter;
         final boolean withStats;
         final boolean needEnclosures;
+        /** Set before the walk starts its tasks. */
+        private int rootLength;
         final ConcurrentLinkedQueue<AtomList> classFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> xmlResourceFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> manifestFiles = new ConcurrentLinkedQueue<>();
@@ -408,11 +432,14 @@ public final class AxiomCanonicalHasher {
             BasicFileAttributes attrs = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             boolean walkedAsDirectory = false;
             if (!attrs.isDirectory()) {
-                if (visitFile(root, true)) {
+                if (visitFile(root, true, false)) {
                     classFiles.add(hashClassFile(root, needEnclosures));
                 }
             } else if (!isSkippedDir(root)) {
-                new DirTask(root, false).invoke();
+                // A trailing separator (only "/" has one) belongs to the path below
+                String rootPath = root.toString();
+                rootLength = rootPath.length() - (rootPath.endsWith(root.getFileSystem().getSeparator()) ? 1 : 0);
+                new DirTask(root, root, false, false).invoke();
                 walkedAsDirectory = true;
             }
             if (!failures.isEmpty()) {
@@ -430,18 +457,22 @@ public final class AxiomCanonicalHasher {
         }
 
         /**
-         * @param underBuildDir whether a directory between the root and {@code file} is named {@code build}
+         * @param underBuildDir whether {@code file} is in a build output directory below the root
+         * @param underMavenClasses whether it is in one that Maven compiles into
          * @return whether {@code file} is a class file to hash
          */
-        boolean visitFile(Path file, boolean underBuildDir) {
+        boolean visitFile(Path file, boolean underBuildDir, boolean underMavenClasses) {
             if (withStats && !underBuildDir) {
                 sourceFiles.add(file);
             }
             String pathStr = file.toString().replace('\\', '/');
+            // Below the root only: the checkout itself can be in a directory called build
+            boolean inBuild = pathStr.indexOf("/build/", rootLength) >= 0;
             if (withStats && pathStr.contains("/META-INF/services/")) {
                 serviceFiles.add(file);
             }
-            if (!pathStr.contains("/build/")) {
+            if (underMavenClasses) return pathStr.endsWith(".class");
+            if (!inBuild) {
                 if (pathStr.contains("/composeResources/")) {
                     if (!pathStr.contains("/composeResources/values")) composeFiles.add(file);
                 } else if (pathStr.endsWith("/AndroidManifest.xml") || pathStr.contains("/res/")
@@ -458,16 +489,16 @@ public final class AxiomCanonicalHasher {
                 }
             } else if (pathStr.endsWith(".xml")
                     && (pathStr.contains("/composeResources/values") || pathStr.contains("/res/values"))
-                    && !pathStr.contains("/build/")) {
+                    && !inBuild) {
                 xmlResourceFiles.add(file);
             } else if (pathStr.endsWith(".xml")
                     && pathStr.contains("/build/generated/res/resValues/")
                     && pathStr.contains("/values")
                     && (targetFilter == null || targetFilter.isBlank() || matchesTarget(pathStr, targetFilter))) {
                 xmlResourceFiles.add(file);
-            } else if (pathStr.endsWith("/AndroidManifest.xml") && !pathStr.contains("/build/")) {
+            } else if (pathStr.endsWith("/AndroidManifest.xml") && !inBuild) {
                 manifestFiles.add(file);
-            } else if (!pathStr.contains("/build/")
+            } else if (!inBuild
                     && (pathStr.contains("/res/raw/")
                             || pathStr.contains("/assets/")
                             || pathStr.contains("/composeResources/files/"))) {
@@ -492,12 +523,16 @@ public final class AxiomCanonicalHasher {
         }
 
         private final class DirTask extends RecursiveAction {
+            private final Path root;
             private final Path dir;
             private final boolean underBuildDir;
+            private final boolean underMavenClasses;
 
-            DirTask(Path dir, boolean underBuildDir) {
+            DirTask(Path root, Path dir, boolean underBuildDir, boolean underMavenClasses) {
+                this.root = root;
                 this.dir = dir;
                 this.underBuildDir = underBuildDir;
+                this.underMavenClasses = underMavenClasses;
             }
 
             @Override
@@ -514,12 +549,13 @@ public final class AxiomCanonicalHasher {
                             continue;
                         }
                         if (!attrs.isDirectory()) {
-                            if (visitFile(entry, underBuildDir)) {
+                            if (visitFile(entry, underBuildDir, underMavenClasses)) {
                                 toHash.add(entry);
                             }
                         } else if (!isSkippedDir(entry)) {
-                            tasks.add(new DirTask(
-                                    entry, underBuildDir || "build".equals(entry.getFileName().toString())));
+                            tasks.add(new DirTask(root, entry,
+                                    underBuildDir || "build".equals(entry.getFileName().toString()) || isMavenOutputDir(root, entry),
+                                    underMavenClasses || isMavenClassesDir(root, entry)));
                         }
                     }
                 } catch (DirectoryIteratorException e) {
@@ -751,6 +787,10 @@ public final class AxiomCanonicalHasher {
         Path normRoot = repoRoot.toAbsolutePath().normalize();
         if (manifestCoveredClassDirs != null) {
             classFiles = filterOffClasspathCoverageCopies(classFiles, normRoot, manifestCoveredClassDirs);
+            // A Gradle build that also has a pom.xml: what Maven once compiled is not what its tests run
+            if (!manifestCoveredClassDirs.isEmpty() && manifestCoveredClassDirs.stream().noneMatch(d -> isMavenClassesDir(normRoot, normRoot.resolve(d)))) {
+                classFiles = Arrays.stream(classFiles).filter(cf -> !isInMavenClassesDir(cf.file, normRoot)).toArray(AtomList[]::new);
+            }
         }
         List<Path> xmlResourceFiles = sorted(walk.xmlResourceFiles);
         List<Path> manifestFiles = sorted(walk.manifestFiles);
@@ -869,6 +909,15 @@ public final class AxiomCanonicalHasher {
             kept.add(cf);
         }
         return kept.size() == classFiles.length ? classFiles : kept.toArray(new AtomList[0]);
+    }
+
+    private static boolean isInMavenClassesDir(Path file, Path normRoot) {
+        String path = file.toString().replace('\\', '/');
+        if (!path.contains("/target/classes/") && !path.contains("/target/test-classes/")) return false;
+        for (Path dir = file.toAbsolutePath().normalize().getParent(); dir != null && dir.startsWith(normRoot); dir = dir.getParent()) {
+            if (isMavenClassesDir(normRoot, dir)) return true;
+        }
+        return false;
     }
 
     private static boolean isUnderAnyDir(String relFile, java.util.Set<String> relDirs) {
@@ -1266,6 +1315,13 @@ public final class AxiomCanonicalHasher {
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
+    /**
+     * Present for a class that Kotest finds by scanning the class path and then applies to every spec. A class
+     * that only becomes one was in no spec's run before, so no witness names it.
+     */
+    public static final String SCANNED_PREFIX = "TSCAN:";
+    private static final String SCANNED = sha256Hex16(new byte[0]);
+
     /** Hashes a single JVM classfile into canonical {@code H:}, {@code F:}, {@code M:}, and {@code TDECL:} atoms. */
     public static void hashClassBytes(byte[] bytecode, Map<String, String> outAtoms) {
         hashClass(bytecode, outAtoms::put, null, null);
@@ -1300,12 +1356,14 @@ public final class AxiomCanonicalHasher {
                 isAbstractOrInterface[0] = (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) != 0;
                 String[] sortedIfaces = interfaces == null ? new String[0] : interfaces.clone();
                 Arrays.sort(sortedIfaces);
+                if ("io/kotest/core/config/AbstractProjectConfig".equals(superName)) outAtoms.accept(SCANNED_PREFIX + name, SCANNED);
                 meta[2] = access + "|" + String.join(",", sortedIfaces) + "|" + (signature == null ? "" : signature);
             }
 
             @Override
             public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
                 if ("Lkotlin/Metadata;".equals(desc) || isSourcePositionAnnotation(desc)) return null;
+                if ("Lio/kotest/core/annotation/AutoScan;".equals(desc)) outAtoms.accept(SCANNED_PREFIX + internalName, SCANNED);
                 out.reset();
                 out.writeUTF("CANN:" + desc + ":" + visible);
                 return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(out)) {
@@ -1389,6 +1447,21 @@ public final class AxiomCanonicalHasher {
                         }
                         if (isSourcePositionAnnotation(desc)) return null;
                         writeStr("ANN:" + desc + ":" + visible);
+                        return deterministicAnnotationVisitor(out);
+                    }
+
+                    // What a proxy's handler reads of the interface (Retrofit's @Query), and an annotation's
+                    // default. Annotations that reflection does not see, such as nullability, stay out
+                    @Override
+                    public AnnotationVisitor visitParameterAnnotation(int parameter, String desc, boolean visible) {
+                        if (!visible) return null;
+                        writeStr("PANN:" + parameter + ":" + desc);
+                        return deterministicAnnotationVisitor(out);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitAnnotationDefault() {
+                        writeStr("ANN_DEFAULT");
                         return deterministicAnnotationVisitor(out);
                     }
 

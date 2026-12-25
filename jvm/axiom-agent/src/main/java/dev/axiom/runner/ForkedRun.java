@@ -91,6 +91,7 @@ final class ForkedRun {
     static final String NO_RESULT = "no result from worker";
     static final String DID_NOT_RUN_NO_ROW = "did not run: no manifest row";
     static final String DID_NOT_RUN_NO_JVM = "did not run: worker JVM could not start";
+    static final String DID_NOT_RUN_REFUSED = "did not run: axiom run does not support its test task";
     /** Prefix of the note that counts failures per tag. */
     static final String FAILURES_BY_PATH = "failures by path: ";
     /** Prefix of the note (and stdout line) about each heavy class. */
@@ -149,13 +150,15 @@ final class ForkedRun {
     private final RunTimeline timeline = new RunTimeline();
     private final AtomicInteger earlyFailureLines = new AtomicInteger();
 
+    private final JunitXml xml;
+
     ForkedRun(
             Map<String, ModuleClasspath> classpaths,
             Map<String, List<ClassLocation>> classIndex,
             int threads,
             ExecutorService executor,
             WorkerLauncher launcher) {
-        this(classpaths, classIndex, threads, executor, launcher, null);
+        this(classpaths, classIndex, threads, executor, launcher, null, null);
     }
 
     ForkedRun(
@@ -164,7 +167,8 @@ final class ForkedRun {
             int threads,
             ExecutorService executor,
             WorkerLauncher launcher,
-            Reconciliation reconciliation) {
+            Reconciliation reconciliation, JunitXml xml) {
+        this.xml = xml;
         this.classpaths = classpaths;
         this.classIndex = classIndex;
         this.threads = threads;
@@ -209,6 +213,12 @@ final class ForkedRun {
         for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
             ModuleClasspath mcp = classpaths.get(e.getKey());
             boolean rowKnown = mcp != null;
+            String refused = rowKnown ? WorkerPreflight.refusal(mcp) : null;
+            if (refused != null) {
+                // Only this task's tests fail; the other tasks run
+                failChunk(new ModuleChunk(e.getKey(), e.getValue(), 0L, 0), DID_NOT_RUN_REFUSED, refused);
+                continue;
+            }
             Map<String, List<TestSpec>> heavyByClass = new LinkedHashMap<>();
             Map<String, Boolean> isHeavy = new HashMap<>();
             List<TestSpec> rest = new ArrayList<>();
@@ -371,8 +381,12 @@ final class ForkedRun {
                     try {
                         worker = launcher.start(mcp, AxiomRunner.workerHeap(), WorkerLauncher.Kind.NORMAL);
                     } catch (IOException | RuntimeException e) {
+                        // This task's JVM cannot be started; that says nothing about the other tasks
                         memory.release(mem.normalMb());
-                        throw e;
+                        scheduler.leave(loadedRow);
+                        loadedRow = null;
+                        failChunk(chunk, DID_NOT_RUN_NO_JVM, cannotStart(chunk.moduleId(), e));
+                        continue;
                     }
                     liveNormalWorkers.add(worker);
                 }
@@ -460,11 +474,19 @@ final class ForkedRun {
         return false;
     }
 
+    /** Remembers why no JVM can be started for a row, so its other chunks fail without another attempt. */
+    private String cannotStart(String rowKey, Exception e) {
+        String reason = "its worker JVM could not be started: " + (e.getMessage() == null ? e : e.getMessage());
+        brokenRows.put(rowKey, reason);
+        return reason;
+    }
+
     private void failChunk(ModuleChunk chunk, String tag, String reason) {
         failedCount.addAndGet(chunk.specs().size());
+        if (xml != null) xml.error(chunk.moduleId(), chunk.specs(), reason);
         reportAll(chunk.specs(), "did not run: " + reason);
         addFailure(tag, chunk.moduleId() + " -> " + chunk.specs().size() + " tests of "
-                + String.join(", ", chunk.classNames()) + " did not run: " + reason);
+                + AxiomRunner.sampleOf(chunk.classNames(), 10) + " did not run: " + reason);
     }
 
     /** Adds one failure with the tag that says how it came about, and counts it. */
@@ -585,6 +607,11 @@ final class ForkedRun {
             failChunk(chunk, DID_NOT_RUN_NO_ROW, "the manifest has no row " + chunk.moduleId());
             return;
         }
+        String broken = brokenRows.get(chunk.moduleId());
+        if (broken != null) {
+            failChunk(chunk, DID_NOT_RUN_NO_JVM, broken);
+            return;
+        }
         String heap = mem.heavyHeapFor(mcp.maxHeap());
         int permits = mem.heavyPermitsFor(heap);
         int missing = permits - memory.availablePermits();
@@ -603,7 +630,13 @@ final class ForkedRun {
         String lastOutput = "";
         long started = System.nanoTime();
         try {
-            Worker worker = launcher.start(mcp, heap, WorkerLauncher.Kind.HEAVY);
+            Worker worker;
+            try {
+                worker = launcher.start(mcp, heap, WorkerLauncher.Kind.HEAVY);
+            } catch (IOException | RuntimeException e) {
+                failChunk(chunk, DID_NOT_RUN_NO_JVM, cannotStart(chunk.moduleId(), e));
+                return;
+            }
             liveHeavyWorkers.add(worker);
             try {
                 reply = send(worker, chunk);
@@ -631,6 +664,7 @@ final class ForkedRun {
         heavyRuns.add(new HeavyRun(chunk.moduleId(), className, heap, wallMs, stats, recordedUs(chunk)));
         if (reply == null) {
             failedCount.addAndGet(chunk.specs().size());
+            if (xml != null) xml.error(chunk.moduleId(), chunk.specs(), "Worker died: " + why + " " + lastOutput);
             reportAll(chunk.specs(), "its worker died: " + why);
             addFailure(WORKER_DIED, chunk.moduleId() + " -> forked worker terminated unexpectedly on "
                     + className + " (" + chunk.specs().size()
@@ -667,7 +701,7 @@ final class ForkedRun {
     /** Sends one chunk and waits for the reply; null if the worker died first. */
     private String send(Worker worker, ModuleChunk chunk) {
         long chunkStart = System.nanoTime();
-        String reply = worker.run(chunk.testIds());
+        String reply = worker.run(chunk.requests());
         if (TRACE && reply != null) {
             System.err.printf("[axiom-trace] t=%6d ms | chunk %6d ms | %-28s | %4d tests | est %6d ms | -Xmx%s | worker %d%s%n",
                     (System.nanoTime() - tStart) / 1_000_000L,
@@ -753,16 +787,19 @@ final class ForkedRun {
      * @param stats what the class cost, or null in a reply without the stats column
      * @param outcomes what each requested test came to, by id, or null in a reply without them
      * @param skipped requested tests that were skipped or aborted
+     * @param failuresById for a JUnit XML report: the entries of {@code failures} that belong to each requested
+     *     test, in the order they were sent; empty where the engine did not say
      */
     record ClassOutcome(
             String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats,
-            Map<String, TestExecution.Outcome> outcomes, int skipped) {
+            Map<String, TestExecution.Outcome> outcomes, int skipped, String stdout, String stderr, List<Long> nanos,
+            List<List<String>> failuresById) {
         ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes) {
-            this(className, passed, failed, failures, notes, null, null, 0);
+            this(className, passed, failed, failures, notes, null, null, 0, "", "", List.of(), List.of());
         }
 
         ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats) {
-            this(className, passed, failed, failures, notes, stats, null, 0);
+            this(className, passed, failed, failures, notes, stats, null, 0, "", "", List.of(), List.of());
         }
     }
 
@@ -787,7 +824,12 @@ final class ForkedRun {
                     p.length > 3 ? lines(AxiomWorkerMain.unb64(p[3])) : List.of(),
                     p.length > 4 ? lines(AxiomWorkerMain.unb64(p[4])) : List.of(),
                     p.length > 5 && !p[5].isBlank() ? ClassStats.parse(p[5]) : null,
-                    outcomes, skipped));
+                    outcomes, skipped, p.length > 8 ? AxiomWorkerMain.unb64(p[8]) : "",
+                    p.length > 9 ? AxiomWorkerMain.unb64(p[9]) : "",
+                    p.length > 10 && !p[10].isEmpty()
+                            ? java.util.Arrays.stream(p[10].split(",")).map(Long::valueOf).toList() : List.of(),
+                    p.length > 11 ? java.util.Arrays.stream(p[11].split(",", -1))
+                            .map(f -> lines(AxiomWorkerMain.unb64(f))).toList() : List.of()));
         }
         return out;
     }
@@ -852,6 +894,7 @@ final class ForkedRun {
             failedCount.addAndGet(o.failed());
             skippedCount.addAndGet(o.skipped());
             reportOutcomes(o, specs);
+            if (xml != null) xml.completed(chunk.moduleId(), specs, o);
             String tag;
             if (firstAttemptFailure.containsKey(retryKey)) {
                 tag = FAILED_AGAIN_ALONE;
@@ -881,6 +924,7 @@ final class ForkedRun {
         // A class the worker did not report on was not run: that is never a pass
         for (Map.Entry<String, List<TestSpec>> missing : specsByClass.entrySet()) {
             failedCount.addAndGet(missing.getValue().size());
+            if (xml != null) xml.error(chunk.moduleId(), missing.getValue(), "No result from worker");
             reportAll(missing.getValue(), "the worker returned no result for its class");
             addFailure(NO_RESULT, missing.getKey() + " -> the worker returned no result for "
                     + missing.getValue().size() + " requested test(s)");

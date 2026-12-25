@@ -39,11 +39,21 @@ import java.util.zip.GZIPOutputStream;
  */
 public final class AxiomBinaryStore {
 
-    private static final int MAGIC_STORE = 0x41584231; // "AXB1"
-    private static final int MAGIC_DELTA_V1 = 0x41584431; // "AXD1"
-    private static final int MAGIC_DELTA = 0x41584432; // "AXD2" (dictionary + delta-varint encoded)
+    private static final int MAGIC_STORE = 0x41584232; // "AXB2"
+    private static final int MAGIC_DELTA = 0x41584433; // "AXD3" (dictionary + delta-varint encoded)
 
     private AxiomBinaryStore() {}
+
+    private static void requireMagic(int magic, int expected, Path file) throws IOException {
+        if (magic == expected) return;
+        // AXB1, AXD1 and AXD2
+        if (magic == 0x41584231 || magic == 0x41584431 || magic == 0x41584432) {
+            throw new IOException(file + " was made by Axiom v0.11.0 or older, which recorded less. Run a full"
+                    + " capture and `axiom snapshot` with this version, and change the cache key if CI restores this file.");
+        }
+        throw new IOException(file + (expected == MAGIC_STORE ? " is not an .axb baseline" : " is not an .axd delta")
+                + " this version can read. Check the path, or run a full capture and `axiom snapshot` with this version.");
+    }
 
     /** Fast in-memory queryable binary store backed by dense integer IDs &amp; BitSets. */
     public static final class IndexedStore {
@@ -238,6 +248,8 @@ public final class AxiomBinaryStore {
     public record CommitDelta(
             String commitSha,
             String parentSha,
+            String baseFingerprint,
+            Set<String> removedTests,
             Map<String, String> upsertedAtoms,
             Set<String> removedAtoms,
             Map<String, AxiomMain.WitnessRecord> updatedTests) {}
@@ -324,7 +336,7 @@ public final class AxiomBinaryStore {
     public static Map<String, String> readAtomHashes(Path file) throws IOException {
         try (InputStream gzip = new GZIPInputStream(Files.newInputStream(file), 65536)) {
             StoreInput in = new StoreInput(gzip);
-            if (in.readInt() != MAGIC_STORE) throw new IOException("Invalid AXB magic header in " + file);
+            requireMagic(in.readInt(), MAGIC_STORE, file);
             int atoms = in.readInt();
             if (atoms < 0) throw new IOException("Invalid AXB atom count");
             Map<String, String> hashes = new HashMap<>();
@@ -380,9 +392,7 @@ public final class AxiomBinaryStore {
         try (InputStream gzip = new GZIPInputStream(Files.newInputStream(inFile), 65536)) {
             StoreInput dis = new StoreInput(gzip);
             int magic = dis.readInt();
-            if (magic != MAGIC_STORE) {
-                throw new IOException("Invalid AXB magic header: 0x" + Integer.toHexString(magic));
-            }
+            requireMagic(magic, MAGIC_STORE, inFile);
             int atomCount = dis.readInt();
             for (int i = 0; i < atomCount; i++) {
                 dis.skipUTF();
@@ -404,9 +414,7 @@ public final class AxiomBinaryStore {
         try (InputStream gzip = new GZIPInputStream(Files.newInputStream(inFile), 65536)) {
             StoreInput dis = new StoreInput(gzip);
             int magic = dis.readInt();
-            if (magic != MAGIC_STORE) {
-                throw new IOException("Invalid AXB magic header: 0x" + Integer.toHexString(magic));
-            }
+            requireMagic(magic, MAGIC_STORE, inFile);
             int atomCount = dis.readInt();
             String[] atomKeys = new String[atomCount];
             String[] atomHashes = new String[atomCount];
@@ -439,6 +447,9 @@ public final class AxiomBinaryStore {
                     boolean nonTask = !dev.axiom.hash.TaskEnvironments.isTaskEnvironmentAtom(atomKeys[a]);
                     for (int j = 0; j < len; j++) {
                         prev += readVarInt(dis);
+                        if (prev < 0 || prev >= testCount || (j != 0 && prev < arr[j - 1])) {
+                            throw new IOException("Invalid AXB posting in " + inFile);
+                        }
                         arr[j] = prev;
                         if (nonTask && prev >= 0 && prev < testCount) {
                             testHasNonTaskAtom[prev] = true;
@@ -447,6 +458,7 @@ public final class AxiomBinaryStore {
                     inverted[a] = arr;
                 }
             }
+            if (dis.pos != dis.limit || gzip.read() != -1) throw new IOException("Trailing AXB data in " + inFile);
             return new IndexedStore(
                     atomKeys, atomHashes, testIds, testPassed, testSealed, testDurationUs, inverted, testHasNonTaskAtom);
         }
@@ -482,16 +494,48 @@ public final class AxiomBinaryStore {
                 updatedTests.put(e.getKey(), cur);
             }
         }
-        return new CommitDelta(commitSha, parentSha, upserted, removed, updatedTests);
+        Set<String> deleted = new TreeSet<>(before.tests().keySet());
+        deleted.removeAll(after.tests().keySet());
+        return new CommitDelta(commitSha, parentSha, fingerprint(before), deleted, upserted, removed, updatedTests);
+    }
+
+    // Text and packed stores can enumerate atoms in different orders. Ignore timing jitter, as
+    // computeDelta does, but bind every selection input to the exact logical parent.
+    private static String fingerprint(AxiomMain.GoldenStore store) {
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            try (var out = new DataOutputStream(new java.security.DigestOutputStream(
+                    java.io.OutputStream.nullOutputStream(), digest))) {
+                out.writeInt(store.atoms().size());
+                for (var e : new TreeMap<>(store.atoms()).entrySet()) {
+                    out.writeUTF(e.getKey());
+                    out.writeUTF(e.getValue());
+                }
+                for (var t : new TreeMap<>(store.tests()).values()) {
+                    out.writeUTF(t.testId());
+                    out.writeBoolean(t.passed());
+                    out.writeBoolean(t.sealed());
+                    out.writeInt(t.atoms().size());
+                    for (String atom : t.atoms().stream().sorted().toList()) out.writeUTF(atom);
+                }
+            }
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException | IOException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** Applies a {@link CommitDelta} atomically onto a base store to advance {@code main}'s Golden Store. */
     public static AxiomMain.GoldenStore applyDelta(AxiomMain.GoldenStore base, CommitDelta delta) {
+        if (!fingerprint(base).equals(delta.baseFingerprint())) {
+            throw new IllegalArgumentException("Delta belongs to a different baseline");
+        }
         Map<String, String> atoms = new TreeMap<>(base.atoms());
         for (String r : delta.removedAtoms()) atoms.remove(r);
         atoms.putAll(delta.upsertedAtoms());
 
         Map<String, AxiomMain.WitnessRecord> tests = new TreeMap<>(base.tests());
+        delta.removedTests().forEach(tests::remove);
         tests.putAll(delta.updatedTests());
         return new AxiomMain.GoldenStore(atoms, tests);
     }
@@ -512,6 +556,9 @@ public final class AxiomBinaryStore {
             dos.writeInt(MAGIC_DELTA);
             dos.writeUTF(delta.commitSha());
             dos.writeUTF(delta.parentSha());
+            dos.writeUTF(delta.baseFingerprint());
+            dos.writeInt(delta.removedTests().size());
+            for (String id : delta.removedTests()) dos.writeUTF(id);
             dos.writeInt(delta.upsertedAtoms().size());
             for (Map.Entry<String, String> e : delta.upsertedAtoms().entrySet()) {
                 dos.writeUTF(e.getKey());
@@ -547,11 +594,13 @@ public final class AxiomBinaryStore {
         try (DataInputStream dis = new DataInputStream(
                 new BufferedInputStream(new GZIPInputStream(Files.newInputStream(inFile), 65536)))) {
             int magic = dis.readInt();
-            if (magic != MAGIC_DELTA && magic != MAGIC_DELTA_V1) {
-                throw new IOException("Invalid AXD magic: 0x" + Integer.toHexString(magic));
-            }
+            requireMagic(magic, MAGIC_DELTA, inFile);
             String commitSha = dis.readUTF();
             String parentSha = dis.readUTF();
+            String fingerprint = dis.readUTF();
+            int deletedCount = dis.readInt();
+            Set<String> deleted = new TreeSet<>();
+            for (int i = 0; i < deletedCount; i++) deleted.add(dis.readUTF());
             int upCount = dis.readInt();
             Map<String, String> upserted = new TreeMap<>();
             for (int i = 0; i < upCount; i++) upserted.put(dis.readUTF(), dis.readUTF());
@@ -559,12 +608,8 @@ public final class AxiomBinaryStore {
             Set<String> removed = new TreeSet<>();
             for (int i = 0; i < remCount; i++) removed.add(dis.readUTF());
 
-            String[] dict = null;
-            if (magic == MAGIC_DELTA) {
-                int dictSize = dis.readInt();
-                dict = new String[dictSize];
-                for (int i = 0; i < dictSize; i++) dict[i] = dis.readUTF();
-            }
+            String[] dict = new String[dis.readInt()];
+            for (int i = 0; i < dict.length; i++) dict[i] = dis.readUTF();
 
             int testCount = dis.readInt();
             Map<String, AxiomMain.WitnessRecord> tests = new TreeMap<>();
@@ -572,23 +617,20 @@ public final class AxiomBinaryStore {
                 String id = dis.readUTF();
                 int flags = dis.readUnsignedByte();
                 long dur = readVarLong(dis);
-                List<String> atoms;
-                if (magic == MAGIC_DELTA) {
-                    int aCount = readVarInt(dis);
-                    atoms = new ArrayList<>(aCount);
-                    int prev = 0;
-                    for (int j = 0; j < aCount; j++) {
-                        prev += readVarInt(dis);
-                        atoms.add(dict[prev]);
-                    }
-                } else {
-                    int aCount = dis.readInt();
-                    atoms = new ArrayList<>(aCount);
-                    for (int j = 0; j < aCount; j++) atoms.add(dis.readUTF());
+                int aCount = readVarInt(dis);
+                List<String> atoms = new ArrayList<>(aCount);
+                int prev = 0;
+                for (int j = 0; j < aCount; j++) {
+                    prev += readVarInt(dis);
+                    atoms.add(dict[prev]);
                 }
                 tests.put(id, new AxiomMain.WitnessRecord(id, (flags & 1) != 0, (flags & 2) != 0, dur, atoms));
             }
-            return new CommitDelta(commitSha, parentSha, upserted, removed, tests);
+            if (dis.read() != -1 || deleted.size() != deletedCount || upserted.size() != upCount
+                    || removed.size() != remCount || tests.size() != testCount) {
+                throw new IOException("Invalid AXD contents in " + inFile);
+            }
+            return new CommitDelta(commitSha, parentSha, fingerprint, deleted, upserted, removed, tests);
         }
     }
 

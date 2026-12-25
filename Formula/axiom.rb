@@ -1,5 +1,5 @@
 class Axiom < Formula
-  desc "100% sound deterministic test selection & fast execution for Kotlin/Java/Android Gradle monorepos"
+  desc "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
   homepage "https://github.com/aglose/axiom"
   license "Apache-2.0"
   version "0.11.0"

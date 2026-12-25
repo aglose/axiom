@@ -43,7 +43,7 @@ class GoldenTestDurationsTest {
     @Test
     void textStoreGivesTheIdsAndDurationsOfAFullLoad(@TempDir Path temp) throws Exception {
         String atoms = "M:com/app/A#foo()V,H:com/app/A,R:compose:title";
-        String text = "#AXIOM-GOLDEN-V1\n"
+        String text = "#AXIOM-GOLDEN-V3 2 9\n"
                 + "A\tM:com/app/A#foo()V\t1111111111111111\n"
                 + "A\tT\tnot-a-test-although-its-key-is-T\n"
                 + "T\tcom.app.ATest#plain\t1\t1\t1234\t" + atoms + "\n"
@@ -67,7 +67,7 @@ class GoldenTestDurationsTest {
         Path golden = temp.resolve("golden.axg");
         Files.writeString(golden, text, StandardCharsets.UTF_8);
 
-        assertSameAsFullLoad(golden);
+        assertThrows(IOException.class, () -> AxiomMain.readGolden(golden));
         Map<String, Long> durations = AxiomMain.readTestDurations(golden);
         assertEquals(9, durations.size());
         assertEquals(999L, durations.get("com.app.ATest#plain"));
@@ -77,14 +77,14 @@ class GoldenTestDurationsTest {
 
         Path crlf = temp.resolve("crlf.axg");
         Files.writeString(crlf, text.replace("\n", "\r\n"), StandardCharsets.UTF_8);
-        assertSameAsFullLoad(crlf);
+        assertThrows(IOException.class, () -> AxiomMain.readGolden(crlf));
         assertEquals(durations, AxiomMain.readTestDurations(crlf));
     }
 
     @Test
     void textStoreWithLinesLongerThanAnyBufferGivesTheSame(@TempDir Path temp) throws Exception {
         Random random = new Random(34L);
-        StringBuilder text = new StringBuilder("#AXIOM-GOLDEN-V1\n");
+        StringBuilder text = new StringBuilder("#AXIOM-GOLDEN-V3 2000 300\n");
         for (int a = 0; a < 2_000; a++) {
             text.append("A\tM:com/app/C").append(a).append("#m()V\t").append(Long.toHexString(random.nextLong())).append('\n');
         }
@@ -163,7 +163,7 @@ class GoldenTestDurationsTest {
     @Test
     void whatAFullLoadRejectsIsRejected(@TempDir Path temp) throws Exception {
         Path badDuration = temp.resolve("bad-duration.axg");
-        Files.writeString(badDuration, "T\tcom.app.ATest#t\t1\t1\tsoon\tM:a#b()V\n", StandardCharsets.UTF_8);
+        Files.writeString(badDuration, "#AXIOM-GOLDEN-V3 0 1\nT\tcom.app.ATest#t\t1\t1\tsoon\tM:a#b()V\n", StandardCharsets.UTF_8);
         assertThrows(NumberFormatException.class, () -> AxiomMain.readGolden(badDuration));
         assertThrows(NumberFormatException.class, () -> AxiomMain.readTestDurations(badDuration));
 

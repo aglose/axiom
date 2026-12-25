@@ -149,6 +149,13 @@ public final class AxiomProbes {
 
     private static volatile Path outputFile = null;
     private static volatile String taskDir = null;
+    private static volatile int captureVersion;
+
+    /** Set by the transformer, so an old agent paired with a new boot jar cannot upgrade a capture. */
+    public static void configureCaptureVersion(int version) {
+        captureVersion = version;
+    }
+
     private static volatile String taskName = null;
     /** Active recorder capability version registered by the running agent (0 if unregistered/legacy). */
     private static volatile int recorderCapabilityVersion = 0;
@@ -191,9 +198,15 @@ public final class AxiomProbes {
     }
 
     private static void append(Path file, String text) throws IOException {
+        append(file, text, false);
+    }
+
+    /** @param once leave a file that has content as it is: JVMs of one task can write it at the same time */
+    private static void append(Path file, String text, boolean once) throws IOException {
         try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
                 file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
                 java.nio.channels.FileLock ignoredLock = ch.lock()) {
+            if (once && ch.size() > 0) return;
             java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8));
             while (buf.hasRemaining()) ch.write(buf);
         }
@@ -263,6 +276,8 @@ public final class AxiomProbes {
         /** Arrays replaced when the registry grew; threads that still held them may have written since. */
         List<boolean[]> retired;
         boolean wroteStatics;
+        /** Another thread started a test meanwhile: several invocations of one test can have the same id. */
+        boolean overlapped;
         final Set<String> staticWrites = ConcurrentHashMap.newKeySet();
         /** The thread that reported the start of the test. */
         final Thread thread = Thread.currentThread();
@@ -405,6 +420,17 @@ public final class AxiomProbes {
         }
     }
 
+    /** Classes that run without probes because adding them failed. Never cleared: they stay loaded. */
+    private static final Set<String> FAILED_TRANSFORMS = ConcurrentHashMap.newKeySet();
+
+    /**
+     * What {@code className} does from now on is not recorded, so neither the open test nor any later
+     * one of this JVM can be sealed. Tests that finished before it was loaded did not use it.
+     */
+    public static void transformFailed(String className, String reason) {
+        FAILED_TRANSFORMS.add("TRANSFORM_FAILED:" + className + " (" + reason + ")");
+    }
+
     public static void configureOutput(Path witnessFile) {
         outputFile = witnessFile;
         try {
@@ -434,6 +460,7 @@ public final class AxiomProbes {
      */
     public static void reset() {
         synchronized (LOCK) {
+            FAILED_TRANSFORMS.clear();
             Arrays.fill(captures, null);
             depth = 0;
             openTests = 0;
@@ -463,6 +490,10 @@ public final class AxiomProbes {
         synchronized (LOCK) {
             cumulative = on;
         }
+    }
+
+    public static boolean isCumulative() {
+        return cumulative;
     }
 
     /** Registers a canonical atom key (e.g. {@code M:com/foo/Bar#baz()V}) and returns a dense integer ID. */
@@ -1019,6 +1050,9 @@ public final class AxiomProbes {
                         || lower.endsWith(".aar")
                         || lower.endsWith(".class")) {
                     recordTaint(reason);
+                } else {
+                    // `file.toURI().toURL().openStream()`. Resources are looked up by name, and build output is no source
+                    recordFileStat(decoded, false, reason.substring(reason.indexOf(':') + 1));
                 }
             }
         } catch (Throwable t) {
@@ -1346,8 +1380,10 @@ public final class AxiomProbes {
     /**
      * {@code Class/ClassLoader.getResource*(name)}; {@code receiver} is the {@code Class} or
      * {@code ClassLoader} the call was made on, or null for {@code ClassLoader.getSystemResource*}.
-     * A resource that is not found stays a taint: there is no file whose appearance could be watched
-     * (Android's own optional data excepted, {@link #isFrameworkOnlyResource}).
+     * A resource that is not found on the JVM's own class path is recorded with the name of that class
+     * path and the JVM's options ({@link #ABSENT}): with a manifest, {@code axiom snapshot} can watch it. Any other loader may
+     * look anywhere, so the lookup is a taint (Android's own optional data excepted,
+     * {@link #isFrameworkOnlyResource}).
      * Custom {@link ClassLoader} overrides are conservatively tainted without re-invoking the loader
      * so stateful overrides execute exactly once.
      */
@@ -1400,8 +1436,11 @@ public final class AxiomProbes {
                 }
             }
             if (urls.length() == 0 && !isFrameworkOnlyResource(absolute, site)) {
-                recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
-                return;
+                if (!looksOnlyOnClassPath(receiver, checkLoader)) {
+                    recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                    return;
+                }
+                urls.append(ABSENT).append(classPathDigest());
             }
             addLookup("RES", absolute, urls.toString(), site);
         } catch (Throwable t) {
@@ -1409,6 +1448,64 @@ public final class AxiomProbes {
         } finally {
             IN_RESOURCE_PROBE.set(Boolean.FALSE);
         }
+    }
+
+    /** Before the {@link #classPathDigest} in the third field of a lookup that found nothing. */
+    public static final String ABSENT = "absent:";
+    /**
+     * Between the name of a witness file and a digest: how the JVM with that digest was started. First
+     * its class path, one entry per line, then {@link #JVM_OPTIONS}, then its options.
+     */
+    public static final String CLASSPATH_SUFFIX = ".classpath-";
+    /** The line between the class path and the options. */
+    public static final String JVM_OPTIONS = "--";
+    /** As the JVM was started: tests can set the property. */
+    private static final String CLASS_PATH = System.getProperty("java.class.path", "");
+    /** Null until a lookup needs it, because reading the options loads the management classes. */
+    private static volatile String jvmStart;
+    private static volatile String classPathDigest;
+
+    private static String jvmStart() {
+        StringBuilder out = new StringBuilder();
+        for (String entry : CLASS_PATH.split(java.io.File.pathSeparator, -1)) {
+            out.append(encodeField(new java.io.File(entry).getAbsolutePath())).append('\n');
+        }
+        out.append(JVM_OPTIONS).append('\n');
+        // What the JVM parsed: with JAVA_TOOL_OPTIONS and the like, and the options in files instead of their names
+        for (String option : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+            out.append(encodeField(withoutValue(option))).append('\n');
+        }
+        return out.toString();
+    }
+
+    /** Values can be secret, and differ between the JVMs of one task. The jar of an agent is not a value. */
+    public static String withoutValue(String option) {
+        int eq = option.indexOf('=');
+        String name = eq < 0 ? option : option.substring(0, eq + 1);
+        if (!name.startsWith(JAVA_AGENT)) return name;
+        String jar = name.substring(JAVA_AGENT.length(), eq < 0 ? name.length() : eq);
+        return JAVA_AGENT + new java.io.File(jar).getAbsolutePath() + (eq < 0 ? "" : "=");
+    }
+
+    public static final String JAVA_AGENT = "-javaagent:";
+
+    private static String classPathDigest() throws java.security.NoSuchAlgorithmException {
+        String digest = classPathDigest;
+        if (digest == null) {
+            String start = jvmStart();
+            digest = sha256Hex(start.getBytes(StandardCharsets.UTF_8));
+            jvmStart = start;
+            classPathDigest = digest;
+        }
+        return digest;
+    }
+
+    /** Whether the lookup went through the JDK's application loader, and no module hides resources from it. */
+    private static boolean looksOnlyOnClassPath(Object receiver, ClassLoader loader) {
+        return loader != null && loader == ClassLoader.getSystemClassLoader()
+                && "jdk.internal.loader.ClassLoaders$AppClassLoader".equals(loader.getClass().getName())
+                && !(receiver instanceof Class<?> && ((Class<?>) receiver).getModule().isNamed())
+                && System.getProperty("jdk.module.path") == null;
     }
 
     /**
@@ -1452,61 +1549,494 @@ public final class AxiomProbes {
         return sb.toString();
     }
 
+    // ---- Files -----------------------------------------------------------------------------
+    //
+    // FILE is a read: the test stays unsealed if the file cannot be hashed again. TYPE asks what is at
+    // a path. STAT is another question about a file, or a read that was not recorded before v0.12: it is tracked inside the
+    // repository and, as before, not a dependency elsewhere. DIR and TREE are listings.
+    // The third field of a lookup holds what the snapshot needs to know about the call (LOOKUP_*).
+
+    /** The path is below {@code java.io.tmpdir}: a scratch file, unless the repository is there too. */
+    public static final String LOOKUP_TEMPORARY = "temp";
+    /** The call is in code that may be the repository's own, not in a library. */
+    public static final String LOOKUP_OWN = "own";
+    /** The path was a regular file at the time of the call. */
+    public static final String LOOKUP_PRESENT = "present";
+
+    /** Encoded absolute path by the path a call was given; "" for scratch files, which are no dependency. */
+    private static final class Paths {
+        static final int LIMIT = 4096;
+        final String property;
+        final String module;
+        /** java.io.tmpdir as given and with links resolved. */
+        final List<Path> temporary = new ArrayList<>(2);
+        /** The entry of java.io.tmpdir that holds the module under test; null when it is elsewhere. */
+        final String checkout;
+        final ConcurrentHashMap<String, String> targets = new ConcurrentHashMap<>();
+
+        Paths(String property, String module) {
+            this.property = property;
+            this.module = module;
+            if (property != null && !property.isBlank()) {
+                Path dir = Path.of(property).toAbsolutePath().normalize();
+                temporary.add(dir);
+                try {
+                    Path real = dir.toRealPath();
+                    if (!real.equals(dir)) temporary.add(real);
+                } catch (IOException notThere) {
+                    // then nothing is read from it either
+                }
+            }
+            String inTemporary = null;
+            try {
+                Path at = Path.of(module != null ? module : "").toAbsolutePath().normalize();
+                inTemporary = entryOf(at);
+                if (inTemporary == null && Files.exists(at)) inTemporary = entryOf(at.toRealPath());
+            } catch (IOException | RuntimeException unknown) {
+                // no checkout below the temporary directory
+            }
+            checkout = inTemporary;
+        }
+
+        /** The name below java.io.tmpdir that {@code path} starts with; null when it is not below it. */
+        String entryOf(Path path) {
+            for (Path dir : temporary) {
+                if (path.startsWith(dir) && path.getNameCount() > dir.getNameCount()) {
+                    return path.getName(dir.getNameCount()).toString();
+                }
+            }
+            return null;
+        }
+    }
+
+    private static volatile Paths paths;
+
+    private static Paths paths() {
+        Paths p = paths;
+        String property = System.getProperty("java.io.tmpdir");
+        String module = taskDir;
+        if (p == null || !java.util.Objects.equals(p.property, property) || !java.util.Objects.equals(p.module, module)) {
+            paths = p = new Paths(property, module);
+        }
+        return p;
+    }
+
+    /** The path of a plain {@code String}, {@code File} or {@code Path}; null for subclasses, whose overrides are not called, and for other file systems. */
+    private static String plainPath(Object pathLike) {
+        if (pathLike instanceof String) return (String) pathLike;
+        if (pathLike != null && pathLike.getClass() == java.io.File.class) return ((java.io.File) pathLike).getPath();
+        if (pathLike instanceof Path && pathLike.getClass().getName().startsWith("sun.nio.fs.")
+                && ((Path) pathLike).getFileSystem() == java.nio.file.FileSystems.getDefault()) {
+            return pathLike.toString();
+        }
+        return null;
+    }
+
+    /** What a lookup of {@code path} names: see {@link Paths}. Null when a link before {@code ..} hides which file it is. */
+    private static String lookupTarget(Paths known, String path) throws IOException {
+        String target = known.targets.get(path);
+        if (target != null) return target;
+        Path given = Path.of(path).toAbsolutePath();
+        Path abs = given.normalize();
+        if (!abs.equals(given) && !sameFile(given, abs)) return null;
+        String entry = known.entryOf(abs);
+        target = entry != null && !entry.equals(known.checkout) ? "" : encodeField(abs.toString());
+        if (known.targets.size() >= Paths.LIMIT) known.targets.clear();
+        known.targets.put(path, target);
+        return target;
+    }
+
     /**
-     * A file read; {@code pathLike} is the {@code String}, {@code File} or {@code Path} handed to
-     * the read call. Files under {@code java.io.tmpdir} are scratch files the test (or its
-     * fixtures) wrote and are not a dependency.
+     * normalize() takes "link/.." away without following the link: that can be another file than the
+     * one read, and its content must not vouch for the test.
      */
+    private static boolean sameFile(Path given, Path normalized) throws IOException {
+        if (Files.exists(given)) return given.toRealPath().equals(normalized.toRealPath());
+        Path prefix = given.getRoot();
+        for (Path name : given) {
+            if ("..".equals(name.toString()) && Files.isSymbolicLink(prefix)) return false;
+            prefix = "..".equals(name.toString()) ? prefix.resolve(name).normalize() : prefix.resolve(name);
+        }
+        return true;
+    }
+
+    private static boolean isArchiveOrClass(String path) {
+        int dot = path.length() - 4;
+        return path.regionMatches(true, dot, ".jar", 0, 4) || path.regionMatches(true, dot, ".zip", 0, 4)
+                || path.regionMatches(true, dot, ".aar", 0, 4)
+                || path.regionMatches(true, path.length() - 6, ".class", 0, 6);
+    }
+
+    /** A file read; {@code pathLike} is the {@code String}, {@code File} or {@code Path} handed to the read call. */
     public static void recordFileRead(Object pathLike, String site) {
         try {
-            java.io.File file;
-            if (pathLike instanceof String) {
-                file = new java.io.File((String) pathLike);
-            } else if (pathLike instanceof java.io.File) {
-                if (pathLike.getClass() != java.io.File.class) {
-                    // Custom File subclass may override toPath()/getPath(): taint without invoking overrides
-                    recordTaint("FILESYSTEM_READ:" + site);
-                    return;
-                }
-                file = (java.io.File) pathLike;
-            } else if (pathLike instanceof Path) {
-                if (!pathLike.getClass().getName().startsWith("sun.nio.fs.")) {
-                    // ZIP-FS or custom Path implementation: taint without invoking getFileSystem()/toFile()
-                    recordTaint("FILESYSTEM_READ:" + site);
-                    return;
-                }
-                Path p = (Path) pathLike;
-                if (p.getFileSystem() != java.nio.file.FileSystems.getDefault()) {
-                    recordTaint("FILESYSTEM_READ:" + site);
-                    return;
-                }
-                file = p.toFile();
-            } else {
-                // FileDescriptor, null, etc.: not something to hash later
+            String path = plainPath(pathLike);
+            if (path == null) { // FileDescriptor, ZIP-FS, custom File or Path, null: not something to hash later
                 recordTaint("FILESYSTEM_READ:" + site);
                 return;
             }
-            Path abs = file.toPath().toAbsolutePath().normalize();
-            String lower = abs.toString().toLowerCase(java.util.Locale.ROOT);
-            if (lower.endsWith(".jar")
-                    || lower.endsWith(".zip")
-                    || lower.endsWith(".aar")
-                    || lower.endsWith(".class")) {
+            if (isArchiveOrClass(path)) {
                 // Always taint raw archive/class reads even under java.io.tmpdir (e.g. repos checked out in /tmp)
                 recordTaint("ARCHIVE_ENUMERATION:" + site);
                 return;
             }
-            String tmp = System.getProperty("java.io.tmpdir");
-            if (tmp != null && !tmp.isEmpty() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize())) {
+            Paths known = paths();
+            String target = lookupTarget(known, path);
+            if (target == null) {
+                recordTaint("FILESYSTEM_READ:" + site);
                 return;
             }
-            // normalize() takes "link/.." away without following the link: that can be another file than
-            // the one read, and its content must not vouch for the test
-            boolean exact = abs.equals(file.toPath().toAbsolutePath());
-            addLookup("FILE", abs.toString(), exact && isMachineDescription(abs.toString()) ? digestOf(abs) : "", site);
+            if (target.isEmpty()) return;
+            String observed = known.checkout != null ? temporaryMark(known, target) : "";
+            if (isMachineDescription(target)) observed = digestOf(Path.of(decodeField(target)));
+            addEncodedLookup("FILE", target, observed, site);
         } catch (Throwable t) {
             recordTaint("FILESYSTEM_READ:" + site);
         }
+    }
+
+    private static String temporaryMark(Paths known, String target) {
+        return known.entryOf(Path.of(decodeField(target))) != null ? LOOKUP_TEMPORARY : "";
+    }
+
+    /** {@code exists}, {@code isDirectory} and the like. */
+    public static void recordFileType(Object pathLike, boolean own, String site) {
+        recordPath("TYPE", pathLike, own, site);
+    }
+
+    /** {@code length}, {@code copy} and other calls whose outcome follows from the content. */
+    public static void recordFileStat(Object pathLike, boolean own, String site) {
+        recordPath("STAT", pathLike, own, site);
+    }
+
+    /** @param kind {@code DIR}; {@code TREE} when recursive */
+    public static void recordListing(Object pathLike, String kind, boolean own, String site) {
+        recordPath(kind, pathLike, own, site);
+    }
+
+    /** A question whose answer a hash of the content does not hold (is it executable?). */
+    public static void recordFileMode(Object pathLike, boolean own, String site) {
+        recordPath("MODE", pathLike, own, site);
+    }
+
+    /**
+     * A channel or {@code RandomAccessFile}, opened with {@code mode}: a {@code String}, an
+     * {@code OpenOption[]} or a {@code Set} of options. One that can only write reads nothing, and
+     * one that can do both is mostly the test's own output.
+     */
+    public static void recordFileOpen(Object pathLike, Object mode, boolean own, String site) {
+        try {
+            boolean writes;
+            boolean reads;
+            if (mode instanceof String) {
+                reads = true;
+                writes = ((String) mode).indexOf('w') >= 0;
+            } else {
+                java.util.Collection<?> options = mode instanceof Object[]
+                        ? Arrays.asList((Object[]) mode) : new HashSet<>((java.util.Collection<?>) mode);
+                writes = options.contains(StandardOpenOption.WRITE) || options.contains(StandardOpenOption.APPEND);
+                reads = !writes || options.contains(StandardOpenOption.READ);
+            }
+            if (!reads) return;
+            if (own && !writes) recordFileRead(pathLike, site);
+            else recordPath("STAT", pathLike, own, site);
+        } catch (Throwable t) {
+            // The call itself is about to fail, or is made with options of its own
+            recordPath("STAT", pathLike, own, site);
+        }
+    }
+
+    private static void recordPath(String kind, Object pathLike, boolean own, String site) {
+        try {
+            String path = plainPath(pathLike);
+            if (path == null) {
+                // A subclass of File can name any file. Other file systems are archives, tainted where they
+                // are opened, or in memory
+                if (own && pathLike instanceof java.io.File) recordTaint("FILESYSTEM_METADATA:" + site);
+                return;
+            }
+            Paths known = paths();
+            String target = lookupTarget(known, path);
+            if (target == null) {
+                if (own) recordTaint("FILESYSTEM_METADATA:" + site);
+                return;
+            }
+            if (target.isEmpty()) return;
+            String about = own ? LOOKUP_OWN : "";
+            if (own && isBuildOutput(target) && new java.io.File(path).isFile()) about += " " + LOOKUP_PRESENT;
+            if (known.checkout != null) about += " " + temporaryMark(known, target);
+            addEncodedLookup(kind, target, about.trim(), site);
+        } catch (Throwable t) {
+            if (own) recordTaint("FILESYSTEM_METADATA:" + site);
+        }
+    }
+
+    private static boolean isBuildOutput(String path) {
+        return path.contains("/build/") || path.contains("/target/") || path.contains("/.") || path.contains("/node_modules/") || path.contains("%5c");
+    }
+
+    // Stand-ins for method references (File::isFile), which leave no call to put a probe in front of
+
+    public static boolean exists(java.io.File f) {
+        recordFileType(f, true, "File::exists");
+        return f.exists();
+    }
+
+    public static boolean isFile(java.io.File f) {
+        recordFileType(f, true, "File::isFile");
+        return f.isFile();
+    }
+
+    public static boolean isDirectory(java.io.File f) {
+        recordFileType(f, true, "File::isDirectory");
+        return f.isDirectory();
+    }
+
+    public static boolean isHidden(java.io.File f) {
+        recordFileType(f, true, "File::isHidden");
+        return f.isHidden();
+    }
+
+    public static boolean canRead(java.io.File f) {
+        recordFileType(f, true, "File::canRead");
+        return f.canRead();
+    }
+
+    public static boolean canWrite(java.io.File f) {
+        recordFileType(f, true, "File::canWrite");
+        return f.canWrite();
+    }
+
+    public static String[] list(java.io.File f) {
+        recordListing(f, "DIR", true, "File::list");
+        return f.list();
+    }
+
+    public static java.io.File[] listFiles(java.io.File f) {
+        recordListing(f, "DIR", true, "File::listFiles");
+        return f.listFiles();
+    }
+
+    public static java.util.stream.Stream<Path> list(Path p) throws IOException {
+        recordListing(p, "DIR", true, "Files::list");
+        return Files.list(p);
+    }
+
+    public static boolean isReadable(Path p) {
+        recordFileType(p, true, "Files::isReadable");
+        return Files.isReadable(p);
+    }
+
+    public static boolean isSymbolicLink(Path p) {
+        recordFileType(p, true, "Files::isSymbolicLink");
+        return Files.isSymbolicLink(p);
+    }
+
+    // ---- Calls made by Groovy ----------------------------------------------------------------
+
+    private static final ClassValue<Integer> OWN_GROOVY_CONSTANT = new ClassValue<Integer>() {
+        @Override
+        protected Integer computeValue(Class<?> type) {
+            // Without a code source or from a JDK loader it is no class of the repository
+            boolean jdk = type.isArray() || type.isPrimitive() || type.getClassLoader() == null
+                    || type.getClassLoader() == ClassLoader.getPlatformClassLoader();
+            return jdk ? -1 : registerAtom("H:" + type.getName().replace('.', '/'));
+        }
+    };
+
+    /** A class named in Groovy code: its constants and static methods are found by name when the code runs. */
+    public static void recordGroovyClass(Class<?> type) {
+        int id = OWN_GROOVY_CONSTANT.get(type);
+        if (id < 0) return;
+        hit(id);
+        // A value an earlier test left in a static field is only seen where the bytecode reads the field
+        if (!cumulative) recordTaint("GROOVY_STATIC_STATE");
+    }
+
+    /**
+     * A call Groovy is about to look up by name.
+     *
+     * @param name a {@code String}, or the call site that knows it
+     * @param spread the call is made on each element of {@code receiver}
+     */
+    public static void recordGroovyCall(Object receiver, Object name, Object first, boolean spread, String site) {
+        if (receiver == null) return;
+        // Names made at run time and Spock's conditions hand all arguments over in an array
+        if (first instanceof Object[]) first = ((Object[]) first).length == 0 ? null : ((Object[]) first)[0];
+        if (spread && receiver instanceof Iterable && !(receiver instanceof Path)) {
+            for (Object each : (Iterable<?>) receiver) recordGroovyCall(each, name, first, false, site);
+            return;
+        }
+        if (receiver instanceof java.io.File || receiver instanceof Path) {
+            groovyFileCall(receiver, groovyName(name), site);
+        } else if (receiver instanceof Class) {
+            groovyStaticCall((Class<?>) receiver, groovyName(name), first, site);
+        } else if (receiver instanceof ClassLoader) {
+            String called = groovyName(name);
+            if (called.isEmpty() || called.contains("esource")) groovyResource(receiver, called, first, site);
+            else if (called.endsWith("Class")) recordClassLoaderLookup(receiver, first instanceof String ? (String) first : null, site);
+        } else if (receiver instanceof java.lang.reflect.Method) {
+            if (!"invoke".equals(groovyName(name))) return;
+            checkReflectiveMethod((java.lang.reflect.Method) receiver, first, site);
+        } else if (receiver instanceof java.util.zip.ZipFile || receiver instanceof java.util.zip.ZipInputStream) {
+            recordTaint("ARCHIVE_ENUMERATION:" + site);
+        } else {
+            // `file.with { text }`: the closure hands the call to its delegate
+            Class<?> parent = receiver.getClass().getSuperclass();
+            if (parent == null || !"groovy.lang.Closure".equals(parent.getName())) return;
+            try {
+                Object delegate = parent.getMethod("getDelegate").invoke(receiver);
+                if (delegate != receiver) recordGroovyCall(delegate, name, first, false, site);
+            } catch (ReflectiveOperationException e) {
+                recordTaint("GROOVY_CALL:" + site);
+            }
+        }
+    }
+
+    /** A reference to a method that takes the file as an argument: which file is not known here. */
+    public static void recordGroovyPointer(Object receiver, String name, String site) {
+        if (receiver == java.io.File.class || receiver == Path.class || receiver == Files.class) {
+            recordTaint("FILESYSTEM_READ:" + site);
+        }
+    }
+
+    private static String groovyName(Object name) {
+        if (name == null || name instanceof String) return name == null ? "" : (String) name;
+        try {
+            return String.valueOf(name.getClass().getMethod("getName").invoke(name));
+        } catch (ReflectiveOperationException e) {
+            return ""; // then it can be any
+        }
+    }
+
+    private static void groovyFileCall(Object file, String name, String site) {
+        switch (name) {
+            // Says nothing about the file, or only writes it
+            case "name": case "getName": case "path": case "getPath": case "parent": case "getParent": case "parentFile":
+            case "getParentFile": case "absolutePath": case "getAbsolutePath": case "absoluteFile": case "getAbsoluteFile":
+            case "toAbsolutePath": case "canonicalPath": case "getCanonicalPath": case "canonicalFile":
+            case "getCanonicalFile": case "fileName": case "getFileName": case "root": case "getRoot": case "fileSystem":
+            case "getFileSystem": case "nameCount": case "getNameCount": case "toPath": case "toFile": case "toURI":
+            case "toUri": case "toString": case "resolve": case "resolveSibling": case "relativize": case "normalize":
+            case "startsWith": case "endsWith": case "equals": case "hashCode": case "compareTo": case "class":
+            case "getClass": case "isAbsolute": case "absolute": case "with": case "tap": case "mkdir": case "mkdirs":
+            case "delete": case "deleteDir": case "deleteOnExit": case "write": case "setText": case "setBytes":
+            case "leftShift": case "append": case "withWriter": case "withPrintWriter": case "withOutputStream":
+            case "newWriter": case "newPrintWriter": case "newOutputStream":
+                return;
+            case "exists": case "isFile": case "isDirectory": case "directory": case "file": case "isHidden": case "hidden":
+            case "canRead": case "canWrite":
+                recordFileType(file, true, site);
+                return;
+            case "length": case "size": case "lastModified":
+                recordFileStat(file, true, site);
+                return;
+            case "canExecute":
+                recordFileMode(file, true, site);
+                return;
+            default:
+                if (new java.io.File(file.toString()).isDirectory()) recordListing(file, "TREE", true, site);
+                else recordFileRead(file, site);
+        }
+    }
+
+    private static void groovyStaticCall(Class<?> type, String name, Object first, String site) {
+        boolean any = name.isEmpty();
+        if (any || name.startsWith("getResource")) groovyResource(type, name, first, site);
+        switch (type.getName()) {
+            case "java.lang.System":
+                if (any || "getenv".equals(name) || "env".equals(name)) recordTaint("ENV_VAR_LOOKUP:" + site);
+                return;
+            case "java.lang.Class":
+                if (any || "forName".equals(name)) recordClassLookup(first instanceof String ? (String) first : null, site);
+                return;
+            case "java.lang.ClassLoader":
+                if (any || name.startsWith("getSystemResource")) recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                return;
+            case "java.util.ServiceLoader":
+                recordTaint("REFLECTION_SERVICE_LOADER:" + site);
+                return;
+            case "java.nio.file.Files":
+                if (first instanceof Path) groovyFileCall(first, name, site);
+                else if (any) recordTaint("FILESYSTEM_READ:" + site);
+                return;
+            case "io.github.classgraph.ClassGraph":
+                recordTaint("ARCHIVE_ENUMERATION:" + site);
+                return;
+            case "java.nio.file.FileSystems":
+                if (any || name.startsWith("new")) recordTaint("ARCHIVE_ENUMERATION:" + site);
+                return;
+            case "java.nio.channels.FileChannel": case "java.nio.channels.AsynchronousFileChannel":
+                recordTaint("FILESYSTEM_READ:" + site);
+                return;
+            case "java.util.Scanner":
+                if (!(first instanceof java.io.File) && !(first instanceof Path)) return;
+                recordFileRead(first, site);
+                return;
+            case "java.io.FileInputStream": case "java.io.FileReader": case "java.io.RandomAccessFile":
+            case "java.util.zip.ZipFile": case "java.util.jar.JarFile":
+                recordFileRead(first, site);
+                return;
+            default:
+        }
+    }
+
+    private static void groovyResource(Object receiver, String name, Object first, String site) {
+        if (first instanceof String) {
+            recordResourceLookup(receiver, (String) first, name.isEmpty() || name.contains("esources"), site);
+        } else if (!name.isEmpty()) {
+            recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+        }
+    }
+
+    // ---- Dynamic proxies ---------------------------------------------------------------------
+
+    /**
+     * Atoms of what a proxy of an interface can be asked by reflection: the interface, its methods
+     * and the annotations on them. Set by the agent, which can read class files; null when the
+     * interface cannot be read, empty for types that are not the repository's.
+     */
+    private static volatile java.util.function.Function<Class<?>, java.util.Collection<String>> contracts;
+
+    public static void configureContracts(java.util.function.Function<Class<?>, java.util.Collection<String>> reader) {
+        contracts = reader;
+    }
+
+    private static final int[] NO_ATOMS = new int[0];
+    private static final int[] UNREADABLE = new int[0];
+
+    private static final ClassValue<int[]> CONTRACT = new ClassValue<int[]>() {
+        @Override
+        protected int[] computeValue(Class<?> type) {
+            java.util.function.Function<Class<?>, java.util.Collection<String>> reader = contracts;
+            if (type.getClassLoader() == null || reader == null) return NO_ATOMS;
+            java.util.Collection<String> atoms = reader.apply(type);
+            if (atoms == null) return UNREADABLE;
+            return atoms.stream().mapToInt(AxiomProbes::registerAtom).toArray();
+        }
+    };
+
+    /** {@code Proxy.newProxyInstance(loader, interfaces, handler)}: the handler sees the interfaces' annotations. */
+    public static void recordProxy(Class<?>[] interfaces, String site) {
+        if (interfaces == null) return;
+        try {
+            for (Class<?> type : interfaces) {
+                if (type == null) continue;
+                int[] atoms = CONTRACT.get(type);
+                if (atoms == UNREADABLE) recordTaint("DYNAMIC_PROXY:" + site);
+                for (int id : atoms) hit(id);
+            }
+        } catch (Throwable t) {
+            recordTaint("DYNAMIC_PROXY:" + site);
+        }
+    }
+
+    /**
+     * The witness of a whole test class also depends on the cases that did not run and that no engine reported
+     * (disabled, or left out by a tag or group): on their declarations, here and in the classes above.
+     */
+    public static void recordTestClass(Class<?> type) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) recordProxy(new Class<?>[] {c}, "test class");
     }
 
     /** {@code ServiceLoader.load(service)}: providers come from the thread's context class loader. */
@@ -1564,7 +2094,11 @@ public final class AxiomProbes {
     }
 
     private static void addLookup(String kind, String target, String urls, String site) {
-        current.extras().lookups.add(kind + "|" + encodeField(target) + "|" + encodeField(urls) + "|" + encodeField(site));
+        addEncodedLookup(kind, encodeField(target), urls, site);
+    }
+
+    private static void addEncodedLookup(String kind, String target, String urls, String site) {
+        current.extras().lookups.add(kind + "|" + target + "|" + encodeField(urls) + "|" + encodeField(site));
     }
 
     /**
@@ -1623,13 +2157,15 @@ public final class AxiomProbes {
      * discovery, which some engines use to run test code for every class of the plan at once
      * (JUnit 4 {@code @Parameters} under the vintage engine): every test of the plan gets it.
      */
-    public static void beginPlan() {
+    /** @return false when a test started this launcher: what it runs belongs to that test */
+    public static boolean beginPlan() {
         synchronized (LOCK) {
-            if (openTests > 0) return; // a launcher started by a test
+            if (openTests > 0) return false;
             closeOpenCaptures();
             plan.clear();
             foldGap(plan);
             startGap();
+            return true;
         }
     }
 
@@ -1665,6 +2201,7 @@ public final class AxiomProbes {
                 // thread, tests overlap in this JVM, and which of them ran what cannot be known.
                 openTests++;
                 if (Thread.currentThread() != phase.thread) {
+                    phase.overlapped = true;
                     phase.extras().taints.add("CONCURRENT_TESTS");
                 }
                 return;
@@ -1690,6 +2227,11 @@ public final class AxiomProbes {
     }
 
     public static List<String> endTest(String testId, boolean passed, long durationUs) {
+        return endTest(testId, passed, durationUs, null);
+    }
+
+    /** @param ownTaint a reason that unseals this test but no later test of the JVM, or null */
+    public static List<String> endTest(String testId, boolean passed, long durationUs, String ownTaint) {
         Result result;
         List<String> staticWrites;
         String resolvedId;
@@ -1709,7 +2251,7 @@ public final class AxiomProbes {
                 openTests--;
                 result = expand(p, true);
                 staticWrites = new ArrayList<>(p.staticWrites);
-                write = p.written.add(resolvedId);
+                write = p.written.add(resolvedId) || p.overlapped || concurrentPlan;
             } else {
                 closeOpenCaptures();
                 lateGapHits(p);
@@ -1717,7 +2259,7 @@ public final class AxiomProbes {
                 System.arraycopy(own, 0, scannedBits, 0, Math.min(Math.min(NEXT_ID.get(), own.length), scannedBits.length));
                 result = expand(p, true);
                 staticWrites = new ArrayList<>(p.staticWrites);
-                write = p.written.add(resolvedId);
+                write = p.written.add(resolvedId) || p.overlapped || concurrentPlan;
                 p.result = result;
                 // A test that hit no probe of its own (nothing it runs is instrumented) must not pass
                 // for a recorded one because of what earlier classes of this JVM left in the witness.
@@ -1735,7 +2277,10 @@ public final class AxiomProbes {
         Collections.sort(staticWrites);
         List<String> atoms = Arrays.asList(result.atoms);
         List<String> taints = new ArrayList<>(Arrays.asList(result.taints));
+        taints.addAll(FAILED_TRANSFORMS);
+        if (Boolean.getBoolean("axiom.alwaysRun")) taints.add("EXTERNAL_STATE");
         if (nothingOwn && result.atoms.length > 0) taints.add("NOTHING_RECORDED");
+        if (ownTaint != null) taints.add(ownTaint);
         writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites,
                 Arrays.asList(result.lookups), atoms);
         return atoms;
@@ -2008,6 +2553,9 @@ public final class AxiomProbes {
         if (observingArchUnit && !loadedArchUnit && cumulative && recorderCapabilityVersion >= 2) {
             sb.append(",\"archunit_absent\":true");
         }
+        sb.append(",\"capture_v\":").append(captureVersion);
+        if (cumulative) sb.append(",\"cumulative\":true");
+        if (concurrentPlan) sb.append(",\"parallel\":true");
         int capV = recorderCapabilityVersion;
         if (capV > 0) {
             sb.append(",\"rec_v\":").append(capV);
@@ -2047,6 +2595,11 @@ public final class AxiomProbes {
                 if (externalUnprobed && (jars.length() > 0 || !jarsListed)) {
                     append(Path.of(out + EXTERNAL_JARS_SUFFIX), jars.toString());
                     jarsListed = true;
+                }
+                String digest = classPathDigest;
+                if (digest != null) {
+                    Path list = Path.of(out + CLASSPATH_SUFFIX + digest);
+                    if (!java.nio.file.Files.exists(list)) append(list, jvmStart, true);
                 }
                 append(out, sb.toString());
             } catch (IOException e) {

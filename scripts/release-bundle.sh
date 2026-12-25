@@ -41,14 +41,14 @@ package() {
   find "$WORK/ci/jars" -name '*.jar' -exec cp {} "$dist/libexec/" \;
   # Every init script, axiom-build-status.init.gradle.kts included.
   cp gradle/*.init.gradle.kts "$dist/gradle/"
-  for what in axiom-boot.jar axiom-agent-all.jar axiom-dsl-*.jar; do
+  for what in axiom-boot.jar axiom-agent-all.jar axiom-maven.jar axiom-dsl-*.jar; do
     compgen -G "$dist/libexec/$what" >/dev/null || { echo "::error::CI's jars lack $what"; exit 1; }
   done
   if [[ "$1" == *-linux-* ]]; then
     # The macOS binary cannot run here: ci.yml makes the init script check on both systems.
     [ "$("$dist/bin/axiom" --version)" = "axiom $VERSION" ] \
       || { echo "::error::$TAG was built as '$("$dist/bin/axiom" --version)'"; exit 1; }
-    for what in shadow-init export-init graph-init filter-init build-status-init; do
+    for what in shadow-init export-init graph-init filter-init build-status-init maven-extension; do
       script="$(env -u AXIOM_HOME "$dist/bin/axiom" path "$what")"
       test -f "$script" || { echo "::error::axiom path $what -> $script does not exist"; exit 1; }
     done
@@ -75,7 +75,7 @@ write_formula() {
   linux_sha="$(sha256sum "$LINUX" | cut -d' ' -f1)"
   cat >"$WORK/axiom.rb" <<RUBY
 class Axiom < Formula
-  desc "100% sound deterministic test selection & fast execution for Kotlin/Java/Android Gradle monorepos"
+  desc "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
   homepage "https://github.com/aglose/axiom"
   license "Apache-2.0"
   version "$VERSION"

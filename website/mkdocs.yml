@@ -99,6 +99,7 @@ nav:
       - 'How It Works': how-it-works.md
       - 'CI & Merge Queue': ci-and-merge-queue.md
       - 'Hermetic DSL': hermetic-dsl.md
+      - 'Maven (Experimental)': maven.md
   - 'Verification & Benchmarks':
       - 'Selection Model & Limits': soundness.md
       - 'Benchmarks': benchmarks.md

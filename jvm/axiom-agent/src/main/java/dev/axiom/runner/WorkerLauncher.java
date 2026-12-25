@@ -36,8 +36,8 @@ import java.util.jar.JarFile;
  * loading the classpath through a {@code URLClassLoader} inside a shared JVM: the JDK resolves
  * relative paths against the directory the process was started in.
  *
- * <p>The only thing added to the classpath is a directory with the three worker classes
- * ({@link AxiomWorkerMain}, {@link TestExecution}, {@code junit4.Junit4ClassRun}), last, so
+ * <p>The only thing added to the classpath is a directory with the worker classes
+ * ({@link AxiomWorkerMain}, {@link TestExecution}, {@link NestedClasses}, {@code junit4.Junit4ClassRun}), last, so
  * the rest of Axiom (the agent, its relocated ASM, its JUnit Platform listener registration)
  * never becomes visible to tests.
  */
@@ -45,7 +45,8 @@ final class WorkerLauncher implements AutoCloseable {
 
     /** Packages (as resource prefixes) whose classes a worker JVM needs. */
     private static final String[] WORKER_CLASS_PREFIXES = {
-        "dev/axiom/runner/AxiomWorkerMain", "dev/axiom/runner/TestExecution", "dev/axiom/runner/junit4/"
+        "dev/axiom/runner/AxiomWorkerMain", "dev/axiom/runner/TestExecution", "dev/axiom/runner/NestedClasses",
+        "dev/axiom/runner/junit4/"
     };
     /** JVM arguments of a Gradle test task that the runner decides itself or must not repeat. */
     private static final String[] DROPPED_ARG_PREFIXES = {
@@ -61,11 +62,19 @@ final class WorkerLauncher implements AutoCloseable {
     private final AtomicInteger workerIds = new AtomicInteger();
     /** What the worker JVMs of this launcher have cost so far. */
     final JvmStats stats = new JvmStats();
+    final WorkerOptions options;
+    private final PrewarmPool prewarm;
     private final Map<String, String> javaByExecutable = new ConcurrentHashMap<>();
     private Path runDir;
     private Path workerClasses;
 
     WorkerLauncher() {
+        this(WorkerOptions.DEFAULT, 1);
+    }
+
+    WorkerLauncher(WorkerOptions options, int threads) {
+        this.options = options;
+        this.prewarm = options.prewarm() == 0 ? null : new PrewarmPool(this, Math.min(threads, options.prewarm()));
         this.extraJvmArgs = splitArgs(System.getProperty("axiom.worker.jvmargs", ""));
         this.trace = Boolean.getBoolean("axiom.runner.trace");
     }
@@ -355,7 +364,11 @@ final class WorkerLauncher implements AutoCloseable {
         if (wanted == null || wanted.isBlank()) return defaultJava;
         return javaByExecutable.computeIfAbsent(wanted, exe -> {
             Path bin = Path.of(exe);
-            if (!Files.isExecutable(bin)) return defaultJava;
+            if (!Files.isRegularFile(bin) || !Files.isExecutable(bin)) {
+                System.err.printf("[axiom-runner] %s cannot be run on this machine: its tests run on %s instead%n",
+                        exe, defaultJava);
+                return defaultJava;
+            }
             int feature = javaFeatureVersion(bin);
             // The worker classes are compiled for Java 17
             if (feature > 0 && feature < 17) {
@@ -366,6 +379,20 @@ final class WorkerLauncher implements AutoCloseable {
             }
             return exe;
         });
+    }
+
+    void prepare(List<AxiomRunner.ModuleClasspath> rows) {
+        if (prewarm != null) prewarm.restrict(rows);
+    }
+
+    void afterRun(List<AxiomRunner.ModuleClasspath> rows, boolean success) {
+        if (prewarm == null) return;
+        if (success) prewarm.fill(rows);
+        else prewarm.clear();
+    }
+
+    void invalidate() {
+        if (prewarm != null) prewarm.clear();
     }
 
     /** Feature version from {@code <java home>/release}, or -1 if it cannot be read. */
@@ -477,14 +504,28 @@ final class WorkerLauncher implements AutoCloseable {
 
     /** Starts a worker for {@code row} with the given max heap. */
     Worker start(AxiomRunner.ModuleClasspath row, String heap, Kind kind) throws IOException {
+        if (prewarm != null && kind == Kind.NORMAL) {
+            Worker ready = prewarm.take(row, heap);
+            if (ready != null) {
+                if (trace) System.err.println("[axiom-trace] prewarmed worker " + ready.id + " for " + row.key());
+                ready.assigned();
+                return ready;
+            }
+        }
+        return launch(row, heap, kind, false);
+    }
+
+    Worker launch(AxiomRunner.ModuleClasspath row, String heap, Kind kind, boolean warm) throws IOException {
         int id = workerIds.incrementAndGet();
         List<String> command = new ArrayList<>(List.of(javaFor(row)));
         List<String> args = new ArrayList<>();
         // An argument file that is still here goes on the command line, where the launcher reads it or names it in its error
         for (String a : jvmArgs(row, heap, id, kind)) (a.startsWith("@") ? command : args).add(a);
+        if (options.xml() != null) args.add("-Daxiom.worker.xml=true");
         args.add("-cp");
         args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + workerClasses());
         args.add("dev.axiom.runner.AxiomWorkerMain");
+        if (warm) args.add("--prewarm");
         // The classpath of an Android module is far longer than a command line may be. `axiom phase`
         // tells a worker JVM from other processes by this path (axiom-run-*/worker-*.args)
         Path argFile = runDir().resolve("worker-" + id + ".args");
@@ -517,7 +558,7 @@ final class WorkerLauncher implements AutoCloseable {
                     id, row.key(), String.join(" ", command), pb.directory() == null ? "inherited" : pb.directory());
         }
         Worker worker = new Worker(id, row.key(), heap, kind, pb.start(), argFile, stats);
-        stats.started(kind);
+        if (!warm) worker.assigned();
         return worker;
     }
 
@@ -574,7 +615,7 @@ final class WorkerLauncher implements AutoCloseable {
         private long outputBytes;
         private final Thread drain;
         private final JvmStats stats;
-        private final long startNanos = System.nanoTime();
+        private long startNanos;
         private boolean ended;
         /** Chunks this JVM has finished: a class that fails in a JVM that ran others first may be a victim of them. */
         int chunksDone;
@@ -597,6 +638,12 @@ final class WorkerLauncher implements AutoCloseable {
             drain = new Thread(this::drainStderr, "axiom-worker-" + id + "-stderr");
             drain.setDaemon(true);
             drain.start();
+        }
+
+        /** Account a prewarmed JVM to the run that used it, excluding the time spent idle. */
+        void assigned() {
+            startNanos = System.nanoTime();
+            stats.started(kind);
         }
 
         private void drainStderr() {
@@ -674,7 +721,7 @@ final class WorkerLauncher implements AutoCloseable {
 
         /** Reports what this JVM cost, once. Its CPU time can only be read while it is alive. */
         private synchronized void reportEnd() {
-            if (ended) return;
+            if (ended || startNanos == 0) return;
             ended = true;
             long cpu = -1L;
             try {
@@ -725,7 +772,8 @@ final class WorkerLauncher implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
+    public void close() {
+        if (prewarm != null) prewarm.close();
         if (runDir == null) return;
         try (var stream = Files.walk(runDir)) {
             stream.sorted(Comparator.reverseOrder()).forEach(p -> {

@@ -92,6 +92,43 @@ class ReconciliationTest {
         assertEquals(1, before.failed());
     }
 
+    abstract static class InheritedFixture {
+        @org.junit.jupiter.api.Nested
+        class Shared {
+            @Test
+            void one() {}
+
+            @org.junit.jupiter.params.ParameterizedTest
+            @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2})
+            void rows(int row) {}
+        }
+    }
+
+    /** A JUnit 4 class that also inherits a Jupiter nested class: Gradle runs it on both engines. */
+    public static class MixedHeirFixture extends InheritedFixture {
+        @org.junit.Test
+        public void one() {
+            throw new AssertionError("not the test that is asked for");
+        }
+    }
+
+    @Test
+    void anInheritedNestedTestRunsInTheClassThatInheritsItAndKeepsItsId() {
+        String nested = InheritedFixture.class.getName() + "$Shared";
+        String host = MixedHeirFixture.class.getName();
+        for (String method : List.of("one", "rows", "rows[2]")) {
+            var request = TestExecution.Requested.parseRequest(host + ">" + nested + "#" + method);
+            assertEquals(host, request.className());
+            assertEquals(nested + "#" + method, request.id());
+            assertEquals(host + ">" + nested + "#" + method, request.request());
+            TestExecution.ClassResult r = TestExecution.runClass(loader(), host, List.of(request));
+            assertEquals(List.of(new TestExecution.Outcome(TestExecution.PASSED, method.equals("one") ? 1 : 2)),
+                    r.outcomes(), r.failures().toString());
+        }
+        // A Kotlin name can hold the character that separates the two
+        assertNull(TestExecution.Requested.parseRequest("a.RateTest#a>b.C#d").nestedClass());
+    }
+
     @Test
     void uniqueIdsOfInvocationsAndStaleUniqueIdsGetAnOutcome() {
         String clsId = "[engine:junit-jupiter]/[class:" + JUPITER + "]";
@@ -405,7 +442,7 @@ class ReconciliationTest {
         Path manifest = manifest(temp);
         Path report = temp.resolve("r.tsv");
         Files.writeString(report, "stale\n");
-        Path tests = Files.writeString(temp.resolve("ids.txt"), "com.gone.A#t\nnonsense\n");
+        Path tests = Files.writeString(temp.resolve("ids.txt"), "com.gone.A#t\nno id\n");
         String[] args = {"run", "--manifest", manifest.toString(), "--tests", "@" + tests, "--in-process",
                 "--threads", "1", "--reconcile-out", report.toString()};
         try {
@@ -417,7 +454,7 @@ class ReconciliationTest {
         assertEquals(List.of(Reconciliation.HEADER), rows.subList(0, 1));
         assertEquals(3, rows.size(), rows.toString());
         assertTrue(rows.get(1).startsWith("com.gone.A#t\tunmatched"), rows.toString());
-        assertTrue(rows.get(2).startsWith("nonsense\tinvalid"), rows.toString());
+        assertTrue(rows.get(2).startsWith("no id\tinvalid"), rows.toString());
 
         // A refused run (missing manifest) leaves no report of an earlier run behind
         Files.writeString(report, "stale\n");
@@ -444,10 +481,10 @@ class ReconciliationTest {
         assertTrue(rec.add("c.T#heavy"));
         rec.notRun("nonsense", Reconciliation.INVALID, "neither");
         rec.notRun("gone.T#z", Reconciliation.UNMATCHED, "no classpath");
-        rec.dispatched("a.T#x");
-        rec.dispatched("a.T#y");
-        rec.dispatched("b.T#flavored");
-        rec.dispatched("b.T#flavored");
+        rec.dispatched("a.T#x", ":app");
+        rec.dispatched("a.T#y", ":app");
+        rec.dispatched("b.T#flavored", ":app");
+        rec.dispatched("b.T#flavored", ":app:testPaid");
         rec.markUndispatched(Reconciliation.OTHER_LANE, "the heavy lane runs it");
         rec.reported("a.T#x", TestExecution.PASSED, 3, null);
         rec.reported("b.T#flavored", TestExecution.PASSED, 1, null);

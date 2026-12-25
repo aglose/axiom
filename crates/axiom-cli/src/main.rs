@@ -63,7 +63,7 @@ fn main() {
                 run_select(&golden, &current);
             }
         }
-        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "replay" | "stage1" | "pack" | "graph" | "verify" | "audit" | "delta" | "apply-delta" | "attest" | "promote" | "apksim-promote" | "apksim-baseline" | "apksim-select" | "apksim-verify" => {
+        "snapshot" | "run" | "daemon" | "daemon-run" | "merge-check" | "merge-batch" | "test-tasks" | "replay" | "stage1" | "pack" | "graph" | "verify" | "audit" | "delta" | "apply-delta" | "attest" | "promote" | "apksim-promote" | "apksim-baseline" | "apksim-select" | "apksim-verify" => {
             delegate_to_jvm(&args[1..]);
         }
         other => {
@@ -76,9 +76,9 @@ fn main() {
 
 /// A flag that only the JVM `select --repo ...` understands, if `args` has one.
 fn jvm_only_select_flag(args: &[String]) -> Option<&'static str> {
-    const JVM_ONLY: [&str; 9] = [
+    const JVM_ONLY: [&str; 11] = [
         "--build-status", "--manifest", "--heavy-out", "--out", "--gradle-filter-out", "--gradle-tasks-out", "--target",
-        "--profile", "--profile-out",
+        "--profile", "--profile-out", "--durations-out", "--reasons-out",
     ];
     JVM_ONLY.iter().copied().find(|flag| {
         args.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")))
@@ -136,11 +136,12 @@ fn print_installed_path(what: &str) {
     let target = match what {
         "home" => home,
         "agent-jar" => find_agent_jar().unwrap_or_else(|| home.join("libexec/axiom-agent-all.jar")),
+        "maven-extension" => maven_extension_path(&home),
         other => match init_script_file(other) {
             Some(file) => init_script_path(&home, file),
             None => {
                 let names: Vec<&str> = INIT_SCRIPTS.iter().map(|(name, _)| *name).collect();
-                eprintln!("Unknown path target '{other}'. Expected: home | {} | agent-jar", names.join(" | "));
+                eprintln!("Unknown path target '{other}'. Expected: home | {} | maven-extension | agent-jar", names.join(" | "));
                 process::exit(1);
             }
         },
@@ -158,6 +159,12 @@ fn init_script_file(what: &str) -> Option<&'static str> {
 fn init_script_path(home: &Path, file: &str) -> PathBuf {
     let pkg = home.join("share/axiom").join(file);
     if pkg.is_file() { pkg } else { home.join("gradle").join(file) }
+}
+
+/// The Maven extension: in `libexec/` when installed, a build output in a source checkout.
+fn maven_extension_path(home: &Path) -> PathBuf {
+    let built = home.join("jvm/axiom-maven/build/libs/axiom-maven.jar");
+    if built.is_file() { built } else { home.join("libexec/axiom-maven.jar") }
 }
 
 fn find_agent_jar() -> Option<PathBuf> {
@@ -459,6 +466,41 @@ fn is_task_metadata_atom(key: &str) -> bool {
     key.starts_with("TENV_TASK|") || key.starts_with("TENV_ENTRY|")
 }
 
+/// Name prefixes of the classes that never get probes: `IGNORED_PREFIXES` of the agent's `AxiomClassTransformer`.
+/// A test below compares the two lists.
+const NEVER_RECORDED_PREFIXES: &[&str] = &[
+    "java/", "javax/", "sun/", "jdk/", "com/sun/",
+    "dev/axiom/", "org/objectweb/asm/",
+    "org/jacoco/", "com/vladium/emma/rt/",
+    "org/gradle/", "worker/org/gradle/", "org/apache/maven/surefire/",
+    "org/junit/", "junit/",
+    "kotlin/", "kotlinx/", "org/jetbrains/kotlin/", "_COROUTINE/",
+    "org/robolectric/", "net/bytebuddy/", "io/mockk/", "org/mockito/",
+    "androidx/test/", "com/android/tools/", "org/hamcrest/",
+    "org/slf4j/", "ch/qos/logback/",
+    "org/testng/", "org/spockframework/", "spock/",
+    "io/kotest/core/", "io/kotest/engine/", "io/kotest/runner/", "io/kotest/framework/", "io/kotest/common/",
+    "io/kotest/mpp/",
+    "org/codehaus/groovy/reflection/", "org/codehaus/groovy/vmplugin/",
+    "org/codehaus/groovy/runtime/m12n/ExtensionModuleScanner",
+    "org/codehaus/groovy/runtime/callsite/", "groovy/lang/GroovyClassLoader",
+    "io/github/classgraph/", "nonapi/io/github/classgraph/",
+];
+
+/// Parts of a class name that keep probes out of the class: `shouldInstrument` of the same class.
+const NEVER_RECORDED_PARTS: &[&str] = &["$$Lambda", "$MockitoMock$", "$Subclass"];
+
+/// Whether no witness can name `atom`, so that a change to it says nothing about who depends on it. Like
+/// `AxiomClassTransformer.isNeverRecorded`, but without its few exceptions (`kotlin/io/path/`,
+/// `org/spockframework/mock/`), which only select more.
+fn is_never_recorded(atom: &str) -> bool {
+    if atom.starts_with("TSCAN:") { return true; }
+    let Some(name) = ["M:", "F:", "H:"].iter().find_map(|kind| atom.strip_prefix(kind)) else { return false };
+    let class = name.split('#').next().unwrap_or(name);
+    NEVER_RECORDED_PREFIXES.iter().any(|prefix| class.starts_with(prefix))
+        || NEVER_RECORDED_PARTS.iter().any(|part| class.contains(part))
+}
+
 fn select_tests<'a>(
     golden_atoms: &BTreeMap<String, String>,
     tests: &'a BTreeMap<String, TestRec>,
@@ -486,6 +528,9 @@ fn select_tests<'a>(
     }
 
     let mut to_run: BTreeSet<&str> = BTreeSet::new();
+    if changed.iter().any(|atom| is_never_recorded(atom)) {
+        to_run.extend(tests.keys().map(String::as_str));
+    }
     for atom in &changed {
         if let Some(impacted) = inverted.get(atom.as_str()) {
             for t in impacted { to_run.insert(*t); }
@@ -526,7 +571,26 @@ fn select_tests<'a>(
             }
         }
     }
+    // HEIR:<taskId>|<test class>|<testId>: a test class inherits the @Nested class of a test, whose id does not name it
+    for k in &changed {
+        let Some(rest) = k.strip_prefix("HEIR:") else { continue };
+        let Some(tid) = rest.splitn(3, '|').nth(2) else { continue };
+        if let Some((current, _)) = current_atoms.get_key_value(k) {
+            to_run.insert(&current[current.len() - tid.len()..]);
+        } else if let Some((recorded, _)) = tests.get_key_value(tid) {
+            to_run.insert(recorded.as_str());
+        }
+    }
     for (k, cur_hash) in current_atoms {
+        // SOLE: a condition too, but no other class of the task has the test, so a recorded run there is its own
+        if k.starts_with("HEIR:") && (cur_hash.starts_with("COND:") || cur_hash.starts_with("SOLE:")) {
+            let mut parts = k["HEIR:".len()..].splitn(3, '|');
+            if let (Some(task_id), Some(tid)) = (parts.next(), parts.nth(1)) {
+                let task_atom = format!("TASK:{task_id}");
+                let recorded = tests.get(tid).is_some_and(|r| r.atoms.contains(&task_atom));
+                if cur_hash.starts_with("COND:") || !recorded { to_run.insert(tid); }
+            }
+        }
         if let Some(rest) = k.strip_prefix("TMEM:") {
             if let Some((task_id, tid)) = rest.split_once('|') {
                 // Per-method TMEM:<taskId>|<testId> -> <discoveryHash>
@@ -582,6 +646,13 @@ fn run_select(golden_path: &Path, current_atoms_path: &Path) {
 
 struct TestRec { passed: bool, sealed: bool, atoms: Vec<String> }
 
+/// Inverse of the JVM's `AxiomMain.encodeField`: a parameterized test name can hold a tab or a line end.
+fn decode_field(field: &str) -> String {
+    if !field.contains('%') { return field.to_string(); }
+    // `%25` last: every other `%` starts an escape
+    field.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
+}
+
 fn parse_axg(path: &Path) -> (BTreeMap<String, String>, BTreeMap<String, TestRec>) {
     let text = fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("[axiom-rs] Failed reading {}: {e}", path.display());
@@ -592,17 +663,25 @@ fn parse_axg(path: &Path) -> (BTreeMap<String, String>, BTreeMap<String, TestRec
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') { continue; }
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts[0] == "A" && parts.len() >= 3 {
-            atoms.insert(parts[1].to_string(), parts[2].to_string());
-        } else if parts[0] == "T" && parts.len() >= 6 {
-            // Atoms can hold a comma (a Kotlin test named `a, b`): `%` and `,` are percent-encoded
+        if parts[0] == "A" && parts.len() == 3 && !parts[1].is_empty() && !parts[2].is_empty() {
+            atoms.insert(decode_field(parts[1]), parts[2].to_string());
+        } else if parts[0] == "T" && parts.len() == 6 && !parts[1].is_empty()
+            && matches!(parts[2], "0" | "1") && matches!(parts[3], "0" | "1")
+            && parts[4].parse::<i64>().is_ok() {
+            // Atoms can hold a comma (a Kotlin test named `a, b`), which is percent-encoded too
             let list = if parts[5].is_empty() {
                 Vec::new()
             } else {
-                parts[5].split(',').map(|s| if s.contains('%') { s.replace("%2C", ",").replace("%25", "%") } else { s.to_string() }).collect()
+                parts[5].split(',').map(|s| decode_field(&s.replace("%2C", ","))).collect()
             };
-            tests.insert(parts[1].to_string(), TestRec { passed: parts[2] == "1", sealed: parts[3] == "1", atoms: list });
+            tests.insert(decode_field(parts[1]), TestRec { passed: parts[2] == "1", sealed: parts[3] == "1", atoms: list });
         }
+    }
+    let header = format!("#AXIOM-GOLDEN-V3 {} {}", atoms.len(), tests.len());
+    if !text.ends_with('\n') || text.lines().next() != Some(header.as_str())
+        || text.lines().count() != atoms.len() + tests.len() + 1 {
+        eprintln!("[axiom-rs] {} was written by another Axiom version or is incomplete. Run a full capture and `axiom snapshot` with this version.", path.display());
+        process::exit(1);
     }
     (atoms, tests)
 }
@@ -628,8 +707,8 @@ fn require_flag(args: &[String], key: &str) -> PathBuf {
 }
 
 fn print_usage() {
-    println!("axiom {VERSION} — 100% sound deterministic test selection & fast execution for Gradle monorepos");
-    println!("  axiom path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|agent-jar>");
+    println!("axiom {VERSION} — Select and run JVM tests for Kotlin, Java and Android Gradle builds");
+    println!("  axiom path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|maven-extension|agent-jar>");
     println!("  axiom composites  --repo <dir>");
     println!("  axiom hash-class  --file <Foo.class>");
     println!("  axiom select      --golden <golden.axg> --current <current.axg>");
@@ -648,7 +727,7 @@ fn print_usage() {
     println!("                      [--baseline FILE --base-revision SHA --target NAME --variant NAME] [--strict-build-files --diff-file FILE]");
     println!("                      [--required IDS] [--max-cases N] [--max-time-ms N] [--durations TSV]");
     println!("  axiom apksim-verify --report FILE --xml FILE_OR_DIR --target-revision SHA [--strict|--report-only] [--compare IDS] [--wall-ms N] [--out FILE]");
-    println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-check|replay|delta|apply-delta|attest> [flags]");
+    println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-batch|merge-check|replay|delta|apply-delta|attest> [flags]");
     println!("Exit codes: 0 ok | 1 test failures, requested tests that did not run, incomplete verification or error | 2 verify found soundness violations or audit an incomplete witness | 3 build status refused | 4 select --manifest: a selected test has no test task");
 }
 
@@ -659,11 +738,12 @@ mod tests {
     #[test]
     fn golden_atoms_with_a_comma_are_decoded() {
         let path = std::env::temp_dir().join(format!("axiom-comma-{}.axg", std::process::id()));
-        std::fs::write(&path, "#AXIOM-GOLDEN-V2\nA\tM:demo/T#a, b()V\th\nT\tdemo.T#a, b\t1\t1\t5\tM:demo/T#a%2C b()V,H:demo/T,M:x#100%25()V\n").unwrap();
+        std::fs::write(&path, "#AXIOM-GOLDEN-V3 1 2\nA\tM:demo/T#a, b()V\th\nT\tdemo.T#a, b\t1\t1\t5\tM:demo/T#a%2C b()V,H:demo/T,M:x#100%25()V\nT\tdemo.T#c[1%0A2%093%0D4%2509]\t1\t1\t5\tH:demo/T\n").unwrap();
         let (atoms, tests) = parse_axg(&path);
         std::fs::remove_file(&path).ok();
         assert!(atoms.contains_key("M:demo/T#a, b()V"));
         assert_eq!(vec!["M:demo/T#a, b()V", "H:demo/T", "M:x#100%()V"], tests["demo.T#a, b"].atoms);
+        assert!(tests.contains_key("demo.T#c[1\n2\t3\r4%09]"));
     }
 
     #[test]
@@ -676,6 +756,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_maven_extension_is_found_installed_and_in_a_checkout() {
+        let home = std::env::temp_dir().join(format!("axiom-maven-home-{}", std::process::id()));
+        assert_eq!(maven_extension_path(&home), home.join("libexec/axiom-maven.jar"));
+        let built = home.join("jvm/axiom-maven/build/libs/axiom-maven.jar");
+        fs::create_dir_all(built.parent().unwrap()).unwrap();
+        fs::write(&built, "").unwrap();
+        let found = maven_extension_path(&home);
+        fs::remove_dir_all(&home).ok();
+        assert_eq!(found, built);
+    }
 
     #[test]
     fn every_packaged_init_script_has_a_path_name() {
@@ -772,6 +864,25 @@ mod tests {
         assert!(to_run.contains("com.ex.Jup#enabled"), "TASK: change must schedule unwitnessed TMEM: test");
         assert!(to_run.contains("com.ex.Tagged#slow"), "TMEM: hash change must schedule unwitnessed test");
         assert!(to_run.contains("com.ex.Sub#newInherited"), "new inherited TMEM: test must run");
+
+        // An existing test class starts or stops to inherit the nested class of a recorded test
+        let nested = "com.ex.Contract$Shared#one";
+        let heir = format!("HEIR:app:testDebug|com.ex.FeeTest|{nested}");
+        let atoms: BTreeMap<_, _> = [("TASK:app:testDebug".to_string(), "t".to_string()), ("H:a".to_string(), "h".to_string())].into();
+        let tests: BTreeMap<_, _> = [(nested.to_string(), TestRec {
+            passed: true, sealed: true, atoms: vec!["H:a".to_string(), "TASK:app:testDebug".to_string()] })].into();
+        let mut inherited = atoms.clone();
+        inherited.insert(heir, "d".to_string());
+        assert!(select_tests(&atoms, &tests, &atoms).1.is_empty());
+        assert!(select_tests(&inherited, &tests, &inherited).1.is_empty());
+        assert!(select_tests(&atoms, &tests, &inherited).1.contains(nested));
+        assert!(select_tests(&inherited, &tests, &atoms).1.contains(nested));
+        // With a condition, a recorded run counts only when no other class of the task can have made it
+        for (value, runs) in [("COND:d", true), ("SOLE:d", false)] {
+            for v in inherited.iter_mut().filter(|(k, _)| k.starts_with("HEIR:")) { *v.1 = value.to_string(); }
+            assert_eq!(select_tests(&inherited, &tests, &inherited).1.contains(nested), runs);
+            assert!(select_tests(&inherited, &BTreeMap::new(), &inherited).1.contains(nested));
+        }
     }
 
     #[test]
@@ -803,5 +914,65 @@ mod tests {
         assert!(changed_diff.contains("TASK:app:testDebug"));
         assert!(!changed_diff.iter().any(|k| k.starts_with("TENV_")));
         assert!(run_diff.contains("com.ex.A#ok"));
+    }
+
+    fn one_test(atom: &str) -> BTreeMap<String, TestRec> {
+        BTreeMap::from([("prices.RateTest#rate".to_string(), TestRec {
+            passed: true, sealed: true, atoms: vec![atom.to_string()],
+        })])
+    }
+
+    #[test]
+    fn native_select_runs_every_test_for_a_class_that_is_never_recorded() {
+        let tests = one_test("H:prices/RateTest");
+        let atoms = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let golden = atoms(&[("H:prices/RateTest", "1"), ("H:org/mockito/configuration/MockitoConfiguration", "1"),
+            ("H:prices/Unused", "1")]);
+        for (key, value) in [
+            ("H:org/mockito/configuration/MockitoConfiguration", "2"),
+            ("M:org/slf4j/impl/PriceLogger#log()V", "1"),
+            ("F:kotlin/PriceKt#rate", "1"),
+            ("H:prices/Discount$Subclass", "1"),
+            ("TSCAN:prices/ProjectConfig", "1"),
+        ] {
+            let mut current = golden.clone();
+            current.insert(key.to_string(), value.to_string());
+            let (_, to_run) = select_tests(&golden, &tests, &current);
+            assert!(to_run.contains("prices.RateTest#rate"), "{key}");
+        }
+        let mut current = golden.clone();
+        current.insert("H:prices/Unused".to_string(), "2".to_string());
+        assert!(select_tests(&golden, &tests, &current).1.is_empty());
+    }
+
+    /// The quoted strings of Java source, without those in comments.
+    fn java_strings(source: &str) -> Vec<&str> {
+        source.lines()
+            .flat_map(|line| line.split("//").next().unwrap_or("").split('"').skip(1).step_by(2))
+            .collect()
+    }
+
+    fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        let from = source.find(start).unwrap_or_else(|| panic!("no {start:?} in AxiomClassTransformer.java"));
+        let len = source[from..].find(end).expect("end of the section");
+        &source[from..from + len]
+    }
+
+    #[test]
+    fn never_recorded_classes_are_those_of_the_agent() {
+        let agent = include_str!("../../../jvm/axiom-agent/src/main/java/dev/axiom/agent/AxiomClassTransformer.java");
+        assert_eq!(java_strings(between(agent, "String[] IGNORED_PREFIXES = {", "};")), NEVER_RECORDED_PREFIXES,
+            "change NEVER_RECORDED_PREFIXES too");
+        let rule = java_strings(between(agent, "private boolean shouldInstrument(", "\n    }"));
+        let exceptions = ["org/spockframework/mock/"];
+        assert_eq!(rule.iter().filter(|s| !exceptions.contains(s)).copied().collect::<Vec<_>>(), NEVER_RECORDED_PARTS,
+            "shouldInstrument changed: change is_never_recorded too");
+        let atoms = between(agent, "public static boolean isNeverRecorded(", "\n    }");
+        assert!(atoms.contains("SCANNED_PREFIX"));
+        assert_eq!(java_strings(atoms), ["M:", "F:", "H:"]);
+        let hasher = include_str!("../../../jvm/axiom-agent/src/main/java/dev/axiom/hash/AxiomCanonicalHasher.java");
+        assert!(hasher.contains("SCANNED_PREFIX = \"TSCAN:\""));
     }
 }

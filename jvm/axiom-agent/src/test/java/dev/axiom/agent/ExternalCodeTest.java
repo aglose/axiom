@@ -47,6 +47,15 @@ class ExternalCodeTest {
             return Class.forName(name, false, loader);
         }
 
+        public Object proxy() {
+            return java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{Runnable.class}, (proxy, method, args) -> method.getDeclaredAnnotations());
+        }
+
+        public boolean hasCache() {
+            return new java.io.File("/data/cache").exists();
+        }
+
         public String env() {
             return System.getenv("AXIOM_NO_SUCH_VARIABLE");
         }
@@ -168,6 +177,10 @@ class ExternalCodeTest {
         lib.getClass().getMethod("env").invoke(lib);
         AxiomProbes.endTest("demo.LibTest#env", true, 5L);
 
+        AxiomProbes.beginTest("demo.LibTest#proxy");
+        lib.getClass().getMethod("proxy").invoke(lib);
+        AxiomProbes.endTest("demo.LibTest#proxy", true, 5L);
+        assertTrue(Files.readAllLines(out).get(2).contains("\"taints\":[]"), "a proxy of a JDK interface needs nothing");
         assertEquals(java.util.ArrayList.class, loaded, "the arguments of Class.forName are unchanged");
         List<String> lines = Files.readAllLines(out);
         assertTrue(lines.get(0).contains("CLASS|java.util.ArrayList|"), lines.get(0));
@@ -189,6 +202,7 @@ class ExternalCodeTest {
         String text = new String(instrumented, StandardCharsets.ISO_8859_1);
         assertFalse(text.contains("ENV_VAR_LOOKUP"));
         assertTrue(text.contains("recordClassLookup"));
+        assertFalse(text.contains("recordProxy") || text.contains("recordFile"));
     }
 
     @Test
@@ -296,5 +310,28 @@ class ExternalCodeTest {
             if (cols[0].equals("T") && cols[1].equals("demo.T#t")) return cols[3];
         }
         return "missing";
+    }
+
+    /** Kotest scans with ClassGraph, whose own code has no probes. Any other caller depends on what a scan finds. */
+    @Test
+    void aCallToClassGraphIsATaint() throws Exception {
+        var cw = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+        cw.visit(61, 1, "prices/Rates", null, "java/lang/Object", null);
+        var mv = cw.visitMethod(9, "scan", "()V", null, null);
+        mv.visitCode();
+        mv.visitTypeInsn(187, "io/github/classgraph/ClassGraph");
+        mv.visitInsn(89);
+        mv.visitMethodInsn(183, "io/github/classgraph/ClassGraph", "<init>", "()V", false);
+        mv.visitInsn(87);
+        mv.visitInsn(177);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        byte[] caller = cw.toByteArray();
+        assertTrue(AxiomClassTransformer.needsLookupProbes(new org.objectweb.asm.ClassReader(caller), null,
+                ExternalCode.Origin.LIBRARY));
+        var transformer = new AxiomClassTransformer(List.of(), false);
+        byte[] probed = transformer.transform(getClass().getClassLoader(), "prices/Rates", null, null, caller);
+        assertTrue(new String(probed, StandardCharsets.ISO_8859_1).contains("ARCHIVE_ENUMERATION:prices/Rates#scan"));
+        assertNull(transformer.transform(getClass().getClassLoader(), "io/github/classgraph/Scanner", null, null, caller));
     }
 }

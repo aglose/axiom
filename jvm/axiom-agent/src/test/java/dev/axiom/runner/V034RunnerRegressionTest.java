@@ -389,6 +389,16 @@ class V034RunnerRegressionTest {
         assertTrue(f.startsWith(":fixture -> [did not run: worker JVM could not start] 1 tests of " + ALWAYS_FAILS + " did not run: "), f);
     }
 
+    /** Fails without the fix: the runner waited for the end of a line that the worker ended with "|". */
+    @Test
+    void aTaskThatSetsTheLineSeparatorDoesNotHangTheRun(@TempDir Path temp) throws Exception {
+        AxiomRunner.Launch launch = new AxiomRunner.Launch(null, null, List.of("-Dline.separator=|"), List.of(), 0L, null);
+        Path manifest = manifest(temp, Map.of(), launch);
+        AxiomRunner.RunSummary s = assertTimeoutPreemptively(Duration.ofSeconds(60),
+                () -> forked(() -> AxiomRunner.run(manifest, List.of(ALWAYS_FAILS + "#passes"), null, 1)).summary);
+        assertEquals(1, s.passed(), s.failures().toString());
+    }
+
     @Test
     void aTagGoesAfterTheIdAndBeforeTheMessage() {
         assertEquals("a.T#x -> [failed alone] boom -> deeper", ForkedRun.tagged(ForkedRun.FAILED_ALONE, "a.T#x -> boom -> deeper"));

@@ -14,13 +14,21 @@ public final class AxiomJUnit4Bridge {
     private static final ConcurrentHashMap<String, Long> START_NANOS = new ConcurrentHashMap<>();
     private static final Set<String> FAILED_TESTS = ConcurrentHashMap.newKeySet();
 
+    /** The test this thread is running; under the JUnit Platform the Vintage engine reports it a second time. */
+    private static final ThreadLocal<String> OPEN = new ThreadLocal<>();
+
     private AxiomJUnit4Bridge() {}
+
+    static boolean reportsCurrentTest() {
+        return OPEN.get() != null;
+    }
 
     public static void onTestStarted(Object description) {
         String id = describe(description);
         if (id == null) return;
         FAILED_TESTS.remove(id);
         START_NANOS.put(id, System.nanoTime());
+        OPEN.set(id);
         AxiomProbes.beginTest(id);
     }
 
@@ -42,6 +50,7 @@ public final class AxiomJUnit4Bridge {
         Long start = START_NANOS.remove(id);
         long durationUs = start != null ? Math.max(1L, (System.nanoTime() - start) / 1_000L) : 0L;
         boolean passed = !FAILED_TESTS.remove(id);
+        OPEN.remove();
         AxiomProbes.endTest(id, passed, durationUs);
     }
 

@@ -1,0 +1,192 @@
+name: Two-machine exercises
+# What only separate machines can show: a configuration cache that another runner reads, a selection split over
+# runners, and a result that one job signs and another one verifies.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - '.github/workflows/gradle-reuse.yml'
+      - 'gradle/*.init.gradle.kts'
+      - 'scripts/shard-tests.py'
+      - 'scripts/test-shards-hosted.sh'
+      - 'scripts/test-configuration-cache.sh'
+      - 'scripts/test-signatures-hosted.sh'
+      - 'scripts/verify-results.sh'
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: two-machines-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # A public key for this generated project. Never use it for a real build.
+  GRADLE_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAA==
+  # Not the attempt: the second job can be run again alone
+  CACHE_KEY: axiom-cc-test-${{ github.run_id }}
+
+jobs:
+  seed:
+    name: Store a configuration cache
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.14.2', cache-disabled: true}
+      - run: bash scripts/test-configuration-cache.sh seed
+      - run: echo "START=$(date +%s%3N)" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v4
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: |
+            work/configuration-test/.gradle/configuration-cache
+            ~/.gradle/caches/8.14.2/kotlin-dsl
+            ~/.gradle/caches/8.14.2/groovy-dsl
+            ~/.gradle/caches/jars-9
+      - run: echo "Configuration upload $(( $(date +%s%3N) - START )) ms" >> "$GITHUB_STEP_SUMMARY"
+
+  restore:
+    name: Reuse it on another runner
+    needs: seed
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.14.2', cache-disabled: true}
+      - run: echo "START=$(date +%s%3N)" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v4
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: |
+            work/configuration-test/.gradle/configuration-cache
+            ~/.gradle/caches/8.14.2/kotlin-dsl
+            ~/.gradle/caches/8.14.2/groovy-dsl
+            ~/.gradle/caches/jars-9
+          fail-on-cache-miss: true
+      - run: echo "Configuration restore $(( $(date +%s%3N) - START )) ms" >> "$GITHUB_STEP_SUMMARY"
+      - run: bash scripts/test-configuration-cache.sh restore
+
+  plan:
+    name: Plan the shards
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    env:
+      AXIOM_HOME: ${{ github.workspace }}/work/bundle
+      EXCHANGE: work/exchange
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gradle
+        with: {cache: jars}
+      - name: Build a bundle
+        run: |
+          cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain
+          wait "$cargo"
+          mkdir -p "$AXIOM_HOME"/{bin,libexec,gradle}
+          cp crates/axiom-cli/target/debug/axiom "$AXIOM_HOME/bin/"
+          cp jvm/axiom-boot/build/libs/axiom-boot.jar jvm/axiom-agent/build/libs/axiom-agent-all.jar "$AXIOM_HOME/libexec/"
+          cp gradle/*.init.gradle.kts "$AXIOM_HOME/gradle/"
+      - id: plan
+        run: |
+          bash scripts/test-shards-hosted.sh plan
+          echo "matrix=$(python3 -c 'import json; print(list(range(len(json.load(open("work/exchange/plan.json"))["shards"]))))')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-plan
+          path: |
+            work/bundle
+            work/exchange
+          retention-days: 1
+
+  shard:
+    name: Shard ${{ matrix.index }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        index: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      AXIOM_HOME: ${{ github.workspace }}/work/bundle
+      EXCHANGE: work/exchange
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gradle
+        with: {cache: jars}
+      - uses: actions/download-artifact@v4
+        with: {name: shard-plan, path: work}
+      - run: |
+          chmod +x "$AXIOM_HOME/bin/axiom" # artifacts lose file modes
+          bash scripts/test-shards-hosted.sh run ${{ matrix.index }}
+          echo "Shard ${{ matrix.index }} on $RUNNER_NAME" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-result-${{ matrix.index }}
+          path: work/exchange/results/${{ matrix.index }}.json
+          overwrite: true
+          retention-days: 1
+
+  join:
+    name: Join the shards
+    needs: shard
+    runs-on: ubuntu-24.04
+    env:
+      AXIOM_HOME: ${{ github.workspace }}/work/bundle
+      EXCHANGE: work/exchange
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: shard-plan, path: work}
+      - uses: actions/download-artifact@v4
+        with: {pattern: shard-result-*, path: work/exchange/results, merge-multiple: true}
+      - run: bash scripts/test-shards-hosted.sh join | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail, or tee hides a failure
+
+  sign:
+    name: Sign a result
+    # GitHub gives pull requests from forks no identity to sign with
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - run: echo "Result of run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT" > result.axp
+      - uses: actions/attest-build-provenance@v4
+        with: {subject-path: result.axp}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-result
+          path: result.axp
+          overwrite: true
+          retention-days: 1
+
+  verify:
+    name: Verify it on another runner
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: signed-result, path: work}
+      - run: bash scripts/test-signatures-hosted.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail, or tee hides a failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILE: work/result.axp
+          REPO: ${{ github.repository }}
+          # On a pull request the merge commit, not its head
+          COMMIT: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}

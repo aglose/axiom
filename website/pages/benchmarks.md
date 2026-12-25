@@ -20,6 +20,8 @@ These results come from specific project revisions, machines and a generated fix
 
 ## 2. Six-Project Android / KMP Monorepo Validation Matrix
 
+The replay figures were measured before v0.12.0. Since then, documentation, scripts and configuration files count as changes, because a build can copy them into test resources. Zero-compile and skip percentages are lower now: on this repository's own last 94 commits, 4.3% of commits needed no compiling instead of 9.6%.
+
 | Repository | Architecture & Gradle Version | Modules / Composites | Stage-1 Replay & Module Skip | Shadow mode and selection observations |
 |---|---|---|---|---|
 | **[HomeSafe](https://github.com/aglose/HomeSafe)** | KMP + Compose + Metro DI + Room (Gradle 9.9.1, Config Cache) | 14 modules (`:shared` + 7 features + `:fake-frigate`) | **100 commits in 6.4 s:** **36.0%** zero-compile, **50.9%** avg module skip, **96.7%** avg test skip on 57 code commits | **3,679 / 3,679** tests captured (`99.7%` sealed). **v0.1.1 mutation audit:** `499/499` failures caught, **`0` missed**, `98.8%` avg skipped. Dual-side `:app:desktopTest` isolated UI vs. `FakeFrigateServer`. |
@@ -212,3 +214,48 @@ These nightlies ran on a slower day than the table above; compare them with each
 ### Deliberate changes: did any failing test go unselected?
 
 207 breaking changes in seven rounds. After each round every recorded test ran, and each newly failing test was looked up in Axiom's selection. **None was missing**, with either number of classes per JVM. See the [selection limits](soundness.md#2-207-change-audit-on-element-x-android) for the rounds and for what this does not show.
+
+## 6. Selection and recording on public projects (v0.12.0)
+
+Measured on 2026-12-25 on one shared Mac (Apple M4 Pro, 12 CPUs, 24 GiB), JDK 17, Gradle 8.14.2, while other work ran on it. The code was that of v0.12.0 before its last changes. Read the times as rough. [docs/EVIDENCE.md](https://github.com/aglose/axiom/blob/main/docs/EVIDENCE.md) has the method, the reports and the limits.
+
+### Real commits: full run against selection
+
+Medians. The Axiom column includes export and selection. No column includes compiling.
+
+| | Full Gradle run | Selection run in Gradle | Recording a baseline |
+|---|---:|---:|---:|
+| mockito-core, 8 commits that select about 660 of 2,350 tests | 37.6 s | 13.1 s | 108 s |
+| json-path, 8 commits | 1.5 s | 2.3 s | 11 s |
+
+- On a suite of two seconds Axiom saves nothing.
+- Four more mockito-core commits selected every test, so they saved nothing either.
+- Do not use `axiom run` for a project whose tests start JUnit themselves, as mockito's do. It reported 23 to 36 failures there that Gradle does not have.
+
+### What recording costs
+
+Two generated projects of 24 modules and 1,859 tests, each with one ArchUnit class that takes 20 s. Medians of five interleaved runs with 4 workers and a warm Gradle daemon. The last column is the number of tests selected for a change to one method that 24 tests call.
+
+| | Wall time | CPU minutes | Selected |
+|---|---:|---:|---:|
+| **JUnit 4**, without Axiom | 23.6 s | 0.86 | |
+| up to 4 classes per JVM (default) | 26.5 s | 0.96 | 81 |
+| 1 class per JVM | 26.6 s | 1.79 | 66 |
+| `-Daxiom.isolation=jvm` | 26.1 s | 1.18 | 26 |
+| **Parallel JUnit 5**, without Axiom | 24.2 s | 1.05 | |
+| default (1 class per JVM here) | 27.0 s | 2.30 | 66 |
+| `-Daxiom.isolation=jvm` | 27.0 s | 1.36 | 1,859 (all) |
+
+The slow class hides most of the difference in wall time, so compare the CPU minutes.
+
+### Starting a small run
+
+`axiom run` on a generated project with 24 modules, JDK 17, 4 threads. Medians of interleaved pairs against v0.11.0's code on the same busy Mac, before the last features were merged. The pairs and the CPU time say more than the wall times.
+
+| Tests | Wall time | CPU time | Faster in |
+|---:|---:|---:|---:|
+| 9 | 359 → 262 ms | 653 → 367 ms | 20 of 20 pairs |
+| 305 | 1,158 → 761 ms | 1,620 → 1,249 ms | 16 of 16 pairs |
+| 1,829 | 4,331 → 3,912 ms | 21.3 → 20.4 s | 11 of 12 pairs |
+
+The `axiom daemon-run` command took 60 ms instead of 608 ms for 9 tests (15 interleaved runs), because its client now starts faster.

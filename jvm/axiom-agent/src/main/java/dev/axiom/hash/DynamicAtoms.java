@@ -37,8 +37,12 @@ import java.util.TreeMap;
  *       {@code H:} atom, which changes when the class is added, removed or reshaped. Classes
  *       outside the repository have no atom and are trusted like any other library code.</li>
  *   <li><b>{@code FILE}</b>: a path inside the repository and outside every {@code build}
- *       directory. Files elsewhere (the machine, generated outputs) cannot be re-hashed before
+ *       directory and Maven's {@code target}. Files elsewhere (the machine, generated outputs) cannot be re-hashed before
  *       the build runs, so the test stays unsealed.</li>
+ *   <li><b>{@code STAT}</b> ({@code length}, a copy): as {@code FILE} inside the repository.
+ *       <b>{@code TYPE}</b> ({@code exists}, {@code isDirectory}): what is there. Elsewhere, and for a build output that was not there, it is no dependency.</li>
+ *   <li><b>{@code DIR}</b>, <b>{@code TREE}</b> (listings): the names in a directory of the
+ *       repository, or in all directories below it. Like a file, it is read again at select time.</li>
  *   <li><b>{@code RES}</b>: the resource came from a jar outside the repository (trusted like
  *       library code), or its bytes are identical to a source file in the repository whose path
  *       ends with the resource name. A resource that only exists as build output (generated, or
@@ -68,20 +72,33 @@ public final class DynamicAtoms {
     public static final String FILE_PREFIX = "FILE:";
     public static final String RES_PREFIX = "RES:";
     public static final String SVC_PREFIX = "SVC:";
+    /** Whether a path is a file, a directory or a link. */
+    public static final String TYPE_PREFIX = "TYPE:";
+    /** Names in a directory, and names in all directories below it. */
+    public static final String DIR_PREFIX = "DIR:";
+    public static final String TREE_PREFIX = "TREE:";
+    private static final List<String> PREFIXES =
+            List.of(FILE_PREFIX, RES_PREFIX, SVC_PREFIX, TYPE_PREFIX, DIR_PREFIX, TREE_PREFIX);
+    /** A larger tree is not listed again on every selection: the test stays unsealed. */
+    static final int MAX_TREE_ENTRIES = 10_000;
+    private static final String UNLISTED = "unlisted";
     private static final String SERVICE_DIR = "META-INF/services/";
     private static final String ABSENT = "absent";
 
     private DynamicAtoms() {}
 
     public static boolean isDynamic(String atomKey) {
-        return atomKey.startsWith(FILE_PREFIX) || atomKey.startsWith(RES_PREFIX) || atomKey.startsWith(SVC_PREFIX);
+        for (String prefix : PREFIXES) {
+            if (atomKey.startsWith(prefix)) return true;
+        }
+        return false;
     }
 
-    /** The {@code FILE:} / {@code RES:} / {@code SVC:} keys among those of {@code atoms}. */
+    /** The keys of {@link #isDynamic} atoms among those of {@code atoms}. */
     public static List<String> dynamicKeys(Map<String, String> atoms) {
         if (atoms instanceof java.util.SortedMap && ((java.util.SortedMap<String, String>) atoms).comparator() == null) {
             List<String> keys = new ArrayList<>();
-            for (String prefix : new String[] {FILE_PREFIX, RES_PREFIX, SVC_PREFIX}) {
+            for (String prefix : PREFIXES) {
                 keys.addAll(AscendingMaps.keysWithPrefix(atoms, prefix));
             }
             return keys;
@@ -211,7 +228,7 @@ public final class DynamicAtoms {
                     @Override
                     public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                         String n = dir.getFileName() != null ? dir.getFileName().toString() : "";
-                        return !dir.equals(repo) && isUntrackedDirName(n)
+                        return !dir.equals(repo) && (isUntrackedDirName(n) || AxiomCanonicalHasher.isMavenOutputDir(repo, dir))
                                 ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
                     }
 
@@ -248,8 +265,9 @@ public final class DynamicAtoms {
                 return Resolution.tracked("H:" + internalName);
             }
             case "FILE": {
-                String rel = repoRelative(index.repo(), Path.of(lookup.target()));
+                String rel = trackedPath(index.repo(), Path.of(lookup.target()));
                 if (rel == null) {
+                    if (lookup.urls().equals(AxiomProbes.LOOKUP_TEMPORARY)) return Resolution.tracked(); // scratch
                     // An absolute path: valueOf reads it from the machine that asks. The digest is of what
                     // the test saw, and its absence or another content here leaves the read untracked
                     if (AxiomProbes.isMachineDescription(lookup.target())
@@ -260,13 +278,35 @@ public final class DynamicAtoms {
                     }
                     return Resolution.untracked("FILE_OUTSIDE_REPO");
                 }
-                if (hasUntrackedSegment(rel)) return Resolution.untracked("FILE_IN_BUILD_DIR");
+                if (rel.isEmpty()) return Resolution.untracked("FILE_IN_BUILD_DIR");
                 return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(rel));
+            }
+            case "STAT", "TYPE", "MODE", "DIR", "TREE": {
+                List<String> about = Arrays.asList(lookup.urls().split(" "));
+                boolean own = about.contains(AxiomProbes.LOOKUP_OWN);
+                String rel = trackedPath(index.repo(), Path.of(lookup.target()));
+                if (rel == null) return Resolution.tracked(); // the machine's, or a scratch file
+                boolean listing = lookup.kind().equals("DIR") || lookup.kind().equals("TREE");
+                if (rel.isEmpty()) {
+                    // Mostly a test preparing its own output ("not there yet"). A build output that was there
+                    // is one the test may have used, and a list of them says which classes there are
+                    if (!own || !listing && !about.contains(AxiomProbes.LOOKUP_PRESENT)) return Resolution.tracked();
+                    return Resolution.untracked(listing ? "DIRECTORY_IN_BUILD_DIR" : "FILE_IN_BUILD_DIR");
+                }
+                if (own && lookup.kind().equals("MODE")) return Resolution.untracked("FILESYSTEM_METADATA");
+                if (lookup.kind().equals("STAT") || lookup.kind().equals("MODE")) {
+                    return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(rel));
+                }
+                String key = lookup.kind() + ":" + AxiomProbes.encodeField(rel);
+                if (listing && hashDirectory(index.repo(), key).equals(UNLISTED)) {
+                    return own ? Resolution.untracked("DIRECTORY_NOT_TRACKED") : Resolution.tracked();
+                }
+                return Resolution.tracked(key);
             }
             case "RES": {
                 String name = lookup.target();
-                // Not found (the framework's optional data): a source file that appears is seen here, a
-                // generated one or one in a new jar only through TASK:
+                // Not found (AbsentResources has checked where, or it is the framework's optional data): a source
+                // file that appears is seen here, a generated one or one in a new jar only through TASK:
                 if (lookup.urls().isBlank() && !index.classpathTracked) {
                     return Resolution.untracked("CLASSPATH_RESOURCE_LOOKUP");
                 }
@@ -409,7 +449,15 @@ public final class DynamicAtoms {
     private static String valueOf(
             String key, RepoIndex index, AxiomCanonicalHasher.HashStats stats, Map<String, List<Path>> serviceFilesByName) {
         if (key.startsWith(FILE_PREFIX)) {
-            return hashFile(index.repo().resolve(AxiomProbes.decodeField(key.substring(FILE_PREFIX.length()))));
+            Path file = index.repo().resolve(AxiomProbes.decodeField(key.substring(FILE_PREFIX.length())));
+            String content = hashFile(file);
+            // A link that points elsewhere now, or a file that became a link to the same content
+            return file.startsWith(index.repo()) ? withLinkTarget(file, content) : content;
+        } else if (key.startsWith(TYPE_PREFIX)) {
+            Path file = index.repo().resolve(AxiomProbes.decodeField(key.substring(TYPE_PREFIX.length())));
+            return withLinkTarget(file, Files.isDirectory(file) ? "dir" : Files.exists(file) ? "file" : ABSENT);
+        } else if (key.startsWith(DIR_PREFIX) || key.startsWith(TREE_PREFIX)) {
+            return hashDirectory(index.repo(), key);
         } else if (key.startsWith(RES_PREFIX)) {
             String name = AxiomProbes.decodeField(key.substring(RES_PREFIX.length()));
             // The framework also lists directories of its data: any file of the repository in its package counts
@@ -463,6 +511,81 @@ public final class DynamicAtoms {
         }
     }
 
+    private static String withLinkTarget(Path file, String content) {
+        if (!Files.isSymbolicLink(file)) return content;
+        try {
+            return content + "@" + sha256Hex16(Files.readSymbolicLink(file).toString().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            return ABSENT;
+        }
+    }
+
+    /**
+     * The value of a {@code DIR:} or {@code TREE:} atom. Build outputs, tool state and
+     * the Finder's files are left out: a fresh checkout does not have them.
+     */
+    private static String hashDirectory(Path repo, String key) {
+        int colon = key.indexOf(':');
+        Path dir = repo.resolve(AxiomProbes.decodeField(key.substring(colon + 1)));
+        if (!Files.isDirectory(dir)) return hashFile(dir).equals(ABSENT) ? ABSENT : "file";
+        List<String> entries = new ArrayList<>();
+        boolean recursive = !key.startsWith(DIR_PREFIX);
+        try {
+            if (!list(repo, dir, dir, recursive, entries)) return UNLISTED;
+        } catch (IOException | RuntimeException e) {
+            return UNLISTED;
+        }
+        Collections.sort(entries);
+        return sha256Hex16(String.join("\n", entries).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** False when the tree is too large, or continues elsewhere through a link. */
+    private static boolean list(Path repo, Path root, Path dir, boolean recursive, List<String> out) throws IOException {
+        try (var children = Files.newDirectoryStream(dir)) {
+            for (Path child : children) {
+                String name = child.getFileName().toString();
+                if (name.equals(".DS_Store")) continue;
+                BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class,
+                        java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                boolean directory = attrs.isDirectory() || attrs.isSymbolicLink() && Files.isDirectory(child);
+                if (directory && (isUntrackedDirName(name) || AxiomCanonicalHasher.isMavenOutputDir(repo, child))) continue;
+                if (recursive && directory && attrs.isSymbolicLink()) return false;
+                if (out.size() >= MAX_TREE_ENTRIES) return false;
+                out.add(AxiomProbes.encodeField(root.relativize(child).toString().replace('\\', '/'))
+                        + (directory ? "/" : "") + (attrs.isSymbolicLink() ? "@" : ""));
+                if (recursive && directory && !list(repo, root, child, true, out)) return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * {@code /}-separated path of {@code file} below {@code repo}, by the name the test used: a link on
+     * the way may point elsewhere later. {@code "."} for the repository itself, empty for build outputs
+     * and tool state, null outside the repository.
+     */
+    private static String trackedPath(Path repo, Path file) {
+        Path abs = file.toAbsolutePath().normalize();
+        Path real = realPath(abs);
+        if (!real.startsWith(repo)) return null;
+        String target = repo.relativize(real).toString().replace('\\', '/');
+        if (hasUntrackedSegment(repo, target)) return "";
+        String rel = target;
+        if (!abs.equals(real)) {
+            for (Path dir = abs; dir != null; dir = dir.getParent()) {
+                try {
+                    if (Files.exists(dir) && dir.toRealPath().equals(repo)) {
+                        rel = dir.relativize(abs).toString().replace('\\', '/');
+                    }
+                } catch (IOException unreadable) {
+                    break;
+                }
+            }
+            if (hasUntrackedSegment(repo, rel)) return "";
+        }
+        return rel.isEmpty() ? "." : rel;
+    }
+
     /** {@code /}-separated path of {@code file} relative to {@code repo}, or null if it is outside. */
     private static String repoRelative(Path repo, Path file) {
         Path real = realPath(file);
@@ -470,9 +593,11 @@ public final class DynamicAtoms {
         return repo.relativize(real).toString().replace('\\', '/');
     }
 
-    private static boolean hasUntrackedSegment(String rel) {
+    private static boolean hasUntrackedSegment(Path repo, String rel) {
+        Path dir = repo;
         for (String segment : rel.split("/")) {
-            if (isUntrackedDirName(segment)) return true;
+            dir = dir.resolve(segment);
+            if (isUntrackedDirName(segment) || AxiomCanonicalHasher.isMavenOutputDir(repo, dir)) return true;
         }
         return false;
     }

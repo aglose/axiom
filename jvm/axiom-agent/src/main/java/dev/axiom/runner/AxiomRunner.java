@@ -50,13 +50,21 @@ import java.util.regex.Pattern;
  */
 public final class AxiomRunner {
 
+    private static final ThreadLocal<WorkerOptions> NEXT_OPTIONS = ThreadLocal.withInitial(() -> WorkerOptions.DEFAULT);
+
+    /** Options for the next run or daemon created by the CLI on this thread. */
+    public static void configureWorkerOptions(Map<String, String> flags, boolean daemon) {
+        NEXT_OPTIONS.remove();
+        NEXT_OPTIONS.set(WorkerOptions.parse(flags, daemon));
+    }
+
     private static final Object SYSPROP_LOCK = new Object();
     private static final int MAX_LIVE_LOADERS_PER_THREAD = 2;
     private static final int FORK_CHUNK_MAX_CLASSES = 20;
     private static final int CHUNKS_PER_WORKER = 8;
     private static final long MIN_CHUNK_US = 250_000L;
     /** A comma, when it is followed by the start of another test id. */
-    private static final Pattern TEST_ID_SEPARATOR = Pattern.compile(",(?=\\s*(?:[\\w$.]+#|\\[engine:))");
+    private static final Pattern TEST_ID_SEPARATOR = Pattern.compile(",(?=\\s*(?:[\\w$.]+#|\\[engine:|(?:[\\w$]+\\.)+\\p{Lu}[\\w$]*(?:,|$)))");
     private static final String DEFAULT_WORKER_HEAP = "2g";
     /** Smallest heap the automatic sizing will give a worker before it starts fewer workers instead. */
     private static final String MIN_AUTO_WORKER_HEAP = "1g";
@@ -110,6 +118,7 @@ public final class AxiomRunner {
      *     only runs more than Gradle does, never less
      * @param otherTaskExcludes every other {@code Test} task of the project, by name, with its
      *     exclude patterns. A class this task leaves out may still run in one of them
+     * @param byClass the {@code classEngine} and {@code testngOption} lines, see {@link #enginesByClass}
      */
     public record Launch(
             Path workingDir,
@@ -135,7 +144,8 @@ public final class AxiomRunner {
             List<String> includeGroups,
             List<String> excludeGroups,
             String envOverridesHash,
-            String javaRelease) {
+            String javaRelease,
+            List<String> byClass) {
         public static final Launch NONE = new Launch(null, null, List.of(), List.of(), 0L, null);
 
         /** A launch without include or exclude patterns. */
@@ -179,7 +189,7 @@ public final class AxiomRunner {
             this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
                     testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
                     filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
-                    includeGroups, excludeGroups, null, null);
+                    includeGroups, excludeGroups, null, null, List.of());
         }
 
         public Launch(
@@ -193,7 +203,29 @@ public final class AxiomRunner {
             this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
                     testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
                     filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
-                    includeGroups, excludeGroups, envOverridesHash, null);
+                    includeGroups, excludeGroups, envOverridesHash, null, List.of());
+        }
+
+        /**
+         * The engines of this task that Axiom selects by class and not by test: {@code spock}, {@code kotest}
+         * and {@code testng}. The id of such a test is the name of its class, without a {@code #}.
+         */
+        public Set<String> enginesByClass() {
+            if (byClass.isEmpty()) return Set.of();
+            Set<String> out = new java.util.TreeSet<>();
+            for (String line : byClass) {
+                String engine = line.startsWith("classEngine=") ? line.substring("classEngine=".length()) : null;
+                if (engine != null && (includeEngines.isEmpty() || includeEngines.contains(engine) || "testng".equals(engine))
+                        && !excludeEngines.contains(engine)) {
+                    out.add(engine);
+                }
+            }
+            return out;
+        }
+
+        /** Whether the row is a Surefire or Failsafe execution, which only Maven can run. */
+        public boolean isMaven() {
+            return testFramework != null && testFramework.startsWith("maven-");
         }
 
         /** This launch with other JVM arguments. */
@@ -201,7 +233,7 @@ public final class AxiomRunner {
             return new Launch(workingDir, javaExecutable, args, testClassesDirs, forkEvery, tmpDir, excludes,
                     otherTaskExcludes, testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines,
                     incompleteFields, filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories,
-                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease);
+                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease, byClass);
         }
 
         /**
@@ -211,6 +243,8 @@ public final class AxiomRunner {
          * or a directory it is in.
          */
         public boolean patternsAllow(String relativePath) {
+            // In Maven the include patterns alone tell the unit tests of a module from its integration tests
+            if (isMaven()) return patternsAllowIncludeAndExclude(relativePath);
             return !excludedBy(excludes, relativePath);
         }
 
@@ -287,6 +321,7 @@ public final class AxiomRunner {
             List<String> excludeGroups = new ArrayList<>();
             String envOverridesHash = null;
             String javaRelease = null;
+            List<String> byClass = new ArrayList<>();
             for (String line : text.split("\n")) {
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
@@ -343,6 +378,7 @@ public final class AxiomRunner {
                             if (!value.isBlank()) excludeGroups.add(value);
                         }
                         case "envOverridesHash" -> envOverridesHash = value.isBlank() ? null : value;
+                        case "classEngine", "testngOption" -> byClass.add(line);
                         case "javaRelease" -> javaRelease = value.isBlank() ? null : value;
                         case "incomplete" -> {
                             if (!value.isBlank()) incompleteFields.add(value);
@@ -374,7 +410,8 @@ public final class AxiomRunner {
                     List.copyOf(includeEngines), List.copyOf(excludeEngines), List.copyOf(incompleteFields),
                     List.copyOf(filterIncludes), List.copyOf(filterExcludes), filterFailOnNoMatching,
                     List.copyOf(includeCategories), List.copyOf(excludeCategories),
-                    List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash, javaRelease);
+                    List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash, javaRelease,
+                    List.copyOf(byClass));
         }
 
         /** The manifest column for this launch (what the export script writes). */
@@ -404,6 +441,7 @@ public final class AxiomRunner {
             if (envOverridesHash != null && !envOverridesHash.isBlank()) {
                 sb.append("envOverridesHash=").append(envOverridesHash).append('\n');
             }
+            for (String line : byClass) sb.append(line).append('\n');
             for (String f : incompleteFields) sb.append("incomplete=").append(f).append('\n');
             for (String a : jvmArgs) sb.append("jvmArg=").append(a).append('\n');
             for (String p : excludes) sb.append("exclude=").append(p).append('\n');
@@ -501,13 +539,32 @@ public final class AxiomRunner {
         }
     }
 
-    public record TestSpec(String className, String methodName, String uniqueId, long estimatedUs) {
+    /** See {@link TestExecution.Requested}. */
+    public record TestSpec(String className, String methodName, String uniqueId, long estimatedUs, String nestedClass) {
+        public TestSpec(String className, String methodName, String uniqueId, long estimatedUs) {
+            this(className, methodName, uniqueId, estimatedUs, null);
+        }
+
         public TestSpec(String className, String methodName, long estimatedUs) {
             this(className, methodName, null, estimatedUs);
         }
 
+        TestExecution.Requested requested() {
+            return new TestExecution.Requested(className, methodName, uniqueId, nestedClass);
+        }
+
         public String id() {
-            return uniqueId != null ? uniqueId : (className + "#" + methodName);
+            return requested().id();
+        }
+
+        /** The class that Gradle reports the test under. */
+        String reportedClass() {
+            return nestedClass != null ? nestedClass : className;
+        }
+
+        /** This test of a nested class, run by a test class that inherits the nested class. */
+        TestSpec inheritedBy(String testClass) {
+            return new TestSpec(testClass, methodName, null, estimatedUs, className);
         }
     }
 
@@ -602,7 +659,7 @@ public final class AxiomRunner {
 
     /**
      * Splits a comma-separated {@code --tests} value. A comma only separates ids where a new id
-     * starts ({@code fqcn#} or {@code [engine:}), so commas inside a test name are kept. Whitespace
+     * starts ({@code fqcn#}, {@code [engine:} or the name of a class on its own), so commas inside a test name are kept. Whitespace
      * after a separating comma is dropped; whitespace before it stays with the name, so a name that
      * ends in a space is best passed through {@code --tests @file}.
      */
@@ -1765,12 +1822,10 @@ public final class AxiomRunner {
         List<ModuleClasspath> rows = new ArrayList<>(classpaths.values());
         // Each row is scanned on its own and the results are merged in manifest order, so the
         // outcome does not depend on which scan finishes first
-        Map<ModuleClasspath, Set<String>> filteredPerRow = new java.util.concurrent.ConcurrentHashMap<>();
-        List<Map<String, Path>> perRow = rows.parallelStream()
-                .map(row -> testClassesOf(
-                        row,
-                        filteredPerRow.computeIfAbsent(row, r -> java.util.concurrent.ConcurrentHashMap.newKeySet()),
-                        enforceIncludes))
+        List<Set<String>> filteredPerRow = new ArrayList<>(rows.size());
+        for (int i = 0; i < rows.size(); i++) filteredPerRow.add(new HashSet<>());
+        List<Map<String, Path>> perRow = java.util.stream.IntStream.range(0, rows.size()).parallel()
+                .mapToObj(i -> testClassesOf(rows.get(i), filteredPerRow.get(i), enforceIncludes))
                 .toList();
         Map<String, List<ClassLocation>> index = new HashMap<>();
         for (int i = 0; i < rows.size(); i++) {
@@ -1779,7 +1834,7 @@ public final class AxiomRunner {
                     index.computeIfAbsent(cls, k -> new ArrayList<>(1)).add(new ClassLocation(key, file)));
         }
         if (filteredOut != null) {
-            for (Set<String> f : filteredPerRow.values()) {
+            for (Set<String> f : filteredPerRow) {
                 for (String cls : f) {
                     if (!index.containsKey(cls)) filteredOut.add(cls);
                 }
@@ -2188,9 +2243,10 @@ public final class AxiomRunner {
             this(moduleId, specs, totalUs, attempt, false);
         }
 
-        List<String> testIds() {
+        /** The tests as {@link TestExecution.Requested#parseRequest} reads them. */
+        List<String> requests() {
             List<String> ids = new ArrayList<>(specs.size());
-            for (TestSpec s : specs) ids.add(s.id());
+            for (TestSpec s : specs) ids.add(s.requested().request());
             return ids;
         }
 
@@ -2377,10 +2433,11 @@ public final class AxiomRunner {
     /** Persistent warm execution pool supporting both fast in-process and scalable forked execution. */
     public static final class WarmPool implements Closeable {
         private final Path manifestFile;
-        private final Map<String, ModuleClasspath> classpaths;
+        private Map<String, ModuleClasspath> classpaths;
+        private boolean reloadRequested;
         private final Map<String, Long> durations = new HashMap<>();
         private final List<String> allGoldenTests = new ArrayList<>();
-        private final Map<String, List<ClassLocation>> classIndex;
+        private Map<String, List<ClassLocation>> classIndex;
         /** Classes in a task's test classes directories that its include/exclude patterns leave out. */
         private final Set<String> filteredOut = new java.util.HashSet<>();
         private final int threads;
@@ -2389,7 +2446,7 @@ public final class AxiomRunner {
         /** Which of the requested tests this pool runs ({@code axiom run --lane}); the daemon runs them all. */
         private final Lane lane;
         private final ExecutorService executor;
-        private final WorkerLauncher launcher = new WorkerLauncher();
+        private final WorkerLauncher launcher;
         private final List<URLClassLoader> allLoaders = Collections.synchronizedList(new ArrayList<>());
         private volatile ThreadLocal<LinkedHashMap<String, URLClassLoader>> workerLoaders =
                 ThreadLocal.withInitial(this::newLruLoaderMap);
@@ -2399,10 +2456,18 @@ public final class AxiomRunner {
         }
 
         WarmPool(Path manifestFile, Path goldenFile, int threads, boolean warm, Lane lane) throws IOException {
+            WorkerOptions options = NEXT_OPTIONS.get();
+            NEXT_OPTIONS.remove();
+            this.launcher = new WorkerLauncher(options, threads);
             this.manifestFile = manifestFile;
             this.warm = warm;
             this.lane = lane == null ? Lane.ALL : lane;
             this.classpaths = readManifest(manifestFile);
+            if (classpaths.values().stream().anyMatch(row -> row.launch().isMaven())) {
+                launcher.invalidate();
+                throw new IllegalArgumentException("Axiom cannot run the tests of a Maven build itself. Run them in Maven with"
+                        + " -Daxiom.selected.file, the file that axiom select --gradle-filter-out writes.");
+            }
             if (goldenFile != null && Files.isRegularFile(goldenFile)) {
                 // Only ids and durations. The atoms and witnesses of the store are of no use here,
                 // and loading them costs this JVM hundreds of MB that it keeps while the workers run.
@@ -2439,20 +2504,44 @@ public final class AxiomRunner {
             };
         }
 
-        public void invalidateClassLoaders() {
+        public synchronized void invalidateClassLoaders() {
+            reloadRequested = true;
+            launcher.invalidate();
             closeAllLoaders();
             this.workerLoaders = ThreadLocal.withInitial(this::newLruLoaderMap);
         }
 
-        public RunSummary execute(List<String> requestedIds) throws Exception {
+        public synchronized RunSummary execute(List<String> requestedIds) throws Exception {
+            if (warm && launcher.options.needsForks()) {
+                // A new export may switch SDK, toolchain, JVM properties, or the env sidecar.
+                Map<String, ModuleClasspath> latest = readManifest(manifestFile);
+                if (reloadRequested || !classpaths.equals(latest)) {
+                    launcher.invalidate();
+                    classpaths = latest;
+                    filteredOut.clear();
+                    classIndex = indexTestClassRows(classpaths, filteredOut);
+                    reloadRequested = false;
+                }
+            }
             // A Mockito misuse report names the test that made it, which is often not the one that failed
-            RunSummary s = executeUnlabelled(requestedIds);
+            JunitXml xml = JunitXml.open(launcher.options.xml(), classpaths);
+            RunSummary s;
+            try {
+                s = executeUnlabelled(requestedIds, xml);
+            } catch (Exception e) {
+                launcher.invalidate();
+                if (xml != null) xml.abort(e);
+                throw e;
+            } finally {
+                if (xml != null) xml.write();
+            }
             boolean all = requestedIds.size() == 1 && "ALL".equalsIgnoreCase(requestedIds.get(0));
             // The tests of the run say which frames are tests and which are setup or helpers
             return MockitoMisuse.annotate(s, all ? allGoldenTests : requestedIds);
         }
 
-        private RunSummary executeUnlabelled(List<String> requestedIds) throws Exception {
+        private RunSummary executeUnlabelled(List<String> requestedIds, JunitXml xml) throws Exception {
+            InheritedNested nested = new InheritedNested(classIndex, classpaths);
             long tStart = System.nanoTime();
             List<String> testIds = requestedIds;
             if (testIds.size() == 1 && "ALL".equalsIgnoreCase(testIds.get(0))) {
@@ -2480,6 +2569,26 @@ public final class AxiomRunner {
                 if (!rec.add(rawId)) continue;
                 TestSpec spec = parseTestSpec(rawId, durations.getOrDefault(rawId, 1_000L));
                 List<ClassLocation> rows = spec == null ? List.of() : locateAll(classIndex, spec.className());
+                // The tests of an inherited nested class run in the classes that inherit it, also in other rows
+                Map<String, Map<String, Boolean>> hosts = spec == null || spec.uniqueId() != null || spec.methodName().isEmpty()
+                        ? null : nested.hostsOf(spec.className());
+                if (hosts != null && !hosts.isEmpty()) {
+                    for (var row : hosts.entrySet()) {
+                        List<TestSpec> specs = byModule.computeIfAbsent(row.getKey(), k -> new ArrayList<>());
+                        row.getValue().forEach((host, inherits) -> specs.add(inherits ? spec.inheritedBy(host) : spec));
+                    }
+                    if (!nested.isComplete()) {
+                        // A class file could not be read: this fails where no class runs the test
+                        for (ClassLocation row : rows) {
+                            if (!hosts.containsKey(row.moduleId())) {
+                                byModule.computeIfAbsent(row.moduleId(), k -> new ArrayList<>()).add(spec);
+                            }
+                        }
+                    }
+                    if (hosts.size() > 1) inSeveralRows++;
+                    matchedCount++;
+                    continue;
+                }
                 if (rows.isEmpty()) {
                     if (spec != null && filteredOut.contains(spec.className())) {
                         // The test task's include/exclude patterns leave the class out: Gradle does not run it
@@ -2511,6 +2620,9 @@ public final class AxiomRunner {
                     long ms = (System.nanoTime() - tStart) / 1_000_000L;
                     return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of()).withReconciliation(rec.report());
                 }
+            }
+            if (xml != null && !unmatched.isEmpty() && (matchedCount == 0 || !launcher.options.allowUnmatched())) {
+                xml.unmatched(unmatched);
             }
             if (!unmatched.isEmpty() && matchedCount > 0) {
                 // `axiom run` fails on these unless --allow-unmatched (axiom select --manifest already
@@ -2572,9 +2684,9 @@ public final class AxiomRunner {
                 }
                 byModule = new TreeMap<>(mine);
             }
-            for (List<TestSpec> specs : byModule.values()) {
-                for (TestSpec spec : specs) rec.dispatched(spec.id());
-            }
+            byModule.forEach((row, specs) -> {
+                for (TestSpec spec : specs) rec.dispatched(spec.id(), row);
+            });
             rec.markUndispatched(Reconciliation.OTHER_LANE,
                     "the " + (lane == Lane.HEAVY ? "fast" : "heavy") + " lane runs it");
 
@@ -2603,15 +2715,21 @@ public final class AxiomRunner {
 
             boolean forceInProcess = Boolean.getBoolean("axiom.runner.inprocess");
             boolean forceForked = Boolean.getBoolean("axiom.runner.forked");
-            boolean useForkedPool = hasEnvOverrides
+            boolean useForkedPool = hasEnvOverrides || launcher.options.needsForks()
                     || (!forceInProcess
                             && (forceForked || (launchedLikeGradle && !warm) || byModule.size() > 2 || totalClasses > 25
                                     || (hasSysProps && threads > 1)));
 
-            RunSummary s = useForkedPool
-                    ? new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec)
-                            .run(byModule, testIds.size(), tStart)
-                    : executeInProcess(byModule, testIds.size(), tStart, rec);
+            RunSummary s;
+            if (useForkedPool) {
+                List<ModuleClasspath> rows = byModule.keySet().stream().map(classpaths::get).toList();
+                launcher.prepare(rows);
+                s = new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec, xml)
+                        .run(byModule, testIds.size(), tStart);
+                launcher.afterRun(rows, s.failed() == 0);
+            } else {
+                s = executeInProcess(byModule, testIds.size(), tStart, rec);
+            }
             return s.withReconciliation(rec.report());
         }
 
@@ -2715,7 +2833,7 @@ public final class AxiomRunner {
             URLClassLoader cl, ModuleClasspath mcp, String className, List<TestSpec> specs) {
         List<TestExecution.Requested> requested = new ArrayList<>(specs.size());
         for (TestSpec s : specs) {
-            requested.add(new TestExecution.Requested(s.className(), s.methodName(), s.uniqueId()));
+            requested.add(s.requested());
         }
         ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
         Thread.currentThread().setContextClassLoader(cl);

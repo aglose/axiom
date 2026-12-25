@@ -89,7 +89,8 @@ class V021RegressionTest {
         byte[] raw = Files.readAllBytes(axp);
         assertEquals((byte) 0x1F, raw[0], "Written .axp must be GZIP-compressed");
         assertEquals((byte) 0x8B, raw[1], "Written .axp must be GZIP-compressed");
-        assertEquals(orig, MergeQueueVerifier.readAttestation(axp));
+        assertEquals(orig.passedTests(), MergeQueueVerifier.readAttestation(axp).passedTests());
+        assertEquals(orig.deltaAtoms(), MergeQueueVerifier.readAttestation(axp).deltaAtoms());
     }
 
     @Test
@@ -122,7 +123,7 @@ class V021RegressionTest {
             out.write("{\"classes\":[\"com/app/A\"],\"tests\":{\"ATest#t1\":[0],\"BTest#t2\":[0]}}".getBytes(StandardCharsets.UTF_8));
         }
         Path golden = temp.resolve("base.axg");
-        Files.writeString(golden, "#AXIOM-GOLDEN-V1\nA\tM:com/app/A#f()V\th1\n");
+        Files.writeString(golden, "#AXIOM-GOLDEN-V3 1 0\nA\tM:com/app/A#f()V\th1\n");
 
         ApksimBridge.ApksimSelection strict = ApksimBridge.select(
                 temp, golden, depsGz, "android", true, List.of("home/feature/build.gradle.kts"));

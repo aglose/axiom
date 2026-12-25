@@ -41,6 +41,8 @@ jobs:
         env:
           PUSHED: ${{ github.event_name == 'push' && github.ref_name || '' }}
         run: |
+          # A tag pushed by hand can be of an older line, from before this check
+          if [[ -n "$PUSHED" ]] && grep -q ACTION_RELEASE action.yml; then python3 scripts/check-distribution.py; fi
           tag="${PUSHED:-$(scripts/release.sh autotag)}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

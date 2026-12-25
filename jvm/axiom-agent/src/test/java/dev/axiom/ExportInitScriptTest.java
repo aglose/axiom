@@ -124,7 +124,7 @@ class ExportInitScriptTest {
             assertFalse(r.getOutput().contains("[axiom]"), r.getOutput());
 
             Map<String, String[]> rows = rows(manifest);
-            assertEquals(List.of(":instrumented|test", ":plain|test"), rows.keySet().stream().sorted().toList(), mode);
+            assertEquals(List.of(":instrumented|test", ":plain|integrationTest", ":plain|test"), rows.keySet().stream().sorted().toList(), mode);
 
             // The row names the rewritten classes, as the Test task runs them, and they exist:
             // axiomPrepareTests built them before the classpath was read
@@ -155,7 +155,7 @@ class ExportInitScriptTest {
             assertEquals("rw-------",
                     java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(envSidecar)),
                     mode);
-            var parsed = dev.axiom.runner.AxiomRunner.readManifest(manifest).get(":plain");
+            var parsed = dev.axiom.runner.AxiomRunner.readManifest(manifest).get(":plain:test");
             assertFalse(parsed.envOverrides().missing(), mode);
             assertEquals("super-secret-value", parsed.envOverrides().set().get("AXIOM_SECRET_TOKEN"), mode);
             assertEquals(List.of(), launch(row, "exclude"), mode);
@@ -172,6 +172,37 @@ class ExportInitScriptTest {
         BuildResult reused = export(project, first, "--configuration-cache").build();
         assertTrue(reused.getOutput().contains("Reusing configuration cache"), reused.getOutput());
         assertEquals(sortedLines(second), sortedLines(first));
+    }
+
+    /**
+     * Gradle 8 runs such a build with the launcher of its own installation. Without a launcher `axiom run` failed
+     * every parameterized test of the task and ran no @BeforeAll.
+     */
+    @Test
+    void aJUnitPlatformTaskWithoutALauncherGetsGradlesOwn(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, false);
+        String jars = java.util.Arrays.stream(System.getProperty("java.class.path").split(File.pathSeparator))
+                .filter(e -> e.matches(".*/(junit-jupiter|junit-platform|opentest4j|apiguardian)[^/]*\\.jar"))
+                .map(e -> "'" + e + "'").collect(java.util.stream.Collectors.joining(", "));
+        assertTrue(jars.contains("junit-platform-launcher"), jars);
+        Files.writeString(project.resolve("settings.gradle"), "include 'named', 'unnamed'\n", java.nio.file.StandardOpenOption.APPEND);
+        for (String name : List.of("named", "unnamed")) {
+            write(project.resolve(name + "/build.gradle"), "plugins { id 'java' }\ntest { useJUnitPlatform() }\n"
+                    + "dependencies { testImplementation files([" + jars + "]"
+                    + (name.equals("named") ? "" : ".findAll { !it.contains('platform-launcher') }") + ") }\n");
+            write(project.resolve(name + "/src/test/java/fixture/app/ThingTest.java"), TEST_CLASS);
+        }
+        Path manifest = temp.resolve("launchers.tsv");
+        export(project, manifest, "--configuration-cache").build();
+        for (String name : List.of("named", "unnamed", "plain")) {
+            String[] classpath = rows(manifest).get(":" + name + "|test")[3].split(File.pathSeparator);
+            List<String> launchers = java.util.Arrays.stream(classpath).filter(e -> e.contains("junit-platform-launcher")).toList();
+            assertEquals(name.equals("plain") ? 0 : 1, launchers.size(), name + launchers);
+            if (name.equals("unnamed")) {
+                assertTrue(launchers.get(0).contains("/lib/plugins/") && launchers.get(0).equals(classpath[classpath.length - 1]),
+                        launchers.toString());
+            }
+        }
     }
 
     @Test
@@ -191,7 +222,48 @@ class ExportInitScriptTest {
                 allowed.getOutput());
         assertTrue(allowed.getOutput().contains(":broken:test"), allowed.getOutput());
         // The other tasks still get their rows
-        assertEquals(List.of(":instrumented|test", ":plain|test"), rows(manifest).keySet().stream().sorted().toList());
+        assertEquals(List.of(":instrumented|test", ":plain|integrationTest", ":plain|test"), rows(manifest).keySet().stream().sorted().toList());
+    }
+
+    @Test
+    void anAndroidProjectExportsOnlyTheDebugUnitTestsUnlessOthersAreNamed(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, false);
+        Files.writeString(project.resolve("settings.gradle"), "include 'app', 'lib'\n", java.nio.file.StandardOpenOption.APPEND);
+        // The task names of AGP: a flavor (free, freeTrial) and a build type. freeTrial has no debug variant.
+        write(project.resolve("app/build.gradle"), """
+                plugins { id 'com.android.base' }
+                for (n in ['testFreeDebugUnitTest', 'testFreeReleaseUnitTest', 'testFreeStagingUnitTest',
+                           'testFreeTrialReleaseUnitTest', 'integrationTest']) {
+                    tasks.register(n, Test) {
+                        testClassesDirs = sourceSets.test.output.classesDirs
+                        classpath = sourceSets.test.runtimeClasspath
+                    }
+                }
+                """);
+        write(project.resolve("lib/build.gradle"), """
+                plugins { id 'com.android.base' }
+                for (n in ['testDebugUnitTest', 'testReleaseUnitTest']) {
+                    tasks.register(n, Test) {
+                        testClassesDirs = sourceSets.test.output.classesDirs
+                        classpath = sourceSets.test.runtimeClasspath
+                    }
+                }
+                """);
+        Path manifest = temp.resolve("classpaths.tsv");
+        String isolated = "-Dorg.gradle.unsafe.isolated-projects=true";
+
+        BuildResult r = export(project, manifest, isolated).build();
+        assertEquals(List.of(":app|integrationTest", ":app|test", ":app|testFreeDebugUnitTest", ":app|testFreeTrialReleaseUnitTest",
+                        ":lib|test", ":lib|testDebugUnitTest"),
+                rows(manifest).keySet().stream().filter(k -> k.matches(":(app|lib).*")).sorted().toList());
+        List<String> notes = r.getOutput().lines().filter(l -> l.contains("[axiom]")).toList();
+        assertEquals(1, notes.size(), notes.toString());
+        assertTrue(notes.get(0).contains("testFreeReleaseUnitTest, testFreeStagingUnitTest, testReleaseUnitTest in 2 project(s)"),
+                notes.get(0));
+
+        Files.delete(manifest);
+        export(project, manifest, isolated, "-Daxiom.export.tasks=testReleaseUnitTest").build();
+        assertEquals(List.of(":lib|testReleaseUnitTest"), List.copyOf(rows(manifest).keySet()));
     }
 
     // ---- fixture ---------------------------------------------------------------------------
@@ -215,10 +287,28 @@ class ExportInitScriptTest {
                             id = 'fixture.instrumented-tests'
                             implementationClass = 'fixture.InstrumentedTestsPlugin'
                         }
+                        androidBase {
+                            id = 'com.android.base'
+                            implementationClass = 'fixture.AndroidBasePlugin'
+                        }
                     }
                 }
                 """);
         write(root.resolve("buildSrc/src/main/java/fixture/InstrumentedTestsPlugin.java"), PLUGIN);
+        // What the exporter asks of the Android plugin
+        write(root.resolve("buildSrc/src/main/java/fixture/AndroidBasePlugin.java"), """
+                package fixture;
+                import org.gradle.api.*;
+                public class AndroidBasePlugin implements Plugin<Project> {
+                    public interface BuildType extends Named {}
+                    public interface Android { NamedDomainObjectContainer<BuildType> getBuildTypes(); }
+                    @Override public void apply(Project project) {
+                        project.getPluginManager().apply("java");
+                        Android android = project.getExtensions().create("android", Android.class);
+                        for (String type : new String[] {"debug", "release", "staging"}) android.getBuildTypes().create(type);
+                    }
+                }
+                """);
         write(root.resolve("plain/build.gradle"), """
                 plugins { id 'java' }
                 tasks.named('test') {

@@ -33,7 +33,7 @@ import java.util.zip.GZIPInputStream;
  */
 public final class ReferenceV032 {
 
-    private static final int MAGIC_STORE = 0x41584231; // "AXB1"
+    private static final int MAGIC_STORE = 0x41584232; // "AXB2"
 
     private ReferenceV032() {}
 

@@ -58,7 +58,9 @@ public final class Reconciliation {
         /** Why it did not run, or null if it was handed to test tasks. */
         String notRun;
         String detail = "";
-        int tasks;
+        /** How often it runs: once in each test class of each test task that has it. */
+        int runs;
+        final java.util.Set<String> tasks = new java.util.HashSet<>();
         int reported;
         int invocations;
         boolean failed;
@@ -105,16 +107,18 @@ public final class Reconciliation {
         e.detail = detail == null ? "" : detail;
     }
 
-    /** The id is handed to one more test task. */
-    public synchronized void dispatched(String id) {
+    /** The id is handed to {@code task}, for one test class. Several can inherit a {@code @Nested} class. */
+    public synchronized void dispatched(String id, String task) {
         Entry e = byId.get(id);
-        if (e != null) e.tasks++;
+        if (e == null) return;
+        e.runs++;
+        e.tasks.add(task);
     }
 
     /** Ids that were added and neither ruled out nor dispatched: the lane left them out. */
     public synchronized void markUndispatched(String outcome, String detail) {
         for (Entry e : byId.values()) {
-            if (e.notRun == null && e.tasks == 0) {
+            if (e.notRun == null && e.runs == 0) {
                 e.notRun = outcome;
                 e.detail = detail;
             }
@@ -146,7 +150,7 @@ public final class Reconciliation {
 
     private static String outcomeOf(Entry e) {
         if (e.notRun != null) return e.notRun;
-        if (e.tasks == 0 || e.reported < e.tasks) return UNACCOUNTED;
+        if (e.runs == 0 || e.reported < e.runs) return UNACCOUNTED;
         if (e.failed) return TestExecution.FAILED;
         if (e.passed) return TestExecution.PASSED;
         if (e.coveredByClass) return COVERED_BY_CLASS;
@@ -159,13 +163,14 @@ public final class Reconciliation {
         if (e.notRun != null) return e.detail;
         List<String> parts = new ArrayList<>();
         if (UNACCOUNTED.equals(outcome)) {
-            parts.add(e.reported + " of " + e.tasks + " test task(s) reported an outcome");
+            parts.add(e.reported + " of " + e.runs + " run(s) reported an outcome");
         }
         if (TestExecution.FAILED.equals(outcome) && e.failure != null) parts.add(e.failure);
         if (COVERED_BY_CLASS.equals(outcome)) {
             parts.add("not in its class any more; the rest of the class ran in its place");
         }
-        if (e.tasks > 1) parts.add("ran in " + e.tasks + " test tasks");
+        if (e.tasks.size() > 1) parts.add("ran in " + e.tasks.size() + " test tasks");
+        if (e.runs > e.tasks.size()) parts.add("ran " + e.runs + " times, once per test class that inherits its nested class");
         return String.join("; ", parts);
     }
 
@@ -186,9 +191,9 @@ public final class Reconciliation {
                         + (e.notRun == null ? "; it ran once there (" + first + ")" : " (" + first + ")"));
             } else {
                 String outcome = outcomeOf(e);
-                line = new Line(e.id, outcome, e.tasks, e.invocations, detailOf(e, outcome));
-                if (e.tasks > 1) inSeveralTasks++;
-                if (e.invocations > Math.max(1, e.tasks)) moreThanOneInvocation++;
+                line = new Line(e.id, outcome, e.tasks.size(), e.invocations, detailOf(e, outcome));
+                if (e.tasks.size() > 1) inSeveralTasks++;
+                if (e.invocations > Math.max(1, e.runs)) moreThanOneInvocation++;
                 invocations += e.invocations;
             }
             out.add(line);

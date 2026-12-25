@@ -81,6 +81,13 @@ public final class TaskEnvironments {
     public static final String TASK_PREFIX = "TASK:";
     public static final String TASK_RES_PREFIX = "TASK_RES:";
     public static final String TMEM_PREFIX = "TMEM:";
+    /** {@code HEIR:<task>|<test class>|<test>}: the test class inherits the {@code @Nested} class of the test. */
+    public static final String HEIR_PREFIX = "HEIR:";
+    /**
+     * Starts the value of a {@code HEIR:} atom instead of {@code COND:}: a condition decides whether the class runs
+     * the test, but no other class of the task has it. So a recorded run of the test there is a run of this class.
+     */
+    public static final String SOLE_HEIR = "SOLE:";
     public static final String TENV_TASK_PREFIX = "TENV_TASK|";
     public static final String TENV_ENTRY_PREFIX = "TENV_ENTRY|";
     /** Digest of an empty {@code cbytesMd} stream (every packaged/directory class matched a unique loose copy). */
@@ -285,7 +292,7 @@ public final class TaskEnvironments {
             return new ManifestContext.EntryInfo(
                     rawEntry, p, realP, exists, isDir, isFile, null, EntryKind.EXTERNAL_CONTENT);
         }
-        EntryKind kind = classifyRepoEntry(realP, rel, isDir);
+        EntryKind kind = classifyRepoEntry(realRepo, realP, rel, isDir);
         return new ManifestContext.EntryInfo(rawEntry, p, realP, exists, isDir, isFile, rel, kind);
     }
 
@@ -305,6 +312,7 @@ public final class TaskEnvironments {
                 && (atomKey.startsWith(TASK_PREFIX)
                         || atomKey.startsWith(TASK_RES_PREFIX)
                         || atomKey.startsWith(TMEM_PREFIX)
+                        || atomKey.startsWith(HEIR_PREFIX)
                         || atomKey.startsWith(TENV_TASK_PREFIX)
                         || atomKey.startsWith(TENV_ENTRY_PREFIX));
     }
@@ -417,6 +425,17 @@ public final class TaskEnvironments {
      */
     public static String membershipAtomKey(String taskAtomKey, String testId) {
         return TMEM_PREFIX + taskAtomKey.substring(TASK_PREFIX.length()) + "|" + testId;
+    }
+
+    /** Like {@link #membershipAtomKey}, for a test that {@code testClass} runs under the name of another class. */
+    public static String heirAtomKey(String taskAtomKey, String testClass, String testId) {
+        return HEIR_PREFIX + taskAtomKey.substring(TASK_PREFIX.length()) + "|" + testClass + "|" + testId;
+    }
+
+    /** The {@code {test class, test id}} of a {@link #heirAtomKey}. */
+    public static String[] heirOf(String heirAtomKey) {
+        String[] parts = heirAtomKey.split("\\|", 3);
+        return new String[] {parts[1], parts[2]};
     }
 
     private static String encodedTaskId(Path realRepo, AxiomRunner.ModuleClasspath row) {
@@ -654,6 +673,7 @@ public final class TaskEnvironments {
             if (launch.envOverridesHash() != null) {
                 updateBoth(md, launchMd, "envOverridesHash", launch.envOverridesHash());
             }
+            for (String line : sortedCopy(launch.byClass())) updateBoth(md, launchMd, "byClass", line);
             for (String inc : sortedCopy(launch.incompleteFields())) updateBoth(md, launchMd, "incomplete", inc);
 
             // Test classes directories (ordered)
@@ -795,14 +815,14 @@ public final class TaskEnvironments {
         REPO_FULL_CONTENT
     }
 
-    private static boolean isWorkspaceGradleCache(String rel) {
+    static boolean isWorkspaceGradleCache(String rel) {
         String norm = rel.replace('\\', '/');
         return norm.startsWith(".gradle/")
                 || norm.contains("/.gradle/caches/")
                 || norm.contains("/.gradle/wrapper/");
     }
 
-    private static EntryKind classifyRepoEntry(Path entryPath, String rel, boolean isDirectory) {
+    private static EntryKind classifyRepoEntry(Path realRepo, Path entryPath, String rel, boolean isDirectory) {
         String norm = rel.replace('\\', '/');
         boolean underBuild = norm.startsWith("build/") || norm.contains("/build/");
         if (isDirectory) {
@@ -814,6 +834,9 @@ public final class TaskEnvironments {
             }
             if (underBuild && isStandardResourceDir(norm)) {
                 return EntryKind.REPO_RESOURCE_DIR;
+            }
+            if (AxiomCanonicalHasher.isMavenClassesDir(realRepo, entryPath)) {
+                return EntryKind.REPO_CLASSES_DIR;
             }
             // Any other directory (custom build outputs, runtime_library_classes_dir, asm_instrumented,
             // non-build dirs): hash full content conservatively.
@@ -1186,10 +1209,7 @@ public final class TaskEnvironments {
             SelectionProfile profile) {
         if (profile != null) profile.taskClassesDirs.incrementAndGet();
         try {
-            List<Path> files;
-            try (Stream<Path> walk = Files.walk(dir)) {
-                files = walk.filter(Files::isRegularFile).sorted().toList();
-            }
+            List<Path> files = filesBelow(dir);
             MessageDigest md = sha256();
             MessageDigest supMd = sha256();
             MessageDigest cbytesMd = sha256();
@@ -1217,7 +1237,7 @@ public final class TaskEnvironments {
                         h = precomputed;
                         looseReuses++;
                     } else {
-                        h = sha256Hex16(Files.readAllBytes(f));
+                        h = sha256Hex16(contentOf(f));
                         looseFallbacks++;
                     }
                     Set<String> tracked = looseClassByteHashes.get(internalName);
@@ -1229,7 +1249,7 @@ public final class TaskEnvironments {
                     updateField(cbytesMd, "CBYTES", h);
                     continue;
                 }
-                byte[] bytes = Files.readAllBytes(f);
+                byte[] bytes = contentOf(f);
                 updateField(md, "SUP", rel);
                 updateLenPrefixed(md, bytes);
                 updateField(supMd, "SUP", rel);
@@ -1331,16 +1351,13 @@ public final class TaskEnvironments {
      */
     private static String hashResourceDir(Path dir) {
         try {
-            List<Path> files;
-            try (Stream<Path> walk = Files.walk(dir)) {
-                files = walk.filter(Files::isRegularFile).sorted().toList();
-            }
+            List<Path> files = filesBelow(dir);
             MessageDigest md = sha256();
             for (Path f : files) {
                 String rel = dir.relativize(f).toString().replace('\\', '/');
                 if (rel.startsWith("META-INF/") && rel.endsWith(".kotlin_module")) continue;
                 updateField(md, "RES", rel);
-                updateLenPrefixed(md, Files.readAllBytes(f));
+                updateLenPrefixed(md, contentOf(f));
             }
             return hex16(md.digest());
         } catch (IOException e) {
@@ -1406,16 +1423,13 @@ public final class TaskEnvironments {
             }
             // Also hash any sibling files in configDir (e.g. junit-platform.properties placed
             // alongside com/android/tools/test_config.properties in a shared resource directory).
-            List<Path> siblings;
-            try (Stream<Path> walk = Files.walk(configDir)) {
-                siblings = walk.filter(Files::isRegularFile).sorted().toList();
-            }
+            List<Path> siblings = filesBelow(configDir);
             for (Path f : siblings) {
                 String rel = configDir.relativize(f).toString().replace('\\', '/');
                 if ("com/android/tools/test_config.properties".equals(rel)) continue;
                 if (rel.startsWith("META-INF/") && rel.endsWith(".kotlin_module")) continue;
                 updateField(cfgMd, "siblingRes", rel);
-                updateLenPrefixed(cfgMd, Files.readAllBytes(f));
+                updateLenPrefixed(cfgMd, contentOf(f));
             }
         } catch (IOException e) {
             updateField(cfgMd, "err", e.getClass().getName());
@@ -1572,16 +1586,34 @@ public final class TaskEnvironments {
         return hexFull(md.digest());
     }
 
-    private static String hashDirectory(Path dir) throws IOException {
-        List<Path> files;
+    /**
+     * The files below {@code dir}, and the links that lead to no file. The walk does not enter a linked
+     * directory, but a class loader finds the files in it, so at least the link has to count.
+     */
+    private static List<Path> filesBelow(Path dir) throws IOException {
         try (Stream<Path> walk = Files.walk(dir)) {
-            files = walk.filter(Files::isRegularFile).sorted().toList();
+            return walk.filter(p -> Files.isRegularFile(p) || Files.isSymbolicLink(p)).sorted().toList();
         }
+    }
+
+    private static byte[] contentOf(Path file) throws IOException {
+        try {
+            return Files.readAllBytes(file);
+        } catch (IOException e) {
+            if (Files.isSymbolicLink(file) && !Files.isRegularFile(file)) return LINK_TO_NO_FILE;
+            throw e;
+        }
+    }
+
+    private static final byte[] LINK_TO_NO_FILE = "\0link".getBytes(StandardCharsets.UTF_8);
+
+    private static String hashDirectory(Path dir) throws IOException {
+        List<Path> files = filesBelow(dir);
         MessageDigest md = sha256();
         for (Path f : files) {
             String rel = dir.relativize(f).toString().replace('\\', '/');
             updateLenPrefixed(md, rel);
-            updateLenPrefixed(md, Files.readAllBytes(f));
+            updateLenPrefixed(md, contentOf(f));
         }
         return hex16(md.digest());
     }
@@ -1788,7 +1820,7 @@ public final class TaskEnvironments {
         return "path:" + normalizeRepoText(javaExecutable, repoPrefixes);
     }
 
-    private static final String JAVA_AGENT = "-javaagent:";
+    private static final String JAVA_AGENT = AxiomProbes.JAVA_AGENT;
     /** Arguments that name a file of more options. An {@code @file} is only here if it could not be expanded. */
     private static final List<String> OPTION_FILES = List.of("@", "-XX:VMOptionsFile=", "-XX:Flags=");
 

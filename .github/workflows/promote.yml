@@ -5,6 +5,10 @@ on:
     branches: [main]
   workflow_call:
     inputs:
+      full-suite:
+        description: Force a new capture for every suite
+        type: boolean
+        default: false
       suites:
         description: JSON array of JVM and APKSim suite configurations
         type: string
@@ -34,10 +38,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.2'
-      - uses: aglose/axiom@main
+      # This workflow, the action and the CLI are one release: they share the format of the cached baseline.
+      # scripts/release.sh bump sets all three.
+      - uses: aglose/axiom@v0.11.0
         with:
+          version: v0.11.0
+          # A unique namespace forces a cold capture
           mode: ${{ matrix.suite.mode }}
-          baseline-name: ${{ matrix.suite.name }}
+          baseline-name: ${{ (inputs.full-suite || vars.AXIOM_FULL_SUITE == 'true') && format('{0}-recovery-{1}-{2}', matrix.suite.name, github.run_id, github.run_attempt) || matrix.suite.name }}
           repo: ${{ matrix.suite.repo || '.' }}
           target: ${{ matrix.suite.target }}
           compile-tasks: ${{ matrix.suite.compile }}
@@ -46,3 +54,7 @@ jobs:
           variant: ${{ matrix.suite.variant }}
           apksim-capture: ${{ matrix.suite.capture }}
           required: ${{ matrix.suite.required }}
+      - name: Check the installed release
+        env:
+          EXPECTED: v0.11.0
+        run: test "$(axiom --version)" = "axiom ${EXPECTED#v}"

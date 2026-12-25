@@ -30,14 +30,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * coordinator: RUN_CHUNK \t base64(test ids, one per line) [\t PEAK_HEAP]
  * worker:      AXIOM_DONE \t base64(one line per class:
  *                  class \t passed \t failed \t base64(failures) \t base64(notes) \t stats
- *                  \t base64(outcomes) \t skipped)
+ *                  \t base64(outcomes) \t skipped [\t base64(stdout) \t base64(stderr) \t elapsed nanos CSV
+ *                  \t base64(failures of the test) CSV])
  * </pre>
  * {@code outcomes} has one line per requested test of the class, {@code kind \t invocations \t id}
  * (see {@link TestExecution.Outcome}); the id comes last because a test name may hold a tab.
- * {@code stats} is {@code key=value} pairs separated by commas: {@code wallMs}, {@code gcMs}
- * and {@code gcCount} (what the class cost, collector pauses included), {@code maxHeap} and,
- * when the coordinator sent {@code PEAK_HEAP}, {@code peakHeap} (the most heap the class had
- * in use, in bytes). A reader ignores keys it does not know, and a reply without the stats
+ * {@code stats} is {@code key=value} pairs separated by commas: {@code wallMs}, {@code maxHeap}
+ * and, when the coordinator sent {@code PEAK_HEAP}, {@code gcMs} and {@code gcCount} (its collections,
+ * 0 otherwise) and {@code peakHeap} (the most heap the class had in use, in bytes). A reader ignores keys it does not know, and a reply without the stats
  * column (an older worker) is still a valid reply.
  *
  * <p>Everything the tests print goes to stderr, so the protocol stream stays clean.
@@ -45,15 +45,59 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class AxiomWorkerMain {
 
     public static final String PROTO_PREFIX = "AXIOM_DONE\t";
-    /** Third field of a {@code RUN_CHUNK} line: measure the peak heap of each class. */
+    /** Third field of a {@code RUN_CHUNK} line: measure the collections and the peak heap of each class. */
     public static final String WANT_PEAK_HEAP = "PEAK_HEAP";
 
     private AxiomWorkerMain() {}
+
+    /** Prelink the runner and frameworks only. Test classes and SDK sandboxes are untouched. */
+    private static void preload() throws ClassNotFoundException {
+        ClassLoader loader = ClassLoader.getSystemClassLoader();
+        Class.forName("dev.axiom.runner.TestExecution", true, loader);
+        for (String name : List.of("org.junit.runner.JUnitCore", "org.junit.platform.launcher.core.LauncherFactory",
+                "org.robolectric.RobolectricTestRunner", "org.robolectric.internal.bytecode.Sandbox")) {
+            try {
+                Class.forName(name, false, loader);
+            } catch (ClassNotFoundException ignored) {
+                // A pure JUnit worker need not have Robolectric, or vice versa.
+            }
+        }
+    }
+
+    /** Keep crash diagnostics flowing to the coordinator even during XML capture. */
+    private static final class Capture extends java.io.OutputStream {
+        private static final int LIMIT = 64 * 1024;
+        final PrintStream log;
+        final java.io.ByteArrayOutputStream copy = new java.io.ByteArrayOutputStream();
+        boolean truncated;
+
+        Capture(PrintStream log) { this.log = log; }
+
+        @Override public synchronized void write(int b) {
+            log.write(b);
+            if (copy.size() < LIMIT) copy.write(b);
+            else truncated = true;
+        }
+
+        @Override public synchronized void write(byte[] b, int off, int len) {
+            log.write(b, off, len);
+            int n = Math.min(len, LIMIT - copy.size());
+            copy.write(b, off, n);
+            truncated |= n != len;
+        }
+
+        synchronized String text() {
+            return copy.toString(StandardCharsets.UTF_8) + (truncated ? "\n[output truncated]\n" : "");
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         // The name of the thread Gradle runs tests on; it shows up in logs, thread dumps and
         // the occasional assertion
         Thread.currentThread().setName("Test worker");
+        if (args.length > 0) preload();
+        boolean xml = Boolean.getBoolean("axiom.worker.xml");
+        PrintStream log = System.err;
         PrintStream protoOut = System.out;
         System.setOut(System.err);
 
@@ -69,15 +113,17 @@ public final class AxiomWorkerMain {
             }
             String[] fields = line.split("\t", -1);
             String testsRaw = unb64(fields[1]);
-            // Only heavy workers ask: the listener costs a little on every collection
-            boolean wantPeak = fields.length > 2 && WANT_PEAK_HEAP.equals(fields[2]) && followHeapPeak();
+            // Only heavy workers ask. Loading the management classes takes a normal worker longer than
+            // many a test, and the peak listener costs a little on every collection
+            boolean wantGc = fields.length > 2 && WANT_PEAK_HEAP.equals(fields[2]);
+            boolean wantPeak = wantGc && followHeapPeak();
 
             // Group the requested tests by class, in the order they were sent
             Map<String, List<TestExecution.Requested>> byClass = new LinkedHashMap<>();
             for (String rawId : testsRaw.split("\n")) {
                 // Never trim: a Kotlin backtick test name may legitimately end in a space
                 if (rawId.isBlank()) continue;
-                TestExecution.Requested spec = TestExecution.parse(rawId);
+                TestExecution.Requested spec = TestExecution.Requested.parseRequest(rawId);
                 if (spec != null) {
                     byClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
                 }
@@ -87,12 +133,26 @@ public final class AxiomWorkerMain {
             for (Map.Entry<String, List<TestExecution.Requested>> ce : byClass.entrySet()) {
                 Thread.currentThread().setContextClassLoader(loader);
                 Thread.currentThread().setName("Test worker");
-                long[] gcBefore = gcTotals();
+                long[] gcBefore = wantGc ? gcTotals() : new long[2];
                 if (wantPeak) HeapPeak.reset();
                 long start = System.nanoTime();
-                TestExecution.ClassResult r = TestExecution.runClass(loader, ce.getKey(), ce.getValue());
+                Capture stdout = xml ? new Capture(log) : null;
+                Capture stderr = xml ? new Capture(log) : null;
+                if (xml) {
+                    System.setOut(new PrintStream(stdout, true, StandardCharsets.UTF_8));
+                    System.setErr(new PrintStream(stderr, true, StandardCharsets.UTF_8));
+                }
+                TestExecution.ClassResult r;
+                try {
+                    r = TestExecution.runClass(loader, ce.getKey(), ce.getValue());
+                } finally {
+                    if (xml) {
+                        System.setOut(log);
+                        System.setErr(log);
+                    }
+                }
                 long wallMs = (System.nanoTime() - start) / 1_000_000L;
-                long[] gcAfter = gcTotals();
+                long[] gcAfter = wantGc ? gcTotals() : new long[2];
                 if (reply.length() > 0) reply.append('\n');
                 reply.append(ce.getKey()).append('\t')
                         .append(r.passed()).append('\t')
@@ -103,10 +163,18 @@ public final class AxiomWorkerMain {
                                 wantPeak ? HeapPeak.peak() : -1L, Runtime.getRuntime().maxMemory())).append('\t')
                         .append(b64(outcomeLines(ce.getValue(), r.outcomes()))).append('\t')
                         .append(r.skipped());
+                if (xml) {
+                    reply.append('\t').append(b64(stdout.text())).append('\t').append(b64(stderr.text())).append('\t');
+                    for (TestExecution.Outcome outcome : r.outcomes()) reply.append(outcome.nanos()).append(',');
+                    reply.append('\t');
+                    for (TestExecution.Outcome outcome : r.outcomes()) {
+                        reply.append(b64(String.join("\n", flatten(outcome.failures())))).append(',');
+                    }
+                }
             }
             // Leading newline prevents native/JNI output lacking a trailing '\n' from prefixing the reply
-            protoOut.println();
-            protoOut.println(PROTO_PREFIX + b64(reply.toString()));
+            // Not println: the task or a test may have set line.separator, and the runner reads lines
+            protoOut.print("\n" + PROTO_PREFIX + b64(reply.toString()) + "\n");
             protoOut.flush();
         }
         exit();

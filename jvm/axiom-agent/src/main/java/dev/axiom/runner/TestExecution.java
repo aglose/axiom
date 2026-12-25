@@ -30,10 +30,44 @@ public final class TestExecution {
 
     private TestExecution() {}
 
-    /** One requested test: {@code fqcn#method}, or a JUnit Platform unique id with its class. */
-    public record Requested(String className, String methodName, String uniqueId) {
+    private static final Pattern CLASS_NAME = Pattern.compile("[\\p{L}_$][\\w$\\p{L}]*(?:\\.[\\p{L}_$][\\w$\\p{L}]*)*");
+
+    /** The start of {@link Requested#request} that names the class to run. */
+    private static final Pattern INHERITED = Pattern.compile("(" + CLASS_NAME.pattern() + ")>(?!$)");
+
+    /**
+     * One requested test: {@code fqcn#method}, a JUnit Platform unique id with its class, or the name of a
+     * TestNG class, a Spock spec or a Kotest spec, whose tests are selected together.
+     *
+     * @param className the test class to run
+     * @param nestedClass for a test of a {@code @Nested} class that {@code className} inherits from a superclass
+     *     ({@link NestedClasses}): that nested class, which declares {@code methodName}; otherwise null
+     */
+    public record Requested(String className, String methodName, String uniqueId, String nestedClass) {
+        public Requested(String className, String methodName, String uniqueId) {
+            this(className, methodName, uniqueId, null);
+        }
+
+        /** The id under which the test is recorded. It does not name the class that inherits a nested one. */
         public String id() {
-            return uniqueId != null ? uniqueId : (className + "#" + methodName);
+            String cls = nestedClass != null ? nestedClass : className;
+            return uniqueId != null ? uniqueId : methodName.isEmpty() ? cls : cls + "#" + methodName;
+        }
+
+        /** What a worker is sent: the id, after the class to run if the id does not name that. */
+        String request() {
+            return nestedClass == null ? id() : className + ">" + id();
+        }
+
+        static Requested parseRequest(String line) {
+            Matcher m = INHERITED.matcher(line);
+            if (!m.lookingAt()) return parse(line);
+            Requested test = parse(line.substring(m.end()));
+            return test == null ? null : new Requested(m.group(1), test.methodName(), null, test.className());
+        }
+
+        boolean isWholeClass() {
+            return uniqueId == null && methodName.isEmpty();
         }
     }
 
@@ -57,6 +91,8 @@ public final class TestExecution {
      */
     public static final String CLASS = "class";
 
+    private static final boolean TIMED = Boolean.getBoolean("axiom.worker.xml");
+
     /**
      * What happened to one requested test.
      *
@@ -64,8 +100,18 @@ public final class TestExecution {
      * @param invocations how many test executions the request stood for: more than one for the
      *     invocations of a parameterized test or the tests of a {@code @TestFactory}, the tests
      *     of the class for {@link #CLASS}, none for a skipped test
+     * @param nanos elapsed method time for XML, or -1 when unavailable
+     * @param failures for XML, the lines of {@link ClassResult#failures} that belong to this test; empty when unknown
      */
-    public record Outcome(String kind, int invocations) {
+    public record Outcome(String kind, int invocations, long nanos, List<String> failures) {
+        public Outcome(String kind, int invocations, long nanos) {
+            this(kind, invocations, nanos, List.of());
+        }
+
+        public Outcome(String kind, int invocations) {
+            this(kind, invocations, -1);
+        }
+
         /** {@code kind \t invocations}, as a worker sends it. */
         public String encode() {
             return kind + "\t" + invocations;
@@ -92,7 +138,7 @@ public final class TestExecution {
         }
     }
 
-    /** Parses either {@code fqcn#method} or a JUnit Platform unique id ({@code [engine:...]}); null if neither. */
+    /** Parses {@code fqcn#method}, a JUnit Platform unique id ({@code [engine:...]}) or a class name; null if none of them. */
     public static Requested parse(String rawId) {
         if (rawId == null || rawId.isBlank()) return null;
         if (rawId.startsWith("[engine:")) {
@@ -101,6 +147,7 @@ public final class TestExecution {
             return new Requested(m.group(1), "", rawId);
         }
         int hash = rawId.indexOf('#');
+        if (hash < 0) return CLASS_NAME.matcher(rawId).matches() ? new Requested(rawId, "", null) : null;
         if (hash <= 0 || hash >= rawId.length() - 1) return null;
         return new Requested(rawId.substring(0, hash), rawId.substring(hash + 1), null);
     }
@@ -122,22 +169,30 @@ public final class TestExecution {
             Class<?> testClass = cl.loadClass(className);
             boolean hasUniqueIds = specs.stream().anyMatch(s -> s.uniqueId() != null);
             boolean isArchUnit = isArchUnitClass(testClass, specs);
+            boolean isWholeClass = specs.stream().anyMatch(Requested::isWholeClass);
             // A class with @RunWith is a JUnit 4 class whatever its members look like: an ArchUnit
             // class of archunit-junit4 has only @ArchTest fields, a JUnit 3 class only testX methods
             boolean runWith = hasRunWith(testClass);
             boolean hasJunit4 = hasClass(cl, "org.junit.runner.JUnitCore")
                     && (hasJunit4Tests(testClass) || runWith || isJunit3Class(testClass));
             boolean hasJunitPlatform = hasClass(cl, "org.junit.platform.launcher.core.LauncherFactory");
+            if (!hasJunitPlatform && specs.stream().anyMatch(s -> s.nestedClass() != null)) {
+                throw new IllegalStateException("only the JUnit Platform can run an inherited @Nested class, and its launcher"
+                        + " (junit-platform-launcher) is not on the test runtime classpath");
+            }
 
             // A class with JUnit 4 tests (even with @RunWith) may have Jupiter tests too (a class
             // half migrated, or one that extends a JUnit 4 base class): those run on the JUnit
             // Platform, as Gradle runs them. Pure JUnit 4 / @RunWith classes return null here.
-            int[] engines = hasJunitPlatform && hasJunit4 && !hasUniqueIds && !isArchUnit
+            int[] engines = hasJunitPlatform && hasJunit4 && !hasUniqueIds && !isArchUnit && !isWholeClass
                     ? engines(testClass, specs) : null;
             if (engines != null) {
                 splitBetweenEngines(cl, testClass, specs, engines, tally);
-            } else if (hasJunitPlatform && (hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
+            } else if (hasJunitPlatform && (isWholeClass || hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
                 viaJUnitPlatform(cl, testClass, specs, isArchUnit, tally);
+            } else if (isWholeClass) {
+                throw new IllegalStateException("only the JUnit Platform can run a whole class, and its launcher"
+                        + " (junit-platform-launcher) is not on the test runtime classpath");
             } else if (hasJunit4) {
                 if (Platform.isVintageExcluded()) {
                     for (int i = 0; i < specs.size(); i++) tally.outcomes[i] = new Outcome(SKIPPED, 0);
@@ -181,10 +236,14 @@ public final class TestExecution {
      * half of the class counts.
      */
     private static int[] engines(Class<?> testClass, List<Requested> specs) {
-        if (!hasJupiterTests(testClass)) return null;
+        if (!hasJupiterTests(testClass) && specs.stream().noneMatch(s -> s.nestedClass() != null)) return null;
         boolean junit3 = isJunit3Class(testClass);
         int[] out = new int[specs.size()];
         for (int i = 0; i < out.length; i++) {
+            if (specs.get(i).nestedClass() != null) {
+                out[i] = ON_PLATFORM;
+                continue;
+            }
             List<Method> named = methodsNamed(testClass, specs.get(i).methodName());
             if (named.isEmpty()) named = methodsNamed(testClass, bareName(specs.get(i).methodName()));
             int on = 0;
@@ -298,11 +357,14 @@ public final class TestExecution {
      * stronger evidence that it ran (passed, then covered by its class, aborted, skipped).
      */
     static Outcome worse(Outcome a, Outcome b) {
+        long nanos = a.nanos() < 0 || b.nanos() < 0 ? -1 : a.nanos() + b.nanos();
         int invocations = a.invocations() + b.invocations();
+        List<String> failures = new ArrayList<>(a.failures());
+        failures.addAll(b.failures());
         for (String kind : new String[] {FAILED, PASSED, CLASS, ABORTED, SKIPPED}) {
-            if (kind.equals(a.kind()) || kind.equals(b.kind())) return new Outcome(kind, invocations);
+            if (kind.equals(a.kind()) || kind.equals(b.kind())) return new Outcome(kind, invocations, nanos, failures);
         }
-        return new Outcome(a.kind(), invocations);
+        return new Outcome(a.kind(), invocations, nanos, failures);
     }
 
     private static final class Tally {
@@ -369,7 +431,8 @@ public final class TestExecution {
         String[] kinds = out.length > 2 ? out[2] : new String[0];
         for (int i = 0; i < results.length; i++) {
             if (results[i] != null) {
-                tally.outcomes[i] = new Outcome(FAILED, Math.max(1, decodeOutcome(kinds, i).invocations()));
+                Outcome o = decodeOutcome(kinds, i);
+                tally.outcomes[i] = new Outcome(FAILED, Math.max(1, o.invocations()), o.nanos());
                 tally.failures.add(specs.get(i).id() + " -> " + results[i]);
             } else {
                 Outcome o = decodeOutcome(kinds, i);
@@ -386,12 +449,15 @@ public final class TestExecution {
         int tab = kinds[i].indexOf('\t');
         if (tab < 0) return new Outcome(kinds[i], 1);
         int n;
+        long nanos = -1;
         try {
-            n = Integer.parseInt(kinds[i].substring(tab + 1));
+            int end = kinds[i].indexOf('\t', tab + 1);
+            n = Integer.parseInt(kinds[i].substring(tab + 1, end < 0 ? kinds[i].length() : end));
+            if (end >= 0) nanos = Long.parseLong(kinds[i].substring(end + 1));
         } catch (NumberFormatException e) {
             n = 1;
         }
-        return new Outcome(kinds[i].substring(0, tab), n);
+        return new Outcome(kinds[i].substring(0, tab), n, nanos);
     }
 
     /**
@@ -487,23 +553,29 @@ public final class TestExecution {
         boolean[] gone = new boolean[n];
         Set<String> uniqueIds = new java.util.LinkedHashSet<>();
         Set<Method> methods = new java.util.LinkedHashSet<>();
+        List<Object> nestedMethods = new ArrayList<>();
         for (int i = 0; i < n; i++) {
             Requested spec = specs.get(i);
             if (spec.uniqueId() != null) {
                 uniqueIds.add(staticUniqueId(spec.uniqueId()));
                 continue;
             }
-            if (isArchUnit) continue;
+            if (isArchUnit || spec.isWholeClass()) continue;
             // Recorded ids carry the method name only (MethodSource.getMethodName()), so select
             // the reflected Method: a by-name selector only finds methods without parameters.
-            List<Method> named = methodsNamed(testClass, spec.methodName());
-            if (named.isEmpty()) named = methodsNamed(testClass, bareName(spec.methodName()));
+            List<List<Class<?>>> ways = spec.nestedClass() == null ? List.of() : waysTo(testClass, spec.nestedClass());
+            Class<?> declaring = spec.nestedClass() == null ? testClass : ways.isEmpty() ? null : last(ways.get(0));
+            List<Method> named = declaring == null ? List.of() : methodsNamed(declaring, spec.methodName());
+            if (named.isEmpty() && declaring != null) named = methodsNamed(declaring, bareName(spec.methodName()));
             if (named.isEmpty()) gone[i] = true;
-            else methods.addAll(named);
+            else if (spec.nestedClass() == null) methods.addAll(named);
+            else for (List<Class<?>> way : ways) for (Method m : named) nestedMethods.add(p.nestedMethod(way, m));
         }
         // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
-        boolean wholeClass = isArchUnit || anyOf(gone);
+        boolean wholeClass = isArchUnit || anyOf(gone) || specs.stream().anyMatch(Requested::isWholeClass);
         List<Object> baseSelectors = wholeClass ? p.classAnd(testClass, uniqueIds) : p.selectors(testClass, uniqueIds, methods);
+        // A class that runs whole runs its nested classes too
+        if (!wholeClass) baseSelectors.addAll(nestedMethods);
 
         Object request = p.request(baseSelectors);
         Object plan;
@@ -564,7 +636,7 @@ public final class TestExecution {
         if (planIndex == null) planIndex = p.index(plan);
 
         // The recorder starts from the plan that runs, so it only reads what each event adds
-        Platform.Recorder recorder = p.recorder(planIndex);
+        Platform.Recorder recorder = p.recorder(planIndex, testClass.getName());
         Object summaryListener = p.summaryListener();
         p.execute(launcher, plan, request, recorder, summaryListener);
         Index ran = recorder.snapshot();
@@ -596,7 +668,9 @@ public final class TestExecution {
             for (int i = 0; i < n; i++) {
                 if (!gone[i]) continue;
                 tally.outcomes[i] = standIn;
-                if (!isArchUnit) goneNames.add(specs.get(i).uniqueId() != null ? specs.get(i).uniqueId() : specs.get(i).methodName());
+                if (!isArchUnit) goneNames.add(specs.get(i).uniqueId() != null || specs.get(i).isWholeClass()
+                                || specs.get(i).nestedClass() != null
+                        ? specs.get(i).id() : specs.get(i).methodName());
             }
             if (!goneNames.isEmpty() && standIn != null && CLASS.equals(standIn.kind())) {
                 tally.notes.add(goneNote(testClass.getName(), goneNames, (int) found));
@@ -613,6 +687,41 @@ public final class TestExecution {
             tally.failures.add(testClass.getName() + " -> JUnit Platform discovered 0 tests for "
                     + n + " requested id(s), first: " + specs.get(0).id());
         }
+    }
+
+    private static Class<?> last(List<Class<?>> way) {
+        return way.get(way.size() - 1);
+    }
+
+    /** Each way from {@code testClass} to the nested class, both included. See {@link NestedClasses}. */
+    private static List<List<Class<?>>> waysTo(Class<?> testClass, String nestedClass) throws ClassNotFoundException {
+        ClassLoader cl = testClass.getClassLoader();
+        List<List<Class<?>>> out = new ArrayList<>();
+        for (NestedClasses.Way way : NestedClasses.ways(testClass.getName(), name -> typeOf(cl, name))) {
+            if (!way.last().equals(nestedClass)) continue;
+            List<Class<?>> classes = new ArrayList<>();
+            classes.add(testClass);
+            for (String name : way.nested()) classes.add(Class.forName(name, false, cl));
+            out.add(classes);
+        }
+        return out;
+    }
+
+    private static NestedClasses.Type typeOf(ClassLoader cl, String name) {
+        Class<?> c;
+        try {
+            c = Class.forName(name, false, cl);
+        } catch (ClassNotFoundException | LinkageError unreadable) {
+            return null;
+        }
+        List<String> inner = new ArrayList<>();
+        for (Class<?> member : c.getDeclaredClasses()) {
+            if (!java.lang.reflect.Modifier.isStatic(member.getModifiers())) inner.add(member.getName());
+        }
+        boolean isInner = c.getEnclosingClass() != null
+                && (!c.isMemberClass() || !java.lang.reflect.Modifier.isStatic(c.getModifiers()));
+        return new NestedClasses.Type(
+                c.getModifiers(), c.getSuperclass() == null ? null : c.getSuperclass().getName(), inner, isInner);
     }
 
     private static boolean anyOf(boolean[] flags) {
@@ -663,6 +772,7 @@ public final class TestExecution {
         final Method methodSourceClassName;
         final Method methodSourceMethodName;
         final Method resultStatus;
+        final Method resultThrowable;
         final Method create;
         /** {@code LauncherFactory.openSession()} and {@code LauncherSession.getLauncher()}; null before JUnit Platform 1.8. */
         final Method openSession;
@@ -711,6 +821,7 @@ public final class TestExecution {
             methodSourceClassName = methodSourceCls.getMethod("getClassName");
             methodSourceMethodName = methodSourceCls.getMethod("getMethodName");
             resultStatus = cl.loadClass("org.junit.platform.engine.TestExecutionResult").getMethod("getStatus");
+            resultThrowable = cl.loadClass("org.junit.platform.engine.TestExecutionResult").getMethod("getThrowable");
             create = factory.getMethod("create");
             Method open = null;
             Method sessionGet = null;
@@ -790,6 +901,13 @@ public final class TestExecution {
             List<Object> out = new ArrayList<>();
             for (String id : uniqueIds) out.add(selectUniqueId.invoke(null, id));
             return out;
+        }
+
+        /** @param way the classes from the test class to the nested class that has the method */
+        Object nestedMethod(List<Class<?>> way, Method method) throws Exception {
+            return cl.loadClass("org.junit.platform.engine.discovery.DiscoverySelectors")
+                    .getMethod("selectNestedMethod", List.class, Class.class, Method.class)
+                    .invoke(null, way.subList(0, way.size() - 1), last(way), method);
         }
 
         /** Set while the Jupiter half of a class that has JUnit 4 tests too runs. */
@@ -957,9 +1075,13 @@ public final class TestExecution {
             List<String> out = new ArrayList<>();
             for (Object f : (List<?>) getFailures.invoke(getSummary.invoke(summaryListener))) {
                 String display = String.valueOf(getDisplayName.invoke(failureIdentifier.invoke(f)));
-                out.add(className + "#" + display + " -> " + failureException.invoke(f));
+                out.add(failureLine(className, display, failureException.invoke(f)));
             }
             return out;
+        }
+
+        private static String failureLine(String className, String display, Object exception) {
+            return className + "#" + display + " -> " + exception;
         }
 
         /** What a plan holds, before anything ran. */
@@ -983,7 +1105,7 @@ public final class TestExecution {
                 sourceClass = (String) methodSourceClassName.invoke(source);
                 sourceName = (String) methodSourceMethodName.invoke(source);
             } else if (source != null) {
-                // ArchUnit's FieldSource; any other source names no member
+                // ArchUnit's FieldSource, or the ClassSource of a container, which names no member
                 sourceName = memberName(source, "getFieldName");
                 sourceClass = memberName(source, "getClassName");
             }
@@ -1003,8 +1125,8 @@ public final class TestExecution {
             }
         }
 
-        Recorder recorder(Index plan) {
-            return new Recorder(plan);
+        Recorder recorder(Index plan, String className) {
+            return new Recorder(plan, className);
         }
 
         /** The node of an identifier the index has, or a new one for it. */
@@ -1017,10 +1139,12 @@ public final class TestExecution {
         final class Recorder implements java.lang.reflect.InvocationHandler {
             final Object proxy;
             private final Index seen;
+            private final String className;
             volatile boolean started;
 
-            Recorder(Index plan) {
+            Recorder(Index plan, String className) {
                 this.seen = plan;
+                this.className = className;
                 this.proxy = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[] {execListenerIface}, this);
             }
 
@@ -1050,10 +1174,20 @@ public final class TestExecution {
                     case "dynamicTestRegistered" -> nodeIn(seen, args[0]);
                     case "executionStarted" -> {
                         started = true;
-                        nodeIn(seen, args[0]).started = true;
+                        Node node = nodeIn(seen, args[0]);
+                        node.started = true;
+                        if (TIMED) node.startNs = System.nanoTime();
                     }
                     case "executionSkipped" -> nodeIn(seen, args[0]).skipped = true;
-                    case "executionFinished" -> nodeIn(seen, args[0]).status = String.valueOf(resultStatus.invoke(args[1]));
+                    case "executionFinished" -> {
+                        Node node = nodeIn(seen, args[0]);
+                        node.status = String.valueOf(resultStatus.invoke(args[1]));
+                        if (TIMED && node.started) node.nanos = System.nanoTime() - node.startNs;
+                        if (TIMED && node.failed()) {
+                            Object thrown = ((java.util.Optional<?>) resultThrowable.invoke(args[1])).orElse(null);
+                            node.failure = failureLine(className, String.valueOf(getDisplayName.invoke(args[0])), thrown);
+                        }
+                    }
                     default -> {
                         // reporting entries, file entries, plan finished
                     }
@@ -1075,6 +1209,10 @@ public final class TestExecution {
         final String sourceName;
         boolean started;
         boolean skipped;
+        long startNs;
+        long nanos;
+        /** Its line in the class's failures; only recorded for XML. */
+        String failure;
         /** SUCCESSFUL, ABORTED or FAILED once it finished. */
         String status;
         /** Set for nodes with a method or field source. */
@@ -1126,8 +1264,25 @@ public final class TestExecution {
                 if (nodes.containsKey(id)) out.add(id);
                 return out;
             }
+            if (spec.isWholeClass()) {
+                for (Node node : nodes.values()) {
+                    if (node.sourceClass != null && node.sourceName == null && node.sourceClass.equals(testClass.getName())) {
+                        out.add(node.uid);
+                    }
+                }
+                return out;
+            }
             String name = spec.methodName();
             String bare = bareName(name);
+            if (spec.nestedClass() != null) {
+                for (Node node : nodes.values()) {
+                    if (spec.nestedClass().equals(node.sourceClass) && node.sourceName != null
+                            && (node.sourceName.equals(name) || node.sourceName.equals(bare))) {
+                        out.add(node.uid);
+                    }
+                }
+                return out;
+            }
             // A row of a JUnit 4 parameterized test (t[1], run by the vintage engine) is the row
             // itself when the run has it, not every row of its method
             Set<String> row = new java.util.LinkedHashSet<>();
@@ -1193,6 +1348,8 @@ public final class TestExecution {
         /** What the requested test came to, from the nodes it covers and the containers above them. */
         Outcome outcome(Set<String> covered, Set<String> matched) {
             int invocations = 0;
+            long nanos = TIMED ? 0 : -1;
+            List<String> failures = new ArrayList<>();
             boolean failed = false;
             boolean passed = false;
             boolean aborted = false;
@@ -1201,8 +1358,12 @@ public final class TestExecution {
             for (String uid : covered) {
                 Node node = nodes.get(uid);
                 if (node == null) continue;
-                if (node.test && node.started) invocations++;
+                if (node.test && node.started) {
+                    invocations++;
+                    nanos += node.nanos;
+                }
                 failed |= node.failed();
+                if (node.failure != null) failures.add(node.failure);
                 passed |= node.test && "SUCCESSFUL".equals(node.status);
                 aborted |= "ABORTED".equals(node.status);
                 skipped |= node.skipped;
@@ -1211,15 +1372,16 @@ public final class TestExecution {
             for (Node up : ancestors(matched)) {
                 // @BeforeAll / @AfterAll / class initialization: the tests under it fail with it
                 failed |= up.failed();
+                if (up.failure != null) failures.add(up.failure);
                 aborted |= "ABORTED".equals(up.status);
                 skipped |= up.skipped;
             }
-            if (failed) return new Outcome(FAILED, invocations);
-            if (passed) return new Outcome(PASSED, invocations);
-            if (aborted) return new Outcome(ABORTED, invocations);
-            if (skipped) return new Outcome(SKIPPED, invocations);
+            if (failed) return new Outcome(FAILED, invocations, nanos, failures);
+            if (passed) return new Outcome(PASSED, invocations, nanos);
+            if (aborted) return new Outcome(ABORTED, invocations, nanos);
+            if (skipped) return new Outcome(SKIPPED, invocations, nanos);
             // A @TestFactory or parameterized test that produced nothing, and did so successfully
-            if (containerDone) return new Outcome(PASSED, invocations);
+            if (containerDone) return new Outcome(PASSED, invocations, nanos);
             // Discovered, yet nothing says it ran: never a pass
             return null;
         }
@@ -1232,6 +1394,7 @@ public final class TestExecution {
         Outcome standInOutcome(Set<String> claimed) {
             int ran = 0;
             int standIns = 0;
+            List<String> failures = new ArrayList<>();
             boolean passed = false;
             boolean failed = false;
             boolean skipped = false;
@@ -1254,10 +1417,11 @@ public final class TestExecution {
                 if (node.test && node.started) standIns++;
                 passed |= node.test && "SUCCESSFUL".equals(node.status);
                 failed |= node.failed();
+                if (node.failure != null) failures.add(node.failure);
                 skipped |= node.skipped;
                 aborted |= "ABORTED".equals(node.status);
             }
-            if (failed) return new Outcome(FAILED, standIns);
+            if (failed) return new Outcome(FAILED, standIns, -1, failures);
             // Covered only if a test that stands in for it passed: one that only aborted proves nothing
             if (passed) return new Outcome(CLASS, standIns);
             // Nothing passed in its place: what replaced it aborted or is disabled, or an assumption in @BeforeAll stopped the class
@@ -1454,6 +1618,7 @@ public final class TestExecution {
                 continue;
             }
             // The test's own failure (or @BeforeEach's) comes first; one from @AfterEach only counts without it
+            long start = TIMED ? System.nanoTime() : 0;
             Throwable thrown = null;
             Object inst = null;
             try {
@@ -1482,17 +1647,18 @@ public final class TestExecution {
                     }
                 }
             }
+            long nanos = TIMED ? System.nanoTime() - start : -1;
             if (thrown == null) {
-                tally.outcomes[i] = new Outcome(PASSED, 1);
+                tally.outcomes[i] = new Outcome(PASSED, 1, nanos);
             } else {
                 Throwable t = thrown;
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 if (isAbort(t)) {
                     // A failed assumption stops the test; it is no failure
-                    tally.outcomes[i] = new Outcome(ABORTED, 1);
+                    tally.outcomes[i] = new Outcome(ABORTED, 1, nanos);
                     continue;
                 }
-                tally.outcomes[i] = new Outcome(FAILED, 1);
+                tally.outcomes[i] = new Outcome(FAILED, 1, nanos);
                 tally.failures.add(spec.id() + " -> " + cause);
             }
         }

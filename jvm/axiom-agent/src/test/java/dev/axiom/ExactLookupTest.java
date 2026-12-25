@@ -32,7 +32,7 @@ class ExactLookupTest {
 
     private static final String TEST_ID = "com.demo.FixtureTest#reads";
 
-    /** A fake repository outside java.io.tmpdir: reads under tmpdir are scratch files and are ignored. */
+    /** A fake repository outside java.io.tmpdir. Temporary checkouts have separate coverage. */
     private Path repo;
 
     @BeforeEach
@@ -157,7 +157,8 @@ class ExactLookupTest {
         // With a link before "..", the file read is not the one this path is shortened to
         AxiomProbes.configureOutput(repo.resolve("dots.jsonl"));
         AxiomProbes.beginTest(TEST_ID);
-        AxiomProbes.recordFileRead("/etc/ssl/../axiom-no-such-file", "org/lib/Os#name");
+        Path link = Files.createSymbolicLink(repo.resolve("ssl"), Path.of("/etc/ssl"));
+        AxiomProbes.recordFileRead(link + "/../axiom-no-such-file", "org/lib/Os#name");
         AxiomProbes.endTest(TEST_ID, true, 10L);
         assertFalse(AxiomMain.readWitnesses(repo.resolve("dots.jsonl"), repo).records().get(TEST_ID).sealed());
         Path golden = snapshot(Files.readString(repo.resolve("rec.jsonl")));
@@ -178,7 +179,7 @@ class ExactLookupTest {
     }
 
     @Test
-    void onlyAndroidsOwnOptionalDataMayBeMissingWithoutUnsealingTheTest() throws Exception {
+    void androidsOwnOptionalDataMayBeMissingWithoutUnsealingTheTest() throws Exception {
         String list = "android/icu/impl/data/icudt74b/fullLocaleNames.lst";
         AxiomProbes.configureOutput(repo.resolve("rec.jsonl"));
         AxiomProbes.beginTest(TEST_ID);
@@ -219,7 +220,9 @@ class ExactLookupTest {
             AxiomProbes.beginTest(TEST_ID);
             AxiomProbes.recordResourceLookup(getClass().getClassLoader(), c[0], false, c[1]);
             AxiomProbes.endTest(TEST_ID, true, 10L);
-            assertTrue(Files.readString(out).contains("CLASSPATH_RESOURCE_LOOKUP:" + c[1]), c[0]);
+            // Not the framework's: AbsentResourceTest has what it takes to track these
+            assertEquals(List.of("CLASSPATH_RESOURCE_LOOKUP @ " + c[1]),
+                    AxiomMain.readWitnesses(out, repo).unsealedTests().get(TEST_ID), c[0]);
         }
     }
 

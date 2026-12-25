@@ -174,6 +174,48 @@ class V033RegressionTest {
         assertEquals(0, filter.unlocatedTests());
     }
 
+    /** Gradle scans only the classes a pattern names, and nobody runs the nested classes of a superclass by themselves. */
+    @Test
+    void aNestedClassOfASuperclassIsSelectedWithTheClassesThatInheritIt(@TempDir Path temp) throws Exception {
+        Map<String, byte[]> classes = new LinkedHashMap<>();
+        for (String[] c : new String[][] {
+                {"Contract", "java/lang/Object", "abstract"}, {"Contract$Shared", "java/lang/Object", ""},
+                {"Middle", "fixture/Contract", "abstract"}, {"RateTableTest", "fixture/Middle", ""},
+                {"PriceListTest", "java/lang/Object", ""}, {"PriceListTest$Empty", "fixture/Contract", ""},
+                {"UnusedContract", "java/lang/Object", "abstract"}, {"UnusedContract$Shared", "java/lang/Object", ""},
+                {"OtherTest", "java/lang/Object", ""}}) {
+            var cw = new org.objectweb.asm.ClassWriter(0);
+            int modifiers = c[2].isEmpty() ? 0 : org.objectweb.asm.Opcodes.ACC_ABSTRACT;
+            cw.visit(org.objectweb.asm.Opcodes.V17, modifiers, "fixture/" + c[0], null, c[1], null);
+            String nested = switch (c[0].replaceAll("[$].*", "")) {
+                case "Contract", "UnusedContract" -> "Shared";
+                case "PriceListTest" -> "Empty";
+                default -> null;
+            };
+            if (nested != null) {
+                String outer = "fixture/" + c[0].replaceAll("[$].*", "");
+                cw.visitInnerClass(outer + "$" + nested, outer, nested, 0);
+            }
+            cw.visitMethod(org.objectweb.asm.Opcodes.ACC_ABSTRACT, "price", "()V", null, null).visitEnd();
+            cw.visitEnd();
+            classes.put("fixture/" + c[0], cw.toByteArray());
+        }
+        Path dir = writeClasses(temp.resolve("classes/test"), classes);
+        var index = AxiomRunner.indexTestClassRows(AxiomRunner.readManifest(
+                manifest(temp, List.of(row(":app", "test", temp, dir.toString(), Map.of(), null)))));
+        for (var expected : Map.of(
+                "fixture.Contract$Shared#price", List.of(":app\tfixture.Contract$Shared#price",
+                        "#helper\t:app\tfixture.PriceListTest", ":app\tfixture.PriceListTest",
+                        "#helper\t:app\tfixture.RateTableTest", ":app\tfixture.RateTableTest"),
+                "fixture.UnusedContract$Shared#price", List.of(":app\tfixture.UnusedContract$Shared#price"),
+                "fixture.PriceListTest$Empty#price", List.of(":app\tfixture.PriceListTest$Empty#price")).entrySet()) {
+            Set<String> toRun = Set.of(expected.getKey());
+            var filter = AxiomMain.buildGradleFilterForRows(
+                    new AxiomMain.SelectionResult(Set.of(), toRun, Set.of(), Map.of(), 1), index);
+            assertEquals(expected.getValue(), filter.lines());
+        }
+    }
+
     @Test
     void aManifestThatWasAppendedToTwiceUsesTheLatestRowOfEachTask(@TempDir Path temp) throws Exception {
         Path oldDir = Files.createDirectories(temp.resolve("old/test"));

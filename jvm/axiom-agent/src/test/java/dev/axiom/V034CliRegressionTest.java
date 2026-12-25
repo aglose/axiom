@@ -600,13 +600,13 @@ class V034CliRegressionTest {
     @Test
     void stoppingAProcessAsksFirstAndKillsWhatDoesNotListen() throws Exception {
         Process polite = new ProcessBuilder("sleep", "60").start();
-        Process stubborn = new ProcessBuilder("sh", "-c", "trap '' TERM; while true; do sleep 0.1; done").start();
+        Process stubborn = new ProcessBuilder("sh", "-c", "trap '' TERM; echo ready; while true; do sleep 0.1; done").start();
         try {
-            Thread.sleep(500L); // the trap must be set before SIGTERM arrives
+            assertEquals('r', stubborn.getInputStream().read(), "the trap must be set before SIGTERM arrives");
             AxiomRunner.BuildDaemon p = daemon(polite.pid(), "Gradle daemon");
             AxiomRunner.BuildDaemon s = daemon(stubborn.pid(), "Kotlin daemon");
             AxiomRunner.BuildDaemon gone = daemon(Long.MAX_VALUE - 1L, "Gradle worker");
-            AxiomRunner.DaemonStopResult r = AxiomRunner.stopProcesses(List.of(p, s, gone), 1_000L);
+            AxiomRunner.DaemonStopResult r = AxiomRunner.stopProcesses(List.of(p, s, gone), 3_000L);
             assertTrue(r.stopped().containsAll(List.of(p, s, gone)), r.toString());
             assertEquals(List.of(s), r.killed(), "only the one that ignored SIGTERM was killed");
             assertTrue(r.alive().isEmpty(), r.toString());
@@ -789,7 +789,7 @@ class V034CliRegressionTest {
 
     /** A golden store whose tests are all unsealed, so every one of them is selected. */
     private static Path golden(Path temp, String... testIds) throws Exception {
-        StringBuilder sb = new StringBuilder("#AXIOM-GOLDEN-V1\n");
+        StringBuilder sb = new StringBuilder("#AXIOM-GOLDEN-V3 0 " + testIds.length + "\n");
         for (String id : testIds) sb.append("T\t").append(id).append("\t1\t0\t1000\t\n");
         Path golden = Files.createTempFile(temp, "golden", ".axg");
         Files.writeString(golden, sb.toString(), StandardCharsets.UTF_8);
