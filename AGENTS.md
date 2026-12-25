@@ -1,7 +1,8 @@
 # Axiom
 
 Axiom records what each JVM test actually ran, then runs only the tests a change can affect. `jvm/` holds the
-agent, selector and runner, `crates/axiom-cli` the native CLI, `gradle/` the init scripts users apply with `-I`.
+agent, selector and runner, `jvm/axiom-maven` the experimental Maven extension, `crates/axiom-cli` the native CLI,
+`gradle/` the init scripts users apply with `-I`.
 
 ## What matters here
 
@@ -22,6 +23,7 @@ gradle :jvm:axiom-agent:testLanes :jvm:axiom-dsl:test --configuration-cache  # a
 gradle :jvm:axiom-boot:jar :jvm:axiom-agent:test :jvm:axiom-dsl:test :jvm:axiom-agent:shadowJar  # the same in one JVM
 cargo test --manifest-path crates/axiom-cli/Cargo.toml
 bash scripts/test-promote-action.sh   # for action.yml or promotion changes; needs the shadow JAR and a cargo build
+bash scripts/test-maven.sh            # for jvm/axiom-maven changes; needs Maven 3.9, the jars and a cargo build
 bash scripts/test-release-bundle.sh   # for release.yml or release-bundle.sh changes; offline, needs GNU tar
 ```
 
@@ -42,4 +44,4 @@ passing tests unless asked, with two exceptions:
 - Releases go through the `release` skill (`.claude/skills/release/SKILL.md`) and `scripts/release.sh`, which also
   sets the version. The `0.1.0-SNAPSHOT` in `build.gradle.kts` is not the release version.
 - `website/pages/` is the current documentation. `docs/PLAN.md` and `docs/PLAN_V0.2.0.md` are historical plans, so
-  check the code before relying on them.
+  check the code before relying on them. `docs/ROADMAP.md` says what is still open.

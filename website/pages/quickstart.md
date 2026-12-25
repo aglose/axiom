@@ -4,7 +4,7 @@ title: Quick Start
 
 # Quick Start
 
-Evaluate Axiom on a Kotlin, Java, or Android Gradle monorepo (JUnit 4, JUnit 5, or Robolectric 4.x) with **zero edits to `build.gradle.kts`**.
+Evaluate Axiom on a Kotlin, Java, or Android Gradle monorepo (JUnit 4, JUnit 5, Robolectric 4.x, TestNG, Spock or Kotest) with **zero edits to `build.gradle.kts`**.
 
 ## 1. Install Axiom
 
@@ -31,7 +31,7 @@ axiom replay --repo . --commits 50
 
 ## 3. Capture Baseline Bytecode Witnesses
 
-Run one or more JUnit 4, JUnit 5, or Robolectric unit test tasks with Axiom's zero-touch Gradle init scripts (compatible with Gradle Configuration Cache and Gradle 9.x Isolated Projects):
+Run one or more unit test tasks with Axiom's zero-touch Gradle init scripts (compatible with Gradle Configuration Cache and Gradle 9.x Isolated Projects):
 
 ```bash
 AXIOM_DIR="$(mktemp -d)"
@@ -98,7 +98,7 @@ axiom run \
   --tests @"$AXIOM_DIR/selected.txt"
 ```
 
-If you need JUnit XML/HTML reports, coverage, or Gradle's own `TestFilter` / category / `include` rules, run the selection through Gradle using `axiom-filter.init.gradle.kts` (`--gradle-filter-out`) instead of `axiom run`.
+`axiom run` writes JUnit XML with `--junit-xml <dir>`. If you need HTML reports, coverage, TestNG, or Gradle's own `TestFilter` / category / `include` rules, run the selection through Gradle using `axiom-filter.init.gradle.kts` (`--gradle-filter-out`) instead of `axiom run`.
 
 ## 6. Warm Local Iteration with `AxiomDaemon`
 

@@ -6,11 +6,11 @@ title: Selection Model & Limits
 
 Axiom makes the same selection from the same recorded inputs. A record can be incomplete. If a dependency was never observed, a change to it can leave a failing test out of the selection.
 
-In the development build, use the same revision of the CLI, agent and Gradle scripts. Recapture old baselines before resuming selection.
+Use the CLI, agent and Gradle scripts of one release, and record a new baseline when an upgrade asks for it.
 
 - **File access.** File reads, checks such as `File.exists()` and directory listings inside the repository are recorded and compared at selection. `Files.walkFileTree`, `Files.find` and reads that cannot be resolved cause a rerun. Existence checks and listings outside the repository, and scratch files in the temporary directory, are not dependencies. Native code can still read files outside these hooks.
 - **Reflection and generated code.** Creating a dynamic proxy records its interfaces, including their annotations. Annotations read by reflection without a proxy, other code-generation mechanisms and dependencies accessed before instrumentation can escape recording.
-- **Packages that are never recorded.** Axiom adds no probes to test frameworks and libraries that run in every test, by package name: JUnit, Mockito, MockK, Robolectric, Hamcrest, SLF4J, Logback, TestNG, Spock, Kotest's engine, the parts of Groovy that look up methods, Kotlin's own packages and the JDK's. If your repository has a class of its own in such a package, for example `org.mockito.configuration.MockitoConfiguration`, a change to it selects every test. Up to v0.11.0 it selected none. Files, resources and environment variables that such a class reads itself are not recorded.
+- **Packages that are never recorded.** Axiom adds no probes to test frameworks and libraries that run in every test, by package name: JUnit, TestNG, Spock, Kotest's engine, Mockito, MockK, Byte Buddy, Robolectric, `androidx.test`, Hamcrest, SLF4J, Logback, JaCoCo, Gradle, parts of Groovy, Kotlin's own packages and the JDK's (`javax` included). If your repository has a class of its own in such a package, for example `org.mockito.configuration.MockitoConfiguration`, a change to it selects every test, and no pull request result is reused for it in the merge queue. Up to v0.11.0 it selected none. Files, resources and environment variables that such a class reads itself are not recorded.
 - **Test discovery.** Snapshot and verification reconcile Gradle’s independent task and invocation records. A task omitted from both the expected suite and the capture remains invisible. Compare that scope with the full Gradle job.
 
 See [rollout guidance](#4-honest-limitations--recommended-rollout) for additional boundaries. The audits below describe the changes and suites tested.
@@ -70,13 +70,22 @@ What it does not show:
 - **Not covered:** library upgrades, and the project's Konsist suite, which was not recorded.
 - **Version:** it ran on [#47](https://github.com/aglose/axiom/pull/47), before two later changes to JVM options ([#52](https://github.com/aglose/axiom/pull/52), [#53](https://github.com/aglose/axiom/pull/53)).
 
-More recent audits with isolated changes and real commits, and the runner to repeat them, are in [docs/EVIDENCE.md](https://github.com/aglose/axiom/blob/main/docs/EVIDENCE.md).
+### Isolated changes and real commits in two libraries (v0.12.0)
+
+This audit makes one change at a time, or replays real commits, then runs every test with plain Gradle. It covers json-path (JUnit 5) and mockito-core (JUnit 4).
+
+| | Steps | New failures | Missed |
+|---|---:|---:|---:|
+| 39 isolated changes, 29 of which broke tests | 39 | 728 | **1 before a fix, 0 after it** |
+| 20 consecutive real commits | 20 | 0 | 0 |
+
+The missed test led to the rule about packages that are never recorded, at the top of this page. The evidence is limited: most json-path tests always run, a source change to mockito-core itself now selects everything, and none of the real commits broke a test. No Android project was run. The numbers for each project, the reports and the script to repeat it are in [docs/EVIDENCE.md](https://github.com/aglose/axiom/blob/main/docs/EVIDENCE.md).
 
 ---
 
 ## 3. Automated regression tests
 
-CI runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java) in CI covering 12 classic test-selection failure modes:
+CI runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java), covering 12 classic test-selection failure modes:
 
 1. **Private method body mutation** → selects only callers of that exact `M:` atom.
 2. **Compile-time `const val` inlining** → catches mutated caller bytecode `LDC` and `SFIELDS`.
@@ -110,14 +119,14 @@ Before switching any internal repository from Shadow Mode to Enforcement Mode, k
 
 - **Stage-1 custom binary Gradle convention plugins:** Static `build.gradle.kts` scanning cannot see hidden `implementation(project(...))` dependencies injected exclusively inside compiled binary convention plugins. Verify with `axiom composites` or export Gradle's resolved project graph for Stage-1 if your repo uses heavy binary plugins.
 - **Paths a test takes only on some schedules:** a witness holds what one run executed. The lambdas and classes a method creates are added whatever ran, but what they call, and a branch taken only when a poll loop is not satisfied at once, are in it only if that run took them. Snapshot a directory that holds the witnesses of several captures (or of `axiom audit`'s `witness/` folder) to union them.
-- **State outside the test JVM.** Scratch files in the temporary directory are not tracked. A database, a server, a device, and state written between JVMs can still affect results. Run these suites unfiltered. For recorded tests, setting `systemProperty("axiom.alwaysRun", "true")` on the Gradle `Test` task before recapture marks every witness in that task unsealed. New or undiscovered tests still need independent coverage.
+- **State outside the test JVM.** Scratch files in the temporary directory are not tracked. A database, a server, a device, and state written between JVMs can still affect results. Run these suites unfiltered. To run a task's tests for every change, set `systemProperty("axiom.alwaysRun", "true")` on the Gradle `Test` task and record a new baseline. That covers the tests in the baseline and new ones that Axiom finds, not tests it cannot see.
 - **With `-Daxiom.isolation=jvm`:** state that outlives a test and is not a static field or a `kotlin.Lazy` (an entry added to a map or pool held by a singleton, a value cached inside a library Axiom does not instrument, state read through reflection) is not followed. Run `axiom audit` before relying on that mode. Kotest specs are never skipped in it, because Kotest does not report which specs overlapped.
 - **Library code is tracked by jar, not by method:** when the capture has a manifest, downloaded jars get no method probes. A changed jar selects every test of the tasks that have it on their classpath, as before. `axiom snapshot` needs the same `--manifest`; without it these tests stay unsealed.
 - **Child processes:** what a process started by a test reads is not recorded.
 - **Kotest configuration through a base class of your own:** an existing class that starts to extend `AbstractProjectConfig` or gets `@AutoScan` selects every test. One that starts to extend your own subclass of `AbstractProjectConfig` does not.
 - **Custom JUnit 4 runners:** a new class is found by its `@Test` methods, JUnit 3 `testX` methods, Spock features or ArchUnit fields. If a runner of your own finds tests in another way, a new class for it is not selected.
 - **Source positions are not code:** line numbers, Kotlin's `SourceDebugExtension` and `DebugMetadata`, and the Compose compiler's `FunctionKeyMeta`, source information and trace names are left out of the hashes, because every line added above them changes them. A test that asserts on a line number in a stack trace, or on Compose's own tooling data, is not selected when only those move.
-- **Tests that run in parallel inside one JVM** (`junit.jupiter.execution.parallel.enabled`) cannot be told apart and are never skipped.
+- **Tests that overlap in time inside one JVM** cannot be told apart and are never skipped. If JUnit runs classes in parallel (`junit.jupiter.execution.parallel.enabled`), a capture gives each class its own JVM, so only methods that overlap are affected. With `-Daxiom.isolation=jvm` every test of such a suite always runs.
 - **Flaky or order-dependent tests in the target repo:** Axiom's selection is deterministic, but tests with unguarded mutable global state can behave differently in isolation than in full-suite order.
 
 !!! tip "Check selection in your own builds"

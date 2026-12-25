@@ -19,6 +19,14 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 
 **Use one release everywhere.** The reusable workflow, the action and the CLI of a release share the format of the cached baseline, so move every `aglose/axiom` reference to the same tag. Leave the `version` input out, or set it to that tag. The action replaces a `version` of an earlier minor release by its own and warns. After an upgrade the first promotion records a new baseline. Until then pull requests run the full suite.
 
+**Upgrading from v0.11.0 or older.** These versions wrote another baseline format, which is refused.
+
+- The action's cache keys now start with `axiom-v2` instead of `axiom-v1`. Replace a hand-written restore step by [`mode: restore-baseline`](#automatic-promotion-after-merges). If you cache baselines under keys of your own, change those keys.
+- Set `test-tasks` in `pr` and `merge-check` jobs. It is the suite that runs when there is no usable baseline.
+- `merge-check` needs `trusted-batch` or `signer-workflow`, with `main-commit` and `suite`, and it now runs tests. `main-drift` is ignored: such a job runs the full suite until you [change it](#phase-3-merge-queue-checks-axiom-merge-check). `axiom attest` needs `--base-commit`, `--head-commit`, `--repo-id` and `--suite`.
+- A workflow that still calls `promote.yml` of v0.11.0 or older keeps running v0.11.0, with a warning. Its baselines do not work with newer pull request jobs.
+- The export script now takes [every enabled test task](cli-reference.md#axiom-exportinitgradlekts), not only those with well-known names. If you run it yourself, use `-Daxiom.export.tasks` to choose the suite.
+
 ## Turnkey GitHub Action (`aglose/axiom`)
 
 Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](https://github.com/aglose/axiom/blob/main/action.yml)):
@@ -28,7 +36,6 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
   id: axiom
   uses: aglose/axiom@v@VERSION@
   with:
-    version: v@VERSION@
     mode: install
 
 - name: Run unit tests in Shadow Mode
@@ -41,7 +48,6 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
   if: success() || failure()
   uses: aglose/axiom@v@VERSION@
   with:
-    version: v@VERSION@
     mode: shadow
     golden: .axiom/golden.axb
     witness-dir: .axiom/witness
@@ -106,7 +112,7 @@ Restore the baseline of the exact base commit before running `mode: pr`. `mode: 
     compile-tasks: :app:compileDebugUnitTestKotlin
 ```
 
-Without a baseline, `mode: pr` runs `test-tasks` in full. If `test-tasks` is not set, it uses the tasks named `test`, `jvmTest`, `testAndroidHostTest` or `*DebugUnitTest` and says so. The outputs of `restore-baseline` are `baseline-hit`, `baseline-dir` and `baseline-key`.
+Without a baseline, `mode: pr` runs `test-tasks` in full. With a baseline it exports `test-tasks`, or the test tasks that the baseline was recorded from if the input is not set. A full run without `test-tasks` uses the tasks named `test`, `jvmTest`, `testAndroidHostTest` or `*DebugUnitTest` and says so. The outputs of `restore-baseline` are `baseline-hit`, `baseline-dir` and `baseline-key`.
 
 For APKSim set `baseline-mode: apksim-promote` and `baseline-name: device`, which restores `.axiom/apksim-promote-device`. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](cli-reference.md#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
 
@@ -261,6 +267,62 @@ Compare like with like: same runner size, same Gradle build cache and daemon sta
 Confirm that shadow runs included changes that caused failures. Investigate missed failures or missing tests before enabling selection. Keep a regular full run and switch back to it when the baseline or manifest is incomplete.
 
 Use `mode: pr` to compile, export the classpath manifest, select tests and run them. With `scoped-prep: auto`, only a `baseline-name` in the trusted whitespace-separated `validated-suites` list can attempt scoped preparation. Require equivalent exported rows, runnable IDs and outcomes on clean and incremental builds first. Supply qualified test paths, a fresh `stage1-graph`, a local `baseline-manifest` and an exact `stage1-base`. Keep the manifest and its environment sidecar local. An incomplete plan or unverified reuse runs the full compile and export tasks. Use `scoped-prep: false` to disable reuse. Use `true` to try it explicitly in a validation job.
+
+If a slow ArchUnit class holds up the result, run two jobs with the same steps, one with `lane: fast` and one with `lane: heavy`.
+
+Without the action, the same four steps are:
+
+```bash
+mkdir -p .axiom
+rm -f .axiom/build-status.txt .axiom/classpaths.tsv   # an old stamp must not vouch for this build
+./gradlew \
+  -I "$(axiom path build-status-init)" -Daxiom.buildStatus="$PWD/.axiom/build-status.txt" \
+  -I "$(axiom path export-init)" -Daxiom.manifest="$PWD/.axiom/classpaths.tsv" \
+  -Daxiom.export.tasks=:app:testDebugUnitTest,:core:test \
+  :app:compileDebugUnitTestKotlin :core:compileTestKotlin axiomExportClasspath || exit $?
+axiom select --repo . --golden .axiom/golden.axb --manifest .axiom/classpaths.tsv \
+  --build-status .axiom/build-status.txt --out .axiom/selected.txt
+axiom run --manifest .axiom/classpaths.tsv --tests @.axiom/selected.txt \
+  --build-status .axiom/build-status.txt --stop-build-daemons
+```
+
+Stop if Gradle fails: old class files can make a changed module look unchanged. The build status script writes `outcome=success` or `outcome=failure` and the failed tasks when the build finishes, also when Gradle reuses its configuration cache. `select` and `run` refuse with exit code 3 if the stamp is missing or says that anything failed, a test task included. So write it from an invocation that only compiles.
+
+### Split a selection over several machines
+
+A large selection can run as a CI matrix. [`scripts/shard-tests.py`](https://github.com/aglose/axiom/blob/main/scripts/shard-tests.py) plans it from recorded times, runs one part, and checks at the end that every part is there. It is not in the release bundle, so copy it into your repository. The results are not signed: use it only in a workflow whose artifacts you trust, with a fresh result directory for each attempt.
+
+**Plan**, in one job, after a successful compile and export as above:
+
+```bash
+set -euo pipefail
+axiom select --repo . --manifest classpaths.tsv --build-status status \
+  --golden golden.axb --out selected --durations-out history.tsv
+common=(--plan plan.json --revision "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
+python3 shard-tests.py plan "${common[@]}" --selected selected --history history.tsv \
+  --machines 4 --startup 3 --transfer 10 --retry 0.05 --straggler 0.2
+```
+
+It prints JSON with the shard numbers in `matrix`. It keeps the tests of a class together and uses fewer machines, or only one, if that is predicted to be faster. `--startup` and `--transfer` are seconds per job, `--retry` and `--straggler` are fractions of the test time. Set them from your own jobs.
+
+**Run**, in each job of the matrix, on the same commit, with its own compile, manifest and build stamp. Define `common` again:
+
+```bash
+test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+python3 shard-tests.py run "${common[@]}" --index "$INDEX" \
+  --manifest classpaths.tsv --build-status status --results results
+```
+
+**Join**, in a required job with the plan, the selection and the results of all parts in one directory:
+
+```bash
+python3 shard-tests.py join "${common[@]}" --selected selected --results results --success complete.json
+```
+
+- Every selected test must run and pass. A skipped test, a missing or swapped part, or a part of another plan fails the job. Run suites that skip tests on purpose without sharding.
+- Test ids and times are private CI data. Upload results only after a success.
+- The results are no recording. They cannot refresh a baseline.
+- Axiom's CI has a [plan, run and join exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) with two jobs. The time it saves on a real suite has not been measured.
 
 ## Phase 3. Merge queue checks (`axiom merge-check`)
 
