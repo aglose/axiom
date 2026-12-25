@@ -24,6 +24,7 @@ refuse SourceRepositoryDigest "$REPO" "$workflow" "$FILE" "${COMMIT:1}$([[ $COMM
 refuse 'full commit SHA' "$REPO" "$workflow" "$FILE" ''
 refuse 'does not exist' "$REPO" "$workflow" "$FILE.missing" "$COMMIT"
 refuse 'verifying with issuer' "$REPO" "${workflow%/*}/other.yml" "$FILE" "$COMMIT"
+refuse 'verifying with issuer' "$REPO" "${workflow%?}" "$FILE" "$COMMIT"
 refuse 'verifying with issuer' "$REPO" "$workflow@refs/heads/other" "$FILE" "$COMMIT"
 refuse 'verifying with issuer' "$REPO" "${WORKFLOW_REF%?}" "$FILE" "$COMMIT"
 # One bad file spoils the group
