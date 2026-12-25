@@ -14,3 +14,4 @@ work/
 crates/axiom-cli/Cargo.lock
 .claude/worktrees/
 .claude/settings.local.json
+__pycache__/
