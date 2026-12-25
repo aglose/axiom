@@ -1050,8 +1050,12 @@ public final class AxiomMain {
         String neverRecorded = changedLookup.stream()
                 .filter(dev.axiom.agent.AxiomClassTransformer::isNeverRecorded).min(String::compareTo).orElse(null);
         if (neverRecorded != null) {
-            System.err.println("[axiom] WARNING: " + neverRecorded + " changed. Axiom does not record classes of this package"
-                    + " (test frameworks, logging, Kotlin and the JDK), so it cannot tell which tests use it: every test is selected.");
+            System.err.println("[axiom] WARNING: " + (neverRecorded.startsWith(AxiomCanonicalHasher.SCANNED_PREFIX)
+                    ? neverRecorded.substring(AxiomCanonicalHasher.SCANNED_PREFIX.length())
+                            + " became or no longer is an extension or a configuration that Kotest applies to every spec"
+                    : neverRecorded + " changed. Axiom does not record classes of this package"
+                            + " (test frameworks, logging, Kotlin and the JDK), so it cannot tell which tests use it")
+                    + ": every test is selected.");
             for (String tid : indexedGolden != null ? List.of(indexedGolden.testIds) : golden.tests.keySet()) {
                 if (toRun.add(tid)) witnessSelectedCount++;
                 reasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEVER_RECORDED:" + neverRecorded);
@@ -1440,7 +1444,9 @@ public final class AxiomMain {
      * ({@code @EnabledIfEnvironmentVariable}, {@code @EnabledIf}, etc.), and JAR entry inventories.
      */
     private static final class HierarchyCache {
-        private record RawMethod(int access, String name, String desc, List<String> annDescs, List<String> annPayloads) {}
+        /** @param feature the name of a Spock feature, or null */
+        private record RawMethod(int access, String name, String desc, List<String> annDescs, List<String> annPayloads,
+                String feature) {}
 
         private record RawClassMeta(
                 int access,
@@ -1454,14 +1460,18 @@ public final class AxiomMain {
 
         private record AnnotationSummary(boolean isTestMeta, boolean isEnvConditional, String transitiveDigest) {}
 
+        /** @param byRunner see {@link #testsByRunner} */
         record ParentSummary(
                 List<String> parents,
                 Map<String, String> testMethods,
                 Set<String> envConditionalMethods,
                 String headerDigest,
                 boolean envConditional,
-                Set<String> enginesByClass) {
-            static final ParentSummary EMPTY = new ParentSummary(List.of(), Map.of(), Set.of(), "", false, Set.of());
+                Set<String> enginesByClass,
+                Map<String, String> byRunner,
+                boolean hasRunner) {
+            static final ParentSummary EMPTY =
+                    new ParentSummary(List.of(), Map.of(), Set.of(), "", false, Set.of(), Map.of(), false);
         }
 
         record ClassMembershipInfo(
@@ -1505,6 +1515,29 @@ public final class AxiomMain {
             }
             if (testNg) out.add("testng");
             return out;
+        }
+
+        private static final String SPOCK = "S:";
+
+        /**
+         * Methods without an annotation for tests that a JUnit 4 runner may run, with a hash each: the {@code testX}
+         * of a JUnit 3 {@code TestCase}, and the features of a Spock 1 specification ({@link #SPOCK}).
+         */
+        private static Map<String, String> testsByRunner(RawClassMeta raw) {
+            Map<String, String> out = null;
+            for (RawMethod m : raw.methods) {
+                boolean junit3 = m.annDescs.isEmpty() && (m.access & org.objectweb.asm.Opcodes.ACC_STATIC) == 0;
+                if (!junit3 && m.feature == null) continue;
+                String hash = AxiomCanonicalHasher.sha256Hex16((m.access + "|" + String.join(";", m.annPayloads))
+                        .getBytes(StandardCharsets.UTF_8));
+                if (out == null) out = new TreeMap<>();
+                out.put(junit3 ? m.name : m.feature, junit3 ? hash : SPOCK + hash);
+            }
+            return out == null ? Map.of() : out;
+        }
+
+        private static boolean hasRunner(RawClassMeta raw) {
+            return raw.classAnnDescs.contains("Lorg/junit/runner/RunWith;");
         }
 
         /** Whether the task's own filter excludes the class: {@code filter { excludeTestsMatching("*SlowSpec") }}. */
@@ -1621,6 +1654,10 @@ public final class AxiomMain {
             Map<String, String> inherited = null;
             TreeMap<String, String> parentHeaders = null;
             Set<String> engines = new HashSet<>();
+            Map<String, String> byRunner = new TreeMap<>(testsByRunner(self));
+            Set<String> ownByRunner = Set.copyOf(byRunner.keySet());
+            boolean hasRunner = hasRunner(self);
+            boolean isTestCase = false;
             if (hasSuper || !self.interfaces.isEmpty()) {
                 Set<String> visited = new HashSet<>();
                 java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
@@ -1634,6 +1671,9 @@ public final class AxiomMain {
                     ParentSummary summary = resolveClassSummary(parentInternal, row);
                     if (summary.envConditional) classEnvCond = true;
                     engines.addAll(summary.enginesByClass);
+                    summary.byRunner.forEach(byRunner::putIfAbsent);
+                    hasRunner |= summary.hasRunner;
+                    isTestCase |= "junit/framework/TestCase".equals(parentInternal);
                     if (!summary.headerDigest.isEmpty()) {
                         if (parentHeaders == null) parentHeaders = new TreeMap<>();
                         parentHeaders.put(parentInternal, summary.headerDigest);
@@ -1653,6 +1693,18 @@ public final class AxiomMain {
                     for (String next : summary.parents) {
                         if (visited.add(next)) queue.add(next);
                     }
+                }
+            }
+            for (Map.Entry<String, String> e : byRunner.entrySet()) {
+                // A runner of its own only runs what it calls a test: @RunWith(JUnit4.class) no testX method
+                if (e.getValue().startsWith(SPOCK) ? !hasRunner : !isTestCase || hasRunner) continue;
+                String tid = className + "#" + e.getKey();
+                if (ownByRunner.contains(e.getKey())) {
+                    if (directMethodDigests == null) directMethodDigests = new TreeMap<>();
+                    directMethodDigests.putIfAbsent(tid, e.getValue());
+                } else {
+                    if (inherited == null) inherited = new TreeMap<>();
+                    inherited.putIfAbsent(tid, e.getValue());
                 }
             }
             Set<String> asked = row == null ? Set.of() : row.launch().enginesByClass();
@@ -1771,7 +1823,8 @@ public final class AxiomMain {
                     + "|" + String.join(";", classAnns);
             String headerDigest = AxiomCanonicalHasher.sha256Hex16(hdr.getBytes(StandardCharsets.UTF_8));
             ParentSummary summary = new ParentSummary(parents, testMethods, envCondMethods, headerDigest, classEnvCond,
-                    row == null || row.launch().byClass().isEmpty() ? Set.of() : enginesByClass(internalName, raw));
+                    row == null || row.launch().byClass().isEmpty() ? Set.of() : enginesByClass(internalName, raw),
+                    testsByRunner(raw), hasRunner(raw));
             byRowAndInternal.put(rowCacheKey, summary);
             return summary;
         }
@@ -1941,6 +1994,7 @@ public final class AxiomMain {
                     }
                     List<String> annDescs = new ArrayList<>();
                     List<String> annPayloads = new ArrayList<>();
+                    String[] feature = new String[1];
                     return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9) {
                         @Override
                         public org.objectweb.asm.AnnotationVisitor visitAnnotation(String aDesc, boolean visible) {
@@ -1948,6 +2002,14 @@ public final class AxiomMain {
                             StringBuilder sb = new StringBuilder("MANN:").append(aDesc).append(':').append(visible).append(':');
                             return new org.objectweb.asm.AnnotationVisitor(
                                     org.objectweb.asm.Opcodes.ASM9, appendAnnotationVisitor(sb)) {
+                                @Override
+                                public void visit(String n, Object v) {
+                                    if ("name".equals(n) && "Lorg/spockframework/runtime/model/FeatureMetadata;".equals(aDesc)) {
+                                        feature[0] = String.valueOf(v);
+                                    }
+                                    super.visit(n, v);
+                                }
+
                                 @Override
                                 public void visitEnd() {
                                     annPayloads.add(sb.toString());
@@ -1957,8 +2019,10 @@ public final class AxiomMain {
 
                         @Override
                         public void visitEnd() {
-                            if (!annDescs.isEmpty()) {
-                                methods.add(new RawMethod(access, name, desc, annDescs, annPayloads));
+                            // A public testX() can be a JUnit 3 test
+                            if (!annDescs.isEmpty() || (access & org.objectweb.asm.Opcodes.ACC_PUBLIC) != 0
+                                    && name.startsWith("test") && "()V".equals(desc)) {
+                                methods.add(new RawMethod(access, name, desc, annDescs, annPayloads, feature[0]));
                             }
                         }
                     };

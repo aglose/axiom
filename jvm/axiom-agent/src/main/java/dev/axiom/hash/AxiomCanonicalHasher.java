@@ -1297,6 +1297,13 @@ public final class AxiomCanonicalHasher {
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
+    /**
+     * Present for a class that Kotest finds by scanning the class path and then applies to every spec. A class
+     * that only becomes one was in no spec's run before, so no witness names it.
+     */
+    public static final String SCANNED_PREFIX = "TSCAN:";
+    private static final String SCANNED = sha256Hex16(new byte[0]);
+
     /** Hashes a single JVM classfile into canonical {@code H:}, {@code F:}, {@code M:}, and {@code TDECL:} atoms. */
     public static void hashClassBytes(byte[] bytecode, Map<String, String> outAtoms) {
         hashClass(bytecode, outAtoms::put, null, null);
@@ -1331,12 +1338,14 @@ public final class AxiomCanonicalHasher {
                 isAbstractOrInterface[0] = (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) != 0;
                 String[] sortedIfaces = interfaces == null ? new String[0] : interfaces.clone();
                 Arrays.sort(sortedIfaces);
+                if ("io/kotest/core/config/AbstractProjectConfig".equals(superName)) outAtoms.accept(SCANNED_PREFIX + name, SCANNED);
                 meta[2] = access + "|" + String.join(",", sortedIfaces) + "|" + (signature == null ? "" : signature);
             }
 
             @Override
             public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
                 if ("Lkotlin/Metadata;".equals(desc) || isSourcePositionAnnotation(desc)) return null;
+                if ("Lio/kotest/core/annotation/AutoScan;".equals(desc)) outAtoms.accept(SCANNED_PREFIX + internalName, SCANNED);
                 out.reset();
                 out.writeUTF("CANN:" + desc + ":" + visible);
                 return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(out)) {

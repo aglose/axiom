@@ -51,6 +51,7 @@ class CaptureBoundariesTest {
                 public static void content_asyncChannel(File f) throws Exception { try (var c = AsynchronousFileChannel.open(f.toPath(), Set.of(StandardOpenOption.READ), null)) { c.size(); } }
                 public static void content_size(File f) throws Exception { Files.size(f.toPath()); }
                 public static void content_length(File f) { f.length(); }
+                public static void content_url(File f) throws Exception { f.toURI().toURL().openStream().close(); }
                 public static void type_exists(File f) { f.exists(); }
                 public static void type_isRegularFile(File f) { Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS); }
                 public static void content_attributes(File f) throws Exception { Files.readAttributes(f.toPath(), BasicFileAttributes.class).size(); }

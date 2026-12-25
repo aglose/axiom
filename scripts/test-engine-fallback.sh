@@ -165,6 +165,20 @@ class LimitSpec extends spock.lang.Specification {
     def "a static field"() { expect: Limits.limit == 3 }
 }
 GROOVY
+# So is a method that a class adds to others: which calls it takes over is decided when its class is loaded
+cat > "$spock/DoubleSpec.groovy" <<'GROOVY'
+package prices
+class DoubleSpec extends spock.lang.Specification {
+    def "a product"() { given: def x = 2; expect: x * 3 == 6 }
+}
+GROOVY
+cat > "$spock/PriceExtension.groovy" <<'GROOVY'
+package prices
+class PriceExtension { static int half(Integer x) { x >> 1 } }
+GROOVY
+mkdir -p suiteSpock/src/test/resources/META-INF/groovy
+printf 'moduleName=prices\nmoduleVersion=1\nextensionClasses=prices.PriceExtension\n' \
+  > suiteSpock/src/test/resources/META-INF/groovy/org.codehaus.groovy.runtime.ExtensionModule
 cat > "$spock/EnvSpec.groovy" <<'GROOVY'
 package prices
 class EnvSpec extends spock.lang.Specification {
@@ -322,7 +336,7 @@ gradle -I "$root/gradle/axiom-shadow.init.gradle.kts" "-Daxiom.out=$tmp/witnesse
 axiom snapshot --repo . --witness-dir "$tmp/witnesses" --manifest "$tmp/manifest.tsv" --out "$tmp/baseline.axg" >"$tmp/snapshot.log" 2>&1 ||
   fail "$tmp/snapshot.log" "The snapshot failed"
 # EnvSpec reads the environment, so it runs every time
-grep -q 'Unsealed tests.*: 1 of 14 ' "$tmp/snapshot.log" || fail "$tmp/snapshot.log" "The baseline must have 13 sealed classes and one unsealed"
+grep -q 'Unsealed tests.*: 1 of 15 ' "$tmp/snapshot.log" || fail "$tmp/snapshot.log" "The baseline must have 14 sealed classes and one unsealed"
 git init -q . && printf 'build/\n.gradle/\n' > .gitignore && git add -A
 git -c user.name=axiom -c user.email=axiom@example.invalid commit -qm baseline
 
@@ -383,6 +397,13 @@ if gradle --continue "${filter[@]}" "-Daxiom.selected.file=$tmp/unchanged.ids" $
   fail "$tmp/filter.log" "A plain list must run these tasks in full"
 fi
 reported failures "${byClass[@]}" | sort | diff "$tmp/full.failures" - || fail "$tmp/filter.log" "A plain list skipped a failure"
+restore
+
+sed 's/{ static/{ static int multiply(Integer x, Integer y) { 0 }; static/' "$spock/PriceExtension.groovy" > "$tmp/Extension" &&
+  mv "$tmp/Extension" "$spock/PriceExtension.groovy"
+check "a Groovy extension method that takes over a call" \
+  "DoubleSpec EnvSpec FeeSpec FileSpec FoundSpec LimitSpec PriceSpec RateSpec "
+[[ $(wc -l < "$tmp/filter.failures" | tr -d ' ') == 1 ]] || fail "$tmp/filter.failures" "Expected one failure"
 restore
 
 cat > "$ng/NewNgTest.java" <<'JAVA'

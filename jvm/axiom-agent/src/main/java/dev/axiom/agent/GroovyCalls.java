@@ -111,6 +111,13 @@ final class GroovyCalls extends ClassVisitor {
                         }
                     }
                 }
+                if ("getMethodPointer".equals(name) && "org/codehaus/groovy/runtime/ScriptBytecodeAdapter".equals(owner)) {
+                    // `Files.&readString`, `File::exists`: whoever gets it calls it later, with a file no probe sees
+                    super.visitInsn(Opcodes.DUP2);
+                    super.visitLdcInsn(site);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES, "recordGroovyPointer",
+                            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V", false);
+                }
                 super.visitMethodInsn(opcode, owner, name, desc, onInterface);
             }
 
