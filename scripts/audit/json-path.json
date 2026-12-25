@@ -1,0 +1,220 @@
+{
+  "name": "json-path",
+  "url": "https://github.com/json-path/JsonPath.git",
+  "sha": "62a4c9f0f65ba3f625aa0867d64c528ba72d09ec",
+  "java": "17",
+  "gradle": [
+    "gradle"
+  ],
+  "compile": [
+    "testClasses"
+  ],
+  "tasks": [
+    ":json-path:test",
+    ":json-path-assert:test"
+  ],
+  "exclusions": {},
+  "commits": {
+    "from": "21de6207945dfca6b49809fa9dd08c3781b7ab9d",
+    "to": "62a4c9f0f65ba3f625aa0867d64c528ba72d09ec"
+  },
+  "changes": [
+    {
+      "id": "source-average",
+      "kind": "source",
+      "note": "An average divides by one too many",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/function/numeric/Average.java",
+      "find": "            return summation / count;",
+      "replace": "            return summation / (count + 1);"
+    },
+    {
+      "id": "source-less-than",
+      "kind": "source",
+      "note": "< on numbers also accepts equal values",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/filter/EvaluatorFactory.java",
+      "find": "left.asNumberNode().getNumber().compareTo(right.asNumberNode().getNumber()) < 0;",
+      "replace": "left.asNumberNode().getNumber().compareTo(right.asNumberNode().getNumber()) <= 0;"
+    },
+    {
+      "id": "source-empty-list",
+      "kind": "source",
+      "note": "ALL returns another value for nodes that are no arrays",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/filter/EvaluatorFactory.java",
+      "find": "                            return false;\n                        }\n                    }\n                }\n                return true;",
+      "replace": "                            return false;\n                        }\n                    }\n                }\n                return false;"
+    },
+    {
+      "id": "source-registry-entry",
+      "kind": "source",
+      "note": "A function is missing from a map that a static initializer fills",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/function/PathFunctionFactory.java",
+      "find": "        map.put(\"stddev\", StandardDeviation.class);\n",
+      "replace": ""
+    },
+    {
+      "id": "source-constant",
+      "kind": "source",
+      "note": "A constant that the compiler copies into other classes",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/function/text/Length.java",
+      "find": "TOKEN_NAME = \"length\";",
+      "replace": "TOKEN_NAME = \"len\";"
+    },
+    {
+      "id": "source-static-field",
+      "kind": "source",
+      "note": "The indent of formatted JSON, a private constant",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/JsonFormatter.java",
+      "find": "INDENT = \"   \";",
+      "replace": "INDENT = \"  \";"
+    },
+    {
+      "id": "source-enum",
+      "kind": "source",
+      "note": "The text of an enum constant",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/filter/RelationalOperator.java",
+      "find": "SUBSETOF(\"SUBSETOF\")",
+      "replace": "SUBSETOF(\"SUBSET\")"
+    },
+    {
+      "id": "source-parser",
+      "kind": "source",
+      "note": "Slices are parsed only when a path is not in the static cache yet",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/path/ArraySliceOperation.java",
+      "find": "            tempOperation = Operation.SLICE_TO;",
+      "replace": "            tempOperation = Operation.SLICE_FROM;"
+    },
+    {
+      "id": "source-cache",
+      "kind": "source",
+      "note": "The static cache of compiled paths forgets everything",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/spi/cache/LRUCache.java",
+      "find": "        JsonPath jsonPath = map.get(key);",
+      "replace": "        JsonPath jsonPath = null;"
+    },
+    {
+      "id": "source-to-string",
+      "kind": "source",
+      "note": "Text that ends up in messages and in cached paths",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/path/ArrayIndexOperation.java",
+      "find": "        sb.append(Utils.join(\",\", indexes));",
+      "replace": "        sb.append(Utils.join(\", \", indexes));"
+    },
+    {
+      "id": "source-message",
+      "kind": "source",
+      "note": "An exception message",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/internal/filter/RelationalOperator.java",
+      "find": " is not supported!\");",
+      "replace": " is unknown!\");"
+    },
+    {
+      "id": "source-superclass",
+      "kind": "source",
+      "note": "An exception has another superclass",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/PathNotFoundException.java",
+      "find": "extends InvalidPathException",
+      "replace": "extends JsonPathException"
+    },
+    {
+      "id": "source-default-reader",
+      "kind": "source",
+      "note": "The provider that most tests use parses strictly",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/spi/json/JsonSmartJsonProvider.java",
+      "find": "        this(JSONParser.MODE_PERMISSIVE, ",
+      "replace": "        this(JSONParser.MODE_RFC4627, "
+    },
+    {
+      "id": "source-other-module",
+      "kind": "source",
+      "note": "A matcher in the second module",
+      "file": "json-path-assert/src/main/java/com/jayway/jsonassert/impl/matcher/IsEmptyCollection.java",
+      "find": "item.isEmpty()",
+      "replace": "!item.isEmpty()"
+    },
+    {
+      "id": "source-comment",
+      "kind": "source",
+      "note": "Only a comment: nothing can break",
+      "file": "json-path/src/main/java/com/jayway/jsonpath/spi/cache/LRUCache.java",
+      "find": "    public JsonPath getSilent(String key) {",
+      "replace": "    // Does not count as a use\n    public JsonPath getSilent(String key) {"
+    },
+    {
+      "id": "source-service",
+      "kind": "source",
+      "note": "A service file that adds a logger nobody can load",
+      "file": "json-path/src/main/resources/META-INF/services/org.slf4j.spi.SLF4JServiceProvider",
+      "create": "missing.Provider\n"
+    },
+    {
+      "id": "resource-edit",
+      "kind": "resource",
+      "note": "A JSON file that a test reads",
+      "file": "json-path/src/test/resources/keyset.json",
+      "find": "    \"b\" : \"b\"",
+      "replace": "    \"c\" : \"b\""
+    },
+    {
+      "id": "resource-delete",
+      "kind": "resource",
+      "note": "A JSON file is gone",
+      "file": "json-path/src/test/resources/json_array_multiple_delete.json",
+      "delete": true
+    },
+    {
+      "id": "resource-logging",
+      "kind": "resource",
+      "note": "A logger's settings file, found by name",
+      "file": "json-path/src/test/resources/simplelogger.properties",
+      "find": "#org.slf4j.simpleLogger.log.com.jayway=debug",
+      "replace": "org.slf4j.simpleLogger.defaultLogLevel=error"
+    },
+    {
+      "id": "test-helper",
+      "kind": "test",
+      "note": "A shared test helper expects another exception",
+      "file": "json-path/src/test/java/com/jayway/jsonpath/TestUtils.java",
+      "find": "            if (exc.getClass() != expected)",
+      "replace": "            if (exc.getClass() == expected)"
+    },
+    {
+      "id": "test-base-data",
+      "kind": "test",
+      "note": "Test data in a constant of the base class",
+      "file": "json-path/src/test/java/com/jayway/jsonpath/BaseTest.java",
+      "find": "\"   \\\"int-max-property\\\" : \" + Integer.MAX_VALUE",
+      "replace": "\"   \\\"int-max-property\\\" : \" + Integer.MIN_VALUE"
+    },
+    {
+      "id": "test-new",
+      "kind": "test",
+      "note": "A new test class that fails",
+      "file": "json-path/src/test/java/com/jayway/jsonpath/NewPathTest.java",
+      "create": "package com.jayway.jsonpath;\n\nclass NewPathTest {\n    @org.junit.jupiter.api.Test\n    void fails() {\n        org.junit.jupiter.api.Assertions.fail(\"new\");\n    }\n}\n"
+    },
+    {
+      "id": "build-dependency-version",
+      "kind": "build",
+      "note": "An older JSON parser at run time and compile time",
+      "file": "build.gradle",
+      "find": "net.minidev:json-smart:2.6.0",
+      "replace": "net.minidev:json-smart:2.4.2"
+    },
+    {
+      "id": "build-dependency-removed",
+      "kind": "build",
+      "note": "A dependency that only run time needs",
+      "file": "build.gradle",
+      "find": "                    'org.eclipse:yasson:2.0.4',\n",
+      "replace": ""
+    },
+    {
+      "id": "build-system-property",
+      "kind": "build",
+      "note": "The test JVMs get another default locale",
+      "file": "build.gradle",
+      "find": "        useJUnitPlatform()\n",
+      "replace": "        useJUnitPlatform()\n        systemProperty 'user.language', 'ar'\n        systemProperty 'line.separator', '|'\n"
+    }
+  ]
+}

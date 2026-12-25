@@ -185,6 +185,37 @@ exit "$gradle_status"
 
 Verification reports a recorded unselected failure with exit code 2. Missing expected results can produce exit code 1. Tests absent from both inventories may go undetected.
 
+### Decide with a scorecard
+
+One green comparison proves little. [`scripts/shadow-scorecard.py`](https://github.com/aglose/axiom/blob/main/scripts/shadow-scorecard.py) adds up the shadow runs of many pull requests and prints per suite: new failures, missed failures, missing results, fallbacks, tests that passed on a retry, and the median and p95 time. It says whether the suite is ready to skip tests: 100 pull requests compared, no missed failure without an explanation, no missing result, **at least one real failure**, and a lower median time without a worse p95.
+
+Keep two files of every shadow run as an artifact named `axiom-shadow-<suite>-<PR number>`:
+
+- `verify.json`, from the action's `verify-report` output or `axiom verify --report-out`.
+- `phases.tsv`, to compare times. Wrap the required, unfiltered run in `axiom phase --name full --log .axiom/phases.tsv -- ./gradlew test`, and run `mode: pr` with the same `phase-log` in the same job, without letting it decide anything. Whichever runs second finds the classes compiled, so run `clean` in between. The shadow capture itself is slower than both and is not counted.
+
+```yaml
+- uses: actions/upload-artifact@v4
+  if: always()
+  with:
+    name: axiom-shadow-unit-${{ github.event.number }}
+    path: |
+      .axiom/verify.json
+      .axiom/phases.tsv
+    include-hidden-files: true
+```
+
+`gh run download` puts each artifact into a folder with its name:
+
+```bash
+for run in $(gh run list --workflow shadow.yml --limit 200 --json databaseId --jq '.[].databaseId'); do
+  gh run download "$run" --pattern 'axiom-shadow-*' --dir "shadow/$run"
+done
+python3 scripts/shadow-scorecard.py shadow
+```
+
+The script exits 0 only if every suite is ready. List a missed failure that you have looked into in a file with `suite<TAB>test<TAB>reason` lines and pass it as `--explained`. The scorecard cannot see whether your pull requests were consecutive, whether you tried a deliberate failure, or whether your full-run switch works. Check those yourself.
+
 After a merge, [promote the instrumented results](cli-reference.md#incremental-baseline-promotion) for the exact merged revision with `axiom promote` or `axiom apksim-promote`. Publish the resulting bundle to your CI cache. If you only have a pass list, keep the previous baseline until you can collect fresh dependencies.
 
 ## Measuring a job: time and memory by step

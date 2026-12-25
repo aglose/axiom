@@ -49,7 +49,9 @@ case "$1" in
   run)
     echo "run $(tr '\n' ' ' < selected)" >> "$RUNNER_TEMP/log"
     exit "${RUN_RC:-0}" ;;
-  verify) exit "${VERIFY_RC:-2}" ;;
+  verify)
+    [[ "$*" == *"--report-out $PWD/.axiom/verify.json"* && ! -e .axiom/verify.json ]] || exit 9
+    exit "${VERIFY_RC:-2}" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -123,6 +125,7 @@ says 'written by an older Axiom'
 printf '#AXIOM-GOLDEN-V2 atoms\n' > golden
 IN_MODE=shadow run 0 none
 has verified=false
+grep -qx '{"axiomVerifyReport":1,"result":"old-baseline"}' .axiom/verify.json
 rm golden
 IN_MODE=shadow run 0 none
 has verified=false

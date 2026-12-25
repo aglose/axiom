@@ -269,6 +269,19 @@ final class CaptureInventory {
         return new Witness(id, passed, key, classes, true, supported);
     }
 
+    /** Tests of which every failed invocation also passed in this task, as with Gradle's test retry plugin. */
+    Set<String> passedOnRetry() {
+        var passed = new HashSet<String>();
+        for (Result r : results) if (r.state == State.PASSED) passed.add(r.id());
+        var flaky = new TreeSet<String>();
+        var broken = new HashSet<String>();
+        for (Result r : results) {
+            if (r.state == State.FAILED) (passed.contains(r.id()) ? flaky : broken).add(ARGUMENTS.matcher(r.id()).replaceFirst(""));
+        }
+        flaky.removeAll(broken);
+        return flaky;
+    }
+
     /** Compares the witnesses with Gradle's results. Throws when a result has no witness that covers it. */
     Reconciliation finish() throws IOException {
         var out = new Reconciliation();

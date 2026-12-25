@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gen-fixture.py <out-dir> [modules=24] [heavy-seconds=0]
+"""gen-fixture.py <out-dir> [modules=24] [heavy-seconds=0] [parallel-jupiter]
 
 Generates a Gradle multi-module JUnit 4 project to measure Axiom on (scripts/bench/phases.sh):
 nothing in it belongs to anybody, so the numbers can be published and reproduced.
@@ -15,15 +15,23 @@ module arch:       1 ArchUnit class x 2 tests that imports the JDK (java, javax,
                    module's classes: the heavy class of the suite, alone on its worker under `axiom run`.
                    heavy-seconds adds that much single-threaded CPU work to it, to model the ArchUnit
                    class of a large code base (tens of thousands of classes take a minute and more)
+
+With parallel-jupiter the same tests are JUnit 5 tests, and the classes of a module run at the same time.
 """
 import os, sys
 
 out = sys.argv[1]
 n_modules = int(sys.argv[2]) if len(sys.argv) > 2 else 24
 heavy_seconds = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+jupiter = sys.argv[4:] == ["parallel-jupiter"]
 
 
 def write(path, text):
+    if jupiter and path.endswith("Test.java"):
+        for old, new in (("import org.junit.Test;", "import org.junit.jupiter.api.Test;"), ("org.junit.Assert.", "org.junit.jupiter.api.Assertions."),
+                         ("BeforeClass", "BeforeAll"), ("AfterClass", "AfterAll"), ("org.junit.BeforeAll", "org.junit.jupiter.api.BeforeAll"),
+                         ("org.junit.AfterAll", "org.junit.jupiter.api.AfterAll")):
+            text = text.replace(old, new)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
@@ -36,16 +44,24 @@ write(os.path.join(out, "gradle.properties"), "org.gradle.parallel=true\norg.gra
 write(os.path.join(out, "build.gradle.kts"), '''subprojects {
     apply(plugin = "java-library")
     repositories { mavenCentral() }
-    dependencies { "testImplementation"("junit:junit:4.13.2") }
+    dependencies {
+DEPENDENCIES
+    }
     extensions.configure<JavaPluginExtension> {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
     tasks.withType<Test>().configureEach {
         maxHeapSize = "1g"
-    }
+PLATFORM    }
 }
-''')
+'''.replace("DEPENDENCIES", '''        "testImplementation"("org.junit.jupiter:junit-jupiter:5.11.3")
+        "testRuntimeOnly"("org.junit.platform:junit-platform-launcher:1.11.3")''' if jupiter
+           else '''        "testImplementation"("junit:junit:4.13.2")''')
+   .replace("PLATFORM", '''        useJUnitPlatform()
+        systemProperty("junit.jupiter.execution.parallel.enabled", "true")
+        systemProperty("junit.jupiter.execution.parallel.mode.classes.default", "concurrent")
+''' if jupiter else ""))
 
 total = 0
 for i, n in enumerate(names):
@@ -183,7 +199,7 @@ public class CwdTest {
     @Test
     public void readsFileRelativeToModuleDir() throws Exception {
         Path p = Path.of("src/test/resources/data.txt");
-        assertTrue("src/test/resources/data.txt is missing in " + Path.of("").toAbsolutePath(), Files.isRegularFile(p));
+        assertTrue(Files.isRegularFile(p));
         assertEquals("module=%s", Files.readString(p).trim());
     }
 }

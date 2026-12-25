@@ -1,0 +1,76 @@
+{
+  "name": "element-x-android",
+  "url": "https://github.com/element-hq/element-x-android",
+  "sha": "79b83b25962c3c209395c9f0e85010cdece2ff1b",
+  "java": "21",
+  "target": "android",
+  "gradle": [
+    "./gradlew",
+    "-x",
+    ":tests:konsist:testDebugUnitTest"
+  ],
+  "compile": [
+    ":libraries:core:testClasses",
+    ":app:compileGplayDebugUnitTestSources",
+    "compileDebugUnitTestSources"
+  ],
+  "tasks": [
+    ":libraries:core:test",
+    ":app:testGplayDebugUnitTest",
+    "testDebugUnitTest"
+  ],
+  "changes": [
+    {
+      "id": "source-insert",
+      "kind": "source",
+      "note": "The part goes at the end",
+      "file": "libraries/core/src/main/kotlin/io/element/android/libraries/core/extensions/BasicExtensions.kt",
+      "find": "replaceRange(idx, idx, insert)",
+      "replace": "this + insert"
+    },
+    {
+      "id": "source-bytes",
+      "kind": "source",
+      "note": "A constant of an enum",
+      "file": "libraries/core/src/main/kotlin/io/element/android/libraries/core/data/ByteSize.kt",
+      "find": "MB(20)",
+      "replace": "MB(21)"
+    },
+    {
+      "id": "source-or-true",
+      "kind": "source",
+      "note": "A small function that many modules call",
+      "file": "libraries/core/src/main/kotlin/io/element/android/libraries/core/bool/Booleans.kt",
+      "find": "this ?: true",
+      "replace": "this ?: false"
+    },
+    {
+      "id": "source-filters",
+      "kind": "source",
+      "note": "A presenter ignores an event",
+      "file": "features/home/impl/src/main/kotlin/io/element/android/features/home/impl/filters/RoomListFiltersPresenter.kt",
+      "find": "filterSelectionStrategy.clear()",
+      "replace": "Unit"
+    },
+    {
+      "id": "resource-string",
+      "kind": "resource",
+      "note": "A string that buttons show",
+      "file": "libraries/ui-strings/src/main/res/values/localazy.xml",
+      "find": "<string name=\"action_cancel\">\"Cancel\"",
+      "replace": "<string name=\"action_cancel\">\"Stop\""
+    },
+    {
+      "id": "test-data",
+      "kind": "test",
+      "note": "A constant that tests of many modules share",
+      "file": "libraries/matrix/test/src/main/kotlin/io/element/android/libraries/matrix/test/TestData.kt",
+      "find": "const val A_ROOM_NAME = \"A room name\"",
+      "replace": "const val A_ROOM_NAME = \"Another room name\""
+    }
+  ],
+  "commits": {
+    "from": "59a8fc3e15dc00185a714be9196d39fe23a82b04",
+    "to": "79b83b25962c3c209395c9f0e85010cdece2ff1b"
+  }
+}

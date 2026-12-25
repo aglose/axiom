@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """medians.py <phases-*.tsv>...
 
-Medians over several runs of phases.sh: per phase the wall time (with the fastest and the slowest
-run), peak RSS and peak cgroup usage without page cache; per `axiom run` the timeline from the
+Medians over several runs of phases.sh or capture-matrix.sh: per phase the wall time (with the fastest
+and the slowest run and the 95th percentile, which is the slowest one below 20 runs), peak RSS, peak
+cgroup usage without page cache and, if the log has it, CPU time; per `axiom run` the timeline from the
 run-*.metrics next to each log (logs-<time>/).
 """
-import os, statistics, sys
+import math, os, statistics, sys
 
 
 def rows(path):
@@ -26,6 +27,10 @@ def number(row, key):
 def median(values):
     values = [v for v in values if v is not None]
     return statistics.median(values) if values else None
+
+
+def p95(values):
+    return sorted(values)[math.ceil(0.95 * len(values)) - 1] if values else None
 
 
 def seconds(ms):
@@ -56,15 +61,18 @@ for log in logs:
 
 width = max([len(n) for n in order] + [9])
 print("medians of %d logs" % len(logs))
-print("  %-*s %4s %9s %19s %10s %12s" % (width, "phase", "runs", "wall", "fastest - slowest", "peak RSS", "cgroup peak"))
+print("  %-*s %4s %9s %19s %9s %10s %12s %8s" % (
+    width, "phase", "runs", "wall", "fastest - slowest", "p95", "peak RSS", "cgroup peak", "CPU min"))
 for name in order:
     walls = [number(r, "wallMs") for r in phases[name]]
     known = [w for w in walls if w is not None]
-    print("  %-*s %4d %9s %19s %10s %12s" % (
+    cpu = median(number(r, "cpuMs") for r in phases[name])
+    print("  %-*s %4d %9s %19s %9s %10s %12s %8s" % (
         width, name, len(phases[name]), seconds(median(walls)),
-        "%s - %s" % (seconds(min(known)), seconds(max(known))) if known else "-",
+        "%s - %s" % (seconds(min(known)), seconds(max(known))) if known else "-", seconds(p95(known)),
         size(median(number(r, "rssPeak") for r in phases[name])),
-        size(median(number(r, "cgroupPeakNoCache") for r in phases[name]))))
+        size(median(number(r, "cgroupPeakNoCache") for r in phases[name])),
+        "-" if cpu is None else "%.2f" % (cpu / 60000.0)))
 if runs:
     keys = ["requested", "failed", "totalMs", "firstFailureMs", "normalDoneMs", "heavyDoneMs", "jvmAliveMs", "jvmCpuMs", "memoryLowestBytes"]
     print()

@@ -205,6 +205,9 @@ outputs:
   manifest:
     description: 'Path of the classpath manifest (pr mode)'
     value: ${{ steps.run.outputs.manifest }}
+  verify-report:
+    description: 'Path of the JSON report of axiom verify (shadow mode), input of scripts/shadow-scorecard.py'
+    value: ${{ steps.run.outputs.verify-report }}
   phase-log:
     description: 'Path of the phase log (empty when the installed release has no axiom phase)'
     value: ${{ steps.run.outputs.phase-log }}
@@ -529,15 +532,20 @@ runs:
             fi
             ;;
           shadow)
+            REPORT="$(abs_path .axiom/verify.json)"
+            mkdir -p "$(dirname "$REPORT")"
+            rm -f "$REPORT"
+            echo "verify-report=$REPORT" >> "$GITHUB_OUTPUT"
             # A job can record its first baseline, or the first one after an upgrade, in a later step
             if [[ ! -f "$IN_GOLDEN" ]] || old_baseline "$IN_GOLDEN"; then
               reason=missing-golden
               if [[ -f "$IN_GOLDEN" ]]; then reason=old-baseline; fi
               echo "::warning::Nothing was verified. $(reason_text "$reason")"
+              echo "{\"axiomVerifyReport\":1,\"result\":\"$reason\"}" > "$REPORT"
               echo "verified=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            VERIFY=(axiom verify --repo "$IN_REPO" --golden "$IN_GOLDEN" --actual-witness-dir "$IN_WITNESS_DIR")
+            VERIFY=(axiom verify --repo "$IN_REPO" --golden "$IN_GOLDEN" --actual-witness-dir "$IN_WITNESS_DIR" --report-out "$REPORT")
             if [ -n "$IN_MANIFEST" ]; then VERIFY+=(--manifest "$IN_MANIFEST"); fi
             VERIFY+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
             run_phase verify "${VERIFY[@]}" || {

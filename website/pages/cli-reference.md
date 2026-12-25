@@ -76,8 +76,11 @@ axiom verify \
   --golden <golden.axb> \
   --actual-witness-dir <dir> \
   [--manifest <classpaths.tsv>] \
-  [--target android|desktop]
+  [--target android|desktop] \
+  [--report-out <verify.json>]
 ```
+
+`--report-out` writes the result as JSON: `result` (`verified`, `missed` or `incomplete`), the number of tests, selected tests and missing results, and the names of the new failures, the missed ones and those that passed on a retry (`flaky`). The file is written for every comparison, whatever the exit code. No file means that nothing was compared.
 
 ### `axiom audit`
 Measures whether witnesses are complete. Runs a sample of tests **each alone in a fresh JVM** with the recorder attached, and compares what each ran with its recorded witness. A test that runs alone has to run everything it depends on itself; code it ran that its witness lacks is a dependency the shared-JVM recording lost, and a change to that code would not select the test. Exits with code **2** if any sampled test has one. No mutation and no failing test is needed.
