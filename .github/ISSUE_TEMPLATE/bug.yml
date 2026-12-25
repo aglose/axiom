@@ -1,0 +1,31 @@
+name: Bug
+description: Something else does not work, for example a crash, a build that breaks or too many tests selected
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. Please do not paste private code, logs or names. Rename classes to something neutral,
+        such as `RateTable` and `RateTableTest`, and replace paths and hosts.
+  - type: input
+    id: axiom
+    attributes:
+      label: Axiom version
+      description: The output of `axiom --version`, and the release of the GitHub Action if you use it
+    validations: {required: true}
+  - type: input
+    id: tools
+    attributes:
+      label: Gradle, JDK, Kotlin and test engine
+      placeholder: Gradle 8.14.2, JDK 21, Kotlin 2.0.21, JUnit 4.13.2
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you ran, what happened and what you expected
+      description: For too many selected tests, add the output of `axiom select --reasons-out`
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes:
+      label: Output
+      render: text

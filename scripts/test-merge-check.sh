@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs action.yml's pr and merge-check modes with the built CLI and Gradle on a small project: two pull requests that
-# pass alone and break one test together.
+# pass alone and break one test together. Then with signed results, where a stand-in for gh knows who signed what.
 set -euo pipefail
 root=$PWD
 tmp=$(cd "$(mktemp -d)" && pwd -P)
@@ -11,11 +11,12 @@ cp crates/axiom-cli/target/debug/axiom "$AXIOM_HOME/bin/"
 cp jvm/axiom-boot/build/libs/axiom-boot.jar jvm/axiom-agent/build/libs/axiom-agent-all.jar "$AXIOM_HOME/libexec/"
 cp gradle/*.init.gradle.kts "$AXIOM_HOME/gradle/"
 export PATH=$AXIOM_HOME/bin:$PATH
-python3 - "$tmp/run" <<'PY'
+python3 - "$tmp" <<'PY'
 import sys, textwrap
 from pathlib import Path
-(step,) = [s for s in Path("action.yml").read_text().split("    - name: ") if "      id: run\n" in s]
-Path(sys.argv[1]).write_text(textwrap.dedent(step.split("      run: |\n", 1)[1]))
+for name in ("signed", "run"):
+    (step,) = [s for s in Path("action.yml").read_text().split("    - name: ") if f"      id: {name}\n" in s]
+    (Path(sys.argv[1]) / name).write_text(textwrap.dedent(step.split("      run: |\n", 1)[1]))
 PY
 cd "$tmp/repo"
 git init -q
@@ -98,3 +99,58 @@ batch one two
 action merge-check 1 1 # only the test that both pull requests reach, and it fails
 [[ $(cat .axiom/selected.txt) == demo.RateTableTest#ok ]]
 echo "merge-check runs the test that two pull requests break together, and only that one"
+
+# Signed results. A record is one line of signatures.tsv: digest, repository, workflow, commit.
+cat > "$AXIOM_HOME/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+[[ $# == 10 && "$1 $2 $3 $5 $7 $9" == "attestation verify --repo --signer-workflow --source-digest --" ]] || exit 9
+grep -qxF "$(shasum -a 256 < "${10}" | cut -c1-64)"$'\t'"$4"$'\t'"$6"$'\t'"$8" "$RUNNER_TEMP/signatures.tsv"
+STUB
+chmod +x "$AXIOM_HOME/bin/gh"
+workflow=owner/project/.github/workflows/axiom-results.yml
+one=$(git rev-parse one) two=$(git rev-parse two)
+sign() { # FILE COMMIT [REPO [WORKFLOW]]
+  printf '%s\t%s\t%s\t%s\n' "$(shasum -a 256 < "$1" | cut -c1-64)" "${3:-owner/project}" "${4:-$workflow}" "$2" >> "$tmp/signatures.tsv"
+}
+signed_check() { # EXPECTED_RC SELECTED
+  : > "$GITHUB_OUTPUT"
+  bash "$tmp/signed" > "$tmp/verify.log" 2>&1 || { cat "$tmp/verify.log"; echo "FAIL: the step must not stop the job"; exit 1; }
+  SIGNED_BATCH=$(sed -n 's/^batch=//p' "$GITHUB_OUTPUT")
+  SIGNED_ATTESTATIONS=$(sed -n 's/^attestations=//p' "$GITHUB_OUTPUT")
+  export SIGNED_BATCH SIGNED_ATTESTATIONS
+  action merge-check "$1" "$2"
+}
+refused() { # WHY: nothing is reused, although the unsigned batch from above would do
+  IN_GRADLE_COMMAND='echo full-gradle-run' IN_TEST_TASKS=test signed_check 0 ''
+  if ! grep -q "$1" "$tmp/verify.log" || ! grep -q '^full-gradle-run .*--rerun-tasks test$' "$tmp/log" ||
+     ! grep -qx full-suite=true "$GITHUB_OUTPUT"; then
+    cat "$tmp/verify.log" "$tmp/log"; echo "FAIL: not refused with '$1'"; exit 1
+  fi
+}
+export IN_SIGNER_WORKFLOW=$workflow IN_BASE_STORES='' IN_HEADS="$one,$two" IN_ATTESTATIONS="$tmp/one.axp,$tmp/two.axp"
+# The batch of the two pull requests is still there. It must not count without signatures.
+: > "$tmp/signatures.tsv"
+refused 'one.axp is not a result that'
+sign "$tmp/one.axp" "$one"
+refused 'two.axp is not a result that'
+sign "$tmp/two.axp" "$one" # replayed: signed, but by a run of another commit
+sign "$tmp/two.axp" "$two" owner/other
+sign "$tmp/two.axp" "$two" owner/project owner/project/.github/workflows/other.yml
+refused "two.axp is not a result that $workflow signed for commit $two of owner/project"
+sign "$tmp/two.axp" "$two"
+signed_check 1 1
+[[ $(cat .axiom/selected.txt) == demo.RateTableTest#ok ]]
+# Lists over several lines are read whole
+IN_ATTESTATIONS="$tmp/one.axp"$'\n'"$tmp/two.axp"$'\n' IN_HEADS="$one"$'\n'"$two" signed_check 1 1
+IN_HEADS=$one refused "'(no head commit)' is not a full commit SHA"
+IN_ATTESTATIONS=$tmp/one.axp refused '(no attestation) does not exist'
+IN_ATTESTATIONS='' IN_HEADS='' refused 'Pass one commit for every file'
+IN_ATTESTATIONS="$tmp/one.axp,$tmp/gone.axp" refused 'gone.axp does not exist'
+cp "$tmp/two.axp" "$tmp/altered.axp"
+printf 'x' >> "$tmp/altered.axp"
+IN_ATTESTATIONS="$tmp/one.axp,$tmp/altered.axp" refused 'altered.axp is not a result that'
+# Properly signed, but not what this job asks for
+IN_SUITE=other refused 'is for suite unit of owner/project, not other'
+sign "$tmp/one.axp" "$two" # signed by a run of the new commit, recorded on another one
+IN_ATTESTATIONS="$tmp/one.axp" IN_HEADS="$two" refused "is from commit $one"
+echo "Signed results are reused. Missing, altered, replayed and foreign ones run the full suite."

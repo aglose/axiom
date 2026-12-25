@@ -205,7 +205,7 @@ axiom daemon-run --port 47831 --tests <ALL|@selected.txt|csv> [--reload true|fal
 `daemon-run` exits 1 when a test fails or when a requested test is on no module classpath of the daemon's manifest (it did not run).
 
 ### `axiom merge-check`, `axiom delta`, `axiom apply-delta`, & `axiom attest`
-Maintain compact `.axd` commit deltas on `main`, generate unsigned `.axp` PR records and [check merge groups](ci-and-merge-queue.md). A protected batch descriptor binds the repository, suite, store, PR revisions, records and main-branch drift for each base.
+Maintain compact `.axd` commit deltas on `main`, generate `.axp` PR records and [check merge groups](ci-and-merge-queue.md). The records are unsigned. The GitHub Action can [require a signature](ci-and-merge-queue.md#signed-pull-request-results). A protected batch descriptor binds the repository, suite, store, PR revisions, records and main-branch drift for each base.
 
 ```bash
 axiom delta --base <m0.axb> --head <m1.axb> --base-sha <sha0> --head-sha <sha1> --out <m0_m1.axd>

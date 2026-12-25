@@ -118,6 +118,8 @@ On a missing, stale or corrupt parent the action quarantines the restored bundle
 
 The reusable workflow puts forced captures in a separate recovery namespace. Check the full result against the independent nightly job. To retire a bad immutable key, increment the suite name in **both** producer and consumers, seed a cold capture on the next protected push and verify the inventory before re-enabling selection. Jobs finishing out of order write separate SHA keys. Never save a replacement on failure.
 
+If a pull request merged with a failing test that Axiom had skipped, follow the [triage steps](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped).
+
 ## Keep Gradle's configuration cache between jobs
 
 On a large project most of a pull request job can be Gradle's: configuring the build and compiling. A job that starts with a stored [configuration cache](https://docs.gradle.org/current/userguide/configuration_cache.html) skips the configuring. On [Element X Android](benchmarks.md#5-nightly-capture-and-pull-requests-on-a-large-app-element-x-android) the compile and export step of a small pull request took 31 to 32 s with it and 57 to 59 s without (three runs each, a fresh clone every time, with Gradle's user home and build cache in place).
@@ -231,7 +233,7 @@ Use `mode: pr` to compile, export the classpath manifest, select tests and run t
 
 ## Phase 3. Merge queue checks (`axiom merge-check`)
 
-Each `.axp` is an **unsigned** record. A protected workflow must independently obtain the actual PRs, base and head revisions in the merge group, and verify that trusted jobs produced the records for those exact revisions, suite and store. Never accept a batch descriptor from PR code or artifacts. On GitHub Actions write it under `RUNNER_TEMP` outside the checkout.
+Each `.axp` is an **unsigned** record. On GitHub, [signed results](#signed-pull-request-results) let the action check where a record comes from. Otherwise a protected workflow must independently obtain the actual PRs, base and head revisions in the merge group, and verify that trusted jobs produced the records for those exact revisions, suite and store. Never accept a batch descriptor from PR code or artifacts. On GitHub Actions write it under `RUNNER_TEMP` outside the checkout.
 
 In each PR job, record the affected tests and write the attestation (`axiom attest`, see the [CLI reference](cli-reference.md)). Then, in the protected job of the merge group:
 
@@ -249,3 +251,149 @@ axiom merge-check --golden .axiom/golden.axb --attestations pr1.axp,pr2.axp \
 `merge-check` prints decisions and runs no test. A PR result counts only if nothing the test ran on that PR, new code included, was changed by another PR or on main.
 
 The action's `mode: merge-check` takes the same inputs without leading dashes. Add `compile-tasks`, and it compiles the merge, selects on it, leaves out the tests that a PR has proven and runs the rest. This also catches constants and inline functions that the compiler copied from one PR into the code of another, which the recorded data alone cannot show. Without `compile-tasks` it only passes a group in which no test must run, and otherwise runs `test-tasks` in full. It also runs the full suite if evidence is missing or refused. Keep the trusted step separate from any step executing PR code.
+
+### Signed pull request results
+
+With `signer-workflow` set, `mode: merge-check` accepts a pull request's result only if GitHub confirms which workflow produced it, and for which commit. It uses [artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations): the pull request run signs the `.axp` file with GitHub's own action, and the action checks it with `gh attestation verify` before anything reads the file. It then writes the batch itself, so `trusted-batch` is not needed. A missing, changed or unsigned file runs the full suite, and so does one that was signed for another commit, suite or repository or by another workflow. A service that cannot be reached counts as a failed check.
+
+You need a public repository, or GitHub Enterprise Cloud for a private one, and a baseline from [automatic promotion](#automatic-promotion-after-merges). Runs of pull requests from forks cannot sign, so their results are not reused.
+
+**The pull request side**, `.github/workflows/axiom-results.yml`. It runs on `push`, because a `pull_request` run is signed for a temporary merge commit and not for the head of the pull request. Signing is a job of its own, so that the code of the pull request never runs where a signature can be made.
+
+```yaml
+name: Signed test results
+on:
+  push:
+    branches-ignore: [main, 'gh-readonly-queue/**']
+permissions:
+  contents: read
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    outputs:
+      recorded: ${{ steps.baseline.outputs.baseline-hit }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - id: base
+        run: echo "sha=$(git merge-base origin/main HEAD)" >> "$GITHUB_OUTPUT"
+      - id: baseline
+        uses: aglose/axiom@v@VERSION@
+        with:
+          mode: restore-baseline
+          baseline-name: host
+          baseline-revision: ${{ steps.base.outputs.sha }}
+      - name: Run and record the affected tests
+        if: steps.baseline.outputs.baseline-hit == 'true'
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          golden=.axiom/promote-host/golden.axb
+          work=$RUNNER_TEMP/axiom
+          mkdir -p "$work" "$RUNNER_TEMP/results"
+          ./gradlew -I "$(axiom path build-status-init)" -I "$(axiom path export-init)" \
+            -Daxiom.buildStatus="$work/status" -Daxiom.manifest="$work/classpaths.tsv" \
+            -Daxiom.export.tasks=:app:testDebugUnitTest :app:compileDebugUnitTestKotlin axiomExportClasspath
+          axiom select --repo . --target android --golden "$golden" --manifest "$work/classpaths.tsv" \
+            --build-status "$work/status" --out "$work/selected.txt" --gradle-filter-out "$work/filter.tsv"
+          ./gradlew -I "$(axiom path shadow-init)" -I "$(axiom path filter-init)" \
+            -Daxiom.witness.dir="$work/witness" -Daxiom.selected.file="$work/filter.tsv" :app:testDebugUnitTest
+          axiom attest --repo . --target android --golden "$golden" --manifest "$work/classpaths.tsv" \
+            --witness-dir "$work/witness" --pr "$GITHUB_REF_NAME" --base-commit "$BASE" --head-commit "$GITHUB_SHA" \
+            --repo-id "$GITHUB_REPOSITORY" --suite host --out "$RUNNER_TEMP/results/host.axp"
+          # merge-check needs the same baseline again. The signed file holds its SHA-256.
+          cp "$golden" "$RUNNER_TEMP/results/"
+      - if: steps.baseline.outputs.baseline-hit == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiom-host
+          path: ${{ runner.temp }}/results
+          overwrite: true
+  sign:
+    needs: record
+    if: needs.record.outputs.recorded == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: axiom-host, path: results}
+      - uses: actions/attest-build-provenance@v4
+        with: {subject-path: results/host.axp}
+```
+
+**The merge queue side.** Use the same runner type and Java version. The first step finds the pull requests of the group in GitHub's queue and downloads their results. A commit of the group that it cannot find there, as with the queue's rebase method, ends in the full suite.
+
+```yaml
+name: Merge queue tests
+on: merge_group
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+  pull-requests: read
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - name: Find the results of the pull requests
+        id: group
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          main=$(git merge-base origin/main HEAD)
+          gh api graphql -F owner="${GH_REPO%/*}" -F name="${GH_REPO#*/}" -f query='
+            query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+              mergeQueue(branch: "main") { entries(first: 100) { nodes {
+                headCommit { oid } pullRequest { headRefOid } } } } } }' \
+            --jq '.data.repository.mergeQueue.entries.nodes[] | [.headCommit.oid, .pullRequest.headRefOid] | @tsv' \
+            > "$RUNNER_TEMP/queue.tsv" || true # what is missing here is refused by the last step
+          files='' heads='' stores=''
+          for commit in $(git rev-list --first-parent "$main..HEAD"); do
+            head=$(awk -v commit="$commit" '$1 == commit { print $2 }' "$RUNNER_TEMP/queue.tsv")
+            dir=$RUNNER_TEMP/results/$commit
+            run=$(gh run list --workflow axiom-results.yml --event push --status success \
+              --commit "${head:-unknown}" --limit 1 --json databaseId --jq '.[].databaseId') || run=''
+            if [ -n "$run" ]; then gh run download "$run" --name axiom-host --dir "$dir" || true; fi
+            files="$files $dir/host.axp" heads="$heads ${head:-unknown}" stores="$stores $dir/golden.axb"
+          done
+          {
+            echo "main=$main"
+            echo "files=$files"
+            echo "heads=$heads"
+            echo "stores=$stores"
+          } >> "$GITHUB_OUTPUT"
+      - uses: aglose/axiom@v@VERSION@
+        with:
+          mode: restore-baseline
+          baseline-name: host
+          baseline-revision: ${{ steps.group.outputs.main }}
+      - uses: aglose/axiom@v@VERSION@
+        with:
+          mode: merge-check
+          signer-workflow: ${{ github.repository }}/.github/workflows/axiom-results.yml
+          attestations: ${{ steps.group.outputs.files }}
+          heads: ${{ steps.group.outputs.heads }}
+          base-stores: ${{ steps.group.outputs.stores }}
+          main-commit: ${{ steps.group.outputs.main }}
+          suite: host
+          target: android
+          golden: .axiom/promote-host/golden.axb
+          full-suite: ${{ vars.AXIOM_FULL_SUITE == 'true' }}
+          test-tasks: :app:testDebugUnitTest
+          compile-tasks: :app:compileDebugUnitTestKotlin
+```
+
+`attestations`, `heads` and `base-stores` can be separated by spaces, commas or newlines. `heads` must name every pull request of the group and come from the queue, never from a downloaded file.
+
+**What a signature does not prove.** It names the workflow file and the commit. It does not show that the pull request's own code behaved during that run, and somebody who can push a branch can also change the workflow on it. Require a review for `.github/workflows`. If you keep both jobs in a reusable workflow on `main`, set `signer-workflow` to that file followed by `@refs/heads/main`: a version from any other branch is then refused.
+
+Axiom's own CI [signs and verifies a file with GitHub's service](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) and checks that altered files and other commits are refused. The scripts of both examples were run on a small Gradle project with a stand-in for GitHub's queue, not yet in a live merge queue. Keep an unfiltered job required until you have seen yours reuse results and refuse them.

@@ -1,6 +1,6 @@
 name: Two-machine exercises
-# What only separate machines can show: a configuration cache that another runner reads, and a selection split over
-# runners. Both use a generated project.
+# What only separate machines can show: a configuration cache that another runner reads, a selection split over
+# runners, and a result that one job signs and another one verifies.
 on:
   push:
     branches: [main]
@@ -10,6 +10,8 @@ on:
       - 'scripts/shard-tests.py'
       - 'scripts/test-shards-hosted.sh'
       - 'scripts/test-configuration-cache.sh'
+      - 'scripts/test-signatures-hosted.sh'
+      - 'scripts/verify-results.sh'
   pull_request:
     paths: *paths
   workflow_dispatch:
@@ -147,3 +149,44 @@ jobs:
       - uses: actions/download-artifact@v4
         with: {pattern: shard-result-*, path: work/exchange/results, merge-multiple: true}
       - run: bash scripts/test-shards-hosted.sh join | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail, or tee hides a failure
+
+  sign:
+    name: Sign a result
+    # GitHub gives pull requests from forks no identity to sign with
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - run: echo "Result of run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT" > result.axp
+      - uses: actions/attest-build-provenance@v4
+        with: {subject-path: result.axp}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-result
+          path: result.axp
+          overwrite: true
+          retention-days: 1
+
+  verify:
+    name: Verify it on another runner
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: signed-result, path: work}
+      - run: bash scripts/test-signatures-hosted.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail, or tee hides a failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILE: work/result.axp
+          REPO: ${{ github.repository }}
+          # On a pull request the merge commit, not its head
+          COMMIT: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
