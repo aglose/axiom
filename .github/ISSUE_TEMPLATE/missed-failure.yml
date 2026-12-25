@@ -1,0 +1,51 @@
+name: A failing test was skipped
+description: Axiom did not select a test that fails
+title: 'Missed failure: '
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. Please do not paste private code, logs or names. Rename classes to something neutral,
+        such as `RateTable` and `RateTableTest`, and replace paths and hosts.
+        To stop it now, set `AXIOM_FULL_SUITE` to `true`. The
+        [triage steps](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped) produce
+        everything asked for below. Leave out what you do not have.
+  - type: input
+    id: axiom
+    attributes:
+      label: Axiom version
+      description: The output of `axiom --version`, and the release of the GitHub Action if you use it
+    validations: {required: true}
+  - type: input
+    id: tools
+    attributes:
+      label: Gradle, JDK, Kotlin and test engine
+      placeholder: Gradle 8.14.2, JDK 21, Kotlin 2.0.21, JUnit 4.13.2
+    validations: {required: true}
+  - type: textarea
+    id: change
+    attributes:
+      label: What changed, and which test was skipped
+      placeholder: The body of `RateTable.load()` changed. `TotalTest.total` calls it and fails, but was not selected.
+    validations: {required: true}
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Small project that shows it
+      description: Two commits (base and change), or the files here. Include one unrelated test that passes.
+  - type: textarea
+    id: verify
+    attributes:
+      label: Output of axiom verify, and of axiom select with --verbose
+      render: text
+  - type: textarea
+    id: audit
+    attributes:
+      label: missing.tsv of axiom audit
+      render: text
+  - type: textarea
+    id: options
+    attributes:
+      label: Axiom options
+      description: All `-Daxiom.*` options, and the inputs of the GitHub Action
+      render: text
