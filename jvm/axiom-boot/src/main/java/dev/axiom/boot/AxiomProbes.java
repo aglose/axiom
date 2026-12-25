@@ -198,9 +198,15 @@ public final class AxiomProbes {
     }
 
     private static void append(Path file, String text) throws IOException {
+        append(file, text, false);
+    }
+
+    /** @param once leave a file that has content as it is: JVMs of one task can write it at the same time */
+    private static void append(Path file, String text, boolean once) throws IOException {
         try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
                 file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
                 java.nio.channels.FileLock ignoredLock = ch.lock()) {
+            if (once && ch.size() > 0) return;
             java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8));
             while (buf.hasRemaining()) ch.write(buf);
         }
@@ -2593,7 +2599,7 @@ public final class AxiomProbes {
                 String digest = classPathDigest;
                 if (digest != null) {
                     Path list = Path.of(out + CLASSPATH_SUFFIX + digest);
-                    if (!java.nio.file.Files.exists(list)) append(list, jvmStart);
+                    if (!java.nio.file.Files.exists(list)) append(list, jvmStart, true);
                 }
                 append(out, sb.toString());
             } catch (IOException e) {

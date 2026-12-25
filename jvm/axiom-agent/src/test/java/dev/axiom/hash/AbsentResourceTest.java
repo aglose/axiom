@@ -510,4 +510,15 @@ class AbsentResourceTest {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    /** Two JVMs of one task can both see that the list of their class path is not there yet. */
+    @org.junit.jupiter.api.Test
+    void theClassPathOfATaskIsWrittenOnce(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+        var append = dev.axiom.boot.AxiomProbes.class.getDeclaredMethod("append", java.nio.file.Path.class, String.class, boolean.class);
+        append.setAccessible(true);
+        java.nio.file.Path list = temp.resolve("w.jsonl.classpath-1");
+        append.invoke(null, list, "a.jar\n--\n", true);
+        append.invoke(null, list, "a.jar\n--\n", true);
+        org.junit.jupiter.api.Assertions.assertEquals("a.jar\n--\n", java.nio.file.Files.readString(list));
+    }
 }

@@ -407,6 +407,8 @@ public final class AxiomCanonicalHasher {
         final String targetFilter;
         final boolean withStats;
         final boolean needEnclosures;
+        /** Set before the walk starts its tasks. */
+        private int rootLength;
         final ConcurrentLinkedQueue<AtomList> classFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> xmlResourceFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> manifestFiles = new ConcurrentLinkedQueue<>();
@@ -434,6 +436,9 @@ public final class AxiomCanonicalHasher {
                     classFiles.add(hashClassFile(root, needEnclosures));
                 }
             } else if (!isSkippedDir(root)) {
+                // A trailing separator (only "/" has one) belongs to the path below
+                String rootPath = root.toString();
+                rootLength = rootPath.length() - (rootPath.endsWith(root.getFileSystem().getSeparator()) ? 1 : 0);
                 new DirTask(root, root, false, false).invoke();
                 walkedAsDirectory = true;
             }
@@ -461,11 +466,13 @@ public final class AxiomCanonicalHasher {
                 sourceFiles.add(file);
             }
             String pathStr = file.toString().replace('\\', '/');
+            // Below the root only: the checkout itself can be in a directory called build
+            boolean inBuild = pathStr.indexOf("/build/", rootLength) >= 0;
             if (withStats && pathStr.contains("/META-INF/services/")) {
                 serviceFiles.add(file);
             }
             if (underMavenClasses) return pathStr.endsWith(".class");
-            if (!pathStr.contains("/build/")) {
+            if (!inBuild) {
                 if (pathStr.contains("/composeResources/")) {
                     if (!pathStr.contains("/composeResources/values")) composeFiles.add(file);
                 } else if (pathStr.endsWith("/AndroidManifest.xml") || pathStr.contains("/res/")
@@ -482,16 +489,16 @@ public final class AxiomCanonicalHasher {
                 }
             } else if (pathStr.endsWith(".xml")
                     && (pathStr.contains("/composeResources/values") || pathStr.contains("/res/values"))
-                    && !pathStr.contains("/build/")) {
+                    && !inBuild) {
                 xmlResourceFiles.add(file);
             } else if (pathStr.endsWith(".xml")
                     && pathStr.contains("/build/generated/res/resValues/")
                     && pathStr.contains("/values")
                     && (targetFilter == null || targetFilter.isBlank() || matchesTarget(pathStr, targetFilter))) {
                 xmlResourceFiles.add(file);
-            } else if (pathStr.endsWith("/AndroidManifest.xml") && !pathStr.contains("/build/")) {
+            } else if (pathStr.endsWith("/AndroidManifest.xml") && !inBuild) {
                 manifestFiles.add(file);
-            } else if (!pathStr.contains("/build/")
+            } else if (!inBuild
                     && (pathStr.contains("/res/raw/")
                             || pathStr.contains("/assets/")
                             || pathStr.contains("/composeResources/files/"))) {

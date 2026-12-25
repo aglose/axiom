@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -35,6 +36,7 @@ public final class AbsentResources {
     // Many tests ask the same, for example all that use a class whose initialiser looks for the resource
     private final Map<Jvm, Boolean> classpaths = new ConcurrentHashMap<>();
     private final Map<Name, Boolean> written = new ConcurrentHashMap<>();
+    private final Map<String, Places> places = new ConcurrentHashMap<>();
     private final Map<Path, Boolean> withoutLinks = new ConcurrentHashMap<>();
     private final Map<Path, Optional<Jar>> jars = new ConcurrentHashMap<>();
 
@@ -42,6 +44,9 @@ public final class AbsentResources {
     private record Jvm(Path witnessFile, String digest, String task) {}
 
     private record Name(String task, String name) {}
+
+    /** Where a build can have written a resource of a task since its tests ran. */
+    private record Places(List<Path> dirs, List<Jar> jars) {}
 
     public AbsentResources(TaskEnvironments.ManifestContext context, Map<String, AxiomRunner.ModuleClasspath> rows) {
         this.context = context;
@@ -68,20 +73,33 @@ public final class AbsentResources {
                 return false;
             }
             // Written since: the baseline would take it for what the test saw
-            if (written.computeIfAbsent(new Name(task, name), k -> isInBuildOutput(row, name))) return false;
+            if (written.computeIfAbsent(new Name(task, name), k -> isInBuildOutput(task, row, name))) return false;
         }
         return true;
     }
 
-    private boolean isInBuildOutput(AxiomRunner.ModuleClasspath row, String name) {
+    private boolean isInBuildOutput(String task, AxiomRunner.ModuleClasspath row, String name) {
+        Places places = this.places.computeIfAbsent(task, k -> placesOf(row));
+        for (Path dir : places.dirs()) {
+            if (Files.exists(dir.resolve(name))) return true;
+        }
+        for (Jar jar : places.jars()) {
+            if (jar.files().contains(name)) return true;
+        }
+        return false;
+    }
+
+    private Places placesOf(AxiomRunner.ModuleClasspath row) {
+        List<Path> dirs = new ArrayList<>();
+        List<Jar> files = new ArrayList<>();
         for (String entry : row.rawEntries()) {
             TaskEnvironments.ManifestContext.EntryInfo info = context.entryInfo(entry);
             if (info == null || isInGradleStore(info.realPath())) continue;
-            if (info.isDirectory() && Files.exists(info.realPath().resolve(name))) return true;
+            if (info.isDirectory()) dirs.add(info.realPath());
             Jar jar = info.isRegularFile() ? jar(info.realPath()) : null;
-            if (jar != null && jar.files().contains(name)) return true;
+            if (jar != null && !jar.files().isEmpty()) files.add(jar);
         }
-        return false;
+        return new Places(dirs, files);
     }
 
     /**
