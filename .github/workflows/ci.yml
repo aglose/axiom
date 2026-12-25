@@ -96,7 +96,7 @@ jobs:
           cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
           gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-maven:jar --console=plain
           wait "$cargo"
-      - name: Refuse selective execution for unsupported test engines
+      - name: Compare selective and full runs of TestNG, Spock and Kotest
         run: bash scripts/test-engine-fallback.sh
       - name: Exercise post-merge JVM promotion on successive revisions
         run: bash scripts/test-promote-action.sh promote
