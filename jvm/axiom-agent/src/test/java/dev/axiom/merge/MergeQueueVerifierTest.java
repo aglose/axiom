@@ -75,7 +75,8 @@ class MergeQueueVerifierTest {
         MergeQueueVerifier.writeAttestation(file, orig);
         var loaded = MergeQueueVerifier.readAttestation(file);
         // A record that does not say what its test ran must not pass for one that found nothing new
-        var evidence = Map.of("T#1", new MergeQueueVerifier.Evidence("?", Set.of()));
+        var unknown = new MergeQueueVerifier.Evidence("?", Set.of());
+        var evidence = Map.of("T#1", unknown, "T#p[a\tb\n50%]", unknown);
         assertEquals(new MergeQueueVerifier.PrAttestation(orig.prId(), orig.baseCommit(), orig.deltaAtoms(), orig.passedTests(),
                 orig.addedOrModifiedTests(), "unbound", "unbound", "unbound", "unbound", evidence, Map.of()), loaded);
     }
