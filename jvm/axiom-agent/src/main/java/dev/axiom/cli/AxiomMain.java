@@ -3089,8 +3089,7 @@ public final class AxiomMain {
                         continue;
                     }
                     if (obj.containsKey("capture_error")) {
-                        // Which results Gradle has does not depend on what the agent could instrument
-                        if (failedTransform(obj, file) != null) continue;
+                        throw captureError(file, obj);
                     }
                     inventory.record(obj, true);
                     Object testVal = obj.get("test");
@@ -3451,9 +3450,8 @@ public final class AxiomMain {
 
     /** The witnesses of one file by test id; lines of the same test are merged. */
     private static Map<String, RawWitness> readWitnessFile(Path f, boolean requireCurrent,
-            CaptureInventory.Reconciliation gradleResults, Set<String> notInstrumented) throws IOException {
+            CaptureInventory.Reconciliation gradleResults) throws IOException {
         var inventory = CaptureInventory.open(f);
-        Set<String> transformsFailed = new HashSet<>();
         Map<String, RawWitness> raws = new HashMap<>();
         try (BufferedReader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
             String line;
@@ -3475,9 +3473,7 @@ public final class AxiomMain {
                     continue;
                 }
                 if (obj.containsKey("capture_error")) {
-                    transformsFailed.add("H:" + failedTransform(obj, f));
-                    notInstrumented.add(failedTransform(obj, f));
-                    continue;
+                    throw captureError(f, obj);
                 }
                 if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 3)) {
                     throw new IOException(f + " was recorded by another version of Axiom. Run the capture again with this version.");
@@ -3522,12 +3518,6 @@ public final class AxiomMain {
                 if (!hasNonTaskAtom(safeAtoms) && safeLookups.isEmpty()) {
                     raw.hasEmptyExecution = true;
                 }
-                // The agent unseals the test that loaded a class it could not instrument, and with cumulative
-                // witnesses every later one. Otherwise a later test of the same JVM can use the class unseen
-                if (!transformsFailed.isEmpty() && (!Boolean.TRUE.equals(obj.get("cumulative"))
-                        || !Collections.disjoint(transformsFailed, safeAtoms))) {
-                    raw.taints.add("TRANSFORM_FAILED");
-                }
                 raw.atoms.addAll(safeAtoms);
                 raw.taints.addAll(safeTaints);
                 raw.lookups.addAll(safeLookups);
@@ -3554,11 +3544,9 @@ public final class AxiomMain {
         return raws;
     }
 
-    /** The class (internal name) that the agent could not instrument. Any other capture error is fatal. */
-    private static String failedTransform(Map<String, Object> obj, Path file) throws IOException {
-        String error = String.valueOf(obj.get("capture_error"));
-        if (error.startsWith("TRANSFORM_FAILED:")) return error.substring("TRANSFORM_FAILED:".length());
-        throw new IOException("The capture in " + file + " is incomplete: " + error + ". Run the capture again.");
+    private static IOException captureError(Path file, Map<String, Object> obj) {
+        return new IOException("The capture in " + file + " is incomplete: " + obj.get("capture_error")
+                + ". Run the capture again with the agent of this version.");
     }
 
     private static List<String> asStringList(Object val) {
@@ -3849,7 +3837,6 @@ public final class AxiomMain {
             CaptureInventory.Reconciliation gradleResults) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
         List<Path> files = witnessFiles(witnessDir);
-        Set<String> notInstrumented = java.util.concurrent.ConcurrentHashMap.newKeySet();
         if (!files.isEmpty()) {
             // Files are parsed in parallel. Merging the witnesses of a test is a union of sets, an
             // AND and a maximum: the result does not depend on the order, which is kept anyway.
@@ -3858,7 +3845,7 @@ public final class AxiomMain {
                 perFile = files.parallelStream()
                         .map(f -> {
                             try {
-                                Map<String, RawWitness> fileRaws = readWitnessFile(f, requireCurrent, gradleResults, notInstrumented);
+                                Map<String, RawWitness> fileRaws = readWitnessFile(f, requireCurrent, gradleResults);
                                 if (fileRaws.values().stream().anyMatch(w -> w.externalUnprobed) && !externalTracked.test(f)) {
                                     for (RawWitness w : fileRaws.values()) {
                                         if (w.externalUnprobed) w.taints.add("EXTERNAL_CODE_NEEDS_MANIFEST");
@@ -3891,12 +3878,6 @@ public final class AxiomMain {
                     }
                 }
             }
-        }
-
-        if (!notInstrumented.isEmpty()) {
-            System.err.println("[axiom] WARNING: Axiom could not instrument " + notInstrumented.size() + " class(es): "
-                    + AxiomRunner.sampleOf(new TreeSet<>(notInstrumented), 10) + ". The tests that use them will always be"
-                    + " selected. A method close to the 64 KB limit is the usual cause: split it.");
         }
 
         Map<String, DynamicAtoms.Resolution> resolved = new HashMap<>();

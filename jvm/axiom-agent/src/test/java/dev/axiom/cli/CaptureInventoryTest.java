@@ -390,18 +390,6 @@ class CaptureInventoryTest {
         }
     }
 
-    @Test void aClassThatCannotBeInstrumentedUnsealsItsTestsOnly() throws Exception {
-        Path w = Files.createDirectory(root.resolve("w"));
-        String line = "{\"test\":\"p.%s\",\"passed\":true,\"sealed\":true,\"cumulative\":%s,\"atoms\":[\"H:p/%s\"]}\n";
-        Files.writeString(w.resolve("a.jsonl"), line.formatted("ATest#before", true, "ATest")
-                + "{\"capture_error\":\"TRANSFORM_FAILED:p/BigTable\"}\n"
-                + line.formatted("BTest#uses", true, "BigTable") + line.formatted("CTest#other", true, "CTest")
-                + line.formatted("DTest#notCumulative", false, "DTest"));
-        assertEquals(java.util.Set.of("p.BTest#uses", "p.DTest#notCumulative"), AxiomMain.readWitnesses(w, null).unsealedTests().keySet());
-        Files.writeString(w.resolve("a.jsonl"), "{\"capture_error\":\"DISK_FULL\"}\n");
-        assertThrows(IOException.class, () -> AxiomMain.readWitnesses(w, null));
-    }
-
     @Test void filteredRunKeepsGradleReportsListenersAndCoverageAndRejectsPartialMatches() throws Exception {
         fixture();
         Files.writeString(root.resolve("build.gradle"), """
