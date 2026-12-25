@@ -86,6 +86,73 @@ class InheritedNestedTest {
         filtered().build();
     }
 
+    /**
+     * The class between the contract and the test class is in no test class directory: another module has it, or
+     * the test task leaves its package out. Each time alone and with a test class that extends the contract itself.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aClassInBetweenNeedNotBeATestClass(boolean directHeir) throws Exception {
+        fixture();
+        write("settings.gradle", "include 'library', 'shop', 'kit', 'stock'\n");
+        Files.writeString(root.resolve("shop/build.gradle"), "test { exclude '**/support/**' }\n"
+                + "configurations { contracts }\ntasks.register('contractsJar', Jar) { archiveClassifier = 'tests'; from sourceSets.test.output }\n"
+                + "artifacts { contracts contractsJar }\n", java.nio.file.StandardOpenOption.APPEND);
+        write("kit/build.gradle", "plugins { id 'java-library' }\n"
+                + "dependencies { api project(':library'); api project(path: ':shop', configuration: 'contracts') }\n");
+        write("stock/build.gradle", "plugins { id 'java' }\ndependencies { testImplementation project(':kit') }\n"
+                + "test { useJUnitPlatform() }\n");
+        String nested = "@Nested public class Shared { @Test void one() { Assertions.assertEquals(1, value()); } } }";
+        for (String cls : List.of("KitBase", "SupportBase")) {
+            test(cls, "public abstract class " + cls + " { protected abstract int value(); " + nested);
+            if (directHeir) test(cls + "Test", "class " + cls + "Test extends " + cls + " { protected int value() { return 1; } }");
+        }
+        write("kit/src/main/java/kit/KitContract.java", "package kit; public abstract class KitContract extends prices.KitBase {}");
+        write("stock/src/main/java/stock/Stock.java", "package stock; public class Stock { public static int count() { return 1; } }");
+        write("stock/src/test/java/stock/StockTest.java",
+                "package stock; class StockTest extends kit.KitContract { protected int value() { return Stock.count(); } }");
+        write("shop/src/test/java/support/Support.java", "package support; public abstract class Support extends prices.SupportBase {}");
+        test("SupportedTest", "class SupportedTest extends support.Support { protected int value() { return new PriceList().price(); } }");
+
+        // A condition on a class that inherits: its own recorded run counts, one that can be another's does not
+        String on = "@org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = \"PATH\", matches = \".*\") ";
+        for (String cls : List.of("Sole", "Pair", "Twice", "Itself")) {
+            test(cls, (cls.equals("Itself") ? "class " : "abstract class ") + cls + " { int value() { return 1; } " + nested);
+        }
+        test("SoleTest", on + "class SoleTest extends Sole {}");
+        test("PairTest", on + "class PairTest extends Pair {}");
+        test("OtherPairTest", "class OtherPairTest extends Pair {}");
+        test("TwiceTest", "class TwiceTest { @Nested class A extends Twice {} " + on + "@Nested class B extends Twice {} }");
+        test("ItselfTest", on + "class ItselfTest extends Itself {}");
+        capture("-Daxiom.classesPerJvm=1");
+        Set<String> always = Set.of("prices.Pair$Shared#one", "prices.Twice$Shared#one", "prices.Itself$Shared#one");
+        assertEquals(always, select(), "nothing changed");
+
+        String kit = "prices.KitBase$Shared#one";
+        String support = "prices.SupportBase$Shared#one";
+        write("stock/src/main/java/stock/Stock.java", "package stock; public class Stock { public static int count() { return 2 - 1 * Integer.parseInt(\"1\"); } }");
+        assertTrue(select().contains(kit), "a change that breaks nothing");
+        filtered().build();
+        AxiomRunner.RunSummary run = run(kit);
+        assertEquals(List.of(directHeir ? 2 : 1, 0), List.of(run.passed(), run.failed()), run.failures().toString());
+
+        write("stock/src/main/java/stock/Stock.java", "package stock; public class Stock { public static int count() { return 2; } }");
+        fails(kit, "StockTest");
+        write("stock/src/main/java/stock/Stock.java", "package stock; public class Stock { public static int count() { return 1; } }");
+        write("shop/src/main/java/prices/PriceList.java", "package prices; public class PriceList { public int price() { return 2; } }");
+        fails(support, "SupportedTest");
+    }
+
+    private void fails(String test, String cls) throws Exception {
+        assertTrue(select().contains(test));
+        filtered("--continue").buildAndFail();
+        assertTrue(ran().contains(test), ran().toString());
+        AxiomRunner.RunSummary run = run(test);
+        assertEquals(1, run.failed(), run.toString());
+        assertTrue(run.failures().toString().contains(cls), run.failures().toString());
+        assertFalse(run.failures().toString().contains("discovered 0 tests"), run.failures().toString());
+    }
+
     /** After this edit, the selection has the tests, and the filtered build and the runner fail as a full build does. */
     private void breaks(String cls, String source, String... tests) throws Exception {
         test(cls, source);
@@ -122,8 +189,8 @@ class InheritedNestedTest {
     /** {@code class#name} of the test cases in Gradle's reports. */
     private Set<String> ran() throws Exception {
         Set<String> ids = new TreeSet<>();
-        try (Stream<Path> files = Files.walk(root.resolve("shop/build/test-results/test"))) {
-            for (Path f : files.filter(f -> f.toString().endsWith(".xml")).toList()) {
+        try (Stream<Path> files = Files.walk(root)) {
+            for (Path f : files.filter(f -> f.toString().contains("test-results") && f.toString().endsWith(".xml")).toList()) {
                 var m = Pattern.compile("<testcase name=\"([^\"(]*)[^\"]*\" classname=\"([^\"]*)\"").matcher(Files.readString(f));
                 while (m.find()) ids.add(m.group(2) + "#" + m.group(1));
             }

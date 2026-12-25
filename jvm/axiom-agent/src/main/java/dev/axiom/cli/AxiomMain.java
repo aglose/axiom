@@ -1145,7 +1145,19 @@ public final class AxiomMain {
             profile.sampleHeap();
         }
         return new SelectionResult(
-                changedAtoms, toRun, toSkip, reasons, totalGoldenTests, classesGone, taskAnalysis.taskChanges());
+                changedAtoms, toRun, toSkip, reasons, totalGoldenTests, classesGone, taskAnalysis.taskChanges(),
+                inheritedClasses(tmemAtoms));
+    }
+
+    /** The nested classes that a test class inherits, from the {@code HEIR:} atoms. */
+    private static Set<String> inheritedClasses(Map<String, String> tmemAtoms) {
+        Set<String> out = new HashSet<>();
+        for (String key : dev.axiom.hash.AscendingMaps.keysWithPrefix(tmemAtoms, TaskEnvironments.HEIR_PREFIX)) {
+            if (!key.startsWith(TaskEnvironments.HEIR_PREFIX)) continue;
+            String test = TaskEnvironments.heirOf(key)[1];
+            out.add(test.substring(0, test.indexOf('#')));
+        }
+        return out;
     }
 
     private static int countTaskMetadataAtoms(Map<String, String> atoms) {
@@ -1327,7 +1339,29 @@ public final class AxiomMain {
                 out.put(entry.getKey(), entry.getValue());
             }
         }
+        checkSoleHeirs(perItem, out);
         return out;
+    }
+
+    /** Takes {@link TaskEnvironments#SOLE_HEIR} from the classes that inherit a test together with another one. */
+    private static void checkSoleHeirs(List<List<Map.Entry<String, String>>> perItem, Map<String, String> out) {
+        Set<String> once = new HashSet<>();
+        Set<String> shared = new HashSet<>();
+        for (boolean count : new boolean[] {true, false}) {
+            for (List<Map.Entry<String, String>> entries : perItem) {
+                for (Map.Entry<String, String> entry : entries) {
+                    String key = entry.getKey();
+                    if (!key.startsWith(TaskEnvironments.HEIR_PREFIX)) continue;
+                    String test = key.substring(0, key.indexOf('|') + 1) + TaskEnvironments.heirOf(key)[1];
+                    if (count) {
+                        if (!once.add(test)) shared.add(test);
+                    } else if (entry.getValue().startsWith(TaskEnvironments.SOLE_HEIR) && shared.contains(test)) {
+                        out.put(key, "COND:" + entry.getValue().substring(TaskEnvironments.SOLE_HEIR.length()));
+                    }
+                }
+            }
+            if (shared.isEmpty()) return;
+        }
     }
 
     /**
@@ -1413,16 +1447,18 @@ public final class AxiomMain {
             String goldHash = goldenAtoms.get(memKey);
             boolean isNewMember = goldHash == null;
             boolean tmemChanged = !curHash.equals(goldHash);
-            boolean envConditional = curHash.startsWith("COND:");
+            boolean soleHeir = heir && curHash.startsWith(TaskEnvironments.SOLE_HEIR);
+            boolean envConditional = soleHeir || curHash.startsWith("COND:");
             String goldenTaskHash = goldenAtoms.get(taskAtomKey);
             String currentTaskHash = currentAtoms.get(taskAtomKey);
             boolean taskChanged = goldenTaskHash == null || !goldenTaskHash.equals(currentTaskHash);
 
-            // A recorded run of an inherited nested test can be that of another class that inherits it
+            // A recorded run of an inherited nested test can be that of another class that inherits it. With the
+            // same heirs as in the baseline, that of a sole heir cannot
             boolean otherHeirs = notInherited.contains(tid)
                     && (witnessedTasksByTest.getOrDefault(tid, Set.of()).contains(taskAtomKey)
                             || witnessedTasksByBaseMethod.getOrDefault(tid, Set.of()).contains(taskAtomKey));
-            if (isNewMember || heir && (tmemChanged || envConditional) || otherHeirs) {
+            if (isNewMember || heir && (tmemChanged || envConditional && !soleHeir) || otherHeirs) {
                 outTests.add(tid);
                 outReasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEW_TASK_MEMBER:" + taskAtomKey);
             } else if (tmemChanged || taskChanged || envConditional) {
@@ -1851,13 +1887,27 @@ public final class AxiomMain {
                     parts.add(sb.toString());
                 }
                 String hash = AxiomCanonicalHasher.sha256Hex16(String.join(";", parts).getBytes(StandardCharsets.UTF_8));
+                // With two ways, one can have run while a condition ended the other. Other heirs: checkSoleHeirs
+                boolean sole = conditional && paths.size() == 1 && isInAbstractClass(nested, row);
+                String value = (sole ? TaskEnvironments.SOLE_HEIR : conditional ? "COND:" : "") + hash;
                 for (String test : tests) {
                     out.add(Map.entry(
                             TaskEnvironments.heirAtomKey(taskAtomKey, className, nested.replace('/', '.') + "#" + test),
-                            conditional ? "COND:" + hash : hash));
+                            value));
                 }
             });
             return out;
+        }
+
+        /** Whether the class that contains the nested class does not run it itself. */
+        private boolean isInAbstractClass(String nested, AxiomRunner.ModuleClasspath row) {
+            String cls = nested;
+            NestedClasses.Type type = resolveClassSummary(cls, row).type;
+            while (type != null && type.isInner() && cls.lastIndexOf('$') > 0) {
+                cls = cls.substring(0, cls.lastIndexOf('$'));
+                type = resolveClassSummary(cls, row).type;
+            }
+            return type != null && !type.isInner() && !type.isConcrete();
         }
 
         ParentSummary resolveClassSummary(String internalName, AxiomRunner.ModuleClasspath row) {
@@ -2310,7 +2360,8 @@ public final class AxiomMain {
                 Map<String, Map<String, Boolean>> hosts = nestedClassOf(spec) == null
                         || located && res.classesGoneAtHead().contains(spec.className())
                         ? null : nested.hostsOf(nestedClassOf(spec));
-                if (hosts != null && hosts.isEmpty()) {
+                // Kept, a test that nothing runs fails the filtered build and axiom run
+                if (hosts != null && hosts.isEmpty() && !res.inheritedClasses().contains(spec.className())) {
                     noLongerInherited.add(tid);
                     it.remove();
                 }
@@ -4748,7 +4799,10 @@ public final class AxiomMain {
 
     public record WitnessRecord(String testId, boolean passed, boolean sealed, long durationUs, List<String> atoms) {}
     public record GoldenStore(Map<String, String> atoms, Map<String, WitnessRecord> tests) {}
-    /** @param classesGoneAtHead classes of selected tests that no longer exist at HEAD (deleted or renamed) */
+    /**
+     * @param classesGoneAtHead classes of selected tests that no longer exist at HEAD (deleted or renamed)
+     * @param inheritedClasses {@code @Nested} classes that a test class at HEAD inherits
+     */
     public record SelectionResult(
             Set<String> changedAtoms,
             Set<String> toRun,
@@ -4756,15 +4810,16 @@ public final class AxiomMain {
             Map<String, List<String>> reasons,
             int totalTests,
             Set<String> classesGoneAtHead,
-            Map<String, TaskEnvironmentAnalysis.TaskChangeDetail> taskChanges) {
+            Map<String, TaskEnvironmentAnalysis.TaskChangeDetail> taskChanges,
+            Set<String> inheritedClasses) {
         public SelectionResult(Set<String> changedAtoms, Set<String> toRun, Set<String> toSkip,
                 Map<String, List<String>> reasons, int totalTests) {
-            this(changedAtoms, toRun, toSkip, reasons, totalTests, Set.of(), Map.of());
+            this(changedAtoms, toRun, toSkip, reasons, totalTests, Set.of(), Map.of(), Set.of());
         }
 
         public SelectionResult(Set<String> changedAtoms, Set<String> toRun, Set<String> toSkip,
                 Map<String, List<String>> reasons, int totalTests, Set<String> classesGoneAtHead) {
-            this(changedAtoms, toRun, toSkip, reasons, totalTests, classesGoneAtHead, Map.of());
+            this(changedAtoms, toRun, toSkip, reasons, totalTests, classesGoneAtHead, Map.of(), Set.of());
         }
     }
 }

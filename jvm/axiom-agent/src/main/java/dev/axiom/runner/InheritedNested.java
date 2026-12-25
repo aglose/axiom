@@ -3,15 +3,13 @@ package dev.axiom.runner;
 import dev.axiom.runner.NestedClasses.Type;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URL;
-import java.net.URLClassLoader;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +17,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
+import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.Opcodes;
@@ -26,9 +28,8 @@ import org.objectweb.asm.Opcodes;
 /**
  * The test classes of a manifest that run a {@code @Nested} class ({@link NestedClasses}), from the class files.
  *
- * <p>Finding the subclasses of a class means reading other class files, which takes a while in a large project.
- * A final class has none, and those of a class that is not public are in its own package. So most questions read
- * no more than a few files, and only one about a public class reads the test classes of every row, once.
+ * <p>Nothing can inherit a nested class of a final class. For any other one, the test classes of every row are
+ * read, once, with the superclasses that they have elsewhere on the class path.
  */
 public final class InheritedNested {
 
@@ -69,24 +70,22 @@ public final class InheritedNested {
         return reader.type(cr.getAccess(), cr.getSuperName());
     }
 
-    /** A class in a directory of test classes. */
-    private record Header(String name, int access, String superName, Path dir) {}
+    /** One entry of a class path: a jar, a directory, or neither. */
+    private record PathEntry(ZipFile jar, Path dir) {}
 
     private final Map<String, List<AxiomRunner.ClassLocation>> index;
     private final Map<String, AxiomRunner.ModuleClasspath> manifest;
     /** The directories of test classes of each package, and the rows that have each directory. */
     private Map<String, Set<Path>> dirsByPackage;
     private final Map<Path, Set<String>> rowsByDir = new HashMap<>();
-    private final Map<String, Set<Path>> dirsByRow = new HashMap<>();
+    private final Map<String, Map<Path, String>> packagesByRow = new TreeMap<>();
     private final Map<String, Set<String>> classesByRow = new HashMap<>();
-    /** The direct subclasses in the directories that were read. */
-    private final Map<String, List<Header>> subclasses = new HashMap<>();
-    private final Set<Path> readDirs = new HashSet<>();
-    /** The names of the classes in those directories, and of the library classes that were read. */
-    private final Set<String> testClasses = new HashSet<>();
-    private boolean readLibraries;
-    private final Map<String, Optional<Type>> types = new HashMap<>();
-    private final Map<String, Map<String, Map<String, Boolean>>> answers = new HashMap<>();
+    private final Map<String, Optional<Type>> types = new ConcurrentHashMap<>();
+    /** The answers for all nested classes: by nested class and row, the test classes that run it. */
+    private Map<String, Map<String, Map<String, Boolean>>> allHosts;
+    /** While {@link #allHosts} is being filled. Rows share most entries of their class paths. */
+    private final Map<String, PathEntry> pathEntries = new ConcurrentHashMap<>();
+    private final Map<String, Optional<Type>> fromClassPath = new ConcurrentHashMap<>();
     private volatile boolean incomplete;
 
     /**
@@ -112,11 +111,7 @@ public final class InheritedNested {
      */
     public synchronized Map<String, Map<String, Boolean>> hostsOf(String className) {
         if (className.indexOf('$') <= 0) return null;
-        if (!answers.containsKey(className)) answers.put(className, find(className.replace('.', '/')));
-        return answers.get(className);
-    }
-
-    private Map<String, Map<String, Boolean>> find(String nested) {
+        String nested = className.replace('.', '/');
         if (dirsByPackage == null) readIndex();
         boolean inner = false;
         boolean known = false;
@@ -127,115 +122,119 @@ public final class InheritedNested {
         }
         if (known && !inner) return null;
 
-        Map<String, Map<String, Boolean>> out = new TreeMap<>();
-        Set<Header> hosts = new LinkedHashSet<>();
-        addHosts(nested, new HashSet<>(), hosts);
-        for (Header host : hosts) {
-            String name = host.name().replace('/', '.');
-            for (String row : rowsByDir.get(host.dir())) {
-                Set<String> runs = classesByRow.get(row);
-                if (!runs.contains(name) && !runs.contains(AxiomRunner.outerClassName(name))) continue;
-                // So far only names were compared, and two rows can have different classes of the same name
-                for (NestedClasses.Way way : NestedClasses.ways(host.name(), cls -> typeOf(cls, row))) {
-                    if (way.last().equals(nested)) {
-                        out.computeIfAbsent(row, k -> new TreeMap<>()).merge(name, way.inherited(), Boolean::logicalOr);
-                    }
-                }
-            }
+        Map<String, Map<String, Boolean>> out = inFinalClass(nested);
+        if (out == null) {
+            if (allHosts == null) allHosts = readAllHosts();
+            out = allHosts.getOrDefault(nested, Map.of());
         }
         // Without a class file that says so, a class is not taken for one that has lost its test classes
         return out.isEmpty() && (!known || incomplete) ? null : out;
     }
 
-    /** The classes that contain {@code nested} or a class that inherits it, as far as names can tell. */
-    private void addHosts(String nested, Set<String> onTheWay, Set<Header> out) {
-        if (nested.lastIndexOf('$') <= 0 || !onTheWay.add(nested)) return;
-        String owner = nested.substring(0, nested.lastIndexOf('$'));
-        Set<String> seen = new HashSet<>(Set.of(owner));
-        ArrayDeque<String> open = new ArrayDeque<>(seen);
-        while (!open.isEmpty()) {
-            String cls = open.poll();
-            for (Header sub : subclassesOf(cls)) if (seen.add(sub.name())) open.add(sub.name());
-            for (Path dir : dirsByPackage.getOrDefault(packageOf(cls), Set.of())) {
-                Type type = typeIn(dir, cls);
-                if (type == null || !type.isConcrete()) continue;
-                if (type.isInner()) addHosts(cls, onTheWay, out);
-                else out.add(new Header(cls, type.access(), type.superName(), dir));
-            }
-        }
-        onTheWay.remove(nested);
-    }
-
-    private List<Header> subclassesOf(String cls) {
-        Set<Path> own = dirsByPackage.getOrDefault(packageOf(cls), Set.of());
-        boolean known = false;
-        boolean isFinal = true;
-        boolean isPublic = false;
-        for (Path dir : own) {
+    /** The answer when only final classes contain {@code nested}, as in Kotlin: nothing can inherit it. Else null. */
+    private Map<String, Map<String, Boolean>> inFinalClass(String nested) {
+        Map<String, Map<String, Boolean>> out = new TreeMap<>();
+        for (Path dir : dirsByPackage.getOrDefault(packageOf(nested), Set.of())) {
+            String cls = nested;
             Type type = typeIn(dir, cls);
             if (type == null) continue;
-            known = true;
-            isFinal &= (type.access() & Opcodes.ACC_FINAL) != 0;
-            isPublic |= (type.access() & Opcodes.ACC_PUBLIC) != 0;
+            while (type.isInner()) {
+                int cut = cls.lastIndexOf('$');
+                Type owner = cut <= 0 ? null : typeIn(dir, cls.substring(0, cut));
+                if (owner == null || (owner.access() & Opcodes.ACC_FINAL) == 0 || !type.isConcrete()
+                        || !owner.inner().contains(cls)) {
+                    return null;
+                }
+                cls = cls.substring(0, cut);
+                type = owner;
+            }
+            for (String row : rowsByDir.get(dir)) {
+                if (runs(row, cls)) out.put(row, Map.of(cls.replace('/', '.'), false));
+            }
         }
-        if (known && isFinal) return List.of();
-        readHeaders(known && !isPublic ? own : rowsByDir.keySet());
-        // Test classes can extend a library class that extends another one. No library extends a test class
-        if (!known && !readLibraries) readLibraries();
-        return subclasses.getOrDefault(cls, List.of());
+        return out.isEmpty() ? null : out;
+    }
+
+    private boolean runs(String row, String cls) {
+        String name = cls.replace('/', '.');
+        Set<String> classes = classesByRow.get(row);
+        return classes.contains(name) || classes.contains(AxiomRunner.outerClassName(name));
     }
 
     private void readIndex() {
         dirsByPackage = new HashMap<>();
         index.forEach((cls, locs) -> {
+            String pkg = packageOf(cls.replace('.', '/'));
             for (AxiomRunner.ClassLocation loc : locs) {
                 Path dir = loc.classFile().getParent();
-                dirsByPackage.computeIfAbsent(packageOf(cls.replace('.', '/')), k -> new LinkedHashSet<>()).add(dir);
+                dirsByPackage.computeIfAbsent(pkg, k -> new LinkedHashSet<>()).add(dir);
                 rowsByDir.computeIfAbsent(dir, k -> new TreeSet<>()).add(loc.moduleId());
-                dirsByRow.computeIfAbsent(loc.moduleId(), k -> new LinkedHashSet<>()).add(dir);
+                packagesByRow.computeIfAbsent(loc.moduleId(), k -> new LinkedHashMap<>()).put(dir, pkg);
                 classesByRow.computeIfAbsent(loc.moduleId(), k -> new HashSet<>()).add(cls);
             }
         });
     }
 
-    private void readHeaders(Set<Path> dirs) {
+    /**
+     * What every test class runs. It starts from the classes that run, as JUnit does, and not from the nested
+     * class: what is in between can be anywhere on the class path, such as in another module that extends a
+     * test class, or in a package that the test task excludes.
+     */
+    private Map<String, Map<String, Map<String, Boolean>>> readAllHosts() {
+        record Host(String nested, String row, String name, boolean inherited) {}
+        Map<Path, List<String>> namesByDir = new HashMap<>();
         List<Path> files = new ArrayList<>();
-        for (Path dir : dirs) {
-            if (!readDirs.add(dir)) continue;
+        for (Path dir : rowsByDir.keySet()) {
+            List<String> names = namesByDir.computeIfAbsent(dir, k -> new ArrayList<>());
             try (var stream = Files.newDirectoryStream(dir, "*.class")) {
-                stream.forEach(files::add);
+                for (Path file : stream) {
+                    String name = file.getFileName().toString();
+                    names.add(name.substring(0, name.length() - ".class".length()));
+                    if (name.indexOf('$') < 0) files.add(file); // the others only when something needs them
+                }
             } catch (IOException | DirectoryIteratorException unreadable) {
                 incomplete = true;
             }
         }
-        List<Header> headers = files.parallelStream().map(file -> {
-            try {
-                ClassReader cr = new ClassReader(Files.readAllBytes(file));
-                return new Header(cr.getClassName(), cr.getAccess(), cr.getSuperName(), file.getParent());
-            } catch (IOException | RuntimeException unreadable) {
-                incomplete = true;
-                return null;
+        files.parallelStream().forEach(this::typeOfFile);
+        try {
+            List<Host> hosts = packagesByRow.entrySet().parallelStream().flatMap(e -> {
+                String row = e.getKey();
+                List<Host> out = new ArrayList<>();
+                e.getValue().forEach((dir, pkg) -> {
+                    for (String simple : namesByDir.get(dir)) {
+                        String cls = pkg.isEmpty() ? simple : pkg + "/" + simple;
+                        int cut = simple.lastIndexOf('$');
+                        Type owner = cut <= 0 ? null : typeIn(dir, simple.substring(0, cut));
+                        if (owner != null && owner.inner().contains(cls)) continue;
+                        Type type = typeIn(dir, cls);
+                        if (type == null || type.isInner() || !type.isConcrete()
+                                || type.inner().isEmpty() && "java/lang/Object".equals(type.superName()) || !runs(row, cls)) {
+                            continue;
+                        }
+                        for (NestedClasses.Way way : NestedClasses.ways(cls, name -> typeOf(name, row))) {
+                            out.add(new Host(way.last(), row, cls.replace('/', '.'), way.inherited()));
+                        }
+                    }
+                });
+                return out.stream();
+            }).toList();
+            Map<String, Map<String, Map<String, Boolean>>> out = new HashMap<>();
+            for (Host h : hosts) {
+                out.computeIfAbsent(h.nested(), k -> new TreeMap<>()).computeIfAbsent(h.row(), k -> new TreeMap<>())
+                        .merge(h.name(), h.inherited(), Boolean::logicalOr);
             }
-        }).toList();
-        for (Header h : headers) {
-            if (h != null) testClasses.add(h.name());
-            if (h == null || h.superName() == null || h.superName().equals("java/lang/Object")) continue;
-            subclasses.computeIfAbsent(h.superName(), k -> new ArrayList<>(2)).add(h);
-        }
-    }
-
-    /** Adds the library classes between the test classes that were read and the superclasses of those. */
-    private void readLibraries() {
-        readLibraries = true;
-        for (List<Header> extending : List.copyOf(subclasses.values())) {
-            String row = rowsByDir.get(extending.get(0).dir()).iterator().next();
-            for (String cls = extending.get(0).superName(); cls != null && testClasses.add(cls); ) {
-                Type type = typeOf(cls, row);
-                if (type == null || type.superName() == null) break;
-                subclasses.computeIfAbsent(type.superName(), k -> new ArrayList<>(2))
-                        .add(new Header(cls, type.access(), type.superName(), null));
-                cls = type.superName();
+            return out;
+        } finally {
+            for (PathEntry entry : pathEntries.values()) {
+                try {
+                    if (entry.jar() != null) entry.jar().close();
+                } catch (IOException ignored) {
+                    // it was only read
+                }
             }
+            pathEntries.clear();
+            fromClassPath.clear();
         }
     }
 
@@ -245,7 +244,10 @@ public final class InheritedNested {
 
     /** The class if its file is in this directory of its package, else null. */
     private Type typeIn(Path dir, String name) {
-        Path file = dir.resolve(name.substring(name.lastIndexOf('/') + 1) + ".class");
+        return typeOfFile(dir.resolve(name.substring(name.lastIndexOf('/') + 1) + ".class"));
+    }
+
+    private Type typeOfFile(Path file) {
         return types.computeIfAbsent(file.toString(), k -> {
             try {
                 return Files.isRegularFile(file) ? Optional.of(read(Files.readAllBytes(file))) : Optional.empty();
@@ -258,7 +260,7 @@ public final class InheritedNested {
 
     private Type typeOf(String name, String row) {
         for (Path dir : dirsByPackage.getOrDefault(packageOf(name), Set.of())) {
-            Type type = dirsByRow.get(row).contains(dir) ? typeIn(dir, name) : null;
+            Type type = packagesByRow.get(row).containsKey(dir) ? typeIn(dir, name) : null;
             if (type != null) return type;
         }
         // None of these extends a class with nested tests, and most test classes that extend anything extend them
@@ -266,16 +268,49 @@ public final class InheritedNested {
                 || name.startsWith("junit/") || name.startsWith("org/junit/")) {
             return null;
         }
-        return types.computeIfAbsent(row + "\t" + name, k -> {
-            AxiomRunner.ModuleClasspath mcp = manifest.get(row);
-            if (mcp == null) return Optional.empty();
-            try (URLClassLoader loader = new URLClassLoader(mcp.urls().toArray(new URL[0]), null);
-                    InputStream in = loader.getResourceAsStream(name + ".class")) {
-                return in == null ? Optional.empty() : Optional.of(read(in.readAllBytes()));
-            } catch (IOException | RuntimeException unreadable) {
-                incomplete = true;
-                return Optional.empty();
+        return fromClassPath.computeIfAbsent(row + "\t" + name, k -> Optional.ofNullable(findOnClassPath(name, row))).orElse(null);
+    }
+
+    private Type findOnClassPath(String name, String row) {
+        AxiomRunner.ModuleClasspath mcp = manifest.get(row);
+        if (mcp == null) {
+            incomplete = true;
+            return null;
+        }
+        String file = name + ".class";
+        for (String raw : mcp.rawEntries()) {
+            PathEntry entry = pathEntries.computeIfAbsent(raw, this::open);
+            if (entry.dir() != null) {
+                Type type = typeOfFile(entry.dir().resolve(file));
+                if (type != null) return type;
+            } else if (entry.jar() != null) {
+                ZipEntry found = entry.jar().getEntry(file);
+                if (found == null) continue;
+                return types.computeIfAbsent(raw + "\t" + name, k -> {
+                    try (InputStream in = entry.jar().getInputStream(found)) {
+                        return Optional.of(read(in.readAllBytes()));
+                    } catch (IOException | RuntimeException unreadable) {
+                        incomplete = true;
+                        return Optional.empty();
+                    }
+                }).orElse(null);
             }
-        }).orElse(null);
+        }
+        // A test class without its superclass does not run, unless the jar was just not there to be read
+        if (!mcp.missingEntries().isEmpty()) incomplete = true;
+        return null;
+    }
+
+    private PathEntry open(String raw) {
+        Path path = Path.of(raw);
+        if (Files.isDirectory(path)) return new PathEntry(null, path);
+        try {
+            return new PathEntry(new ZipFile(path.toFile()), null);
+        } catch (ZipException notAJar) {
+            return new PathEntry(null, null); // the JVM skips it too
+        } catch (IOException unreadable) {
+            incomplete = true;
+            return new PathEntry(null, null);
+        }
     }
 }

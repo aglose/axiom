@@ -83,6 +83,11 @@ public final class TaskEnvironments {
     public static final String TMEM_PREFIX = "TMEM:";
     /** {@code HEIR:<task>|<test class>|<test>}: the test class inherits the {@code @Nested} class of the test. */
     public static final String HEIR_PREFIX = "HEIR:";
+    /**
+     * Starts the value of a {@code HEIR:} atom instead of {@code COND:}: a condition decides whether the class runs
+     * the test, but no other class of the task has it. So a recorded run of the test there is a run of this class.
+     */
+    public static final String SOLE_HEIR = "SOLE:";
     public static final String TENV_TASK_PREFIX = "TENV_TASK|";
     public static final String TENV_ENTRY_PREFIX = "TENV_ENTRY|";
     /** Digest of an empty {@code cbytesMd} stream (every packaged/directory class matched a unique loose copy). */

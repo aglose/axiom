@@ -77,6 +77,26 @@ class NestedHostsTest {
         assertNull(hosts("library.Contract$Gone"));
     }
 
+    @Test void whatIsBetweenATestClassAndTheNestedClassCanBeAnywhereOnTheClassPath() throws Exception {
+        compile(shop, "prices.Base", "public abstract class Base { @Nested public class Shared {} }");
+        compile(shop, "prices.Hidden", "abstract class Hidden { @Nested class Shared {} }");
+        compile(library, "kit.Kit", "public abstract class Kit extends prices.Base {}");
+        compile(library, "kit.KitTest", "public abstract class KitTest { @Nested public class Local extends Kit {} }");
+        // Only classes of its own package can extend a class that is not public, but not only test classes
+        compile(library, "prices.Seen", "public abstract class Seen extends Hidden {}");
+        compile(stock, "stock.StockTest", "class StockTest extends kit.Kit {}");
+        compile(stock, "stock.LocalTest", "class LocalTest extends kit.KitTest {}");
+        compile(stock, "stock.SeenTest", "class SeenTest extends prices.Seen {}");
+
+        assertEquals(Map.of(":stock", Map.of("stock.StockTest", true, "stock.LocalTest", true)), hosts("prices.Base$Shared"));
+        assertEquals(Map.of(":stock", Map.of("stock.LocalTest", true)), hosts("kit.KitTest$Local"));
+        assertEquals(Map.of(":stock", Map.of("stock.SeenTest", true)), hosts("prices.Hidden$Shared"));
+        compile(shop, "prices.BaseTest", "final class BaseTest extends Base { @Nested class Own {} }");
+        assertEquals(Map.of(":shop", Map.of("prices.BaseTest", true), ":stock", Map.of("stock.StockTest", true, "stock.LocalTest", true)),
+                hosts("prices.Base$Shared"));
+        assertEquals(Map.of(":shop", Map.of("prices.BaseTest", false)), hosts("prices.BaseTest$Own"));
+    }
+
     @Test void aClassThatStartsToInheritFromALibrarySelectsTestsNobodyRecorded() throws Exception {
         compile(shop, "prices.FeeTest", "class FeeTest { @Test void fee() {} }");
         compile(stock, "stock.StockTest", "class StockTest { @Test void stock() {} }");

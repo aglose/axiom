@@ -544,8 +544,14 @@ fn select_tests<'a>(
         }
     }
     for (k, cur_hash) in current_atoms {
-        if k.starts_with("HEIR:") && cur_hash.starts_with("COND:") {
-            if let Some(tid) = k.splitn(3, '|').nth(2) { to_run.insert(tid); }
+        // SOLE: a condition too, but no other class of the task has the test, so a recorded run there is its own
+        if k.starts_with("HEIR:") && (cur_hash.starts_with("COND:") || cur_hash.starts_with("SOLE:")) {
+            let mut parts = k["HEIR:".len()..].splitn(3, '|');
+            if let (Some(task_id), Some(tid)) = (parts.next(), parts.nth(1)) {
+                let task_atom = format!("TASK:{task_id}");
+                let recorded = tests.get(tid).is_some_and(|r| r.atoms.contains(&task_atom));
+                if cur_hash.starts_with("COND:") || !recorded { to_run.insert(tid); }
+            }
         }
         if let Some(rest) = k.strip_prefix("TMEM:") {
             if let Some((task_id, tid)) = rest.split_once('|') {
@@ -833,6 +839,12 @@ mod tests {
         assert!(select_tests(&inherited, &tests, &inherited).1.is_empty());
         assert!(select_tests(&atoms, &tests, &inherited).1.contains(nested));
         assert!(select_tests(&inherited, &tests, &atoms).1.contains(nested));
+        // With a condition, a recorded run counts only when no other class of the task can have made it
+        for (value, runs) in [("COND:d", true), ("SOLE:d", false)] {
+            for v in inherited.iter_mut().filter(|(k, _)| k.starts_with("HEIR:")) { *v.1 = value.to_string(); }
+            assert_eq!(select_tests(&inherited, &tests, &inherited).1.contains(nested), runs);
+            assert!(select_tests(&inherited, &BTreeMap::new(), &inherited).1.contains(nested));
+        }
     }
 
     #[test]

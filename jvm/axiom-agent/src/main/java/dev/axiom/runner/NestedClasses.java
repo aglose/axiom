@@ -23,7 +23,7 @@ public final class NestedClasses {
      * @param isInner whether it is an inner, local or anonymous class, which only runs through another class
      */
     public record Type(int access, String superName, List<String> inner, boolean isInner) {
-        boolean isConcrete() {
+        public boolean isConcrete() {
             return (access & (Modifier.ABSTRACT | Modifier.INTERFACE)) == 0;
         }
     }
