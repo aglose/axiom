@@ -4,6 +4,70 @@ title: Changelog
 
 # Changelog
 
+## v0.12.0
+
+### Missed tests fixed, selection of TestNG, Spock and Kotest classes, and signed merge queue results
+
+**Before you upgrade**
+
+- **Record every baseline again.** The stores have a new format, and baselines of v0.11.0 or older are refused with a message. Until a new one exists, pull request jobs run the full suite.
+- **The action's cache keys start with `axiom-v2` instead of `axiom-v1`.** Replace a hand-written restore step by [`mode: restore-baseline`](ci-and-merge-queue.md#automatic-promotion-after-merges). Change the keys of caches that you manage yourself.
+- **Pin `promote.yml` and every `aglose/axiom` step to the same tag, and drop the `version` input.** Each release now installs its own CLI. A workflow that still calls `promote.yml` of v0.11.0 or older keeps running v0.11.0, with a warning, and its baselines do not work with newer pull request jobs.
+- **Set `test-tasks` in `pr` and `merge-check` jobs.** It names the suite that runs when no baseline is usable.
+- **`merge-check` has new inputs, runs tests and can fail the job.** It needs `trusted-batch` (from `axiom merge-batch`) or `signer-workflow` with `heads`, and `main-commit` and `suite`. `main-drift` is ignored: such a job runs the full suite. `axiom attest` needs `--base-commit`, `--head-commit`, `--repo-id` and `--suite`. See [merge queue checks](ci-and-merge-queue.md#phase-3-merge-queue-checks-axiom-merge-check).
+- **The export covers every enabled `Test` task**, custom suites such as `integrationTest` included. On Android it takes only debug unit tests where a debug variant exists. Before, it took tasks with well-known names. Set `-Daxiom.export.tasks` to the same list for the capture and the selection to choose the suite.
+- **`axiom run` refuses TestNG tasks.** Only the tests of that task fail, and the message has the Gradle command to use instead.
+- **The Gradle filter is stricter.** The build fails if a class in a task's selection is in no `Test` task that ran for it. Tasks with an engine that Axiom does not support now run in full. v0.11.0 skipped them.
+- **`axiom snapshot` refuses a capture that lost results**, and names the tests. A class whose setup fails does not block the baseline: its tests are selected until they pass in a capture.
+
+**Fixed**
+
+- **A test that should have failed could be skipped.** Axiom does not record classes in the packages of test frameworks, logging libraries and Kotlin itself. If your repository has a class of its own there, for example `org.mockito.configuration.MockitoConfiguration`, a change to it did not select the tests that use it. It now selects every test and says why. All versions up to v0.11.0 are affected.
+- **Inherited `@Nested` tests could be skipped.** If a test class inherits a `@Nested` class, a filtered Gradle build ran nothing for a selected test of it and could pass. And a test class that started to extend such a base class did not select its tests. Both are fixed, and `axiom run` now runs these tests in every class that inherits them. All versions up to v0.11.0 are affected.
+- **New JUnit 3 `TestCase` tests, static or annotated ones too, and new Spock 1 features are selected.** Before, they were missed until the next baseline.
+- **A checkout below a directory called `build`,** such as `/build/shop`, had its Android and Compose resources ignored, so a change to them selected no test.
+- **`axiom stage1` (scoped preparation) no longer ignores documentation, images and files in `config/`, `docs/` or `server/`.** A build can copy them into test resources under another name, and such a change was missed. A changed file that belongs to no module now prepares every module. The default full preparation was not affected.
+- **The native `axiom select --golden --current`** now has the rule for classes that Axiom never records, too.
+- **More of what a test uses is recorded.** Up to v0.11.0 a change to the following could go unnoticed. Now it does not: see [what is compared](how-it-works.md#exact-lookups-and-taints-for-what-cannot-be-tracked-unsealed). So some changes select more tests than before.
+    - Whether a file exists, and which files a directory in the repository holds.
+    - A repository file read through a `file:` URL, such as `file.toURI().toURL().openStream()`.
+    - The interfaces behind a dynamic proxy, annotations on method parameters, and annotation defaults. A new value in Retrofit's `@Query` now selects the tests that use it.
+    - A class that Axiom cannot add its probes to, for example because a method is too large. It was skipped silently. Now the tests that run after it in the same JVM always run, and a message names the class.
+- **`axiom run` failed good JUnit 5 tests** in builds that do not declare `junit-platform-launcher`, which Gradle 8 supplies itself: 47 of 632 in json-path, now none. The first selection after the upgrade can include more tests in these builds.
+- **`axiom run` hung** if a test task sets the system property `line.separator`.
+- **One task that cannot start no longer stops the whole run.** Its tests fail, and the others run.
+- **The action's shadow verification without a readable baseline no longer looks verified.** It warns, exits with 0 and sets `verified=false`.
+- **Errors are one message.** `AXIOM_DEBUG=true` adds the stack trace.
+
+**New**
+
+- **TestNG, Spock and Kotest are selected by class.** This needs `--manifest`, and the Gradle filter for TestNG. Tasks with other engines, `@Suite` classes, or TestNG classes that depend on each other are named and run in full. See [Compatibility](ci-and-merge-queue.md#compatibility-and-rollout).
+- **Java 25 class files** can be recorded and compared.
+- **`axiom.alwaysRun`** is a system property on a `Test` task. It makes the task's tests run for every change, for suites that need a database or a server.
+- **Signed merge queue results.** With `signer-workflow` and `heads`, the action reuses a pull request's result only if GitHub confirms that this workflow signed it for that commit. Anything missing, altered or unsigned runs the full suite. Results from forks cannot be signed and are not reused. The [example workflows](ci-and-merge-queue.md#signed-pull-request-results) have not run in a live merge queue yet.
+- **`axiom merge-check` compares with what changed on main**, and with `compile-tasks` runs only the tests that are not proven.
+- **JUnit XML from `axiom run` and the daemon** with [`--junit-xml`](cli-reference.md#junit-xml).
+- **See what a selection costs.** `axiom select --reasons-out` lists why tests were selected and how long they took in the baseline. `--durations-out` writes the times that `scripts/shard-tests.py` uses to [split a selection over several machines](ci-and-merge-queue.md#split-a-selection-over-several-machines).
+- **Decide with a scorecard.** `axiom verify --report-out` and the action output `verify-report` write a shadow run as JSON. `scripts/shadow-scorecard.py` [adds them up](ci-and-merge-queue.md#decide-with-a-scorecard) for many pull requests.
+- **`-Daxiom.filter.strict` and `-Daxiom.filter.requireAll`** make the Gradle filter fail where it otherwise warns. Both are off by default. See [the filter script](cli-reference.md#axiom-filterinitgradlekts).
+- **A repeatable audit** in `scripts/audit` compares the selection with full Gradle runs on pinned projects. Over 39 deliberate changes and 20 real commits in json-path and mockito-core it found the missed test above. With the fix, none of the 732 new failures was missed. No Android app was tested this way. See [what this does not show](soundness.md#isolated-changes-and-real-commits-in-two-libraries-v0120).
+- **A [contributing guide](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md)** with the steps for a failing test that was skipped, and issue templates.
+
+**Speed**
+
+- **Fewer tests run for every change.** With a manifest, a test that looks for a classpath resource that does not exist is skipped until that resource appears. Before, it always ran. In json-path the tests that always run fell from 595 to 75 of 701. Lookups through other class loaders, such as Robolectric's, still make a test always run, and so do JVM options or Java agents that Axiom does not know.
+- **Small runs start faster.** Medians against v0.11.0's code on a generated project with 24 modules, JDK 17, 4 threads, on one busy Apple silicon Mac: `axiom run` took 262 ms instead of 359 ms for 9 tests, 761 ms instead of 1,158 ms for 305, and 3,912 ms instead of 4,331 ms for 1,829. CPU time for the 9 tests fell from 653 to 367 ms. See [Benchmarks](benchmarks.md#starting-a-small-run).
+- **`axiom daemon-run` took 60 ms instead of 608 ms** for 9 tests on the same Mac. `axiom daemon --prewarm <n>` keeps worker JVMs ready, and is off by default.
+- **`axiom snapshot` took 6.5 to 7.8 s instead of 7.7 to 11.1 s** on Element X Android (4,924 tests, three alternating runs each on a shared Mac). Recording was not slower: 112 and 127 s against 129 and 135 s. 34 tests always run instead of 114.
+- **Gradle's configuration cache can be reused on another CI machine.** The export script no longer makes it depend on every environment variable, except for test tasks that drop inherited variables.
+- **One cost:** during a capture, an existence check inside the repository takes 1.1 to 1.7 µs longer.
+
+**Experimental**
+
+- **Maven.** `axiom path maven-extension` prints a Maven extension that records, selects and filters JUnit 4 and JUnit 5 tests of Surefire and Failsafe, without a change to any `pom.xml`. It was tested with Maven 3.9 and Surefire and Failsafe 3.5.4 and 3.2.5 on small projects only. Test executions with JUnit 4 suites or inherited `@Nested` classes always run in full. `axiom run`, promotion and the GitHub action remain for Gradle. See [Maven](maven.md).
+
+---
+
 ## v0.11.0
 
 ### Nightly captures and pull requests take about a quarter of the time on a large app

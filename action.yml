@@ -324,7 +324,7 @@ runs:
       shell: bash
       env:
         AXIOM_VERSION: ${{ inputs.version }}
-        ACTION_RELEASE: v0.11.0
+        ACTION_RELEASE: v0.12.0
       run: |
         set -euo pipefail
         VER="${AXIOM_VERSION:-$ACTION_RELEASE}"

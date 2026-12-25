@@ -36,7 +36,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.11.0/axiom-v0.11.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.12.0/axiom-v0.12.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -104,7 +104,7 @@ permissions:
   contents: read
 jobs:
   promote:
-    uses: aglose/axiom/.github/workflows/promote.yml@v0.11.0
+    uses: aglose/axiom/.github/workflows/promote.yml@v0.12.0
     with:
       suites: |
         [
@@ -134,12 +134,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
-      - uses: aglose/axiom@v0.11.0
+      - uses: aglose/axiom@v0.12.0
         with:
           mode: restore-baseline
           baseline-name: host
           baseline-revision: ${{ github.event.pull_request.base.sha }}
-      - uses: aglose/axiom@v0.11.0
+      - uses: aglose/axiom@v0.12.0
         with:
           mode: pr
           target: android

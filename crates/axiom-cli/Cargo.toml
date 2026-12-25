@@ -1,6 +1,6 @@
 [package]
 name = "axiom"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
 license = "Apache-2.0"
