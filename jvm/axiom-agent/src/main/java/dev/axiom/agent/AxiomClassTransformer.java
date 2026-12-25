@@ -161,6 +161,19 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         return true;
     }
 
+    private static final AxiomClassTransformer DEFAULTS = new AxiomClassTransformer(List.of(), false);
+
+    /**
+     * Whether an {@code M:}, {@code F:} or {@code H:} atom belongs to a class that never gets probes because of its
+     * name. A repository can have such a class (its own {@code org.mockito.configuration.MockitoConfiguration}, or
+     * all of Mockito), and then no witness names it: a change to it says nothing about who depends on it.
+     */
+    public static boolean isNeverRecorded(String atom) {
+        if (!atom.startsWith("M:") && !atom.startsWith("F:") && !atom.startsWith("H:")) return false;
+        int member = atom.indexOf('#');
+        return !DEFAULTS.shouldInstrument(atom.substring(2, member < 0 ? atom.length() : member));
+    }
+
     /**
      * A library class can extend or implement a type of the repository (a plugin compiled against
      * its published API), or read a static field of one. It has no probes to say so, so the use is

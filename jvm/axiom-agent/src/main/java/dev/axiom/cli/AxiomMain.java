@@ -1044,6 +1044,18 @@ public final class AxiomMain {
             }
         }
 
+        // Soundness: no witness names a class that the recorder leaves alone, so any test may depend on it.
+        String neverRecorded = changedLookup.stream()
+                .filter(dev.axiom.agent.AxiomClassTransformer::isNeverRecorded).min(String::compareTo).orElse(null);
+        if (neverRecorded != null) {
+            System.err.println("[axiom] WARNING: " + neverRecorded + " changed. Axiom does not record classes of this package"
+                    + " (test frameworks, logging, Kotlin and the JDK), so it cannot tell which tests use it: every test is selected.");
+            for (String tid : indexedGolden != null ? List.of(indexedGolden.testIds) : golden.tests.keySet()) {
+                if (toRun.add(tid)) witnessSelectedCount++;
+                reasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEVER_RECORDED:" + neverRecorded);
+            }
+        }
+
         // Soundness: newly added, renamed, or discovery-modified unwitnessed @Test methods
         // (e.g. @Tag("slow") or @Disabled removed from a method or its enclosing class) MUST run.
         Set<String> goldenTestIdSet = null;

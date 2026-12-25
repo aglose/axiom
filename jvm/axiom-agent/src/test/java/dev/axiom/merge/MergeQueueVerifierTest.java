@@ -37,6 +37,16 @@ class MergeQueueVerifierTest {
     }
 
     @Test
+    void aChangedClassThatIsNeverRecordedRerunsEveryTest() {
+        var pr1 = new MergeQueueVerifier.PrAttestation("PR-101", "M0", Set.of("H:org/slf4j/RateLog"), Set.of("AuthTest#t1"), Set.of());
+        var pr2 = new MergeQueueVerifier.PrAttestation("PR-102", "M0", Set.of("M:com/app/Billing#charge()V"), Set.of("BillingTest#t2"), Set.of());
+        var res = MergeQueueVerifier.verifyBatch(sampleGolden(), Map.of("M0", Set.of()), List.of(pr1, pr2));
+        assertEquals(Set.of("AuthTest#t1", "BillingTest#t2"), res.testsToRunInMergeGroup());
+        res = MergeQueueVerifier.verifyBatch(sampleGolden(), Map.of("M0", Set.of("M:org/slf4j/RateLog#level()V")), List.of(pr2));
+        assertEquals(Set.of("AuthTest#t1", "BillingTest#t2"), res.testsToRunInMergeGroup());
+    }
+
+    @Test
     void semanticConflictAcrossTwoPrsTriggersExactOverlappingTest() {
         // PR-101 edits Auth#login; PR-102 edits Shared#format (which AuthTest#t1 ALSO calls!)
         var pr1 = new MergeQueueVerifier.PrAttestation("PR-101", "M0", Set.of("M:com/app/Auth#login()V"), Set.of("AuthTest#t1"), Set.of());
@@ -75,7 +85,8 @@ class MergeQueueVerifierTest {
         MergeQueueVerifier.writeAttestation(file, orig);
         var loaded = MergeQueueVerifier.readAttestation(file);
         // A record that does not say what its test ran must not pass for one that found nothing new
-        var evidence = Map.of("T#1", new MergeQueueVerifier.Evidence("?", Set.of()));
+        var evidence = Map.of("T#1", new MergeQueueVerifier.Evidence("?", Set.of()),
+                "T#p[a\tb\n50%]", new MergeQueueVerifier.Evidence("?", Set.of()));
         assertEquals(new MergeQueueVerifier.PrAttestation(orig.prId(), orig.baseCommit(), orig.deltaAtoms(), orig.passedTests(),
                 orig.addedOrModifiedTests(), "unbound", "unbound", "unbound", "unbound", evidence, Map.of()), loaded);
     }

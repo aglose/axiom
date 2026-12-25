@@ -171,6 +171,19 @@ class ShadowInitCaptureTest {
                 package app;
                 class FrameworkTest { @org.junit.jupiter.api.Test void t() { android.content.Context.packages(); } }
                 """);
+        // The recorder skips both classes because of their names
+        String log = "package org.slf4j; public class RateLog { public static String level() { return \"info\"; } }\n";
+        String table = "package app; class RateTable { static class Subclass { int rate() { return 1; } } }\n";
+        source(root, "app", "RateLog", log);
+        source(root, "app", "RateTable", table);
+        source(root, "app", "LogTest", """
+                package app;
+                class LogTest {
+                    @org.junit.jupiter.api.Test void t() {
+                        if (!org.slf4j.RateLog.level().equals("info") || new RateTable.Subclass().rate() != 1) throw new AssertionError();
+                    }
+                }
+                """);
         source(root, "old", "PriceTest", """
                 package app;
                 import org.junit.runners.Parameterized;
@@ -197,7 +210,7 @@ class ShadowInitCaptureTest {
 
         // One record per invocation, whoever reported it, and one per invocation that overlapped another
         List<String> ids = witnesses.stream().map(l -> l.substring(9, l.indexOf('"', 9))).sorted().toList();
-        assertEquals(List.of("app.ClientTest#t", "app.ConfigTest#t", "app.FrameworkTest#t", "app.ListingTest#t",
+        assertEquals(List.of("app.ClientTest#t", "app.ConfigTest#t", "app.FrameworkTest#t", "app.ListingTest#t", "app.LogTest#t",
                 "app.PriceTest#t[a]", "app.PriceTest#t[b]", "app.ScratchTest#t", "app.TogetherTest#t", "app.TogetherTest#t"), ids);
 
         Path golden = tmp.resolve("golden.axg");
@@ -216,10 +229,20 @@ class ShadowInitCaptureTest {
         Files.writeString(app.resolve("config/more.txt"), "");
         assertEquals(Set.of("app.TogetherTest#t", "app.ListingTest#t"), selected(root, golden, rows));
         Files.delete(app.resolve("config/more.txt"));
-        Path changed = Files.writeString(Files.createDirectories(tmp.resolve("changed")).resolve("Api.java"), api.replace("/rates", "/prices"));
-        assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null, "-cp", client.toString(),
-                "-d", app.resolve("build/classes/java/test").toString(), changed.toString()));
+        recompile(app, client, "RateLog", log.replace("info", "warn"));
+        assertEquals(Set.copyOf(ids), selected(root, golden, rows));
+        recompile(app, client, "RateLog", log);
+        recompile(app, client, "RateTable", table.replace("return 1", "return 2"));
+        assertEquals(Set.copyOf(ids), selected(root, golden, rows));
+        recompile(app, client, "RateTable", table);
+        recompile(app, client, "Api", api.replace("/rates", "/prices"));
         assertEquals(Set.of("app.TogetherTest#t", "app.ClientTest#t"), selected(root, golden, rows));
+    }
+
+    private void recompile(Path module, Path classpath, String name, String text) throws Exception {
+        Path source = Files.writeString(Files.createDirectories(tmp.resolve("changed")).resolve(name + ".java"), text);
+        assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null, "-cp", classpath.toString(),
+                "-d", module.resolve("build/classes/java/test").toString(), source.toString()));
     }
 
     private static Set<String> selected(Path root, Path golden, java.util.Map<String, dev.axiom.runner.AxiomRunner.ModuleClasspath> rows)
