@@ -1785,6 +1785,8 @@ public final class AxiomProbes {
      */
     public static void recordGroovyCall(Object receiver, Object name, Object first, boolean spread, String site) {
         if (receiver == null) return;
+        // Names made at run time and Spock's conditions hand all arguments over in an array
+        if (first instanceof Object[]) first = ((Object[]) first).length == 0 ? null : ((Object[]) first)[0];
         if (spread && receiver instanceof Iterable && !(receiver instanceof Path)) {
             for (Object each : (Iterable<?>) receiver) recordGroovyCall(each, name, first, false, site);
             return;

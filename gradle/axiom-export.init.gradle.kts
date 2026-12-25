@@ -119,7 +119,9 @@ class AxiomEngineCheck {
         return if (suites) "has JUnit Platform @Suite classes" else null
     }
 
-    private class ClassFile(val name: String, val parents: List<String>, val runs: Boolean, val strings: Set<String>)
+    private class ClassFile(val name: String, val parents: List<String>, val runs: Boolean, val strings: Set<String>,
+        /** It only has constructors with parameters. */
+        val needsArguments: Boolean)
 
     /**
      * TestNG runs the suite, test and group methods, listeners and group dependencies of one class for the
@@ -133,7 +135,7 @@ class AxiomEngineCheck {
             fun hierarchy(name: String, into: MutableMap<String, ClassFile>) {
                 if (name.startsWith("java/") || name in into) return
                 val known = classes.getOrPut(name) {
-                    loader.getResourceAsStream("$name.class")?.use(::read) ?: ClassFile(name, emptyList(), false, emptySet())
+                    loader.getResourceAsStream("$name.class")?.use(::read) ?: ClassFile(name, emptyList(), false, emptySet(), false)
                 }
                 into[name] = known
                 known.parents.forEach { hierarchy(it, into) }
@@ -145,6 +147,11 @@ class AxiomEngineCheck {
                 sortedMapOf<String, ClassFile>().also { hierarchy(name, it) }
             }.filter { types -> types.values.any { type -> type.strings.any { it.startsWith(annotation) } } }
             if (runnable.size < 2) return null
+            for (types in runnable) {
+                val made = types.values.firstOrNull { it.name in testNames && it.runs && it.needsArguments
+                    && types.values.none { type -> "${annotation}Factory;" in type.strings } } ?: continue
+                return "has the TestNG class ${made.name.replace('/', '.')}, which only a factory in another class can create"
+            }
             for (types in runnable) for (type in types.values) {
                 val others = runnable.filter { type.name !in it }
                 if (others.isEmpty()) continue
@@ -159,7 +166,7 @@ class AxiomEngineCheck {
         return null
     }
 
-    /** Name, supertypes and constants of a class file, all of which come first in it. */
+    /** Name, supertypes, constants and constructors of a class file. */
     private fun read(input: java.io.InputStream): ClassFile {
         val data = java.io.DataInputStream(input.buffered())
         data.skipBytes(8)
@@ -184,7 +191,21 @@ class AxiomEngineCheck {
         val name = typeName(data.readUnsignedShort())!!
         val parents = listOfNotNull(typeName(data.readUnsignedShort())) +
             List(data.readUnsignedShort()) { typeName(data.readUnsignedShort())!! }
-        return ClassFile(name, parents, access and 0x0600 == 0, strings.values.toSet()) // not abstract, no interface
+        val constructors = ArrayList<String?>()
+        repeat(2) { // fields, then methods
+            repeat(data.readUnsignedShort()) {
+                data.skipBytes(2)
+                val member = strings[data.readUnsignedShort()]
+                val type = strings[data.readUnsignedShort()]
+                if (member == "<init>") constructors.add(type)
+                repeat(data.readUnsignedShort()) {
+                    data.skipBytes(2)
+                    data.skipNBytes(data.readInt().toLong())
+                }
+            }
+        }
+        return ClassFile(name, parents, access and 0x0600 == 0, strings.values.toSet(), // not abstract, no interface
+            constructors.isNotEmpty() && "()V" !in constructors)
     }
 
     private fun classFiles(roots: Iterable<File>): Sequence<File> =
