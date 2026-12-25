@@ -297,7 +297,8 @@ public final class TaskEnvironments {
 
     public static boolean isTaskMetadataAtom(String atomKey) {
         return atomKey != null
-                && (atomKey.startsWith(TENV_TASK_PREFIX) || atomKey.startsWith(TENV_ENTRY_PREFIX));
+                && (atomKey.startsWith(TENV_TASK_PREFIX) || atomKey.startsWith(TENV_ENTRY_PREFIX)
+                    || atomKey.startsWith("DIAG|") || atomKey.startsWith("NATIVE|"));
     }
 
     public static boolean isTaskEnvironmentAtom(String atomKey) {

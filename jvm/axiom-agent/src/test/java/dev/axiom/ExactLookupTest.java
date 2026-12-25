@@ -32,7 +32,7 @@ class ExactLookupTest {
 
     private static final String TEST_ID = "com.demo.FixtureTest#reads";
 
-    /** A fake repository outside java.io.tmpdir: reads under tmpdir are scratch files and are ignored. */
+    /** A fake repository outside java.io.tmpdir. Temporary checkouts have separate coverage. */
     private Path repo;
 
     @BeforeEach

@@ -1,0 +1,73 @@
+name: Trusted Gradle reuse exercises
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/gradle-reuse.yml'
+      - 'gradle/*.init.gradle.kts'
+      - 'scripts/*worker*'
+      - 'scripts/test-configuration-cache.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only this throwaway fixture has a public test key. Never use it for real builds.
+env:
+  GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY || 'AAAAAAAAAAAAAAAAAAAAAA==' }}
+  CACHE_KEY: axiom-cc-test-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  seed:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.14.2', cache-disabled: true}
+      - run: bash scripts/test-configuration-cache.sh seed
+      - run: echo "START=$(date +%s%3N)" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v4
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: |
+            work/configuration-test/.gradle/configuration-cache
+            ~/.gradle/caches/8.14.2/kotlin-dsl
+            ~/.gradle/caches/8.14.2/groovy-dsl
+            ~/.gradle/caches/jars-9
+      - run: echo "Configuration upload $(( $(date +%s%3N) - START )) ms" >> "$GITHUB_STEP_SUMMARY"
+
+  restore:
+    needs: seed
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.14.2', cache-disabled: true}
+      - run: echo "START=$(date +%s%3N)" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v4
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: |
+            work/configuration-test/.gradle/configuration-cache
+            ~/.gradle/caches/8.14.2/kotlin-dsl
+            ~/.gradle/caches/8.14.2/groovy-dsl
+            ~/.gradle/caches/jars-9
+          fail-on-cache-miss: true
+      - run: echo "Configuration restore $(( $(date +%s%3N) - START )) ms" >> "$GITHUB_STEP_SUMMARY"
+      - run: bash scripts/test-configuration-cache.sh restore
+
+  compiler:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.14.2', cache-disabled: true}
+      - run: bash scripts/test-compiler-worker.sh

@@ -124,7 +124,7 @@ class ExportInitScriptTest {
             assertFalse(r.getOutput().contains("[axiom]"), r.getOutput());
 
             Map<String, String[]> rows = rows(manifest);
-            assertEquals(List.of(":instrumented|test", ":plain|test"), rows.keySet().stream().sorted().toList(), mode);
+            assertEquals(List.of(":instrumented|test", ":plain|integrationTest", ":plain|test"), rows.keySet().stream().sorted().toList(), mode);
 
             // The row names the rewritten classes, as the Test task runs them, and they exist:
             // axiomPrepareTests built them before the classpath was read
@@ -155,7 +155,7 @@ class ExportInitScriptTest {
             assertEquals("rw-------",
                     java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(envSidecar)),
                     mode);
-            var parsed = dev.axiom.runner.AxiomRunner.readManifest(manifest).get(":plain");
+            var parsed = dev.axiom.runner.AxiomRunner.readManifest(manifest).get(":plain:test");
             assertFalse(parsed.envOverrides().missing(), mode);
             assertEquals("super-secret-value", parsed.envOverrides().set().get("AXIOM_SECRET_TOKEN"), mode);
             assertEquals(List.of(), launch(row, "exclude"), mode);
@@ -191,7 +191,7 @@ class ExportInitScriptTest {
                 allowed.getOutput());
         assertTrue(allowed.getOutput().contains(":broken:test"), allowed.getOutput());
         // The other tasks still get their rows
-        assertEquals(List.of(":instrumented|test", ":plain|test"), rows(manifest).keySet().stream().sorted().toList());
+        assertEquals(List.of(":instrumented|test", ":plain|integrationTest", ":plain|test"), rows(manifest).keySet().stream().sorted().toList());
     }
 
     // ---- fixture ---------------------------------------------------------------------------

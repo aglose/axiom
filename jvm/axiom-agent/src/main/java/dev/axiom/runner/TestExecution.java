@@ -57,6 +57,8 @@ public final class TestExecution {
      */
     public static final String CLASS = "class";
 
+    private static final boolean TIMED = Boolean.getBoolean("axiom.worker.xml");
+
     /**
      * What happened to one requested test.
      *
@@ -64,8 +66,13 @@ public final class TestExecution {
      * @param invocations how many test executions the request stood for: more than one for the
      *     invocations of a parameterized test or the tests of a {@code @TestFactory}, the tests
      *     of the class for {@link #CLASS}, none for a skipped test
+     * @param nanos elapsed method time for XML, or -1 when unavailable
      */
-    public record Outcome(String kind, int invocations) {
+    public record Outcome(String kind, int invocations, long nanos) {
+        public Outcome(String kind, int invocations) {
+            this(kind, invocations, -1);
+        }
+
         /** {@code kind \t invocations}, as a worker sends it. */
         public String encode() {
             return kind + "\t" + invocations;
@@ -298,11 +305,12 @@ public final class TestExecution {
      * stronger evidence that it ran (passed, then covered by its class, aborted, skipped).
      */
     static Outcome worse(Outcome a, Outcome b) {
+        long nanos = a.nanos() < 0 || b.nanos() < 0 ? -1 : a.nanos() + b.nanos();
         int invocations = a.invocations() + b.invocations();
         for (String kind : new String[] {FAILED, PASSED, CLASS, ABORTED, SKIPPED}) {
-            if (kind.equals(a.kind()) || kind.equals(b.kind())) return new Outcome(kind, invocations);
+            if (kind.equals(a.kind()) || kind.equals(b.kind())) return new Outcome(kind, invocations, nanos);
         }
-        return new Outcome(a.kind(), invocations);
+        return new Outcome(a.kind(), invocations, nanos);
     }
 
     private static final class Tally {
@@ -369,7 +377,8 @@ public final class TestExecution {
         String[] kinds = out.length > 2 ? out[2] : new String[0];
         for (int i = 0; i < results.length; i++) {
             if (results[i] != null) {
-                tally.outcomes[i] = new Outcome(FAILED, Math.max(1, decodeOutcome(kinds, i).invocations()));
+                Outcome o = decodeOutcome(kinds, i);
+                tally.outcomes[i] = new Outcome(FAILED, Math.max(1, o.invocations()), o.nanos());
                 tally.failures.add(specs.get(i).id() + " -> " + results[i]);
             } else {
                 Outcome o = decodeOutcome(kinds, i);
@@ -386,12 +395,15 @@ public final class TestExecution {
         int tab = kinds[i].indexOf('\t');
         if (tab < 0) return new Outcome(kinds[i], 1);
         int n;
+        long nanos = -1;
         try {
-            n = Integer.parseInt(kinds[i].substring(tab + 1));
+            int end = kinds[i].indexOf('\t', tab + 1);
+            n = Integer.parseInt(kinds[i].substring(tab + 1, end < 0 ? kinds[i].length() : end));
+            if (end >= 0) nanos = Long.parseLong(kinds[i].substring(end + 1));
         } catch (NumberFormatException e) {
             n = 1;
         }
-        return new Outcome(kinds[i].substring(0, tab), n);
+        return new Outcome(kinds[i].substring(0, tab), n, nanos);
     }
 
     /**
@@ -1050,10 +1062,16 @@ public final class TestExecution {
                     case "dynamicTestRegistered" -> nodeIn(seen, args[0]);
                     case "executionStarted" -> {
                         started = true;
-                        nodeIn(seen, args[0]).started = true;
+                        Node node = nodeIn(seen, args[0]);
+                        node.started = true;
+                        if (TIMED) node.startNs = System.nanoTime();
                     }
                     case "executionSkipped" -> nodeIn(seen, args[0]).skipped = true;
-                    case "executionFinished" -> nodeIn(seen, args[0]).status = String.valueOf(resultStatus.invoke(args[1]));
+                    case "executionFinished" -> {
+                        Node node = nodeIn(seen, args[0]);
+                        node.status = String.valueOf(resultStatus.invoke(args[1]));
+                        if (TIMED && node.started) node.nanos = System.nanoTime() - node.startNs;
+                    }
                     default -> {
                         // reporting entries, file entries, plan finished
                     }
@@ -1075,6 +1093,8 @@ public final class TestExecution {
         final String sourceName;
         boolean started;
         boolean skipped;
+        long startNs;
+        long nanos;
         /** SUCCESSFUL, ABORTED or FAILED once it finished. */
         String status;
         /** Set for nodes with a method or field source. */
@@ -1193,6 +1213,7 @@ public final class TestExecution {
         /** What the requested test came to, from the nodes it covers and the containers above them. */
         Outcome outcome(Set<String> covered, Set<String> matched) {
             int invocations = 0;
+            long nanos = TIMED ? 0 : -1;
             boolean failed = false;
             boolean passed = false;
             boolean aborted = false;
@@ -1201,7 +1222,10 @@ public final class TestExecution {
             for (String uid : covered) {
                 Node node = nodes.get(uid);
                 if (node == null) continue;
-                if (node.test && node.started) invocations++;
+                if (node.test && node.started) {
+                    invocations++;
+                    nanos += node.nanos;
+                }
                 failed |= node.failed();
                 passed |= node.test && "SUCCESSFUL".equals(node.status);
                 aborted |= "ABORTED".equals(node.status);
@@ -1214,12 +1238,12 @@ public final class TestExecution {
                 aborted |= "ABORTED".equals(up.status);
                 skipped |= up.skipped;
             }
-            if (failed) return new Outcome(FAILED, invocations);
-            if (passed) return new Outcome(PASSED, invocations);
-            if (aborted) return new Outcome(ABORTED, invocations);
-            if (skipped) return new Outcome(SKIPPED, invocations);
+            if (failed) return new Outcome(FAILED, invocations, nanos);
+            if (passed) return new Outcome(PASSED, invocations, nanos);
+            if (aborted) return new Outcome(ABORTED, invocations, nanos);
+            if (skipped) return new Outcome(SKIPPED, invocations, nanos);
             // A @TestFactory or parameterized test that produced nothing, and did so successfully
-            if (containerDone) return new Outcome(PASSED, invocations);
+            if (containerDone) return new Outcome(PASSED, invocations, nanos);
             // Discovered, yet nothing says it ran: never a pass
             return null;
         }
@@ -1454,6 +1478,7 @@ public final class TestExecution {
                 continue;
             }
             // The test's own failure (or @BeforeEach's) comes first; one from @AfterEach only counts without it
+            long start = TIMED ? System.nanoTime() : 0;
             Throwable thrown = null;
             Object inst = null;
             try {
@@ -1482,17 +1507,18 @@ public final class TestExecution {
                     }
                 }
             }
+            long nanos = TIMED ? System.nanoTime() - start : -1;
             if (thrown == null) {
-                tally.outcomes[i] = new Outcome(PASSED, 1);
+                tally.outcomes[i] = new Outcome(PASSED, 1, nanos);
             } else {
                 Throwable t = thrown;
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 if (isAbort(t)) {
                     // A failed assumption stops the test; it is no failure
-                    tally.outcomes[i] = new Outcome(ABORTED, 1);
+                    tally.outcomes[i] = new Outcome(ABORTED, 1, nanos);
                     continue;
                 }
-                tally.outcomes[i] = new Outcome(FAILED, 1);
+                tally.outcomes[i] = new Outcome(FAILED, 1, nanos);
                 tally.failures.add(spec.id() + " -> " + cause);
             }
         }

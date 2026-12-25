@@ -6,9 +6,11 @@ title: Selection Model & Limits
 
 Axiom makes the same selection from the same recorded inputs. A record can be incomplete. If a dependency was never observed, a change to it can leave a failing test out of the selection.
 
-- **File access.** Recording covers specific calls. Reads through `Scanner(File)` and `RandomAccessFile`, directory listings, `Files.walk` and `File.exists()` can escape tracking.
-- **Reflection and generated code.** An interface annotation read through a dynamic proxy may change without a recorded dependency changing.
-- **Test discovery.** Check every expected task and test against independent Gradle results. Unrecorded tests can be missing from both selection and verification. Keep unsupported engines and custom tasks on full runs.
+In the development build, use the same revision of the CLI, agent and Gradle scripts. Recapture old baselines before resuming selection.
+
+- **File access.** Instrumented `Scanner(File)` and `RandomAccessFile` reads can become content dependencies. Directory listings, `Files.walk`, `File.exists()` and unresolved paths cause a rerun. Native code and uninstrumented libraries can still read files outside these hooks.
+- **Reflection and generated code.** Intercepted calls to create a dynamic proxy leave the witness unsealed. Other code-generation mechanisms and dependencies accessed before instrumentation can escape recording.
+- **Test discovery.** Snapshot and verification reconcile Gradle’s independent task and invocation records. A task omitted from both the expected suite and the capture remains invisible. Compare that scope with the full Gradle job.
 
 See [rollout guidance](#4-honest-limitations--recommended-rollout) for additional boundaries. The audits below describe the changes and suites tested.
 
@@ -105,7 +107,7 @@ Before switching any internal repository from Shadow Mode to Enforcement Mode, k
 
 - **Stage-1 custom binary Gradle convention plugins:** Static `build.gradle.kts` scanning cannot see hidden `implementation(project(...))` dependencies injected exclusively inside compiled binary convention plugins. Verify with `axiom composites` or export Gradle's resolved project graph for Stage-1 if your repo uses heavy binary plugins.
 - **Paths a test takes only on some schedules:** a witness holds what one run executed. The lambdas and classes a method creates are added whatever ran, but what they call, and a branch taken only when a poll loop is not satisfied at once, are in it only if that run took them. Snapshot a directory that holds the witnesses of several captures (or of `axiom audit`'s `witness/` folder) to union them.
-- **State outside the test JVM:** a file another test class wrote under `java.io.tmpdir` (reads there are not recorded), a database or server outside the JVM, a device.
+- **State outside the test JVM.** Temporary files can be tracked in the checkout. A database, a server, a device, and state written between JVMs can still affect results. Run these suites unfiltered. For recorded tests, setting `systemProperty("axiom.alwaysRun", "true")` on the Gradle `Test` task before recapture marks every witness in that task unsealed. New or undiscovered tests still need independent coverage.
 - **With `-Daxiom.isolation=jvm`:** state that outlives a test and is not a static field or a `kotlin.Lazy` (an entry added to a map or pool held by a singleton, a value cached inside a library Axiom does not instrument, state read through reflection) is not followed. Run `axiom audit` before relying on that mode.
 - **Library code is tracked by jar, not by method:** when the capture has a manifest, downloaded jars get no method probes. A changed jar selects every test of the tasks that have it on their classpath, as before. `axiom snapshot` needs the same `--manifest`; without it these tests stay unsealed.
 - **Source positions are not code:** line numbers, Kotlin's `SourceDebugExtension` and `DebugMetadata`, and the Compose compiler's `FunctionKeyMeta`, source information and trace names are left out of the hashes, because every line added above them changes them. A test that asserts on a line number in a stack trace, or on Compose's own tooling data, is not selected when only those move.

@@ -149,13 +149,15 @@ final class ForkedRun {
     private final RunTimeline timeline = new RunTimeline();
     private final AtomicInteger earlyFailureLines = new AtomicInteger();
 
+    private final JunitXml xml;
+
     ForkedRun(
             Map<String, ModuleClasspath> classpaths,
             Map<String, List<ClassLocation>> classIndex,
             int threads,
             ExecutorService executor,
             WorkerLauncher launcher) {
-        this(classpaths, classIndex, threads, executor, launcher, null);
+        this(classpaths, classIndex, threads, executor, launcher, null, null);
     }
 
     ForkedRun(
@@ -164,7 +166,8 @@ final class ForkedRun {
             int threads,
             ExecutorService executor,
             WorkerLauncher launcher,
-            Reconciliation reconciliation) {
+            Reconciliation reconciliation, JunitXml xml) {
+        this.xml = xml;
         this.classpaths = classpaths;
         this.classIndex = classIndex;
         this.threads = threads;
@@ -462,6 +465,7 @@ final class ForkedRun {
 
     private void failChunk(ModuleChunk chunk, String tag, String reason) {
         failedCount.addAndGet(chunk.specs().size());
+        if (xml != null) xml.error(chunk.moduleId(), chunk.specs(), reason);
         reportAll(chunk.specs(), "did not run: " + reason);
         addFailure(tag, chunk.moduleId() + " -> " + chunk.specs().size() + " tests of "
                 + String.join(", ", chunk.classNames()) + " did not run: " + reason);
@@ -631,6 +635,7 @@ final class ForkedRun {
         heavyRuns.add(new HeavyRun(chunk.moduleId(), className, heap, wallMs, stats, recordedUs(chunk)));
         if (reply == null) {
             failedCount.addAndGet(chunk.specs().size());
+            if (xml != null) xml.error(chunk.moduleId(), chunk.specs(), "Worker died: " + why + " " + lastOutput);
             reportAll(chunk.specs(), "its worker died: " + why);
             addFailure(WORKER_DIED, chunk.moduleId() + " -> forked worker terminated unexpectedly on "
                     + className + " (" + chunk.specs().size()
@@ -756,13 +761,13 @@ final class ForkedRun {
      */
     record ClassOutcome(
             String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats,
-            Map<String, TestExecution.Outcome> outcomes, int skipped) {
+            Map<String, TestExecution.Outcome> outcomes, int skipped, String stdout, String stderr, List<Long> nanos) {
         ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes) {
-            this(className, passed, failed, failures, notes, null, null, 0);
+            this(className, passed, failed, failures, notes, null, null, 0, "", "", List.of());
         }
 
         ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats) {
-            this(className, passed, failed, failures, notes, stats, null, 0);
+            this(className, passed, failed, failures, notes, stats, null, 0, "", "", List.of());
         }
     }
 
@@ -787,7 +792,10 @@ final class ForkedRun {
                     p.length > 3 ? lines(AxiomWorkerMain.unb64(p[3])) : List.of(),
                     p.length > 4 ? lines(AxiomWorkerMain.unb64(p[4])) : List.of(),
                     p.length > 5 && !p[5].isBlank() ? ClassStats.parse(p[5]) : null,
-                    outcomes, skipped));
+                    outcomes, skipped, p.length > 8 ? AxiomWorkerMain.unb64(p[8]) : "",
+                    p.length > 9 ? AxiomWorkerMain.unb64(p[9]) : "",
+                    p.length > 10 && !p[10].isEmpty()
+                            ? java.util.Arrays.stream(p[10].split(",")).map(Long::valueOf).toList() : List.of()));
         }
         return out;
     }
@@ -852,6 +860,7 @@ final class ForkedRun {
             failedCount.addAndGet(o.failed());
             skippedCount.addAndGet(o.skipped());
             reportOutcomes(o, specs);
+            if (xml != null) xml.completed(chunk.moduleId(), specs, o);
             String tag;
             if (firstAttemptFailure.containsKey(retryKey)) {
                 tag = FAILED_AGAIN_ALONE;
@@ -881,6 +890,7 @@ final class ForkedRun {
         // A class the worker did not report on was not run: that is never a pass
         for (Map.Entry<String, List<TestSpec>> missing : specsByClass.entrySet()) {
             failedCount.addAndGet(missing.getValue().size());
+            if (xml != null) xml.error(chunk.moduleId(), missing.getValue(), "No result from worker");
             reportAll(missing.getValue(), "the worker returned no result for its class");
             addFailure(NO_RESULT, missing.getKey() + " -> the worker returned no result for "
                     + missing.getValue().size() + " requested test(s)");

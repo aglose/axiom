@@ -6,6 +6,19 @@ title: CI & Merge Queue
 
 Start with shadow verification alongside your existing tests. Enable PR selection only for suites whose inventory and outcomes you can check independently. Merge queue checks are optional.
 
+## Compatibility and rollout
+
+| Area | Exercised scope | Limit |
+| --- | --- | --- |
+| Gradle and JDK | CI uses Gradle 8.14.2, Temurin 21 on Ubuntu 24.04. The local promotion fixture also runs on JDK 17 on Apple silicon. | Verify your wrapper, JVM flags and plugin versions before filtering. |
+| JVM engines | JUnit 4.13.2, JUnitParams 1.1.1, Jupiter 5.11.3 and Vintage 5.11.3 runner fixtures | Compare invocation IDs, exclusions, lifecycle hooks and outcomes for your own engines. Run custom engines unfiltered until validated. |
+| Unsupported engines | Failing Gradle builds with TestNG 7.10.2, Spock 2.3 and Kotest 5.9.1 | The exporter refuses these tasks. Run them directly in Gradle. |
+| Native CLI | Linux x86-64 and macOS arm64 release builds | The composite installer supports these runner architectures. |
+| Android | JVM host tests and APKSim promotion protocol fixtures | The CI fixture stubs device listing and capture. It cannot verify an actual device or your APK pair. |
+| Compiler reuse | Dedicated JVM project with Kotlin 2.3.20 and KSP 2.3.16 | Opt in on trusted workers only. See [compiler state](#compiler-state-on-trusted-workers). |
+
+**Version boundary.** The v0.11.0 workflow still resolves its nested action from the default branch and uses `axiom-v1` caches. The pinned workflow, `axiom-v2` stores, rollback, scoped suite approval and trusted merge metadata below require the updated action **and** its matching CLI. Use the released pair once available. Do not point a newer action at an older bundle to enable these checks.
+
 ## Turnkey GitHub Action (`aglose/axiom`)
 
 Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](https://github.com/aglose/axiom/blob/main/action.yml)):
@@ -62,13 +75,13 @@ jobs:
         ]
 ```
 
-The reusable workflow calls `aglose/axiom@main` internally. Pinning the outer workflow alone leaves the nested action on a moving branch. For a fully pinned job, call the action directly at a reviewed commit.
+The updated reusable workflow pins the nested action to a reviewed commit and passes the CLI version explicitly. The release check compares the action and promotion scripts with that commit. For stricter change control, replace the outer tag with a reviewed commit SHA too.
 
 Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@v@VERSION@` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiom's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
 
 The action discovers the inventory automatically. No inventory script is required.
 
-- **JVM discovery** uses the first full capture's recorded IDs and checks the execution count against fresh Gradle XML. On later pushes, a Gradle test dry run lists tests without executing test bodies. Newly selected tests can be added incrementally. If the listing disagrees with the combined recorded and selected IDs, the action runs a full capture. Removed tests, JUnit display names, disabled tests and dynamic tests can cause this fallback. Use `test-tasks` covering the entire suite, including all applicable flavors.
+- **JVM discovery** uses the first full capture's recorded IDs and checks the execution count against fresh Gradle XML. On later pushes, a Gradle test dry run lists tests without executing test bodies. An identical tree with matching test outputs, manifest, capture settings and agent, a verified parent bundle and zero selected tests can reuse its inventory and packed store. Custom inventory commands always run. Newly selected tests can be added incrementally. If the listing disagrees with the combined recorded and selected IDs, the action runs a full capture. Removed tests, JUnit display names, disabled tests and dynamic tests can cause this fallback. Use `test-tasks` covering the entire suite, including all applicable flavors.
 - **APKSim discovery** looks for `apksim` on PATH or at `$APKSIM/apksim` and a single matching app and test APK pair in Gradle output metadata under `build/outputs/apk`. It lists the variant with `-e log true`. A failed or incomplete listing stops publication. When the launcher or a unique APK pair is unavailable, the action requests a full capture and gets the inventory from its XML. If your capture script installs APKSim privately, this happens on every push. To keep promotion incremental, make the launcher available before discovery.
 - **Optional override** for custom runners or filtered suites: set `inventory` in the suite JSON or `inventory-command` on the action. The executable runs in the Gradle root after compilation. Print the entire current runnable suite to stdout, one exact recorded ID per line. Send logs to stderr. A partial list can retire tests.
 - **APKSim** calls `apksim-capture` only when tests need to run. Use the APKs from the compile step. When `AXIOM_FULL_CAPTURE=true`, run the full inventory. Otherwise pass the contents of `$AXIOM_FILTER` as a single `-e class` argument. Write a version 1 recording with `--record-deps "$AXIOM_FRESH_DEPS"` and JUnit XML shards under `$AXIOM_XML`. Exit nonzero on failure. The script owns APKSim setup and execution. An optional `required` file lists mandatory smoke tests.
@@ -81,19 +94,30 @@ Restore the exact base commit for a PR before running `mode: pr`. For example, f
   id: host
   with:
     path: .axiom/promote-host
-    key: axiom-v1-${{ runner.os }}-promote-host-${{ github.event.pull_request.base.sha }}
+    key: axiom-v2-${{ runner.os }}-promote-host-${{ github.event.pull_request.base.sha }}
 - if: steps.host.outputs.cache-hit == 'true'
   uses: aglose/axiom@v@VERSION@
   with:
     mode: pr
     target: android
     golden: .axiom/promote-host/golden.axb
+    baseline-revision: ${{ github.event.pull_request.base.sha }}
+    full-suite: ${{ vars.AXIOM_FULL_SUITE == 'true' }}
+    test-tasks: :app:testDebugUnitTest
     compile-tasks: :app:compileDebugUnitTestKotlin
 - if: steps.host.outputs.cache-hit != 'true'
   run: ./gradlew :app:testDebugUnitTest
 ```
 
-For APKSim use `.axiom/apksim-promote-device` and the corresponding `axiom-v1-${{ runner.os }}-apksim-promote-device-${{ github.event.pull_request.base.sha }}` key. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](cli-reference.md#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
+For APKSim use `.axiom/apksim-promote-device` and the corresponding `axiom-v2-${{ runner.os }}-apksim-promote-device-${{ github.event.pull_request.base.sha }}` key. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](cli-reference.md#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
+
+### Rollback and recovery
+
+Wire the repository variable `AXIOM_FULL_SUITE` to the `full-suite` input on PRs and merge checks. The reusable promotion workflow reads it automatically. To suspend selection, set it to `true` and re-run the affected jobs. For a PR or merge group, provide the complete unfiltered `test-tasks`. The emergency path runs these tasks directly under Gradle with no build cache or selection filters. A compile failure, rejected build stamp or failing selected test still fails the job.
+
+On a missing, stale or corrupt parent the action quarantines the restored bundle for this job and switches to the full suite or a fresh capture. It retains a seven-day diagnostic artifact with the revision, reason and store digest if available. Checksums detect damage. They do not establish trust in an artifact producer. Use protected default-branch writers and exact SHA restores only. Shadow mismatches still fail verification.
+
+The reusable workflow puts forced captures in a separate recovery namespace. Check the full result against the independent nightly job. To retire a bad immutable key, increment the suite name in **both** producer and consumers, seed a cold capture on the next protected push and verify the inventory before re-enabling selection. Jobs finishing out of order write separate SHA keys. Never save a replacement on failure.
 
 ## Keep Gradle's configuration cache between jobs
 
@@ -104,16 +128,19 @@ Gradle uses the stored entry only if all of this holds. Otherwise it configures 
 - **The build output of included builds is restored too.** This is easy to miss. A fresh checkout has no compiled build logic, and without it Gradle rejects the entry (`an input to task ':plugins:compilePluginsBlocks' has changed` in our test). Cache `build` and `.gradle` of `buildSrc` or of your included build, `build-logic` below.
 - **The encryption key is the same.** Gradle encrypts the entry because it can hold secrets. Create a key once with `openssl rand -base64 16`, store it as a repository secret and pass it as `GRADLE_ENCRYPTION_KEY`. Pull requests from forks do not get secrets, so they configure as usual.
 - **The invocation is the same:** the same tasks, init scripts and `-Daxiom.*` paths, in a checkout at the same path. The action's defaults are fixed paths.
-- **The Gradle user home is restored,** for example by `gradle/actions/setup-gradle`.
+- **The Gradle user home is restored** at the same absolute path, including compiled init scripts in the versioned `kotlin-dsl` and `groovy-dsl` caches. A restored entry alone can fail to load the build status collector.
 - **The build scripts and the other inputs of the configuration did not change.**
 
-On a pull request, restore the entry before `mode: pr`:
+For a trusted change, restore the entry before `mode: pr`. Keep both the key and the cache away from untrusted build logic. Skip this optimization in untrusted jobs and on a cache miss.
 
 ```yaml
 - uses: actions/cache/restore@v4
   with:
     path: |
       .gradle/configuration-cache
+      ~/.gradle/caches/8.14.2/kotlin-dsl
+      ~/.gradle/caches/8.14.2/groovy-dsl
+      ~/.gradle/caches/jars-9
       build-logic/build
       build-logic/.gradle
     key: gradle-cc-${{ runner.os }}-${{ github.sha }}
@@ -125,15 +152,24 @@ On a pull request, restore the entry before `mode: pr`:
     mode: pr
     target: android
     golden: .axiom/promote-host/golden.axb
+    baseline-revision: ${{ github.event.pull_request.base.sha }}
+    full-suite: ${{ vars.AXIOM_FULL_SUITE == 'true' }}
+    test-tasks: :app:testDebugUnitTest
     compile-tasks: :app:compileDebugUnitTestKotlin
     gradle-args: --configuration-cache
 ```
 
-Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. We measured the Gradle part between two clones on one machine; these workflow steps themselves have not been run.
+Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. The [two-worker exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) stores a fresh configuration, restores it on another hosted worker at the same absolute workspace and Gradle home paths, requires a reported cache hit and changes build logic to require a miss. The job summaries include transfer times. Its fallback key is public and only suitable for the generated fixture. Use a private encryption key for actual builds.
+
+### Compiler state on trusted workers
+
+Gradle already reuses its daemon on a persistent machine. For a dedicated Linux or macOS checkout, try [compiler-worker.py](https://github.com/aglose/axiom/blob/main/scripts/compiler-worker.py) as the `gradle-command`. Supply an absolute `AXIOM_COMPILER_HOME` outside the checkout, initially empty. The default executable is `./gradlew`. Set `AXIOM_GRADLE` to override it. The helper refuses GitHub events other than a trusted branch push. Keep pull requests and unrelated jobs on different machines. Set `stop-build-daemons: false` if the runner needs to retain this worker.
+
+The wrapper serializes access, runs Kotlin in Gradle’s JVM, limits its heap to 1 GiB and metaspace to 512 MiB, and requests shutdown after two idle minutes. These limits exclude native allocations and child processes. Build script, processor, launcher and Gradle configuration changes restart the dedicated daemon. Set `AXIOM_TOOLCHAIN_ID` to an immutable JDK and custom generator version when those live outside the tracked inputs. Compare incremental results against clean builds before enabling it. The compiler fixture checks ABI edits, inline changes, KSP generator edits and toolchain configuration changes. No daemon or compiler state is uploaded.
 
 ## Phase 1. Shadow verification (`axiom verify`)
 
-Keep the unfiltered Gradle job required. Compare its task list, test IDs and outcomes with the recorded tests. The Action’s `shadow` mode skips verification when the baseline is missing. Treat that as a run without verification.
+Keep the unfiltered Gradle job required. Compare its task list, test IDs and outcomes with the recorded tests. The updated action fails verification when the baseline is missing. Seed a fresh baseline from an independent unfiltered run before enabling the check.
 
 With the exact base store restored, run the following after installing Axiom. Replace the example test task with your full suite. Save the Gradle exit status so verification can run on failing tests without masking the failure.
 
@@ -171,7 +207,7 @@ Before changing a default (worker count, stopping daemons, one job or two lanes)
     axiom phase --name capture -- ./gradlew \
       -I "$(axiom path shadow-init)" -I "$(axiom path export-init)" \
       -Daxiom.witness.dir=.axiom/witness -Daxiom.manifest=.axiom/classpaths.tsv \
-      testDebugUnitTest axiomExportClasspath
+      -Daxiom.export.tasks=testDebugUnitTest testDebugUnitTest axiomExportClasspath
 - name: Snapshot, pack and replay
   run: |
     axiom phase --name snapshot -- axiom snapshot --repo . --witness-dir .axiom/witness --manifest .axiom/classpaths.tsv --out .axiom/golden.axg
@@ -198,17 +234,24 @@ Compare like with like: same runner size, same Gradle build cache and daemon sta
 
 Confirm that shadow runs included changes that caused failures. Investigate missed failures or missing tests before enabling selection. Keep a regular full run and switch back to it when the baseline or manifest is incomplete.
 
-Use `mode: pr` to compile, export the classpath manifest, select tests and run them. The default prepares the specified compile and export tasks. The optional `scoped-prep: true` setting attempts to reuse verified outputs and falls back to full preparation when its checks fail.
+Use `mode: pr` to compile, export the classpath manifest, select tests and run them. With `scoped-prep: auto`, only a `baseline-name` in the trusted whitespace-separated `validated-suites` list can attempt scoped preparation. Require equivalent exported rows, runnable IDs and outcomes on clean and incremental builds first. Supply qualified test paths, a fresh `stage1-graph`, a local `baseline-manifest` and an exact `stage1-base`. Keep the manifest and its environment sidecar local. An incomplete plan or unverified reuse runs the full compile and export tasks. Use `scoped-prep: false` to disable reuse. Use `true` to try it explicitly in a validation job.
 
 ## Phase 3. Merge queue checks (`axiom merge-check`)
 
-Each `.axp` is an **unsigned** record of a PR’s base commit, changed dependencies and passed tests. Use only records from trusted CI jobs for the intended revisions. The CLI compares them with each other and the changes on main that you supply.
+Each `.axp` is an **unsigned** record. A protected workflow must independently obtain the actual PRs, base and head revisions in the merge group, and verify that trusted jobs produced the records for those exact revisions, suite and store. Never accept a batch descriptor from PR code or artifacts. On GitHub Actions write it under `RUNNER_TEMP` outside the checkout.
 
 ```bash
-axiom merge-check \
-  --golden .axiom/golden.axb \
-  --attestations pr1.axp,pr2.axp \
-  --main-drift "M:com/app/Shared#foo()V"
+axiom merge-check --golden .axiom/golden.axb --attestations pr1.axp,pr2.axp \
+  --trusted-batch "$RUNNER_TEMP/group.tsv" --main-commit "$MAIN_SHA" \
+  --repo-id "$GITHUB_REPOSITORY" --suite host
 ```
 
-Omitting `--main-drift` treats main as unchanged. The CLI applies one list to every base in the batch. Include all changes since every base. If you cannot establish the complete set or trust the records, run the full suite. Inspect the `MERGE_RUN` lines and execute those tests in CI. The check itself does not run them.
+Write tab-separated fields, with these rows in order.
+
+| Row | Fields after the row name |
+| --- | --- |
+| `AXIOM1` | repository ID, suite, main commit, SHA-256 of the exact golden file, PR count |
+| `PR` | PR ID, base commit, head commit, SHA-256 of the exact attestation, SHA-256 of the PR base store. One row per record in argument order. |
+| `DRIFT` | base commit, atom count, then one field per changed atom since that base. One row per distinct base. A zero count requires that base to equal main. |
+
+Use full lowercase hexadecimal commit IDs (40 or 64 characters) and SHA-256 digests (64 characters). The CLI checks the records and prints decisions. It does not execute tests. The action accepts the same inputs without leading dashes, plus `test-tasks`. Missing evidence, a rejected batch or a request to rerun tests triggers the full suite. Keep the trusted metadata step separate from any step executing PR code.

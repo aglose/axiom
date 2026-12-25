@@ -54,6 +54,21 @@ class ShadowInitCaptureTest {
     }
 
     @Test
+    void captureHistorySeparatesClassesWhoseWitnessesInheritedEarlierClasses() throws Exception {
+        Path project = project("");
+        Path history = Files.createDirectory(tmp.resolve("history"));
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(project.toRealPath().toString().getBytes(StandardCharsets.UTF_8)), 0, 4);
+        Files.writeString(history.resolve("root_" + hash + "_test.jsonl"), """
+                {"test":"app.C0Test#runs","atoms":["H:app/C0Test"]}
+                {"test":"app.C1Test#runs","atoms":["H:app/C0Test","H:app/C1Test"]}
+                """);
+        assertEquals(CLASSES, capture(project, "-Daxiom.capture.history=" + history).size());
+        assertEquals(CLASSES, jvms(project).size());
+        assertEquals(CLASSES, dev.axiom.cli.AxiomMain.readWitnesses(tmp.resolve("witness"), null).records().size());
+    }
+
+    @Test
     void parallelClassesGetAJvmEachAndOptionsFromTheEnvironmentAreKept() throws Exception {
         Path project = project("""
                 systemProperty 'junit.jupiter.execution.parallel.enabled', 'true'

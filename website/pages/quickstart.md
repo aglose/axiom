@@ -41,7 +41,7 @@ mkdir -p "$AXIOM_DIR/witness"
   -I "$(axiom path export-init)" \
   -Daxiom.witness.dir="$AXIOM_DIR/witness" \
   -Daxiom.export.file="$AXIOM_DIR/classpaths.tsv" \
-  :shared:testAndroidHostTest axiomExportClasspath
+  -Daxiom.export.tasks=:shared:testAndroidHostTest :shared:testAndroidHostTest axiomExportClasspath
 ```
 
 The shadow init script makes every `Test` task it attaches to run again, whatever Gradle has cached, and writes its witness file anew. Do not add `--rerun-tasks`: it also recompiles every module, which a capture does not need.
@@ -82,7 +82,7 @@ rm -f "$AXIOM_DIR/pr-classpaths.tsv"
 ./gradlew \
   -I "$(axiom path export-init)" \
   -Daxiom.manifest="$AXIOM_DIR/pr-classpaths.tsv" \
-  :shared:compileAndroidHostTestKotlin axiomExportClasspath
+  -Daxiom.export.tasks=:shared:testAndroidHostTest :shared:compileAndroidHostTestKotlin axiomExportClasspath
 
 axiom select \
   --repo . \

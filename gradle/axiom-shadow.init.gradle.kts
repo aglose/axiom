@@ -1,6 +1,59 @@
-// Zero-touch, 100% Gradle Isolated Projects & Configuration Cache compliant init script
-// for Axiom Shadow Mode. Reads properties inside `gradle.lifecycle.beforeProject` with zero
-// outer-script `this$0` captures so Gradle 9.x Isolated Projects serializes it cleanly.
+// Gradle, independently of the agent, observes the result of each invocation. A killed build
+// leaves an unfinished ledger. Write the footer only when Gradle finishes its root test suite.
+class AxiomResults(private val file: File, directory: String, task: String) :
+    org.gradle.api.tasks.testing.TestListener {
+    private fun encode(text: String) = java.util.Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(text.toByteArray(Charsets.UTF_8))
+    private val rows = StringBuilder()
+    private var count = 0
+
+    init {
+        file.writeText("AXIOM1\t${encode(directory)}\t${encode(task)}\n")
+    }
+
+    override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
+    override fun beforeTest(test: org.gradle.api.tasks.testing.TestDescriptor) {}
+
+    @Synchronized
+    override fun afterTest(test: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+        rows.append(result.resultType).append('\t').append(encode("${test.className}#${test.name}")).append('\n')
+        count++
+    }
+
+    @Synchronized
+    override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+        if (suite.parent != null) return
+        check(count.toLong() == result.testCount) { "[axiom] incomplete Gradle test results for $file" }
+        file.appendText(rows.append("END\t$count\n").toString())
+    }
+}
+
+// Read the previous capture, never the current run. If at least half the observed test classes
+// inherited witnesses from other classes, separate their workers. Unknown history keeps the
+// configured cap. This never drops dependencies from a witness or increases the build's cap.
+class AxiomCaptureHistory {
+    fun limit(file: File, cap: Long): Long {
+        if (!file.isFile || cap <= 1) return cap
+        val classes = mutableSetOf<String>()
+        val inherited = mutableSetOf<String>()
+        val id = Regex(""""test":"([^"#]+)#""")
+        val header = Regex(""""H:([^"]+)"""")
+        return try {
+            file.forEachLine { line ->
+                val owner = id.find(line)?.groupValues?.get(1)?.replace('.', '/') ?: return@forEachLine
+                if (classes.add(owner) && header.findAll(line).any {
+                        val observed = it.groupValues[1]
+                        observed != owner && observed in classes
+                    }) {
+                    inherited.add(owner)
+                }
+            }
+            if (classes.size >= 2 && inherited.size * 2 >= classes.size) 1L else cap
+        } catch (e: java.io.IOException) {
+            cap
+        }
+    }
+}
 
 gradle.lifecycle.beforeProject {
     val axiomHome = System.getProperty("axiom.home")
@@ -25,12 +78,13 @@ gradle.lifecycle.beforeProject {
     }
     // Test classes per JVM with isolation=class. Starting one costs seconds of CPU for Robolectric
     // and Compose tests, so a few classes share it: each witness then also holds what the classes
-    // before it in that JVM ran, and what keeps one of them unsealed. As sound as one class per JVM,
-    // with more tests selected. 1: fewest tests selected.
+    // before it in that JVM ran, and what keeps one of them unsealed. Lower this cap to reduce over-selection.
     val axiomClassesPerJvm = (System.getProperty("axiom.classesPerJvm")
         ?: System.getenv("AXIOM_CLASSES_PER_JVM")
         ?: "4").trim().toLongOrNull()?.takeIf { it > 0L }
         ?: error("axiom.classesPerJvm must be a positive number")
+    val history = System.getProperty("axiom.capture.history") ?: System.getenv("AXIOM_CAPTURE_HISTORY")
+    val moduleDir = project.projectDir.absolutePath
     val axiomDebug = System.getProperty("axiom.debug")
         ?: System.getenv("AXIOM_DEBUG")
         ?: "false"
@@ -73,12 +127,32 @@ gradle.lifecycle.beforeProject {
 
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
         val witnessFilePath = java.io.File("$axiomOut/${safeModule}_${dirHash}_${name}.jsonl").absolutePath
+        // Record NO-SOURCE separately: Gradle omits doFirst for those tasks. A task with class
+        // files but none left by its configured include/exclude rules is explicitly excluded.
+        val identity = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("$moduleDir\n$name".toByteArray(Charsets.UTF_8))
+        onlyIf("record Axiom task inventory") {
+            val test = it as org.gradle.api.tasks.testing.Test
+            if (test.candidateClassFiles.isEmpty) {
+                val state = if (test.testClassesDirs.asFileTree.isEmpty) "NO-SOURCE" else "EXCLUDED"
+                val witness = File(witnessFilePath)
+                witness.parentFile.mkdirs()
+                witness.delete()
+                File("$witnessFilePath.gradle").delete()
+                File("$witnessFilePath.expected").writeText("$state\t$identity")
+            }
+            true
+        }
         val bPath = bootJarPath
         val aPath = agentJarPath
         doFirst {
             val wf = java.io.File(witnessFilePath)
             wf.parentFile?.mkdirs()
-            if (wf.exists()) wf.delete()
+            File("$witnessFilePath.expected").writeText("EXPECTED\t$identity")
+            wf.writeText("")
+            (this as org.gradle.api.tasks.testing.Test).addTestListener(
+                AxiomResults(File("$witnessFilePath.gradle"), moduleDir, name)
+            )
             java.io.File("$witnessFilePath.extjars").delete()
             require(java.io.File(bPath).isFile) { "Missing axiom-boot.jar at $bPath" }
             require(java.io.File(aPath).isFile) { "Missing axiom-agent-all.jar at $aPath" }
@@ -125,7 +199,11 @@ gradle.lifecycle.beforeProject {
                         config.isFile && config.inputStream().use { java.util.Properties().apply { load(it) } }
                             .getProperty(parallelKey)?.trim().toBoolean()
                     }
-                val perJvm = if (parallel) 1L else axiomClassesPerJvm
+                val perJvm = when {
+                    parallel -> 1L
+                    history.isNullOrBlank() -> axiomClassesPerJvm
+                    else -> AxiomCaptureHistory().limit(File(history, File(witnessFilePath).name), axiomClassesPerJvm)
+                }
                 test.forkEvery = if (own > 0L) minOf(own, perJvm) else perJvm
                 System.setProperty(buildForkEveryKey, "$own:${test.forkEvery}")
             }
@@ -163,5 +241,6 @@ gradle.lifecycle.beforeProject {
         }
         jvmArgs("-javaagent:$aPath=$agentArg")
         outputs.upToDateWhen { false }
+        outputs.doNotCacheIf("Axiom needs live Gradle results and worker witnesses") { true }
     }
 }

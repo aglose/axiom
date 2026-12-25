@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * coordinator: RUN_CHUNK \t base64(test ids, one per line) [\t PEAK_HEAP]
  * worker:      AXIOM_DONE \t base64(one line per class:
  *                  class \t passed \t failed \t base64(failures) \t base64(notes) \t stats
- *                  \t base64(outcomes) \t skipped)
+ *                  \t base64(outcomes) \t skipped [\t base64(stdout) \t base64(stderr) \t elapsed nanos CSV])
  * </pre>
  * {@code outcomes} has one line per requested test of the class, {@code kind \t invocations \t id}
  * (see {@link TestExecution.Outcome}); the id comes last because a test name may hold a tab.
@@ -50,10 +50,58 @@ public final class AxiomWorkerMain {
 
     private AxiomWorkerMain() {}
 
+    /** Prelink the runner and frameworks only. Test classes and SDK sandboxes are untouched. */
+    private static void preload() throws ClassNotFoundException {
+        ClassLoader loader = ClassLoader.getSystemClassLoader();
+        Class.forName("dev.axiom.runner.TestExecution", true, loader);
+        gcTotals();
+        for (String name : List.of("org.junit.runner.JUnitCore", "org.junit.platform.launcher.core.LauncherFactory",
+                "org.robolectric.RobolectricTestRunner", "org.robolectric.internal.bytecode.Sandbox")) {
+            try {
+                Class.forName(name, false, loader);
+            } catch (ClassNotFoundException ignored) {
+                // A pure JUnit worker need not have Robolectric, or vice versa.
+            }
+        }
+    }
+
+    /** Keep crash diagnostics flowing to the coordinator even during XML capture. */
+    private static final class Capture extends java.io.OutputStream {
+        private static final int LIMIT = 64 * 1024;
+        final PrintStream log;
+        final java.io.ByteArrayOutputStream copy = new java.io.ByteArrayOutputStream();
+        boolean truncated;
+
+        Capture(PrintStream log) { this.log = log; }
+
+        @Override public synchronized void write(int b) {
+            log.write(b);
+            if (copy.size() < LIMIT) copy.write(b);
+            else truncated = true;
+        }
+
+        @Override public synchronized void write(byte[] b, int off, int len) {
+            log.write(b, off, len);
+            int n = Math.min(len, LIMIT - copy.size());
+            copy.write(b, off, n);
+            truncated |= n != len;
+        }
+
+        synchronized String text() {
+            return copy.toString(StandardCharsets.UTF_8) + (truncated ? "\n[output truncated]\n" : "");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         // The name of the thread Gradle runs tests on; it shows up in logs, thread dumps and
         // the occasional assertion
         Thread.currentThread().setName("Test worker");
+        if (args.length > 0) {
+            preload();
+            if ("--train".equals(args[0])) return;
+        }
+        boolean xml = Boolean.getBoolean("axiom.worker.xml");
+        PrintStream log = System.err;
         PrintStream protoOut = System.out;
         System.setOut(System.err);
 
@@ -90,7 +138,21 @@ public final class AxiomWorkerMain {
                 long[] gcBefore = gcTotals();
                 if (wantPeak) HeapPeak.reset();
                 long start = System.nanoTime();
-                TestExecution.ClassResult r = TestExecution.runClass(loader, ce.getKey(), ce.getValue());
+                Capture stdout = xml ? new Capture(log) : null;
+                Capture stderr = xml ? new Capture(log) : null;
+                if (xml) {
+                    System.setOut(new PrintStream(stdout, true, StandardCharsets.UTF_8));
+                    System.setErr(new PrintStream(stderr, true, StandardCharsets.UTF_8));
+                }
+                TestExecution.ClassResult r;
+                try {
+                    r = TestExecution.runClass(loader, ce.getKey(), ce.getValue());
+                } finally {
+                    if (xml) {
+                        System.setOut(log);
+                        System.setErr(log);
+                    }
+                }
                 long wallMs = (System.nanoTime() - start) / 1_000_000L;
                 long[] gcAfter = gcTotals();
                 if (reply.length() > 0) reply.append('\n');
@@ -103,6 +165,10 @@ public final class AxiomWorkerMain {
                                 wantPeak ? HeapPeak.peak() : -1L, Runtime.getRuntime().maxMemory())).append('\t')
                         .append(b64(outcomeLines(ce.getValue(), r.outcomes()))).append('\t')
                         .append(r.skipped());
+                if (xml) {
+                    reply.append('\t').append(b64(stdout.text())).append('\t').append(b64(stderr.text())).append('\t');
+                    for (TestExecution.Outcome outcome : r.outcomes()) reply.append(outcome.nanos()).append(',');
+                }
             }
             // Leading newline prevents native/JNI output lacking a trailing '\n' from prefixing the reply
             protoOut.println();

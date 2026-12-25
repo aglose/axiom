@@ -2,7 +2,7 @@
 name = "axiom"
 version = "0.11.0"
 edition = "2021"
-description = "100% sound deterministic test selection and fast execution CLI for Kotlin/Java/Android Gradle monorepos."
+description = "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
 license = "Apache-2.0"
 
 [[bin]]

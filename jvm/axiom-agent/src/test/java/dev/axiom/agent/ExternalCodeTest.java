@@ -47,6 +47,11 @@ class ExternalCodeTest {
             return Class.forName(name, false, loader);
         }
 
+        public Object proxy() {
+            return java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{Runnable.class}, (proxy, method, args) -> method.getDeclaredAnnotations());
+        }
+
         public String env() {
             return System.getenv("AXIOM_NO_SUCH_VARIABLE");
         }
@@ -168,6 +173,10 @@ class ExternalCodeTest {
         lib.getClass().getMethod("env").invoke(lib);
         AxiomProbes.endTest("demo.LibTest#env", true, 5L);
 
+        AxiomProbes.beginTest("demo.LibTest#proxy");
+        lib.getClass().getMethod("proxy").invoke(lib);
+        AxiomProbes.endTest("demo.LibTest#proxy", true, 5L);
+        assertTrue(Files.readAllLines(out).get(2).contains("DYNAMIC_PROXY"));
         assertEquals(java.util.ArrayList.class, loaded, "the arguments of Class.forName are unchanged");
         List<String> lines = Files.readAllLines(out);
         assertTrue(lines.get(0).contains("CLASS|java.util.ArrayList|"), lines.get(0));

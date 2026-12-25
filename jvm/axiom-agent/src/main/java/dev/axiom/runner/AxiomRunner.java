@@ -50,6 +50,14 @@ import java.util.regex.Pattern;
  */
 public final class AxiomRunner {
 
+    private static final ThreadLocal<WorkerOptions> NEXT_OPTIONS = ThreadLocal.withInitial(() -> WorkerOptions.DEFAULT);
+
+    /** Options for the next run or daemon created by the CLI on this thread. */
+    public static void configureWorkerOptions(Map<String, String> flags, boolean daemon) {
+        NEXT_OPTIONS.remove();
+        NEXT_OPTIONS.set(WorkerOptions.parse(flags, daemon));
+    }
+
     private static final Object SYSPROP_LOCK = new Object();
     private static final int MAX_LIVE_LOADERS_PER_THREAD = 2;
     private static final int FORK_CHUNK_MAX_CLASSES = 20;
@@ -2377,10 +2385,11 @@ public final class AxiomRunner {
     /** Persistent warm execution pool supporting both fast in-process and scalable forked execution. */
     public static final class WarmPool implements Closeable {
         private final Path manifestFile;
-        private final Map<String, ModuleClasspath> classpaths;
+        private Map<String, ModuleClasspath> classpaths;
+        private boolean reloadRequested;
         private final Map<String, Long> durations = new HashMap<>();
         private final List<String> allGoldenTests = new ArrayList<>();
-        private final Map<String, List<ClassLocation>> classIndex;
+        private Map<String, List<ClassLocation>> classIndex;
         /** Classes in a task's test classes directories that its include/exclude patterns leave out. */
         private final Set<String> filteredOut = new java.util.HashSet<>();
         private final int threads;
@@ -2389,7 +2398,7 @@ public final class AxiomRunner {
         /** Which of the requested tests this pool runs ({@code axiom run --lane}); the daemon runs them all. */
         private final Lane lane;
         private final ExecutorService executor;
-        private final WorkerLauncher launcher = new WorkerLauncher();
+        private final WorkerLauncher launcher;
         private final List<URLClassLoader> allLoaders = Collections.synchronizedList(new ArrayList<>());
         private volatile ThreadLocal<LinkedHashMap<String, URLClassLoader>> workerLoaders =
                 ThreadLocal.withInitial(this::newLruLoaderMap);
@@ -2399,6 +2408,9 @@ public final class AxiomRunner {
         }
 
         WarmPool(Path manifestFile, Path goldenFile, int threads, boolean warm, Lane lane) throws IOException {
+            WorkerOptions options = NEXT_OPTIONS.get();
+            NEXT_OPTIONS.remove();
+            this.launcher = new WorkerLauncher(options, threads);
             this.manifestFile = manifestFile;
             this.warm = warm;
             this.lane = lane == null ? Lane.ALL : lane;
@@ -2439,20 +2451,43 @@ public final class AxiomRunner {
             };
         }
 
-        public void invalidateClassLoaders() {
+        public synchronized void invalidateClassLoaders() {
+            reloadRequested = true;
+            launcher.invalidate();
             closeAllLoaders();
             this.workerLoaders = ThreadLocal.withInitial(this::newLruLoaderMap);
         }
 
-        public RunSummary execute(List<String> requestedIds) throws Exception {
+        public synchronized RunSummary execute(List<String> requestedIds) throws Exception {
+            if (warm && launcher.options.needsForks()) {
+                // A new export may switch SDK, toolchain, JVM properties, or the env sidecar.
+                Map<String, ModuleClasspath> latest = readManifest(manifestFile);
+                if (reloadRequested || !classpaths.equals(latest)) {
+                    launcher.invalidate();
+                    classpaths = latest;
+                    filteredOut.clear();
+                    classIndex = indexTestClassRows(classpaths, filteredOut);
+                    reloadRequested = false;
+                }
+            }
             // A Mockito misuse report names the test that made it, which is often not the one that failed
-            RunSummary s = executeUnlabelled(requestedIds);
+            JunitXml xml = JunitXml.open(launcher.options.xml(), classpaths);
+            RunSummary s;
+            try {
+                s = executeUnlabelled(requestedIds, xml);
+            } catch (Exception e) {
+                launcher.invalidate();
+                if (xml != null) xml.abort(e);
+                throw e;
+            } finally {
+                if (xml != null) xml.write();
+            }
             boolean all = requestedIds.size() == 1 && "ALL".equalsIgnoreCase(requestedIds.get(0));
             // The tests of the run say which frames are tests and which are setup or helpers
             return MockitoMisuse.annotate(s, all ? allGoldenTests : requestedIds);
         }
 
-        private RunSummary executeUnlabelled(List<String> requestedIds) throws Exception {
+        private RunSummary executeUnlabelled(List<String> requestedIds, JunitXml xml) throws Exception {
             long tStart = System.nanoTime();
             List<String> testIds = requestedIds;
             if (testIds.size() == 1 && "ALL".equalsIgnoreCase(testIds.get(0))) {
@@ -2511,6 +2546,9 @@ public final class AxiomRunner {
                     long ms = (System.nanoTime() - tStart) / 1_000_000L;
                     return new RunSummary(testIds.size(), 0, 0, 0L, 0L, ms, List.of()).withReconciliation(rec.report());
                 }
+            }
+            if (xml != null && !unmatched.isEmpty() && (matchedCount == 0 || !launcher.options.allowUnmatched())) {
+                xml.unmatched(unmatched);
             }
             if (!unmatched.isEmpty() && matchedCount > 0) {
                 // `axiom run` fails on these unless --allow-unmatched (axiom select --manifest already
@@ -2603,15 +2641,35 @@ public final class AxiomRunner {
 
             boolean forceInProcess = Boolean.getBoolean("axiom.runner.inprocess");
             boolean forceForked = Boolean.getBoolean("axiom.runner.forked");
-            boolean useForkedPool = hasEnvOverrides
+            boolean useForkedPool = hasEnvOverrides || launcher.options.needsForks()
                     || (!forceInProcess
                             && (forceForked || (launchedLikeGradle && !warm) || byModule.size() > 2 || totalClasses > 25
                                     || (hasSysProps && threads > 1)));
 
-            RunSummary s = useForkedPool
-                    ? new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec)
-                            .run(byModule, testIds.size(), tStart)
-                    : executeInProcess(byModule, testIds.size(), tStart, rec);
+            RunSummary s;
+            if (useForkedPool) {
+                List<ModuleClasspath> rows = byModule.keySet().stream().map(classpaths::get).toList();
+                try {
+                    launcher.prepare(rows);
+                } catch (WorkerPreflight.UnreadableArgs failure) {
+                    // Keep the launch-failure contract for an unreadable build argument file.
+                    int failed = 0;
+                    List<String> failures = new ArrayList<>();
+                    for (var entry : byModule.entrySet()) {
+                        String reason = failure.getMessage();
+                        if (xml != null) xml.error(entry.getKey(), entry.getValue(), reason);
+                        for (TestSpec spec : entry.getValue()) rec.reported(spec.id(), TestExecution.FAILED, 0, reason);
+                        failed += entry.getValue().size();
+                        failures.add(entry.getKey() + " -> [" + ForkedRun.DID_NOT_RUN_NO_JVM + "] " + reason);
+                    }
+                    return new RunSummary(testIds.size(), 0, failed, 0, 0, 0, failures).withReconciliation(rec.report());
+                }
+                s = new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec, xml)
+                        .run(byModule, testIds.size(), tStart);
+                launcher.afterRun(rows, s.failed() == 0);
+            } else {
+                s = executeInProcess(byModule, testIds.size(), tStart, rec);
+            }
             return s.withReconciliation(rec.report());
         }
 

@@ -37,7 +37,7 @@ axiom composites --repo /path/to/repo
 axiom replay --repo /path/to/repo --commits 50
 ```
 
-Capture baseline witnesses with **zero changes to `build.gradle.kts`** (compatible with Gradle Configuration Cache and Gradle 9.x Isolated Projects):
+Capture witnesses with Gradle init scripts. Use a fresh directory for each capture. The development scripts require the exporter and capture to cover the same tasks.
 
 ```bash
 ./gradlew \
@@ -45,7 +45,7 @@ Capture baseline witnesses with **zero changes to `build.gradle.kts`** (compatib
   -I "$(axiom path shadow-init)" \
   -I "$(axiom path export-init)" \
   -Daxiom.witness.dir=/tmp/axiom/witness \
-  -Daxiom.export.file=/tmp/axiom/classpaths.tsv \
+  -Daxiom.export.tasks=:shared:testAndroidHostTest -Daxiom.export.file=/tmp/axiom/classpaths.tsv \
   :shared:testAndroidHostTest axiomExportClasspath
 
 axiom snapshot --repo . --witness-dir /tmp/axiom/witness --manifest /tmp/axiom/classpaths.tsv --out /tmp/axiom/golden.axg --target android
@@ -57,7 +57,7 @@ After editing code or build logic, recompile and export a fresh manifest before 
 ```bash
 rm -f /tmp/axiom/pr-classpaths.tsv
 ./gradlew -I "$(axiom path export-init)" -Daxiom.manifest=/tmp/axiom/pr-classpaths.tsv \
-  :shared:compileAndroidHostTestKotlin axiomExportClasspath
+  -Daxiom.export.tasks=:shared:testAndroidHostTest :shared:compileAndroidHostTestKotlin axiomExportClasspath
 axiom select --repo . --golden /tmp/axiom/golden.axb --manifest /tmp/axiom/pr-classpaths.tsv --target android --out /tmp/axiom/selected.txt
 axiom run --manifest /tmp/axiom/pr-classpaths.tsv --tests @/tmp/axiom/selected.txt
 ```
@@ -67,16 +67,18 @@ See the [Quick start](https://axiom-ci.web.app/quickstart/) and [CI & Merge Queu
 ## Scope, limits, and recommended rollout
 
 - **Test coverage.** Axiom records JUnit 4 (including Robolectric) and JUnit Platform events. Keep TestNG and unvalidated engines such as Spock and Kotest in unfiltered Gradle jobs. A test absent from both the baseline and the verification data can go unnoticed.
-- **Task discovery.** The classpath exporter looks for `test`, `jvmTest`, `testAndroidHostTest` and tasks ending in `DebugUnitTest`. Check the manifest against your build. Run other tasks such as `integrationTest` and `testReleaseUnitTest` separately.
-- **Execution.** Forked workers require Java 17 or newer. The direct runner supports class exclusions and JUnit Platform tag and engine filters. Use [Gradle filtering](website/pages/cli-reference.md#axiom-filterinitgradlekts) for Gradle listeners, JUnit XML/HTML, JaCoCo or Gradle-specific filters. Coverage from a partial run covers only the tests executed.
+- **Task discovery.** v0.11.0 uses a name filter. The development exporter discovers enabled Gradle `Test` tasks by type. Scope both exports with `-Daxiom.export.tasks` and keep the independent Gradle results next to the witnesses.
+- **Execution.** Forked workers require Java 17 or newer. The development runner can write [per-task JUnit XML](docs/runner-workers.md). Use [Gradle filtering](website/pages/cli-reference.md#axiom-filterinitgradlekts) for Gradle listeners, HTML, JaCoCo or Gradle-specific filters. Coverage from a partial run covers only the tests executed.
 - **Missed dependencies.** Axiom reruns tests marked `[UNSEALED]`, but some file and directory APIs, proxy annotations, shared state, external services and timing-dependent paths can escape recording. Use a Gradle-exported graph for dependencies added by binary convention plugins.
 - **Rollout.** Run `axiom verify` alongside full CI and compare the recorded inventory with Gradle's own test results. Keep an independent full suite on main or nightly and revert to it if results disagree.
 
 See [Selection model & limits](https://axiom-ci.web.app/soundness/) for the full breakdown and empirical audits.
 
+The [development integration notes](docs/selection-integration.md) cover baseline migration, rollback, per-task rerun costs, optional performance features and local measurements. These changes require matching scripts, agent and CLI built from this branch. Recapture before enabling skips.
+
 ## Automatic baseline promotion after merges
 
-The reusable workflow currently invokes `aglose/axiom@main` internally, even when the outer workflow is pinned. To pin the action itself, call it directly at a reviewed revision.
+The v0.11.0 reusable workflow invokes `aglose/axiom@main` internally. The development workflow pins its nested action. Check the revision before adopting it.
 
 Use this workflow when setting up Axiom in a consuming repository. It refreshes the baseline on each push to the default branch. **Test inventory discovery is automatic.** Leave `inventory-command` unset unless you have a custom runner or a filtered suite.
 
@@ -145,11 +147,14 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
       - uses: actions/cache/restore@v4          # golden store written by the nightly job
+        id: baseline
         with:
           path: .axiom/golden.axb
-          key: axiom-golden-${{ github.sha }}
-          restore-keys: axiom-golden-
-      - uses: aglose/axiom@v0.11.0
+          key: axiom-golden-${{ github.event.pull_request.base.sha }}
+      - if: steps.baseline.outputs.cache-hit != 'true'
+        run: ./gradlew :app:testDebugUnitTest :core:test
+      - if: steps.baseline.outputs.cache-hit == 'true'
+        uses: aglose/axiom@v0.11.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -158,8 +163,9 @@ jobs:
   axiom-pr-heavy:      # heavy lane (ArchUnit): same steps, in parallel
     runs-on: ubuntu-24.04
     steps:
-      # ... checkout, setup-java and cache restore as above ...
-      - uses: aglose/axiom@v0.11.0
+      # ... checkout, setup-java and cache restore as above. The fast job handles misses.
+      - if: steps.baseline.outputs.cache-hit == 'true'
+        uses: aglose/axiom@v0.11.0
         with:
           mode: pr
           compile-tasks: :app:compileDebugUnitTestKotlin :core:compileTestKotlin
@@ -221,7 +227,7 @@ See [Benchmarks](https://axiom-ci.web.app/benchmarks/) and [Selection model & li
 
 [![Axiom architecture](docs/architecture.svg)](https://axiom-ci.web.app/how-it-works/)
 
-1. **Plan the build.** Before compiling, Axiom estimates the affected modules from the diff and Gradle project graph. Supply a resolved graph with `--graph` if convention plugins add dependencies. The Action’s `scoped-prep` option is off by default.
+1. **Plan the build.** Before compiling, Axiom estimates the affected modules from the diff and Gradle project graph. Supply a resolved graph with `--graph` if convention plugins add dependencies. In the development Action, automatic scoped preparation applies only when `baseline-name` is listed in `validated-suites`. Other suites prepare the full build.
 2. **Record dependencies.** During capture the JVM agent observes methods, class initialization, resource keys, task environments and test declarations. These records are called witnesses. By default up to four test classes share a capture JVM. A test inherits earlier activity in that JVM, so it may rerun after an unrelated change. Set `-Daxiom.classesPerJvm=1` to trade a slower capture for more precise selection.
 3. **Select and run.** Axiom compares the current build with the baseline. Tests with changed dependencies, previous failures or an `[UNSEALED]` record run again. Use forked workers for CI, the warm daemon for small local runs, or Gradle for its reporting and filtering features.
 

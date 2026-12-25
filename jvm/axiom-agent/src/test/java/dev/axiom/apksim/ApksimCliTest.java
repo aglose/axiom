@@ -40,6 +40,9 @@ class ApksimCliTest {
         }
         golden = root.resolve("base.axg");
         AxiomMain.runSnapshot(root, Files.createDirectory(root.resolve("witness")), golden, "android");
+        String store = Files.readString(golden);
+        int count = AxiomMain.readGolden(golden).atoms().size();
+        Files.writeString(golden, store.replaceFirst("V3 " + count + " 0", "V3 " + (count + 1) + " 0"));
         Files.writeString(golden, "A\tH:app/Home\told\n", java.nio.file.StandardOpenOption.APPEND);
         deps = Files.writeString(root.resolve("deps.json"), RECORDING);
         inventory = Files.writeString(root.resolve("ids"), SUITE);
@@ -94,6 +97,7 @@ class ApksimCliTest {
     }
 
     @Test void packedStoreSkipsWitnessExpansionButChecksTheGzipTrailer() throws Exception {
+        Files.writeString(golden, Files.readString(golden).replaceFirst(" 0\n", " 1\n"));
         Files.writeString(golden, "T\tX#test\t1\t1\t10\tH:app/Home,H:external\n",
                 java.nio.file.StandardOpenOption.APPEND);
         Path packed = root.resolve("base.axb");

@@ -1,5 +1,5 @@
-name: 'Axiom Sound Test Selection'
-description: 'Install Axiom and run a fail-closed PR test job, deterministic Shadow Mode verification, PR selection, Golden Witness Store updates, or Merge-Queue proof checks.'
+name: 'Axiom Test Selection'
+description: 'Select and run JVM tests for Kotlin, Java and Android Gradle builds'
 branding:
   icon: 'shield'
   color: 'blue'
@@ -17,6 +17,9 @@ inputs:
     description: 'Path to Gradle repository root'
     required: false
     default: '.'
+  baseline-revision:
+    description: 'pr: exact trusted base SHA, requires a checksummed promotion bundle containing golden.axb'
+    default: ''
   golden:
     description: 'Path to Golden Witness Store (.axb or .axg)'
     required: false
@@ -37,10 +40,21 @@ inputs:
     description: 'Comma-separated .axp attestation files (for merge-check mode)'
     required: false
     default: ''
-  main-drift:
-    description: 'Optional comma-separated main-branch drifted atoms (for merge-check mode)'
-    required: false
+  trusted-batch:
+    description: 'merge-check: protected batch TSV created outside the checkout under RUNNER_TEMP'
     default: ''
+  main-commit:
+    description: 'merge-check: exact main commit of this merge group'
+    default: ''
+  repo-id:
+    description: 'merge-check: trusted repository ID (defaults to github.repository)'
+    default: ''
+  suite:
+    description: 'merge-check: exact suite identity bound to trusted attestations'
+    default: ''
+  full-suite:
+    description: 'Bypass selection for pr and merge-check or force full promotion capture'
+    default: 'false'
   gradle-command:
     description: 'Command that runs Gradle in the repo directory (pr mode)'
     required: false
@@ -66,23 +80,25 @@ inputs:
     required: false
     default: 'axiomExportClasspath'
   scoped-prep:
-    description: 'pr mode: true to run axiom stage1 with verified baseline manifest reuse and qualified Gradle export tasks, falling back automatically to full compile-tasks + export-tasks when outputs/graph/toolchain cannot be verified'
-    required: false
-    default: 'false'
+    description: 'pr mode: auto for validated suites, true to attempt verified reuse explicitly, false to disable'
+    default: 'auto'
+  validated-suites:
+    description: 'Trusted whitespace-separated baseline names approved for scoped preparation'
+    default: ''
   stage1-graph:
-    description: 'pr mode (when scoped-prep is true): path to Gradle-exported module graph TSV from axiom-graph.init.gradle.kts'
+    description: 'pr mode (when scoped preparation is enabled): path to Gradle-exported module graph TSV from axiom-graph.init.gradle.kts'
     required: false
     default: '.axiom/module-graph.tsv'
   stage1-base:
-    description: 'pr mode (when scoped-prep is true): git base ref for diffing (used when stage1-diff is empty)'
+    description: 'pr mode (when scoped preparation is enabled): git base ref for diffing (used when stage1-diff is empty)'
     required: false
     default: 'origin/main'
   stage1-diff:
-    description: 'pr mode (when scoped-prep is true): optional unified diff file to use instead of git diff against stage1-base'
+    description: 'pr mode (when scoped preparation is enabled): optional unified diff file to use instead of git diff against stage1-base'
     required: false
     default: ''
   baseline-manifest:
-    description: 'pr mode (when scoped-prep is true): optional local baseline classpaths.tsv for verified unaffected row reuse (defaults to manifest path if already present on disk)'
+    description: 'pr mode (when scoped preparation is enabled): optional local baseline classpaths.tsv for verified unaffected row reuse (defaults to manifest path if already present on disk)'
     required: false
     default: ''
   build-status:
@@ -113,7 +129,7 @@ inputs:
     required: false
     default: ''
   test-tasks:
-    description: 'promote: Gradle test tasks covering the complete JVM inventory'
+    description: 'Complete unfiltered Gradle test tasks for JVM promotion, PR fallback and merge-check fallback'
     default: ''
   variant:
     description: 'apksim-promote: built Android variant name'
@@ -134,6 +150,12 @@ inputs:
     default: 'true'
 
 outputs:
+  full-suite:
+    description: 'True when the PR or merge check ran the full suite'
+    value: ${{ steps.run.outputs.full-suite }}
+  diagnostic:
+    description: 'Job-local quarantine report, also uploaded as an artifact'
+    value: ${{ steps.run.outputs.diagnostic || steps.promote.outputs.diagnostic }}
   baseline-dir:
     description: 'Absolute path to the new baseline bundle after successful promotion'
     value: ${{ steps.promote.outputs.baseline-dir }}
@@ -202,7 +224,7 @@ runs:
           }
           parent=root
         }
-        prefix="axiom-v1-$RUNNER_OS-$MODE-$SUITE"
+        prefix="axiom-v2-$RUNNER_OS-$MODE-$SUITE"
         path=".axiom/$MODE-$SUITE"
         [[ ! -e "$path" && ! -L .axiom && ! -L "$path" ]] || { echo "::error::Use a clean checkout for $path"; exit 1; }
         {
@@ -240,10 +262,14 @@ runs:
           URL="https://github.com/aglose/axiom/releases/download/${VER}/axiom-${VER}-${TRIPLE}.tar.gz"
           curl -fsSL "$URL" | tar -xz -C "$INSTALL_DIR"
         fi
-        echo "$INSTALL_DIR/bin" >> "$GITHUB_PATH"
-        echo "AXIOM_HOME=$INSTALL_DIR" >> "$GITHUB_ENV"
         export AXIOM_HOME="$INSTALL_DIR"
         AXIOM="$INSTALL_DIR/bin/axiom"
+        [[ "$("$AXIOM" --version)" == "axiom ${VER#v}" ]] || {
+          echo "::error::Installed Axiom does not match the requested release $VER"
+          exit 1
+        }
+        echo "$INSTALL_DIR/bin" >> "$GITHUB_PATH"
+        echo "AXIOM_HOME=$INSTALL_DIR" >> "$GITHUB_ENV"
         {
           echo "axiom-bin=$AXIOM"
           echo "shadow-init=$("$AXIOM" path shadow-init)"
@@ -269,6 +295,7 @@ runs:
         CACHE_PATH: ${{ steps.prepare.outputs.path }}
         PARENT: ${{ steps.prepare.outputs.parent }}
         IN_MODE: ${{ inputs.mode }}
+        IN_FULL_SUITE: ${{ inputs.full-suite }}
         IN_REPO: ${{ inputs.repo }}
         IN_TARGET: ${{ inputs.target }}
         IN_VARIANT: ${{ inputs.variant }}
@@ -295,13 +322,21 @@ runs:
       shell: bash
       env:
         IN_MODE: ${{ inputs.mode }}
+        IN_FULL_SUITE: ${{ inputs.full-suite }}
         IN_REPO: ${{ inputs.repo }}
+        IN_BASELINE_REVISION: ${{ inputs.baseline-revision }}
         IN_GOLDEN: ${{ inputs.golden }}
         IN_WITNESS_DIR: ${{ inputs.witness-dir }}
         IN_TARGET: ${{ inputs.target }}
         IN_OUT: ${{ inputs.out }}
         IN_ATTESTATIONS: ${{ inputs.attestations }}
-        IN_MAIN_DRIFT: ${{ inputs.main-drift }}
+        IN_TRUSTED_BATCH: ${{ inputs.trusted-batch }}
+        IN_MAIN_COMMIT: ${{ inputs.main-commit }}
+        IN_REPO_ID: ${{ inputs.repo-id || github.repository }}
+        IN_SUITE: ${{ inputs.suite }}
+        IN_BASELINE_NAME: ${{ inputs.baseline-name }}
+        IN_VALIDATED_SUITES: ${{ inputs.validated-suites }}
+        IN_TEST_TASKS: ${{ inputs.test-tasks }}
         IN_GRADLE_COMMAND: ${{ inputs.gradle-command }}
         IN_COMPILE_TASKS: ${{ inputs.compile-tasks }}
         IN_GRADLE_ARGS: ${{ inputs.gradle-args }}
@@ -386,6 +421,22 @@ runs:
           fi
         }
         trap write_job_summary EXIT
+        source "$GITHUB_ACTION_PATH/scripts/action-fallback.sh"
+        if [[ "$IN_MODE" == pr || "$IN_MODE" == merge-check ]]; then
+          case "$IN_FULL_SUITE" in
+            true) full_suite forced ;;
+            false) ;;
+            *) echo "::error::full-suite must be true or false"; exit 1 ;;
+          esac
+          [[ -s "$IN_GOLDEN" ]] || full_suite missing-golden
+          if [[ "$IN_MODE" == pr && -n "$IN_BASELINE_REVISION" ]]; then
+            base=$(dirname "$IN_GOLDEN")
+            [[ "$IN_GOLDEN" == */golden.axb && -s "$base/revision" &&
+               $(cat "$base/revision") == "$IN_BASELINE_REVISION" ]] || full_suite stale-parent
+            python3 "$GITHUB_ACTION_PATH/scripts/promotion-state.py" bundle "$base" |
+              cmp -s - "$base/checksums" || full_suite corrupt-parent
+          fi
+        fi
 
         case "$IN_MODE" in
           install)
@@ -393,13 +444,17 @@ runs:
             ;;
           shadow)
             if [ ! -f "$IN_GOLDEN" ]; then
-              echo "[axiom-action] No baseline golden store at $IN_GOLDEN; skipping shadow verify."
-              exit 0
+              quarantine missing-golden "$IN_GOLDEN"
+              exit 1
             fi
             VERIFY=(axiom verify --repo "$IN_REPO" --golden "$IN_GOLDEN" --actual-witness-dir "$IN_WITNESS_DIR")
             if [ -n "$IN_MANIFEST" ]; then VERIFY+=(--manifest "$IN_MANIFEST"); fi
             VERIFY+=(${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"})
-            run_phase verify "${VERIFY[@]}"
+            run_phase verify "${VERIFY[@]}" || {
+              rc=$?
+              quarantine "verification-$rc" "$IN_GOLDEN"
+              exit "$rc"
+            }
             ;;
           select)
             SELECT=(axiom select --repo "$IN_REPO" --golden "$IN_GOLDEN" --out "$IN_OUT")
@@ -428,11 +483,6 @@ runs:
               all | fast | heavy) ;;
               *) echo "::error::lane must be all, fast or heavy, got '$IN_LANE'." >&2; exit 1 ;;
             esac
-            if [ ! -f "$IN_GOLDEN" ]; then
-              echo "::error::No golden store at $IN_GOLDEN. Restore it (for example from the nightly job's cache) before the pr step." >&2
-              exit 1
-            fi
-
             STATUS="$(abs_path "${IN_BUILD_STATUS:-.axiom/build-status.txt}")"
             MANIFEST="$(abs_path "${IN_MANIFEST:-.axiom/classpaths.tsv}")"
             OUT="$(abs_path "$IN_OUT")"
@@ -450,7 +500,16 @@ runs:
             USE_SCOPED="false"
             SKIP_GRADLE="false"
             SCOPED_TASKS=()
-            if [ "$IN_SCOPED_PREP" = "true" ] && [ "$IN_EXPORT_MANIFEST" = "true" ]; then
+            if [[ "$IN_SCOPED_PREP" == auto ]]; then
+              IN_SCOPED_PREP=false
+              split_words "$IN_VALIDATED_SUITES"
+              for name in "${WORDS[@]+"${WORDS[@]}"}"; do
+                if [[ "$name" == "$IN_BASELINE_NAME" ]]; then IN_SCOPED_PREP=true; fi
+              done
+            fi
+            if [[ "$IN_SCOPED_PREP" == true && "$IN_EXPORT_MANIFEST" == true &&
+                  -s "$IN_STAGE1_GRAPH" && ( -z "$IN_STAGE1_DIFF" || -s "$IN_STAGE1_DIFF" ) &&
+                  ( -n "$IN_STAGE1_BASE" || -n "$IN_STAGE1_DIFF" ) ]]; then
               STAGE1_DIR="$(dirname "$MANIFEST")"
               PLAN_JSON="$STAGE1_DIR/stage1-plan.json"
               TASKS_TXT="$STAGE1_DIR/stage1-gradle-tasks.txt"
@@ -458,8 +517,8 @@ runs:
               TMP_BASE=""
               if [ -n "$IN_BASELINE_MANIFEST" ] && [ -f "$IN_BASELINE_MANIFEST" ]; then
                 BASE_MANIFEST="$(abs_path "$IN_BASELINE_MANIFEST")"
-              elif [ -f "$MANIFEST" ]; then
-                TMP_BASE="$STAGE1_DIR/baseline-classpaths.tsv"
+              elif [[ -z "$IN_BASELINE_MANIFEST" && -s "$MANIFEST" ]]; then
+                TMP_BASE=$(mktemp "$STAGE1_DIR/baseline-classpaths.XXXXXXXX")
                 cp "$MANIFEST" "$TMP_BASE"
                 if [ -f "$MANIFEST.env" ]; then cp -p "$MANIFEST.env" "$TMP_BASE.env"; fi
                 BASE_MANIFEST="$TMP_BASE"
@@ -476,9 +535,9 @@ runs:
               if [ -n "$BASE_MANIFEST" ]; then
                 STAGE1_CMD+=(--baseline-manifest "$BASE_MANIFEST" --reused-manifest-out "$MANIFEST")
               fi
-              run_phase stage1 "${STAGE1_CMD[@]}"
-              if [ -n "$TMP_BASE" ]; then rm -f "$TMP_BASE" "$TMP_BASE.env"; fi
-              if [ -f "$PLAN_JSON" ] && grep -q '"fallbackToFull": false' "$PLAN_JSON"; then
+              rm -f "$PLAN_JSON" "$TASKS_TXT"
+              if [[ -s "$BASE_MANIFEST" ]] && run_phase stage1 "${STAGE1_CMD[@]}" &&
+                 SCOPED_EXPORT=$(valid_plan "$PLAN_JSON" "$TASKS_TXT" "$MANIFEST" "$IN_TEST_TASKS"); then
                 USE_SCOPED="true"
                 while IFS= read -r t; do
                   if [ -n "$t" ]; then SCOPED_TASKS+=("$t"); fi
@@ -487,6 +546,7 @@ runs:
                   SKIP_GRADLE="true"
                 fi
               fi
+              if [ -n "$TMP_BASE" ]; then rm -f "$TMP_BASE" "$TMP_BASE.env"; fi
             fi
 
             if [ "$SKIP_GRADLE" = "true" ]; then
@@ -494,7 +554,9 @@ runs:
             else
               split_words "$IN_GRADLE_COMMAND"
               GRADLE=(${WORDS[@]+"${WORDS[@]}"})
-              GRADLE+=(-I "$BUILD_STATUS_INIT" "-Daxiom.buildStatus=$STATUS")
+              EXPORT_SCOPE=$IN_TEST_TASKS
+              if [[ "$USE_SCOPED" == true ]]; then EXPORT_SCOPE=$SCOPED_EXPORT; fi
+              GRADLE+=(-I "$BUILD_STATUS_INIT" "-Daxiom.buildStatus=$STATUS" "-Daxiom.export.tasks=$EXPORT_SCOPE")
               split_words "$IN_GRADLE_ARGS"
               GRADLE+=(${WORDS[@]+"${WORDS[@]}"})
               if [ "$USE_SCOPED" = "true" ]; then
@@ -541,8 +603,11 @@ runs:
             SELECT_RC=$?
             set -e
             if [ "$SELECT_RC" -ne 0 ]; then
-              echo "::error::axiom select failed (exit $SELECT_RC; 3 means the build status was refused, 4 that a selected test is in no exported test task)." >&2
-              exit "$SELECT_RC"
+              if [[ "$SELECT_RC" == 3 ]]; then
+                echo "::error::Build status was refused."
+                exit 3
+              fi
+              full_suite "selection-$SELECT_RC"
             fi
             COUNT="$(count_lines "$OUT")"
             echo "selected-count=$COUNT" >> "$GITHUB_OUTPUT"
@@ -583,14 +648,25 @@ runs:
             rm -f "$TMP_AXG"
             ;;
           merge-check)
-            MERGE=(axiom merge-check --golden "$IN_GOLDEN" --attestations "$IN_ATTESTATIONS")
-            if [ -n "$IN_MAIN_DRIFT" ]; then
-              MERGE+=(--main-drift "$IN_MAIN_DRIFT")
-            fi
-            "${MERGE[@]}"
+            [[ -s "$IN_TRUSTED_BATCH" && -n "$IN_MAIN_COMMIT" && -n "$IN_SUITE" &&
+               -n "$IN_ATTESTATIONS" && -n "$IN_REPO_ID" ]] || full_suite missing-batch
+            report=$(mktemp "$RUNNER_TEMP/axiom-merge.XXXXXXXX")
+            axiom merge-check --golden "$IN_GOLDEN" --attestations "$IN_ATTESTATIONS" \
+              --trusted-batch "$IN_TRUSTED_BATCH" --main-commit "$IN_MAIN_COMMIT" \
+              --repo-id "$IN_REPO_ID" --suite "$IN_SUITE" | tee "$report" || full_suite rejected-batch
+            grep -q '^\[axiom-mq\] MERGE_VERIFIED .* | MUST_RUN=0$' "$report" || full_suite unverified-batch
+            if grep -q ' -> MERGE_RUN ' "$report"; then full_suite merge-rerun; fi
             ;;
           *)
             echo "Unknown axiom action mode: $IN_MODE" >&2
             exit 1
             ;;
         esac
+
+    - name: Retain baseline quarantine diagnostic
+      if: always() && (steps.run.outputs.diagnostic || steps.promote.outputs.diagnostic)
+      uses: actions/upload-artifact@v4
+      with:
+        name: axiom-diagnostic-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}-${{ inputs.mode }}
+        path: ${{ steps.run.outputs.diagnostic || steps.promote.outputs.diagnostic }}
+        retention-days: 7

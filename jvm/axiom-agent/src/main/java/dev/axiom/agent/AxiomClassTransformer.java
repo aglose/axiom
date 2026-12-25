@@ -105,6 +105,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             }
             return instrumentAppClass(className, cr, inRobolectricSandbox, loader, origin);
         } catch (Throwable t) {
+            AxiomProbes.transformFailed(className);
             if (debug) {
                 System.err.println("[axiom] Skipping transform of " + className + ": " + t);
             }
@@ -210,6 +211,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
     private static boolean callNeedsProbe(
             String owner, String name, String desc, boolean onInterface, ClassLoader loader, String self,
             String superName) {
+        if (uncertainInput(owner, name) != null || scannerFile(owner, name, desc)) return true;
         switch (name) {
             case "forName", "getResource", "getResourceAsStream", "loadClass", "findClass", "findSystemClass",
                     "findLoadedClass", "findResource", "findResources", "getResources", "resources",
@@ -439,6 +441,14 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             return;
                         }
                         String site = className + "#" + name;
+                        String risk = uncertainInput(owner, mName);
+                        if ("java/nio/file/Files".equals(owner) && "isRegularFile".equals(mName)
+                                && "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z".equals(mDesc)) {
+                            mv.visitInsn(Opcodes.DUP2);
+                            lookupCall("recordRegularFileCheck", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;Ljava/lang/String;)V", site);
+                        } else if (risk != null) {
+                            taint(risk + ":" + site);
+                        }
                         boolean isInstanceCall = opcode == Opcodes.INVOKEVIRTUAL
                                 || opcode == Opcodes.INVOKESPECIAL
                                 || opcode == Opcodes.INVOKEINTERFACE;
@@ -629,7 +639,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             // The Android framework itself (ANDROID_ROOT, ANDROID_DATA, ...) is trusted
                             // like the JDK and Robolectric, which read the environment too
                             if (origin != ExternalCode.Origin.ANDROID_FRAMEWORK) taint("ENV_VAR_LOOKUP:" + site);
-                        } else if (isFileReadCall(owner, mName)) {
+                        } else if (isFileReadCall(owner, mName) || scannerFile(owner, mName, mDesc)) {
                             // The file is always the first argument; copy it from under the rest
                             int extraArgs = referenceOrIntArgCount(mDesc) - 1;
                             if (extraArgs == 0) {
@@ -1054,6 +1064,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         String owner = h.getOwner();
         String mName = h.getName();
         String mDesc = h.getDesc();
+        if (uncertainInput(owner, mName) != null || scannerFile(owner, mName, mDesc)) return true;
         if ("java/lang/Class".equals(owner)
                 && ("forName".equals(mName) || "getResource".equals(mName) || "getResourceAsStream".equals(mName))) {
             return true;
@@ -1214,6 +1225,34 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         AxiomProbes.registerSupers(hierarchyAtomId, ids);
     }
 
+    // Keep external-library scanning, ordinary calls and method handles in sync.
+    // Directory entries and negative lookups cannot be represented by a file content digest.
+    private static boolean scannerFile(String owner, String method, String descriptor) {
+        return "java/util/Scanner".equals(owner) && "<init>".equals(method)
+                && (descriptor.startsWith("(Ljava/io/File;") || descriptor.startsWith("(Ljava/nio/file/Path;"));
+    }
+
+    private static String uncertainInput(String owner, String method) {
+        return switch (owner) {
+            case "java/io/File" -> switch (method) {
+                case "exists", "list", "listFiles", "isFile", "isDirectory", "canRead", "canWrite",
+                        "isHidden", "canExecute" -> "FILESYSTEM_METADATA";
+                default -> null;
+            };
+            case "java/nio/file/Files" -> switch (method) {
+                case "exists", "notExists", "list", "walk", "walkFileTree", "find", "newDirectoryStream",
+                        "isDirectory", "isRegularFile", "isReadable", "isSymbolicLink", "readSymbolicLink",
+                        "readAttributes", "getAttribute", "newByteChannel" -> "FILESYSTEM_METADATA";
+                default -> null;
+            };
+            case "java/lang/reflect/Proxy" -> switch (method) {
+                case "newProxyInstance", "getProxyClass" -> "DYNAMIC_PROXY";
+                default -> null;
+            };
+            default -> null;
+        };
+    }
+
     /** JDK and Kotlin stdlib calls that open a file for reading, with the file as first argument. */
     private static boolean isFileReadCall(String owner, String mName) {
         if ("java/nio/file/Files".equals(owner)) {
@@ -1224,7 +1263,8 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     || "newBufferedReader".equals(mName)
                     || "lines".equals(mName);
         }
-        if ("java/io/FileInputStream".equals(owner) || "java/io/FileReader".equals(owner)) {
+        if ("java/io/FileInputStream".equals(owner) || "java/io/FileReader".equals(owner)
+                || "java/io/RandomAccessFile".equals(owner)) {
             return "<init>".equals(mName);
         }
         // `File.readText()` & co. are not inline: the FileInputStream is opened inside kotlin-stdlib,

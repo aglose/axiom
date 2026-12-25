@@ -41,6 +41,7 @@ jobs:
         env:
           PUSHED: ${{ github.event_name == 'push' && github.ref_name || '' }}
         run: |
+          if [[ -n "$PUSHED" ]]; then python3 scripts/check-distribution.py --release; fi
           tag="${PUSHED:-$(scripts/release.sh autotag)}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

@@ -260,6 +260,11 @@ public final class DynamicAtoms {
                     }
                     return Resolution.untracked("FILE_OUTSIDE_REPO");
                 }
+                if (lookup.urls().startsWith(AxiomProbes.SERVED_DIGEST)
+                        && !sameContent(lookup.urls().substring(AxiomProbes.SERVED_DIGEST.length()),
+                                hashFile(Path.of(lookup.target())))) {
+                    return Resolution.untracked("FILE_CHANGED_DURING_CAPTURE");
+                }
                 if (hasUntrackedSegment(rel)) return Resolution.untracked("FILE_IN_BUILD_DIR");
                 return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(rel));
             }

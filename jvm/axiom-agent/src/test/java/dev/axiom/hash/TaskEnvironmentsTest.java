@@ -48,7 +48,7 @@ class TaskEnvironmentsTest {
                 row(":other", "test", repo.resolve("other"), List.of(other), List.of(other))));
         Path witnesses = Files.createDirectory(tmp.resolve("witness"));
         String free = """
-                {"test":"com.ex.FlavorTest#t1","task_dir":"%s","task_name":"testFree","passed":true,"sealed":true,"atoms":["H:com/ex/FlavorTest"]}
+                {"capture_v":3,"test":"com.ex.FlavorTest#t1","task_dir":"%s","task_name":"testFree","passed":true,"sealed":true,"atoms":["H:com/ex/FlavorTest"]}
                 """.formatted(repo.resolve("app"));
         String both = free + free.replace("testFree", "testPaid");
         Path file = Files.writeString(witnesses.resolve("all.jsonl"),
@@ -62,12 +62,23 @@ class TaskEnvironmentsTest {
                 "--results-revision", Files.writeString(tmp.resolve("revision"), "head").toString(),
                 "--target-revision", "head", "--out", out.toString(), "--build-status",
                 Files.writeString(tmp.resolve("status"), "axiom-build-status 1\noutcome=success\nfinishedAtMs=" + System.currentTimeMillis()).toString()};
-        Files.writeString(file, free);
+        Files.delete(file);
+        writeFlavorCapture(witnesses, repo.resolve("app"), "testFree", free);
         org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () -> AxiomMain.runCli(args));
-        Files.writeString(file, both);
+        writeFlavorCapture(witnesses, repo.resolve("app"), "testPaid", free.replace("testFree", "testPaid"));
         assertEquals(0, AxiomMain.runCli(args));
         assertTrue(AxiomMain.computeSelection(repo, out.resolve("golden.axb"), "android",
                 AxiomRunner.readManifest(manifest)).toRun().isEmpty());
+    }
+
+    private static void writeFlavorCapture(Path witnesses, Path module, String task, String json) throws IOException {
+        var encoder = Base64.getUrlEncoder().withoutPadding();
+        java.util.function.Function<String, String> encode = value ->
+                encoder.encodeToString(value.getBytes(StandardCharsets.UTF_8));
+        Path file = Files.writeString(witnesses.resolve(task + ".jsonl"), json);
+        Files.writeString(Path.of(file + ".expected"), "EXPECTED\t" + encode.apply(module + "\n" + task));
+        Files.writeString(Path.of(file + ".gradle"), "AXIOM1\t" + encode.apply(module.toString()) + "\t"
+                + encode.apply(task) + "\nSUCCESS\t" + encode.apply("com.ex.FlavorTest#t1") + "\nEND\t1\n");
     }
 
     @Test

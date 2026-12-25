@@ -16,6 +16,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  documentation:
+    name: Release references, claims and documentation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/check-distribution.py
+      - run: bash scripts/test-action.sh
+      - run: |
+          python3 -m venv work/site-venv
+          work/site-venv/bin/pip install -r website/requirements.txt
+          python3 scripts/docs-site.py
+
   jvm-tests:
     name: JVM tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
@@ -51,6 +65,10 @@ jobs:
           echo "Unrelocated dependency classes: $UNRELOCATED"
           test "$UNRELOCATED" -eq 0
           wait "$cargo"
+      - name: Check native selection fallback and distributed reconciliation
+        run: |
+          bash scripts/test-native-selection.sh
+          python3 scripts/test-shard-tests.py
       - name: Keep the jars for a release
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
@@ -77,8 +95,12 @@ jobs:
           cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
           gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain
           wait "$cargo"
+      - name: Refuse selective execution for unsupported test engines
+        run: bash scripts/test-engine-fallback.sh
       - name: Exercise post-merge JVM promotion on successive revisions
         run: bash scripts/test-promote-action.sh promote
+      - name: Compare scoped and full preparation on a two-module Gradle project
+        run: bash scripts/test-scoped-preparation.sh
 
   rust-cli:
     name: Native Rust CLI (${{ matrix.target }})

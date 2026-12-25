@@ -122,7 +122,7 @@ class V021RegressionTest {
             out.write("{\"classes\":[\"com/app/A\"],\"tests\":{\"ATest#t1\":[0],\"BTest#t2\":[0]}}".getBytes(StandardCharsets.UTF_8));
         }
         Path golden = temp.resolve("base.axg");
-        Files.writeString(golden, "#AXIOM-GOLDEN-V1\nA\tM:com/app/A#f()V\th1\n");
+        Files.writeString(golden, "#AXIOM-GOLDEN-V3 1 0\nA\tM:com/app/A#f()V\th1\n");
 
         ApksimBridge.ApksimSelection strict = ApksimBridge.select(
                 temp, golden, depsGz, "android", true, List.of("home/feature/build.gradle.kts"));

@@ -71,7 +71,7 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 - a resource that was not found (except, with a manifest, the optional locale data that Android's own ICU looks for), or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
 - `ServiceLoader.load(ModuleLayer, ...)` (`REFLECTION_SERVICE_LOADER`) and `System.getenv` (`ENV_VAR_LOOKUP`), always.
 
-Files under `java.io.tmpdir` are treated as scratch files the test wrote itself and are not recorded. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
+The development recorder also checks temporary files. A file changed or removed between a recorded read and snapshot can leave the test unsealed. Keep external services and cross-process state on full runs. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
 
 Any previously failed test (`PREVIOUSLY_FAILED`) or zero-atom test (`EMPTY_WITNESS`) is likewise never skipped.
 

@@ -149,6 +149,9 @@ public final class Junit4ClassRun {
             anyMatch = false;
         }
 
+        final boolean timed = Boolean.getBoolean("axiom.worker.xml");
+        final Map<Description, Long> starts = timed ? Collections.synchronizedMap(new HashMap<>()) : null;
+        final Map<String, Long> elapsed = timed ? Collections.synchronizedMap(new HashMap<>()) : null;
         if (anyMatch) {
             RunNotifier notifier = new RunNotifier();
             notifier.addListener(new RunListener() {
@@ -158,7 +161,19 @@ public final class Junit4ClassRun {
                 }
 
                 @Override
+                public void testFinished(Description d) {
+                    if (!timed) return;
+                    Long start = starts.remove(d);
+                    String name = d.getMethodName();
+                    if (start != null && name != null) {
+                        elapsed.merge(wanted.contains(name) ? name : bareMethodName(name),
+                                System.nanoTime() - start, Long::sum);
+                    }
+                }
+
+                @Override
                 public void testStarted(Description d) {
+                    if (timed) starts.put(d, System.nanoTime());
                     String name = d.getMethodName();
                     if (name != null) {
                         started(name);
@@ -241,6 +256,13 @@ public final class Junit4ClassRun {
                 } else {
                     gone.add(i);
                 }
+            }
+        }
+        if (timed) {
+            for (int i = 0; i < methodNames.length; i++) {
+                String name = methodNames[i];
+                Long ns = elapsed.getOrDefault(name, elapsed.get(bareMethodName(name)));
+                if (ns != null && outcomes[i] != null) outcomes[i] += "\t" + ns;
             }
         }
         if (gone.isEmpty()) return out;

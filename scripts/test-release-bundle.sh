@@ -4,6 +4,7 @@
 set -euo pipefail
 script="$PWD/scripts/release-bundle.sh"
 release="$PWD/scripts/release.sh"
+source_root=$PWD
 tmp=$(mktemp -d)
 trap '[[ $? == 0 || ! -s "$tmp/out" ]] || { echo "--- output of the last command:"; cat "$tmp/out"; }; rm -rf "$tmp"' EXIT
 export RUNNER_TEMP="$tmp/runner" GITHUB_REPOSITORY=aglose/axiom GH_TOKEN=stub STUB="$tmp/stub" GH_LOG="$tmp/gh.log"
@@ -173,10 +174,21 @@ is "a prerelease has tarballs" "$(ls "$STUB/assets" | wc -l | tr -d ' ')" 2
 is "but no formula" "$(formula origin)" 9.9.8
 # version X.Y.Z [TEXT]: main at that version, with that text in its changelog section
 version() {
-  mkdir -p crates/axiom-cli/src scripts website/pages
+  mkdir -p crates/axiom-cli/src scripts website/pages .github/workflows
+  if [[ ! -f action.yml ]]; then
+    cp "$source_root"/scripts/{check-distribution.py,release-bundle.sh,promote-action.sh,inventory.init.gradle.kts,promotion-inventory.py,promotion-state.py,action-fallback.sh} scripts/
+    cp "$source_root"/{action.yml,README.md} .
+    cp "$source_root"/.github/workflows/promote.yml .github/workflows/
+    git add . && git commit -qm "Reviewed action"
+  fi
   echo "version = \"$1\"" > crates/axiom-cli/Cargo.toml
+  grep '^description =' "$source_root/crates/axiom-cli/Cargo.toml" >> crates/axiom-cli/Cargo.toml
+  grep -q '  desc ' Formula/axiom.rb || grep '  desc ' "$source_root/Formula/axiom.rb" >> Formula/axiom.rb
+  sed -E "s/^    default: 'v[0-9][^']*'$/    default: 'v$1'/" "$source_root/action.yml" > action.yml
   echo "const VERSION: &str = \"$1\";" > crates/axiom-cli/src/main.rs
+  grep 'axiom {VERSION} —' "$source_root/crates/axiom-cli/src/main.rs" >> crates/axiom-cli/src/main.rs
   echo "VERSION = \"$1\"" > scripts/docs-site.py
+  python3 scripts/check-distribution.py --pin "$(git rev-parse HEAD)"
   printf '# Changelog\n\n## v%s\n\n%s\n\n---\n\n## v1.0.0\n\nOld.\n' "$1" "${2:-See [it](guide.md#new) and [that](how-it-works.md).}" > website/pages/changelog.md
   git add . && git commit -qm "Release $1" && git push -q origin HEAD:main
 }
@@ -187,6 +199,20 @@ reset 9.9.8
 version 9.9.8; git tag -a v9.9.8 -m old; git push -q origin v9.9.8
 commit docs/guide.md; git push -q origin HEAD:main
 is "no new version, no tag" "$(autotag)" ""
+git show v9.9.8:.github/workflows/promote.yml > "$tmp/tagged"
+grep -Eq 'aglose/axiom@[0-9a-f]{40}$' "$tmp/tagged"
+grep -q 'version: v9.9.8$' "$tmp/tagged"
+echo '# unrelated change' >> scripts/promote-action.sh
+fails "drift after pin" python3 scripts/check-distribution.py --release
+git show HEAD:scripts/promote-action.sh > scripts/promote-action.sh
+echo 'Measured on v@VERSION@' > website/pages/benchmarks.md
+fails "moving benchmark label" python3 scripts/check-distribution.py
+echo '100% sound' > website/pages/benchmarks.md
+fails "unsupported guarantee" python3 scripts/check-distribution.py
+rm website/pages/benchmarks.md
+echo '  desc "other"' >> Formula/axiom.rb
+fails "mismatched package description" python3 scripts/check-distribution.py
+git show HEAD:Formula/axiom.rb > Formula/axiom.rb
 version 9.9.9
 is "a merged bump is tagged" "$(autotag)" v9.9.9
 is "on that commit, as an annotated tag" "$(tagged v9.9.9)" "$(git rev-parse HEAD)"

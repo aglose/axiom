@@ -29,7 +29,7 @@ import java.util.TreeSet;
  * <p>Implements the mathematical cross-PR interference theorem for GitHub Merge Queue
  * ({@code merge_group}) and Uber-SubmitQueue-style speculative batching:
  * <ol>
- *   <li>Each PR uploads a compact signed {@link PrAttestation} recording its base commit, changed
+ *   <li>Each PR uploads a compact unsigned {@link PrAttestation} recording its base commit, changed
  *       canonical atoms {@code Δ_i}, and the exact set of tests it verified passing.</li>
  *   <li>When {@code main} advances from {@code B_i -> M} or multiple PRs {@code [PR_1, ..., PR_k]}
  *       enter a speculative merge group, {@link #verifyBatch} computes the exact Cross-Interference
@@ -52,7 +52,13 @@ public final class MergeQueueVerifier {
             String baseCommit,
             Set<String> deltaAtoms,
             Set<String> passedTests,
-            Set<String> addedOrModifiedTests) {}
+            Set<String> addedOrModifiedTests,
+            String headCommit, String repoId, String suite, String baseDigest) {
+        public PrAttestation(String prId, String baseCommit, Set<String> deltaAtoms,
+                Set<String> passedTests, Set<String> addedOrModifiedTests) {
+            this(prId, baseCommit, deltaAtoms, passedTests, addedOrModifiedTests, "unbound", "unbound", "unbound", "unbound");
+        }
+    }
 
     public record MergeCheckResult(
             boolean disjoint,
@@ -67,8 +73,9 @@ public final class MergeQueueVerifier {
         }
         try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(
                 new GZIPOutputStream(Files.newOutputStream(outFile)), StandardCharsets.UTF_8))) {
-            w.write("#AXIOM-ATTESTATION-V1\n");
-            w.write("PR\t" + att.prId() + "\t" + att.baseCommit() + "\n");
+            w.write("#AXIOM-ATTESTATION-V2\n");
+            w.write("PR\t" + att.prId() + "\t" + att.baseCommit() + "\t" + att.headCommit()
+                    + "\t" + att.repoId() + "\t" + att.suite() + "\t" + att.baseDigest() + "\n");
             for (String a : new TreeSet<>(att.deltaAtoms())) {
                 w.write("D\t" + a + "\n");
             }
@@ -82,8 +89,7 @@ public final class MergeQueueVerifier {
     }
 
     public static PrAttestation readAttestation(Path file) throws IOException {
-        String prId = "unknown";
-        String base = "unknown";
+        String[] pr;
         Set<String> delta = new TreeSet<>();
         Set<String> passed = new TreeSet<>();
         Set<String> added = new TreeSet<>();
@@ -94,23 +100,26 @@ public final class MergeQueueVerifier {
             raw.reset();
             InputStream in = (b0 == 0x1F && b1 == 0x8B) ? new GZIPInputStream(raw) : raw;
             try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (line.isEmpty() || line.startsWith("#")) continue;
+                if (!"#AXIOM-ATTESTATION-V2".equals(br.readLine())) throw new IOException("Stale attestation");
+                String header = br.readLine();
+                pr = header == null ? new String[0] : header.split("\t", -1);
+                if (pr.length != 7 || !pr[0].equals("PR") || pr[1].isBlank() || pr[2].isBlank()
+                        || pr[3].isBlank() || pr[4].isBlank() || pr[5].isBlank() || pr[6].isBlank()) throw new IOException("Malformed PR identity");
+                for (String line; (line = br.readLine()) != null;) {
                     String[] p = line.split("\t", -1);
-                    switch (p[0]) {
-                        case "PR" -> {
-                            if (p.length >= 3) { prId = p[1]; base = p[2]; }
-                        }
-                        case "D" -> { if (p.length >= 2) delta.add(p[1]); }
-                        case "P" -> { if (p.length >= 2) passed.add(p[1]); }
-                        case "N" -> { if (p.length >= 2) added.add(p[1]); }
-                        default -> {}
+                    Set<String> target = switch (p[0]) {
+                        case "D" -> delta;
+                        case "P" -> passed;
+                        case "N" -> added;
+                        default -> throw new IOException("Unknown attestation row");
+                    };
+                    if (p.length != 2 || p[1].isBlank() || !target.add(p[1])) {
+                        throw new IOException("Malformed attestation row");
                     }
                 }
             }
         }
-        return new PrAttestation(prId, base, delta, passed, added);
+        return new PrAttestation(pr[1], pr[2], delta, passed, added, pr[3], pr[4], pr[5], pr[6]);
     }
 
     /**
@@ -158,6 +167,23 @@ public final class MergeQueueVerifier {
         Set<String> mustRun = new TreeSet<>();
         Set<String> reused = new TreeSet<>();
         Map<String, List<String>> reasons = new TreeMap<>();
+
+        for (var rec : golden.tests().values()) {
+            if (!rec.passed() || !rec.sealed() || rec.atoms().isEmpty()) {
+                mustRun.add(rec.testId());
+                reasons.put(rec.testId(), new ArrayList<>(List.of("INCOMPLETE_BASELINE_WITNESS")));
+            }
+        }
+        Set<String> seen = new HashSet<>();
+        boolean incomplete = batch.isEmpty() || batch.stream().anyMatch(pr -> !seen.add(pr.prId())
+                || mainDriftByBase.get(pr.baseCommit()) == null
+                || mainDriftByBase.get(pr.baseCommit()).stream().anyMatch(a -> a == null || a.isBlank()));
+        if (incomplete) {
+            mustRun.addAll(golden.tests().keySet());
+            mustRun.addAll(testToTouchingPrs.keySet());
+            for (String id : mustRun) reasons.put(id, List.of("INCOMPLETE_BATCH_OR_DRIFT"));
+            return new MergeCheckResult(false, mustRun, Set.of(), reasons);
+        }
 
         // 1. Direct atom-level collision between any two PRs in the batch (even if a brand-new test touches it!)
         Map<String, List<String>> atomToPrs = new HashMap<>();
@@ -212,7 +238,7 @@ public final class MergeQueueVerifier {
                     (goldenRec == null) || pr.addedOrModifiedTests().contains(testId) || taskEnvChangedForTest;
 
             // Case C: Check if main drifted (B_i -> M) on ANY atom in this test's witness!
-            Set<String> drift = mainDriftByBase.getOrDefault(pr.baseCommit(), Set.of());
+            Set<String> drift = mainDriftByBase.get(pr.baseCommit());
             if (!drift.isEmpty()) {
                 if (hasUncoveredNewBehavior) {
                     // New test, newly established task membership, or changed task env while main
@@ -244,7 +270,7 @@ public final class MergeQueueVerifier {
             }
 
             // Provably disjoint from main drift AND all other PRs -> REUSE PR PROOF (0 re-runs!)
-            reused.add(testId);
+            if (!mustRun.contains(testId)) reused.add(testId);
         }
 
         // Also check any PR's delta colliding directly with another PR's delta on an atom with unindexed tests

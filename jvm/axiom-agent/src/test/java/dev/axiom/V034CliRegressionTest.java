@@ -789,7 +789,7 @@ class V034CliRegressionTest {
 
     /** A golden store whose tests are all unsealed, so every one of them is selected. */
     private static Path golden(Path temp, String... testIds) throws Exception {
-        StringBuilder sb = new StringBuilder("#AXIOM-GOLDEN-V1\n");
+        StringBuilder sb = new StringBuilder("#AXIOM-GOLDEN-V3 0 " + testIds.length + "\n");
         for (String id : testIds) sb.append("T\t").append(id).append("\t1\t0\t1000\t\n");
         Path golden = Files.createTempFile(temp, "golden", ".axg");
         Files.writeString(golden, sb.toString(), StandardCharsets.UTF_8);

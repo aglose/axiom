@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# A rollout gate on a real two-module project. Compare prepared rows, runnable
+# tests and test outcomes for a leaf edit, with exactly the same source tree.
+set -euo pipefail
+root=$PWD
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export AXIOM_HOME=$root
+cli="$root/crates/axiom-cli/target/debug/axiom"
+source scripts/action-fallback.sh
+cd "$tmp"
+git init -q
+echo "include 'left', 'right'" > settings.gradle
+printf 'build/\n.gradle/\n.axiom/\n' > .gitignore
+cat > build.gradle <<'GRADLE'
+subprojects {
+    apply plugin: 'java'
+    repositories { mavenCentral() }
+    dependencies { testImplementation 'junit:junit:4.13.2' }
+}
+GRADLE
+mkdir .axiom
+for project in left right; do
+  mkdir -p "$project/src/test/java/$project"
+  cat > "$project/src/test/java/$project/RateTest.java" <<JAVA
+package $project;
+public class RateTest {
+  @org.junit.Test public void verify() { org.junit.Assert.assertEquals(1, 1); }
+}
+JAVA
+done
+git add .
+git -c user.name=CI -c user.email=ci@example.com commit -qm base
+base=$(git rev-parse HEAD)
+test_scope=':left:test :right:test'
+prepare() {
+  local manifest=$1 scope=$2
+  shift 2
+  gradle -I "$root/gradle/axiom-export.init.gradle.kts" "-Daxiom.manifest=$tmp/.axiom/$manifest" \
+    "-Daxiom.export.tasks=$scope" --console=plain "$@"
+}
+prepare base "$test_scope" -I "$root/gradle/axiom-graph.init.gradle.kts" "-Daxiom.graph.file=$tmp/.axiom/graph" \
+  testClasses axiomExportClasspath axiomExportGraph
+sed 's/(1, 1)/(2, 2)/' left/src/test/java/left/RateTest.java > .axiom/changed
+mv .axiom/changed left/src/test/java/left/RateTest.java
+git -c user.name=CI -c user.email=ci@example.com commit -qam edit
+"$cli" stage1 --repo . --base "$base" --baseline-manifest .axiom/base --graph .axiom/graph \
+  --plan-out .axiom/plan --gradle-tasks-out .axiom/tasks --reused-manifest-out .axiom/scoped
+scope=$(valid_plan .axiom/plan .axiom/tasks .axiom/scoped "$test_scope")
+[[ "$scope" == :left:test && $(cat .axiom/tasks) == :left:axiomExportClasspath ]]
+prepare scoped "$scope" :left:axiomExportClasspath
+printf 'left.RateTest#verify\nright.RateTest#verify\n' > .axiom/tests
+run() {
+  "$cli" run --manifest ".axiom/$1" --tests @.axiom/tests --metrics-out ".axiom/$1.metrics"
+  grep -E '^(passed|failed|skipped)=' ".axiom/$1.metrics" > ".axiom/$1.outcomes"
+  grep -Fxq passed=2 ".axiom/$1.outcomes"
+}
+run scoped
+prepare full "$test_scope" testClasses axiomExportClasspath
+diff <(sort .axiom/scoped) <(sort .axiom/full)
+run full
+cmp .axiom/scoped.outcomes .axiom/full.outcomes

@@ -149,6 +149,13 @@ public final class AxiomProbes {
 
     private static volatile Path outputFile = null;
     private static volatile String taskDir = null;
+    private static volatile int captureVersion;
+
+    /** Set by the transformer, so an old agent paired with a new boot jar cannot upgrade a capture. */
+    public static void configureCaptureVersion(int version) {
+        captureVersion = version;
+    }
+
     private static volatile String taskName = null;
     /** Active recorder capability version registered by the running agent (0 if unregistered/legacy). */
     private static volatile int recorderCapabilityVersion = 0;
@@ -402,6 +409,22 @@ public final class AxiomProbes {
             }
             Arrays.sort(out);
             return out;
+        }
+    }
+
+    // The JVM treats a transformer exception like returning null. Persist a failure
+    // in the stream itself, even if the class loads between tests or after the last one.
+    public static void transformFailed(String className) {
+        Path out = outputFile;
+        String reason = "TRANSFORM_FAILED:" + className;
+        recordTaint(reason);
+        if (out == null) return;
+        synchronized (IO_LOCK) {
+            try {
+                append(out, "{\"capture_error\":\"" + escapeJson(reason) + "\"}\n");
+            } catch (IOException error) {
+                System.err.println("[axiom] Cannot invalidate capture " + out + ": " + error);
+            }
         }
     }
 
@@ -1452,10 +1475,24 @@ public final class AxiomProbes {
         return sb.toString();
     }
 
+    /** Only a regular file with default link semantics can use a content witness. */
+    public static void recordRegularFileCheck(Path path, java.nio.file.LinkOption[] options, String site) {
+        try {
+            if (options != null && options.length == 0 && path != null
+                    && path.getClass().getName().startsWith("sun.nio.fs.")
+                    && java.nio.file.Files.isRegularFile(path) && java.nio.file.Files.isReadable(path)
+                    && path.toAbsolutePath().equals(path.toRealPath())) {
+                recordFileRead(path, site);
+                return;
+            }
+        } catch (Exception ignored) { }
+        recordTaint("FILESYSTEM_METADATA:" + site);
+    }
+
     /**
      * A file read; {@code pathLike} is the {@code String}, {@code File} or {@code Path} handed to
-     * the read call. Files under {@code java.io.tmpdir} are scratch files the test (or its
-     * fixtures) wrote and are not a dependency.
+     * the read call. A temporary directory can contain a checkout or a shared input.
+     * Let snapshot decide whether this file can be tracked.
      */
     public static void recordFileRead(Object pathLike, String site) {
         try {
@@ -1496,14 +1533,29 @@ public final class AxiomProbes {
                 recordTaint("ARCHIVE_ENUMERATION:" + site);
                 return;
             }
-            String tmp = System.getProperty("java.io.tmpdir");
-            if (tmp != null && !tmp.isEmpty() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize())) {
-                return;
-            }
             // normalize() takes "link/.." away without following the link: that can be another file than
             // the one read, and its content must not vouch for the test
             boolean exact = abs.equals(file.toPath().toAbsolutePath());
-            addLookup("FILE", abs.toString(), exact && isMachineDescription(abs.toString()) ? digestOf(abs) : "", site);
+            if (!exact) {
+                recordTaint("FILESYSTEM_READ:" + site);
+                return;
+            }
+            String tmp = System.getProperty("java.io.tmpdir");
+            boolean temporary = tmp != null && !tmp.isBlank() && abs.startsWith(Path.of(tmp).toAbsolutePath().normalize());
+            String observed = "";
+            if (temporary || isMachineDescription(abs.toString())) {
+                // A shared fixture can be changed or removed by another class before snapshot.
+                if (temporary && java.nio.file.Files.exists(abs) && java.nio.file.Files.size(abs) > 8 * 1024 * 1024) {
+                    recordTaint("FILESYSTEM_READ:" + site);
+                    return;
+                }
+                observed = digestOf(abs);
+                if (observed.isEmpty()) {
+                    recordTaint("FILESYSTEM_READ:" + site);
+                    return;
+                }
+            }
+            addLookup("FILE", abs.toString(), observed, site);
         } catch (Throwable t) {
             recordTaint("FILESYSTEM_READ:" + site);
         }
@@ -1735,6 +1787,7 @@ public final class AxiomProbes {
         Collections.sort(staticWrites);
         List<String> atoms = Arrays.asList(result.atoms);
         List<String> taints = new ArrayList<>(Arrays.asList(result.taints));
+        if (Boolean.getBoolean("axiom.alwaysRun")) taints.add("EXTERNAL_STATE");
         if (nothingOwn && result.atoms.length > 0) taints.add("NOTHING_RECORDED");
         writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites,
                 Arrays.asList(result.lookups), atoms);
@@ -2008,6 +2061,9 @@ public final class AxiomProbes {
         if (observingArchUnit && !loadedArchUnit && cumulative && recorderCapabilityVersion >= 2) {
             sb.append(",\"archunit_absent\":true");
         }
+        sb.append(",\"capture_v\":").append(captureVersion);
+        if (cumulative) sb.append(",\"cumulative\":true");
+        if (concurrentPlan) sb.append(",\"parallel\":true");
         int capV = recorderCapabilityVersion;
         if (capV > 0) {
             sb.append(",\"rec_v\":").append(capV);

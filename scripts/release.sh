@@ -220,6 +220,10 @@ cmd_bump() {
   perl -pi -e 's{releases/download/v[0-9][0-9A-Za-z.-]*/axiom-v[0-9][0-9A-Za-z.-]*?-(aarch64|x86_64)}{releases/download/v$ENV{NEW}/axiom-v$ENV{NEW}-$1}g; s{aglose/axiom\@v[0-9][0-9A-Za-z.-]*}{aglose/axiom\@v$ENV{NEW}}g' "${latest[@]}"
   perl -pi -e "s{^(    default: )'v[0-9][0-9A-Za-z.-]*'\$}{\$1'v\$ENV{NEW}'}" action.yml
 
+  # A release cannot embed its own commit SHA. Pin the reviewed pre-bump
+  # action and pass the new CLI version explicitly in the reusable workflow.
+  python3 scripts/check-distribution.py --pin "$(git rev-parse HEAD)" || die "could not pin promotion"
+
   local cl=website/pages/changelog.md
   if ! grep -qx "## v$new" "$cl"; then
     perl -0pi -e 's/(\n# Changelog\n\n)/$1## v$ENV{NEW}\n\n### TODO headline\n- TODO: one bullet per change, bold lead, what it fixes or measures.\n\n---\n\n/' "$cl"
@@ -238,6 +242,7 @@ cmd_bump() {
 }
 
 cmd_check() {
+  python3 scripts/check-distribution.py --release || die "distribution checks failed"
   local test=1; [ "${1:-}" = "--no-test" ] && test=0
   local v; v="$(cargo_version "")"
   [ "$(main_version "")" = "$v" ] || die "main.rs VERSION is $(main_version ""), Cargo.toml $v"
@@ -386,6 +391,7 @@ cmd_autotag() {
   done
   local sec; sec="$(changelog_section HEAD "$v")"
   [ -n "$sec" ] && ! grep -q TODO <<<"$sec" || die "website/pages/changelog.md has no finished ## $tag section"
+  python3 scripts/check-distribution.py --release || die "distribution checks failed"
   local bot='github-actions[bot]' mail='41898282+github-actions[bot]@users.noreply.github.com'
   GIT_COMMITTER_NAME="$bot" GIT_COMMITTER_EMAIL="$mail" git tag -a "$tag" -m "Release $tag" HEAD
   git push -q origin "refs/tags/$tag:refs/tags/$tag" >&2

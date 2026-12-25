@@ -106,8 +106,57 @@ fi
   IN_MODE=promote IN_TARGET='' CACHE_PATH=.axiom/promote-demo bash "$GITHUB_ACTION_PATH/scripts/promote-action.sh"
   grep -Fxq 'demo.Third#added' .axiom/promote-demo/inventory
   [[ $(tail -1 "$GITHUB_OUTPUT") == full-capture=false ]]
+  # shellcheck disable=SC2030
+  export IN_MODE=promote IN_TARGET='' CACHE_PATH=.axiom/promote-demo
+  promote() { bash "$GITHUB_ACTION_PATH/scripts/promote-action.sh"; }
+  # Simulate a second worker whose exact parent has not finished publishing.
+  # Its independent seed must agree with the incremental result.
+  CACHE_PATH=.axiom/concurrent CACHE_HIT=false promote
+  cmp .axiom/concurrent/inventory "$CACHE_PATH/inventory"
+  [[ $(tail -1 "$GITHUB_OUTPUT") == full-capture=true ]]
+  # The independently captured store and the incremental one must both find a new failure.
+  sed 's/void added() {}/void added() { throw new AssertionError(); }/' src/test/java/demo/Third.java > third.tmp
+  mv third.tmp src/test/java/demo/Third.java
+  gradle --console=plain -I "$(axiom path export-init)" "-Daxiom.manifest=$tmp/check.tsv" \
+    -Daxiom.export.tasks=test testClasses axiomExportClasspath
+  for store in promote-demo concurrent; do
+    axiom select --repo . --golden ".axiom/$store/golden.axb" --manifest "$tmp/check.tsv" --out "$tmp/$store.ids"
+    grep -Fxq 'demo.Third#added' "$tmp/$store.ids"
+  done
+  cmp "$tmp/concurrent.ids" "$tmp/promote-demo.ids"
+  git show HEAD:src/test/java/demo/Third.java > src/test/java/demo/Third.java
+  PARENT=$GITHUB_SHA
+  git rm -q src/test/java/demo/Third.java
+  git commit -qm removal
+  GITHUB_SHA=$(git rev-parse HEAD)
+  promote
+  [[ $(tail -1 "$GITHUB_OUTPUT") == full-capture=true ]]
+  [[ $(wc -l < "$CACHE_PATH/inventory") == 2 ]]
+  cp "$CACHE_PATH/inventory" expected
+  PARENT=$GITHUB_SHA
+  git commit --allow-empty -qm recovery
+  GITHUB_SHA=$(git rev-parse HEAD)
+  # No output may be published when a full capture fails.
+  cp "$CACHE_PATH/checksums" prior
+  echo 'invalid' >> src/test/java/demo/First.java
+  if IN_FULL_SUITE=true promote; then exit 1; fi
+  cmp prior "$CACHE_PATH/checksums"
+  [[ $(cat "$CACHE_PATH/revision") == "$PARENT" ]]
+  git show HEAD:src/test/java/demo/First.java > src/test/java/demo/First.java
+  echo corrupted > "$CACHE_PATH/golden.axb"
+  promote
+  grep -q '^diagnostic=' "$GITHUB_OUTPUT"
+  [[ $(tail -1 "$GITHUB_OUTPUT") == full-capture=true ]]
+  cmp expected "$CACHE_PATH/inventory"
+  PARENT=$GITHUB_SHA
+  git commit --allow-empty -qm forced
+  GITHUB_SHA=$(git rev-parse HEAD)
+  IN_FULL_SUITE=true promote
+  [[ $(tail -1 "$GITHUB_OUTPUT") == full-capture=true ]]
+  cmp expected "$CACHE_PATH/inventory"
 )
 if [[ "$modes" == promote ]]; then exit 0; fi
+CACHE_PATH=.axiom/apksim-promote-demo
 GITHUB_SHA=$(git rev-parse HEAD)
 # A missing APK pair forces a full run. Its XML is the inventory.
 rm -f app/build/outputs/apk/debug/app.apk
