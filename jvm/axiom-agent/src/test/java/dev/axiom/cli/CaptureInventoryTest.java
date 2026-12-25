@@ -385,7 +385,7 @@ class CaptureInventoryTest {
         assertEquals(java.util.Set.of("p.RateSpec"), spock.unrecordedClasses());
         var error = assertThrows(IOException.class, () -> reconcile(List.of("+p.A#t"), "SUCCESS p.A#t",
                 "SUCCESS p.NgTest#a", "SUCCESS p.NgTest#b", "SUCCESS p.A#u"));
-        for (String part : List.of("3 test(s) in task test of /rates", "p.NgTest#a", "p.NgTest#b", "p.A#u", "plain Gradle")) {
+        for (String part : List.of("3 test(s) in task test of /rates", "p.NgTest#a", "p.NgTest#b", "p.A#u", "run it without Axiom")) {
             assertTrue(error.getMessage().contains(part), error.getMessage());
         }
     }
