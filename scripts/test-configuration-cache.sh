@@ -6,7 +6,7 @@ root=$PWD
 mkdir -p work/configuration-test/src/test/java
 cd work/configuration-test
 echo "rootProject.name = 'cache-demo'" > settings.gradle
-echo "plugins { id 'java' }" > build.gradle
+echo "plugins { id 'java' }; test { environment 'RATE', '1' }" > build.gradle
 echo "class RateTable {}" > src/test/java/RateTable.java
 build() {
   rm -f classpaths.tsv build-status
@@ -16,9 +16,11 @@ build() {
     -Daxiom.export.tasks=:test testClasses axiomExportClasspath | tee build.log
   [[ -s classpaths.tsv && -s build-status ]]
   grep -Fq "$1" build.log
+  [[ -s classpaths.tsv.env ]] # RATE still reaches the workers
 }
 case "$1" in
-  seed) build "Configuration cache entry stored" ;;
+  # A variable that the other machine does not have. The entry has to fit there all the same
+  seed) AXIOM_TEST_FIRST_MACHINE=1 build "Configuration cache entry stored" ;;
   restore)
     build "Reusing configuration cache"
     echo "// build logic changed" >> build.gradle

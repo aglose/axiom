@@ -120,6 +120,17 @@ class AxiomEngineCheck {
     }.map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
 }
 
+// System.getenv() while configuring makes every variable an input of the configuration cache. CI
+// machines differ in variables no build uses, so an entry stored by one job never fit another. This
+// copy is not an input. A task that drops inherited variables still reads all of them the tracked way,
+// because which ones it drops depends on the machine.
+class AxiomHostEnvironment {
+    fun compareWith(taskEnv: Map<String, Any?>): Map<String, String> {
+        val host = HashMap(ProcessBuilder().environment())
+        return if (taskEnv.keys.containsAll(host.keys)) host else System.getenv()
+    }
+}
+
 // A short name may be present in only one of many projects. Check requests once all the
 // exports have run, without reaching into other projects from an isolated project.
 abstract class AxiomExportScope : org.gradle.api.services.BuildService<AxiomExportScope.Params>, AutoCloseable {
@@ -459,11 +470,11 @@ gradle.lifecycle.beforeProject {
         heads.set(project.provider { matched.map { t -> "$modPath\t${t.name}\t$modDir" } })
         envOverrideLines.set(
             project.provider {
-                val hostEnv = System.getenv()
                 val enc = java.util.Base64.getEncoder()
                 matched.map { t ->
                     try {
                         val taskEnv = t.environment
+                        val hostEnv = AxiomHostEnvironment().compareWith(taskEnv)
                         val overrides = java.util.TreeMap<String, String?>()
                         for ((k, v) in taskEnv) {
                             val vs = v?.toString() ?: ""
@@ -612,8 +623,8 @@ gradle.lifecycle.beforeProject {
                     try {
                         // Hash only task-configured environment overrides (diff vs process env)
                         // using an opaque SHA-256 digest so CI secrets are never written to the manifest.
-                        val hostEnv = System.getenv()
                         val taskEnv = t.environment
+                        val hostEnv = AxiomHostEnvironment().compareWith(taskEnv)
                         val overrides = java.util.TreeMap<String, String>()
                         for ((k, v) in taskEnv) {
                             val vs = v?.toString()

@@ -62,7 +62,7 @@ if [[ -n "${AXIOM_TASK_LIST:-}" ]]; then
   exit 0
 fi
 if [[ -n "${BAD_SCOPE:-}" && "$*" == *"-Daxiom.export.tasks=$BAD_SCOPE" ]]; then
-  echo "[axiom] No enabled Gradle Test task exported for [$BAD_SCOPE]"
+  echo "[axiom] -Daxiom.export.tasks names no enabled Gradle Test task: [$BAD_SCOPE]"
   exit 1
 fi
 if [[ "$*" == *--rerun-tasks* ]]; then
