@@ -1,6 +1,6 @@
 # Evidence: what we measured, and what it does not show
 
-Measured on 2026-12-25 with the development version after v0.11.0 (each report names its commit) on one shared Mac: Apple M4 Pro, 12 CPUs, 24 GiB, macOS 26.1, Oracle JDK 17.0.11, Gradle 8.14.2. Other work ran on the machine at the same time, so read the times as rough. Older results are in [BENCHMARKS.md](BENCHMARKS.md) and [Selection Model & Limits](../website/pages/soundness.md).
+Measured on 2026-12-25 with the code that became v0.12.0, before its last changes (each report names its commit) on one shared Mac: Apple M4 Pro, 12 CPUs, 24 GiB, macOS 26.1, Oracle JDK 17.0.11, Gradle 8.14.2. Other work ran on the machine at the same time, so read the times as rough. Older results are in [BENCHMARKS.md](BENCHMARKS.md) and [Selection Model & Limits](../website/pages/soundness.md).
 
 ## 1. Does a failing test go unselected?
 

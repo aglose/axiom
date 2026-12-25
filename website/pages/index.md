@@ -61,7 +61,7 @@ axiom replay --repo . --commits 50
 
 -   **Zero build-file changes**
 
-    Attach stateless Gradle init scripts via `-I "$(axiom path shadow-init)"`. Works with Gradle Configuration Cache and Isolated Projects across JUnit 4, JUnit 5, and Robolectric 4.x test tasks.
+    Attach stateless Gradle init scripts via `-I "$(axiom path shadow-init)"`. Works with Gradle Configuration Cache and Isolated Projects across JUnit 4, JUnit 5, Robolectric 4.x, TestNG, Spock and Kotest test tasks. [Maven](maven.md) support is experimental.
 
     [Quick start →](quickstart.md)
 
@@ -73,7 +73,7 @@ axiom replay --repo . --commits 50
 
 -   **Flexible execution (`AxiomRunner` or Gradle)**
 
-    Run selected JUnit 4/5 and Robolectric tests directly in memory-aware forked workers (`axiom run`), a warm local daemon (`axiom daemon`), or inside Gradle via `axiom-filter.init.gradle.kts` when you need JUnit XML/HTML reports or Gradle test filters.
+    Run selected JUnit 4/5 and Robolectric tests directly in memory-aware forked workers (`axiom run`), a warm local daemon (`axiom daemon`), or inside Gradle via `axiom-filter.init.gradle.kts` when you need HTML reports, coverage, TestNG or Gradle's test filters.
 
     [CLI reference →](cli-reference.md)
 
@@ -96,8 +96,8 @@ axiom replay --repo . --commits 50
 | Area | What Axiom does | Important limits |
 |---|---|---|
 | **Test frameworks** | Hooks JUnit 4 (including Robolectric 4.x) and JUnit 5 / JUnit Platform; `axiom run` runs JUnit 4/5, Robolectric, and ArchUnit `@ArchTest` fields. TestNG, Spock and Kotest are selected by class | `axiom run` does not run TestNG: use the Gradle filter script. Other engines (jqwik, Cucumber) run in full |
-| **Task filters & reports** | `axiom run` honors `Test.exclude` and JUnit Platform tag/engine filters; writes console logs, `--reconcile-out` TSV, and `--metrics-out` | Does not enforce Gradle `Test.include`, `TestFilter`, JUnit 4 categories, closure `Spec`s, or write JUnit XML/HTML reports — use Gradle + `axiom-filter.init.gradle.kts` when needed |
-| **Risk of missed changes** | Tracks bytecode, `<clinit>`, `by lazy`, static writes, per-key XML resources, task classpaths, and hooked file/reflection/service lookups; flags some unresolved lookups | Unmodeled file APIs, uninstrumented reflection/proxies, external state (DB, network, `java.io.tmpdir`, clocks), and untaken timing branches can still be missed |
+| **Task filters & reports** | `axiom run` honors `Test.exclude` and JUnit Platform tag/engine filters; writes console logs, JUnit XML (`--junit-xml`), `--reconcile-out` TSV, and `--metrics-out` | Does not enforce Gradle `Test.include`, `TestFilter`, JUnit 4 categories, closure `Spec`s, and writes no HTML or coverage reports — use Gradle + `axiom-filter.init.gradle.kts` when needed |
+| **Risk of missed changes** | Tracks bytecode, `<clinit>`, `by lazy`, static writes, per-key XML resources, task classpaths, and hooked file/reflection/service lookups; flags some unresolved lookups | Unmodeled file APIs, annotations read by reflection without a proxy, external state (DB, network, `java.io.tmpdir`, clocks), and untaken timing branches can still be missed |
 | **Recommended CI rollout** | Validate with `axiom verify` in Shadow Mode alongside full CI runs before gating PRs | Keep an independent full-suite Gradle job on `main` / nightly (and merge queue if desired) even after enabling PR selection |
 
 ## Architecture
