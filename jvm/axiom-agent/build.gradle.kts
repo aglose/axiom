@@ -8,6 +8,12 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
+// String concatenation through invokedynamic builds its method handles again in every JVM, and Axiom
+// runs in many short ones: the CLI, each worker and each test JVM of a capture.
+tasks.compileJava {
+    options.compilerArgs.add("-XDstringConcat=inline")
+}
+
 dependencies {
     implementation(project(":jvm:axiom-boot"))
     implementation("com.google.code.gson:gson:2.13.2") {
