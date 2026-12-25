@@ -123,7 +123,7 @@ public final class AxiomWorkerMain {
             for (String rawId : testsRaw.split("\n")) {
                 // Never trim: a Kotlin backtick test name may legitimately end in a space
                 if (rawId.isBlank()) continue;
-                TestExecution.Requested spec = TestExecution.parse(rawId);
+                TestExecution.Requested spec = TestExecution.Requested.parseRequest(rawId);
                 if (spec != null) {
                     byClass.computeIfAbsent(spec.className(), k -> new ArrayList<>()).add(spec);
                 }

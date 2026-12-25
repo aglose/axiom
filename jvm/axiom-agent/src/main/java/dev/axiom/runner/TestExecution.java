@@ -32,13 +32,38 @@ public final class TestExecution {
 
     private static final Pattern CLASS_NAME = Pattern.compile("[\\p{L}_$][\\w$\\p{L}]*(?:\\.[\\p{L}_$][\\w$\\p{L}]*)*");
 
+    /** The start of {@link Requested#request} that names the class to run. */
+    private static final Pattern INHERITED = Pattern.compile("(" + CLASS_NAME.pattern() + ")>(?!$)");
+
     /**
      * One requested test: {@code fqcn#method}, a JUnit Platform unique id with its class, or the name of a
      * TestNG class, a Spock spec or a Kotest spec, whose tests are selected together.
+     *
+     * @param className the test class to run
+     * @param nestedClass for a test of a {@code @Nested} class that {@code className} inherits from a superclass
+     *     ({@link NestedClasses}): that nested class, which declares {@code methodName}; otherwise null
      */
-    public record Requested(String className, String methodName, String uniqueId) {
+    public record Requested(String className, String methodName, String uniqueId, String nestedClass) {
+        public Requested(String className, String methodName, String uniqueId) {
+            this(className, methodName, uniqueId, null);
+        }
+
+        /** The id under which the test is recorded. It does not name the class that inherits a nested one. */
         public String id() {
-            return uniqueId != null ? uniqueId : methodName.isEmpty() ? className : className + "#" + methodName;
+            String cls = nestedClass != null ? nestedClass : className;
+            return uniqueId != null ? uniqueId : methodName.isEmpty() ? cls : cls + "#" + methodName;
+        }
+
+        /** What a worker is sent: the id, after the class to run if the id does not name that. */
+        String request() {
+            return nestedClass == null ? id() : className + ">" + id();
+        }
+
+        static Requested parseRequest(String line) {
+            Matcher m = INHERITED.matcher(line);
+            if (!m.lookingAt()) return parse(line);
+            Requested test = parse(line.substring(m.end()));
+            return test == null ? null : new Requested(m.group(1), test.methodName(), null, test.className());
         }
 
         boolean isWholeClass() {
@@ -151,6 +176,10 @@ public final class TestExecution {
             boolean hasJunit4 = hasClass(cl, "org.junit.runner.JUnitCore")
                     && (hasJunit4Tests(testClass) || runWith || isJunit3Class(testClass));
             boolean hasJunitPlatform = hasClass(cl, "org.junit.platform.launcher.core.LauncherFactory");
+            if (!hasJunitPlatform && specs.stream().anyMatch(s -> s.nestedClass() != null)) {
+                throw new IllegalStateException("only the JUnit Platform can run an inherited @Nested class, and its launcher"
+                        + " (junit-platform-launcher) is not on the test runtime classpath");
+            }
 
             // A class with JUnit 4 tests (even with @RunWith) may have Jupiter tests too (a class
             // half migrated, or one that extends a JUnit 4 base class): those run on the JUnit
@@ -207,10 +236,14 @@ public final class TestExecution {
      * half of the class counts.
      */
     private static int[] engines(Class<?> testClass, List<Requested> specs) {
-        if (!hasJupiterTests(testClass)) return null;
+        if (!hasJupiterTests(testClass) && specs.stream().noneMatch(s -> s.nestedClass() != null)) return null;
         boolean junit3 = isJunit3Class(testClass);
         int[] out = new int[specs.size()];
         for (int i = 0; i < out.length; i++) {
+            if (specs.get(i).nestedClass() != null) {
+                out[i] = ON_PLATFORM;
+                continue;
+            }
             List<Method> named = methodsNamed(testClass, specs.get(i).methodName());
             if (named.isEmpty()) named = methodsNamed(testClass, bareName(specs.get(i).methodName()));
             int on = 0;
@@ -520,6 +553,7 @@ public final class TestExecution {
         boolean[] gone = new boolean[n];
         Set<String> uniqueIds = new java.util.LinkedHashSet<>();
         Set<Method> methods = new java.util.LinkedHashSet<>();
+        List<Object> nestedMethods = new ArrayList<>();
         for (int i = 0; i < n; i++) {
             Requested spec = specs.get(i);
             if (spec.uniqueId() != null) {
@@ -529,14 +563,19 @@ public final class TestExecution {
             if (isArchUnit || spec.isWholeClass()) continue;
             // Recorded ids carry the method name only (MethodSource.getMethodName()), so select
             // the reflected Method: a by-name selector only finds methods without parameters.
-            List<Method> named = methodsNamed(testClass, spec.methodName());
-            if (named.isEmpty()) named = methodsNamed(testClass, bareName(spec.methodName()));
+            List<List<Class<?>>> ways = spec.nestedClass() == null ? List.of() : waysTo(testClass, spec.nestedClass());
+            Class<?> declaring = spec.nestedClass() == null ? testClass : ways.isEmpty() ? null : last(ways.get(0));
+            List<Method> named = declaring == null ? List.of() : methodsNamed(declaring, spec.methodName());
+            if (named.isEmpty() && declaring != null) named = methodsNamed(declaring, bareName(spec.methodName()));
             if (named.isEmpty()) gone[i] = true;
-            else methods.addAll(named);
+            else if (spec.nestedClass() == null) methods.addAll(named);
+            else for (List<Class<?>> way : ways) for (Method m : named) nestedMethods.add(p.nestedMethod(way, m));
         }
         // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
         boolean wholeClass = isArchUnit || anyOf(gone) || specs.stream().anyMatch(Requested::isWholeClass);
         List<Object> baseSelectors = wholeClass ? p.classAnd(testClass, uniqueIds) : p.selectors(testClass, uniqueIds, methods);
+        // A class that runs whole runs its nested classes too
+        if (!wholeClass) baseSelectors.addAll(nestedMethods);
 
         Object request = p.request(baseSelectors);
         Object plan;
@@ -630,6 +669,7 @@ public final class TestExecution {
                 if (!gone[i]) continue;
                 tally.outcomes[i] = standIn;
                 if (!isArchUnit) goneNames.add(specs.get(i).uniqueId() != null || specs.get(i).isWholeClass()
+                                || specs.get(i).nestedClass() != null
                         ? specs.get(i).id() : specs.get(i).methodName());
             }
             if (!goneNames.isEmpty() && standIn != null && CLASS.equals(standIn.kind())) {
@@ -647,6 +687,41 @@ public final class TestExecution {
             tally.failures.add(testClass.getName() + " -> JUnit Platform discovered 0 tests for "
                     + n + " requested id(s), first: " + specs.get(0).id());
         }
+    }
+
+    private static Class<?> last(List<Class<?>> way) {
+        return way.get(way.size() - 1);
+    }
+
+    /** Each way from {@code testClass} to the nested class, both included. See {@link NestedClasses}. */
+    private static List<List<Class<?>>> waysTo(Class<?> testClass, String nestedClass) throws ClassNotFoundException {
+        ClassLoader cl = testClass.getClassLoader();
+        List<List<Class<?>>> out = new ArrayList<>();
+        for (NestedClasses.Way way : NestedClasses.ways(testClass.getName(), name -> typeOf(cl, name))) {
+            if (!way.last().equals(nestedClass)) continue;
+            List<Class<?>> classes = new ArrayList<>();
+            classes.add(testClass);
+            for (String name : way.nested()) classes.add(Class.forName(name, false, cl));
+            out.add(classes);
+        }
+        return out;
+    }
+
+    private static NestedClasses.Type typeOf(ClassLoader cl, String name) {
+        Class<?> c;
+        try {
+            c = Class.forName(name, false, cl);
+        } catch (ClassNotFoundException | LinkageError unreadable) {
+            return null;
+        }
+        List<String> inner = new ArrayList<>();
+        for (Class<?> member : c.getDeclaredClasses()) {
+            if (!java.lang.reflect.Modifier.isStatic(member.getModifiers())) inner.add(member.getName());
+        }
+        boolean isInner = c.getEnclosingClass() != null
+                && (!c.isMemberClass() || !java.lang.reflect.Modifier.isStatic(c.getModifiers()));
+        return new NestedClasses.Type(
+                c.getModifiers(), c.getSuperclass() == null ? null : c.getSuperclass().getName(), inner, isInner);
     }
 
     private static boolean anyOf(boolean[] flags) {
@@ -826,6 +901,13 @@ public final class TestExecution {
             List<Object> out = new ArrayList<>();
             for (String id : uniqueIds) out.add(selectUniqueId.invoke(null, id));
             return out;
+        }
+
+        /** @param way the classes from the test class to the nested class that has the method */
+        Object nestedMethod(List<Class<?>> way, Method method) throws Exception {
+            return cl.loadClass("org.junit.platform.engine.discovery.DiscoverySelectors")
+                    .getMethod("selectNestedMethod", List.class, Class.class, Method.class)
+                    .invoke(null, way.subList(0, way.size() - 1), last(way), method);
         }
 
         /** Set while the Jupiter half of a class that has JUnit 4 tests too runs. */
@@ -1192,6 +1274,15 @@ public final class TestExecution {
             }
             String name = spec.methodName();
             String bare = bareName(name);
+            if (spec.nestedClass() != null) {
+                for (Node node : nodes.values()) {
+                    if (spec.nestedClass().equals(node.sourceClass) && node.sourceName != null
+                            && (node.sourceName.equals(name) || node.sourceName.equals(bare))) {
+                        out.add(node.uid);
+                    }
+                }
+                return out;
+            }
             // A row of a JUnit 4 parameterized test (t[1], run by the vintage engine) is the row
             // itself when the run has it, not every row of its method
             Set<String> row = new java.util.LinkedHashSet<>();

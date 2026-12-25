@@ -81,6 +81,8 @@ public final class TaskEnvironments {
     public static final String TASK_PREFIX = "TASK:";
     public static final String TASK_RES_PREFIX = "TASK_RES:";
     public static final String TMEM_PREFIX = "TMEM:";
+    /** {@code HEIR:<task>|<test class>|<test>}: the test class inherits the {@code @Nested} class of the test. */
+    public static final String HEIR_PREFIX = "HEIR:";
     public static final String TENV_TASK_PREFIX = "TENV_TASK|";
     public static final String TENV_ENTRY_PREFIX = "TENV_ENTRY|";
     /** Digest of an empty {@code cbytesMd} stream (every packaged/directory class matched a unique loose copy). */
@@ -305,6 +307,7 @@ public final class TaskEnvironments {
                 && (atomKey.startsWith(TASK_PREFIX)
                         || atomKey.startsWith(TASK_RES_PREFIX)
                         || atomKey.startsWith(TMEM_PREFIX)
+                        || atomKey.startsWith(HEIR_PREFIX)
                         || atomKey.startsWith(TENV_TASK_PREFIX)
                         || atomKey.startsWith(TENV_ENTRY_PREFIX));
     }
@@ -417,6 +420,17 @@ public final class TaskEnvironments {
      */
     public static String membershipAtomKey(String taskAtomKey, String testId) {
         return TMEM_PREFIX + taskAtomKey.substring(TASK_PREFIX.length()) + "|" + testId;
+    }
+
+    /** Like {@link #membershipAtomKey}, for a test that {@code testClass} runs under the name of another class. */
+    public static String heirAtomKey(String taskAtomKey, String testClass, String testId) {
+        return HEIR_PREFIX + taskAtomKey.substring(TASK_PREFIX.length()) + "|" + testClass + "|" + testId;
+    }
+
+    /** The {@code {test class, test id}} of a {@link #heirAtomKey}. */
+    public static String[] heirOf(String heirAtomKey) {
+        String[] parts = heirAtomKey.split("\\|", 3);
+        return new String[] {parts[1], parts[2]};
     }
 
     private static String encodedTaskId(Path realRepo, AxiomRunner.ModuleClasspath row) {

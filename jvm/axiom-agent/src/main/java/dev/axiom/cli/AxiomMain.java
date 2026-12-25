@@ -12,6 +12,8 @@ import dev.axiom.merge.MergeQueueVerifier;
 import dev.axiom.replay.CommitReplayOracle;
 import dev.axiom.runner.AxiomDaemon;
 import dev.axiom.runner.AxiomRunner;
+import dev.axiom.runner.InheritedNested;
+import dev.axiom.runner.NestedClasses;
 import dev.axiom.runner.Reconciliation;
 import dev.axiom.select.ManifestReusePlanner;
 import dev.axiom.select.Stage1Selector;
@@ -662,6 +664,12 @@ public final class AxiomMain {
         if (classes.isEmpty()) return;
         Set<String> forgotten = new HashSet<>();
         atoms.keySet().removeIf(key -> {
+            if (key.startsWith(TaskEnvironments.HEIR_PREFIX)) {
+                String[] heir = TaskEnvironments.heirOf(key);
+                boolean own = classIn(heir[0], classes) != null;
+                if (own) forgotten.add(heir[0]);
+                return own || classIn(heir[1], classes) != null;
+            }
             String id = key.startsWith("TDECL:") ? key.substring("TDECL:".length())
                     : key.startsWith(TaskEnvironments.TMEM_PREFIX) ? key.substring(key.indexOf('|') + 1) : null;
             String cls = id == null ? null : classIn(id, classes);
@@ -1202,6 +1210,9 @@ public final class AxiomMain {
      * Computes per-method {@code TMEM:<taskId>|<testId> -> <discoveryHash>} atoms for every
      * runnable test method (direct, inherited from abstract bases/interfaces, nested, or witnessed)
      * across {@code manifestRows}. Used identically by both {@code snapshot} and {@code select}.
+     *
+     * <p>The id of a test in a {@code @Nested} class does not name the class that runs it. So each class that
+     * inherits such a test has a {@code HEIR:} atom for it as well.
      */
     private static Map<String, String> computeTaskMemberships(
             Map<String, String> atoms,
@@ -1261,7 +1272,9 @@ public final class AxiomMain {
                     effectiveTests.addAll(info.inheritedMethodDigests().keySet());
                     // One id for a TestNG class, a Spock spec or a Kotest spec
                     if (info.selectedByClass()) effectiveTests.add(className);
-                    if (effectiveTests.isEmpty()) return List.<Map.Entry<String, String>>of();
+                    List<Map.Entry<String, String>> heirs = hierarchy.inheritedNested(
+                            className, work.loc().classFile(), work.taskAtomKey(), work.row());
+                    if (effectiveTests.isEmpty()) return heirs;
 
                     // Enclosing outer class H: and composed meta-annotation chain (covers @Tag/@Disabled/
                     // composed meta-annotations/@EnabledIfEnvironmentVariable on enclosing classes of @Nested tests)
@@ -1285,7 +1298,8 @@ public final class AxiomMain {
                     }
                     String classCtxStr = classContext.toString();
 
-                    List<Map.Entry<String, String>> rowsOut = new ArrayList<>(effectiveTests.size());
+                    List<Map.Entry<String, String>> rowsOut = new ArrayList<>(effectiveTests.size() + heirs.size());
+                    rowsOut.addAll(heirs);
                     for (String tid : effectiveTests) {
                         String tdecl = atoms.get("TDECL:" + tid);
                         String dirMeta = info.directMethodDigests().get(tid);
@@ -1378,14 +1392,23 @@ public final class AxiomMain {
             }
         }
 
+        // A class that no longer inherits a nested test: the classes that still do must run it again
+        Set<String> notInherited = new TreeSet<>();
+        for (String key : dev.axiom.hash.AscendingMaps.keysWithPrefix(goldenAtoms, TaskEnvironments.HEIR_PREFIX)) {
+            if (key.startsWith(TaskEnvironments.HEIR_PREFIX) && !tmemAtoms.containsKey(key)) {
+                notInherited.add(TaskEnvironments.heirOf(key)[1]);
+            }
+        }
+
         for (Map.Entry<String, String> e : tmemAtoms.entrySet()) {
             String memKey = e.getKey();
             String curHash = e.getValue();
-            String rest = memKey.substring(TaskEnvironments.TMEM_PREFIX.length());
+            boolean heir = memKey.startsWith(TaskEnvironments.HEIR_PREFIX);
+            String rest = memKey.substring((heir ? TaskEnvironments.HEIR_PREFIX : TaskEnvironments.TMEM_PREFIX).length());
             int sep = rest.indexOf('|');
             if (sep <= 0 || sep >= rest.length() - 1) continue;
             String taskAtomKey = TaskEnvironments.TASK_PREFIX + rest.substring(0, sep);
-            String tid = rest.substring(sep + 1);
+            String tid = heir ? TaskEnvironments.heirOf(memKey)[1] : rest.substring(sep + 1);
 
             String goldHash = goldenAtoms.get(memKey);
             boolean isNewMember = goldHash == null;
@@ -1395,7 +1418,11 @@ public final class AxiomMain {
             String currentTaskHash = currentAtoms.get(taskAtomKey);
             boolean taskChanged = goldenTaskHash == null || !goldenTaskHash.equals(currentTaskHash);
 
-            if (isNewMember) {
+            // A recorded run of an inherited nested test can be that of another class that inherits it
+            boolean otherHeirs = notInherited.contains(tid)
+                    && (witnessedTasksByTest.getOrDefault(tid, Set.of()).contains(taskAtomKey)
+                            || witnessedTasksByBaseMethod.getOrDefault(tid, Set.of()).contains(taskAtomKey));
+            if (isNewMember || heir && (tmemChanged || envConditional) || otherHeirs) {
                 outTests.add(tid);
                 outReasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEW_TASK_MEMBER:" + taskAtomKey);
             } else if (tmemChanged || taskChanged || envConditional) {
@@ -1456,8 +1483,10 @@ public final class AxiomMain {
                 List<String> interfaces,
                 List<String> classAnnDescs,
                 List<String> classAnnPayloads,
-                List<RawMethod> methods) {
-            static final RawClassMeta EMPTY = new RawClassMeta(0, null, List.of(), List.of(), List.of(), List.of());
+                List<RawMethod> methods,
+                NestedClasses.Type type) {
+            static final RawClassMeta EMPTY = new RawClassMeta(0, null, List.of(), List.of(), List.of(), List.of(),
+                    new NestedClasses.Type(0, null, List.of(), true));
         }
 
         private record AnnotationSummary(boolean isTestMeta, boolean isEnvConditional, String transitiveDigest) {}
@@ -1471,9 +1500,10 @@ public final class AxiomMain {
                 boolean envConditional,
                 Set<String> enginesByClass,
                 Map<String, String> byRunner,
-                boolean hasRunner) {
+                boolean hasRunner,
+                NestedClasses.Type type) {
             static final ParentSummary EMPTY =
-                    new ParentSummary(List.of(), Map.of(), Set.of(), "", false, Set.of(), Map.of(), false);
+                    new ParentSummary(List.of(), Map.of(), Set.of(), "", false, Set.of(), Map.of(), false, null);
         }
 
         record ClassMembershipInfo(
@@ -1769,6 +1799,67 @@ public final class AxiomMain {
                     AxiomCanonicalHasher.sha256Hex16(sb.toString().getBytes(StandardCharsets.UTF_8)), envCond);
         }
 
+        /**
+         * The {@code HEIR:} atoms of a test class: one for each test of a nested class that it gets from a
+         * superclass, of its own or of one of its nested classes. The hash covers what decides whether the class
+         * runs the test: the supertypes and annotations of the class and of the nested classes on the way.
+         */
+        List<Map.Entry<String, String>> inheritedNested(
+                String className, Path classFile, String taskAtomKey, AxiomRunner.ModuleClasspath row) {
+            String host = className.replace('.', '/');
+            Map<String, List<List<String>>> ways = null;
+            for (NestedClasses.Way way : NestedClasses.ways(host, name -> {
+                // Its own nested classes are next to it. They are read anyway, and most classes have no others
+                if (!name.startsWith(host)) return resolveClassSummary(name, row).type;
+                Path file = name.equals(host) ? classFile
+                        : classFile.resolveSibling(name.substring(name.lastIndexOf('/') + 1) + ".class");
+                RawClassMeta raw = parseClassFileCached(file, name);
+                return raw != RawClassMeta.EMPTY ? raw.type : resolveClassSummary(name, row).type;
+            })) {
+                if (!way.inherited()) continue;
+                if (ways == null) ways = new TreeMap<>();
+                ways.computeIfAbsent(way.last(), k -> new ArrayList<>()).add(way.nested());
+            }
+            if (ways == null) return List.of();
+            List<Map.Entry<String, String>> out = new ArrayList<>();
+            ways.forEach((nested, paths) -> {
+                // Otherwise its own TMEM: atoms say whether a condition of its own can now be met
+                boolean elsewhere = AxiomRunner.locateAll(allIndex, nested.replace('/', '.')).isEmpty();
+                Set<String> tests = new TreeSet<>();
+                boolean conditional = false;
+                Set<String> visited = new HashSet<>();
+                java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>(List.of(nested));
+                while (!queue.isEmpty()) {
+                    String cur = queue.poll();
+                    if (!visited.add(cur)) continue;
+                    ParentSummary summary = resolveClassSummary(cur, row);
+                    tests.addAll(summary.testMethods.keySet());
+                    conditional |= elsewhere && !summary.envConditionalMethods.isEmpty();
+                    queue.addAll(summary.parents);
+                }
+                if (tests.isEmpty()) return;
+                Set<String> parts = new TreeSet<>();
+                ChainSummary self = resolveClassChainSummary(host, row);
+                conditional |= self.envConditional;
+                for (List<String> path : paths) {
+                    StringBuilder sb = new StringBuilder(self.chainDigest);
+                    for (String step : path) {
+                        ChainSummary chain = resolveClassChainSummary(step, row);
+                        conditional |= chain.envConditional && (elsewhere || !step.equals(nested));
+                        sb.append('>').append(step).append('=').append(chain.chainDigest);
+                    }
+                    parts.add(sb.toString());
+                }
+                String hash = AxiomCanonicalHasher.sha256Hex16(String.join(";", parts).getBytes(StandardCharsets.UTF_8));
+                for (String test : tests) {
+                    out.add(Map.entry(
+                            TaskEnvironments.heirAtomKey(taskAtomKey, className, nested.replace('/', '.') + "#" + test),
+                            conditional ? "COND:" + hash : hash));
+                }
+            });
+            return out;
+        }
+
         ParentSummary resolveClassSummary(String internalName, AxiomRunner.ModuleClasspath row) {
             if (internalName == null
                     || internalName.startsWith("java/")
@@ -1826,7 +1917,7 @@ public final class AxiomMain {
             String headerDigest = AxiomCanonicalHasher.sha256Hex16(hdr.getBytes(StandardCharsets.UTF_8));
             ParentSummary summary = new ParentSummary(parents, testMethods, envCondMethods, headerDigest, classEnvCond,
                     row == null || row.launch().byClass().isEmpty() ? Set.of() : enginesByClass(internalName, raw),
-                    testsByRunner(raw), hasRunner(raw));
+                    testsByRunner(raw), hasRunner(raw), raw.type);
             byRowAndInternal.put(rowCacheKey, summary);
             return summary;
         }
@@ -1973,7 +2064,13 @@ public final class AxiomMain {
             List<String> classAnnDescs = new ArrayList<>();
             List<String> classAnnPayloads = new ArrayList<>();
             List<RawMethod> methods = new ArrayList<>();
+            InheritedNested.TypeReader type = new InheritedNested.TypeReader(pcr.getClassName());
             pcr.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                @Override
+                public void visitInnerClass(String name, String outer, String simpleName, int access) {
+                    type.visitInnerClass(name, outer, access);
+                }
+
                 @Override
                 public org.objectweb.asm.AnnotationVisitor visitAnnotation(String aDesc, boolean visible) {
                     if ("Lkotlin/Metadata;".equals(aDesc)) return null;
@@ -2031,7 +2128,8 @@ public final class AxiomMain {
                 }
             }, org.objectweb.asm.ClassReader.SKIP_CODE | org.objectweb.asm.ClassReader.SKIP_DEBUG | org.objectweb.asm.ClassReader.SKIP_FRAMES);
             List<String> ifaces = java.util.Arrays.asList(pcr.getInterfaces());
-            return new RawClassMeta(pcr.getAccess(), pcr.getSuperName(), ifaces, classAnnDescs, classAnnPayloads, methods);
+            return new RawClassMeta(pcr.getAccess(), pcr.getSuperName(), ifaces, classAnnDescs, classAnnPayloads, methods,
+                    type.type(pcr.getAccess(), pcr.getSuperName()));
         }
 
         private static org.objectweb.asm.AnnotationVisitor appendAnnotationVisitor(StringBuilder sb) {
@@ -2191,6 +2289,7 @@ public final class AxiomMain {
             filteredOut = Set.of();
             index = Map.of();
         }
+        InheritedNested nested = new InheritedNested(index, rows);
         List<String> unrunnable = new ArrayList<>();
         int deletedCount = 0;
         int patternFilteredCount = 0;
@@ -2201,10 +2300,21 @@ public final class AxiomMain {
             // passing would skip a test that must run.
             Set<String> deleted = new TreeSet<>();
             Set<String> leftOutByPatterns = new TreeSet<>();
+            Set<String> noLongerInherited = new TreeSet<>();
             for (java.util.Iterator<String> it = res.toRun.iterator(); it.hasNext(); ) {
                 String tid = it.next();
                 AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
-                if (spec == null || !AxiomRunner.locateAll(index, spec.className()).isEmpty()) continue;
+                if (spec == null) continue;
+                boolean located = !AxiomRunner.locateAll(index, spec.className()).isEmpty();
+                // A class that is gone at HEAD is none of the repository: a library can still have it
+                Map<String, Map<String, Boolean>> hosts = nestedClassOf(spec) == null
+                        || located && res.classesGoneAtHead().contains(spec.className())
+                        ? null : nested.hostsOf(nestedClassOf(spec));
+                if (hosts != null && hosts.isEmpty()) {
+                    noLongerInherited.add(tid);
+                    it.remove();
+                }
+                if (hosts != null || located) continue;
                 if (res.classesGoneAtHead().contains(spec.className())) {
                     deleted.add(tid);
                     it.remove();
@@ -2217,6 +2327,11 @@ public final class AxiomMain {
                 }
             }
             deletedCount = deleted.size();
+            if (!noLongerInherited.isEmpty()) {
+                System.out.printf("[axiom] %d selected test(s) are in @Nested classes of abstract classes that no test class extends"
+                                + " any more and are left out, e.g. %s%n",
+                        noLongerInherited.size(), AxiomRunner.sampleOf(noLongerInherited, 3));
+            }
             patternFilteredCount = leftOutByPatterns.size();
             if (!deleted.isEmpty()) {
                 System.out.printf("[axiom] %d selected test(s) are in classes deleted at HEAD and are left out, e.g. %s%n",
@@ -2239,7 +2354,7 @@ public final class AxiomMain {
                     StandardCharsets.UTF_8);
         }
         if (gradleFilterOut != null || gradleTasksOut != null) {
-            GradleFilter filter = buildGradleFilterForRows(res, index);
+            GradleFilter filter = buildGradleFilterForRows(res, index, nested);
             if (gradleFilterOut != null) {
                 if (gradleFilterOut.getParent() != null) {
                     Files.createDirectories(gradleFilterOut.getParent());
@@ -2459,7 +2574,8 @@ public final class AxiomMain {
 
     /**
      * @param lines content of the {@code --gradle-filter-out} file: {@code row<TAB>test id},
-     *     or a bare test id when no test task has the class. The row is the Gradle project
+     *     or a bare test id when no test task has the class, and comments that say which lines are
+     *     {@link #HELPER helpers}. The row is the Gradle project
      *     path, or the task path when the project has several test tasks
      * @param wholeClassTests selected tests that are filtered by class instead of by name
      * @param rows keys of the manifest rows (test tasks) that have a selected test
@@ -2490,11 +2606,29 @@ public final class AxiomMain {
      */
     public static GradleFilter buildGradleFilterForRows(
             SelectionResult res, Map<String, List<AxiomRunner.ClassLocation>> index) {
+        return buildGradleFilterForRows(res, index, new InheritedNested(index, Map.of()));
+    }
+
+    /**
+     * Precedes a line without which Gradle would not run another one. Gradle scans only the classes that a pattern
+     * names, so a pattern for {@code Contract$Shared} alone runs nothing when {@code ContractTest extends Contract}
+     * is what runs it. The filter script does not expect results for such a class, and does not look for the
+     * class of such a test in the task's own classes. Filter scripts of older versions skip it as a comment.
+     */
+    private static final String HELPER = "#helper\t";
+
+    /** The name of a {@code @Nested} class if the test can be in one, else null. */
+    private static String nestedClassOf(AxiomRunner.TestSpec spec) {
+        return spec != null && spec.uniqueId() == null && !spec.methodName().isEmpty() ? spec.className() : null;
+    }
+
+    private static GradleFilter buildGradleFilterForRows(
+            SelectionResult res, Map<String, List<AxiomRunner.ClassLocation>> index, InheritedNested nested) {
+        Set<String> helpers = new java.util.LinkedHashSet<>();
         Set<String> lines = new java.util.LinkedHashSet<>();
         // Per row: does any selected test there exist because of the change itself?
         Map<String, Boolean> rowHasImpactedTest = new TreeMap<>();
         Map<String, Set<String>> methodNames = new HashMap<>();
-        Map<String, Map<String, Set<String>>> subclasses = new HashMap<>();
         int floorTests = 0;
         int wholeClass = 0;
         int unlocated = 0;
@@ -2504,6 +2638,24 @@ public final class AxiomMain {
                     spec != null ? AxiomRunner.locateAll(index, spec.className()) : List.of();
             boolean floorOnly = ALWAYS_RUN_REASONS.containsAll(res.reasons.getOrDefault(tid, List.of()));
             if (floorOnly) floorTests++;
+            Map<String, Map<String, Boolean>> hosts = nestedClassOf(spec) == null ? null : nested.hostsOf(nestedClassOf(spec));
+            if (hosts != null) {
+                Set<String> ownRows = new HashSet<>();
+                for (AxiomRunner.ClassLocation loc : locs) ownRows.add(loc.moduleId());
+                hosts.forEach((row, classes) -> {
+                    String owner = AxiomRunner.gradlePathOfKey(row) + "\t";
+                    for (String host : classes.keySet()) {
+                        // JUnit reaches the class through the one that contains it without a line for that
+                        if (!spec.className().startsWith(host + "$")) helpers.add(owner + AxiomRunner.outerClassName(host));
+                    }
+                    if (ownRows.contains(row)) return;
+                    // The nested class is in another module or a library, so nothing here can check the method
+                    lines.add(owner + idLine(tid));
+                    helpers.add(owner + idLine(tid));
+                    rowHasImpactedTest.merge(row, !floorOnly, Boolean::logicalOr);
+                });
+                if (locs.isEmpty() && !hosts.isEmpty()) continue;
+            }
             if (locs.isEmpty()) {
                 lines.add(idLine(tid));
                 unlocated++;
@@ -2511,6 +2663,8 @@ public final class AxiomMain {
             }
             boolean whole = false;
             for (AxiomRunner.ClassLocation loc : locs) {
+                // Only its classes in other test tasks inherit the nested class
+                if (hosts != null && !hosts.isEmpty() && !hosts.containsKey(loc.moduleId()) && nested.isComplete()) continue;
                 rowHasImpactedTest.merge(loc.moduleId(), !floorOnly, Boolean::logicalOr);
                 if (spec.uniqueId() == null && !spec.methodName().isEmpty() && !namesAMethod(index, loc.moduleId(), spec, methodNames)) {
                     whole = true;
@@ -2518,66 +2672,21 @@ public final class AxiomMain {
                 } else {
                     lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + idLine(tid));
                 }
-                for (String heir : heirsOfOuterClasses(index, loc.moduleId(), spec.className(), subclasses)) {
-                    lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + heir);
-                }
             }
             if (whole) wholeClass++;
         }
+        List<String> all = new ArrayList<>(lines);
+        for (String helper : helpers) {
+            // A selected test can name the class or test too: then it is no mere helper
+            boolean isTest = helper.indexOf('#') > 0;
+            if (!isTest && !lines.add(helper)) continue;
+            all.add(HELPER + helper);
+            if (!isTest) all.add(helper);
+        }
         long floorOnlyRows = rowHasImpactedTest.values().stream().filter(v -> !v).count();
         return new GradleFilter(
-                new ArrayList<>(lines), rowHasImpactedTest.size(), (int) floorOnlyRows, floorTests, wholeClass,
+                all, rowHasImpactedTest.size(), (int) floorOnlyRows, floorTests, wholeClass,
                 new java.util.LinkedHashSet<>(rowHasImpactedTest.keySet()), unlocated);
-    }
-
-    /**
-     * The test classes that inherit the nested class {@code className} from a superclass. Its tests are recorded
-     * under the class that declares it, but Gradle scans only the classes a pattern names: a pattern for
-     * {@code Contract$Shared} alone runs nothing when {@code ContractTest extends Contract} is what runs it.
-     */
-    private static Set<String> heirsOfOuterClasses(
-            Map<String, List<AxiomRunner.ClassLocation>> index, String row, String className,
-            Map<String, Map<String, Set<String>>> cache) {
-        if (className.indexOf('$') <= 0) return Set.of();
-        Map<String, Set<String>> subclasses = cache.computeIfAbsent(row, r -> {
-            Set<Path> dirs = new HashSet<>();
-            for (List<AxiomRunner.ClassLocation> locs : index.values()) {
-                for (AxiomRunner.ClassLocation loc : locs) if (loc.moduleId().equals(r)) dirs.add(loc.classFile().getParent());
-            }
-            Map<String, Set<String>> found = new java.util.concurrent.ConcurrentHashMap<>();
-            dirs.parallelStream().forEach(dir -> {
-                List<Path> classFiles = new ArrayList<>();
-                try (var files = Files.newDirectoryStream(dir, "*.class")) {
-                    files.forEach(classFiles::add);
-                } catch (IOException | java.nio.file.DirectoryIteratorException unreadable) {
-                    // the build would not run its tests either
-                }
-                for (Path file : classFiles) {
-                    try {
-                        var cr = new org.objectweb.asm.ClassReader(Files.readAllBytes(file));
-                        if (cr.getSuperName() == null || cr.getSuperName().equals("java/lang/Object")) continue;
-                        found.computeIfAbsent(cr.getSuperName().replace('/', '.'), k -> java.util.concurrent.ConcurrentHashMap.newKeySet())
-                                .add(cr.getClassName().replace('/', '.'));
-                    } catch (IOException | RuntimeException unreadable) {
-                        // likewise
-                    }
-                }
-            });
-            return found;
-        });
-        Set<String> heirs = new TreeSet<>();
-        Set<String> visited = new HashSet<>();
-        java.util.ArrayDeque<String> open = new java.util.ArrayDeque<>();
-        for (int i = className.lastIndexOf('$'); i > 0; i = className.lastIndexOf('$', i - 1)) open.add(className.substring(0, i));
-        while (!open.isEmpty()) {
-            for (String heir : subclasses.getOrDefault(open.poll(), Set.of())) {
-                if (visited.add(heir)) {
-                    open.add(heir);
-                    heirs.add(AxiomRunner.outerClassName(heir));
-                }
-            }
-        }
-        return heirs;
     }
 
     /**

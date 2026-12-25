@@ -533,7 +533,20 @@ fn select_tests<'a>(
             }
         }
     }
+    // HEIR:<taskId>|<test class>|<testId>: a test class inherits the @Nested class of a test, whose id does not name it
+    for k in &changed {
+        let Some(rest) = k.strip_prefix("HEIR:") else { continue };
+        let Some(tid) = rest.splitn(3, '|').nth(2) else { continue };
+        if let Some((current, _)) = current_atoms.get_key_value(k) {
+            to_run.insert(&current[current.len() - tid.len()..]);
+        } else if let Some((recorded, _)) = tests.get_key_value(tid) {
+            to_run.insert(recorded.as_str());
+        }
+    }
     for (k, cur_hash) in current_atoms {
+        if k.starts_with("HEIR:") && cur_hash.starts_with("COND:") {
+            if let Some(tid) = k.splitn(3, '|').nth(2) { to_run.insert(tid); }
+        }
         if let Some(rest) = k.strip_prefix("TMEM:") {
             if let Some((task_id, tid)) = rest.split_once('|') {
                 // Per-method TMEM:<taskId>|<testId> -> <discoveryHash>
@@ -807,6 +820,19 @@ mod tests {
         assert!(to_run.contains("com.ex.Jup#enabled"), "TASK: change must schedule unwitnessed TMEM: test");
         assert!(to_run.contains("com.ex.Tagged#slow"), "TMEM: hash change must schedule unwitnessed test");
         assert!(to_run.contains("com.ex.Sub#newInherited"), "new inherited TMEM: test must run");
+
+        // An existing test class starts or stops to inherit the nested class of a recorded test
+        let nested = "com.ex.Contract$Shared#one";
+        let heir = format!("HEIR:app:testDebug|com.ex.FeeTest|{nested}");
+        let atoms: BTreeMap<_, _> = [("TASK:app:testDebug".to_string(), "t".to_string()), ("H:a".to_string(), "h".to_string())].into();
+        let tests: BTreeMap<_, _> = [(nested.to_string(), TestRec {
+            passed: true, sealed: true, atoms: vec!["H:a".to_string(), "TASK:app:testDebug".to_string()] })].into();
+        let mut inherited = atoms.clone();
+        inherited.insert(heir, "d".to_string());
+        assert!(select_tests(&atoms, &tests, &atoms).1.is_empty());
+        assert!(select_tests(&inherited, &tests, &inherited).1.is_empty());
+        assert!(select_tests(&atoms, &tests, &inherited).1.contains(nested));
+        assert!(select_tests(&inherited, &tests, &atoms).1.contains(nested));
     }
 
     #[test]

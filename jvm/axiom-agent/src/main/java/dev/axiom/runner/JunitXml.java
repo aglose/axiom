@@ -108,7 +108,7 @@ final class JunitXml {
             long nanos = index < o.nanos().size() ? o.nanos().get(index) : -1;
             // Setup, teardown and class-level failures may have no individual method events.
             if (nanos < 0 && specs.size() == 1 && ms >= 0) nanos = ms * 1_000_000L;
-            suite.add(spec.className(), name(spec), kind, reason, nanos);
+            suite.add(spec.reportedClass(), name(spec), kind, reason, nanos);
             index++;
         }
         // A platform container can fail in addition to the individual method outcomes.
@@ -124,7 +124,7 @@ final class JunitXml {
     }
 
     synchronized void error(String key, List<TestSpec> specs, String reason) {
-        for (TestSpec spec : specs) suite(key).add(spec.className(), name(spec), "error", reason, -1);
+        for (TestSpec spec : specs) suite(key).add(spec.reportedClass(), name(spec), "error", reason, -1);
     }
 
     void unmatched(List<String> ids) {
