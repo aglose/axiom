@@ -67,6 +67,8 @@ jobs:
           wait "$cargo"
       - name: Check distributed reconciliation
         run: python3 scripts/test-shard-tests.py
+      - name: Check the shadow scorecard and the audit
+        run: python3 scripts/test-shadow-scorecard.py && python3 scripts/test-audit.py
       - name: Keep the jars for a release
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v4

@@ -227,7 +227,8 @@ public final class AxiomMain {
                         Path.of(require(flags, "golden")),
                         Path.of(require(flags, "actual-witness-dir")),
                         target,
-                        flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null);
+                        flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null,
+                        flags.containsKey("report-out") ? Path.of(flags.get("report-out")) : null);
             }
             case "audit" -> {
                 return WitnessAudit.run(flags);
@@ -1042,6 +1043,18 @@ public final class AxiomMain {
                     if (toRun.add(rec.testId)) floorSelectedCount++;
                     reasons.computeIfAbsent(rec.testId, k -> new ArrayList<>()).add("EMPTY_WITNESS");
                 }
+            }
+        }
+
+        // Soundness: no witness names a class that the recorder leaves alone, so any test may depend on it.
+        String neverRecorded = changedLookup.stream()
+                .filter(dev.axiom.agent.AxiomClassTransformer::isNeverRecorded).min(String::compareTo).orElse(null);
+        if (neverRecorded != null) {
+            System.err.println("[axiom] WARNING: " + neverRecorded + " changed. Axiom does not record classes of this package"
+                    + " (test frameworks, logging, Kotlin and the JDK), so it cannot tell which tests use it: every test is selected.");
+            for (String tid : indexedGolden != null ? List.of(indexedGolden.testIds) : golden.tests.keySet()) {
+                if (toRun.add(tid)) witnessSelectedCount++;
+                reasons.computeIfAbsent(tid, k -> new ArrayList<>()).add("NEVER_RECORDED:" + neverRecorded);
             }
         }
 
@@ -3192,12 +3205,11 @@ public final class AxiomMain {
         return ApksimCli.select(flags);
     }
 
-    private static int runVerify(Path repo, Path goldenFile, Path actualWitnessDir, String target) throws IOException {
-        return runVerify(repo, goldenFile, actualWitnessDir, target, null);
-    }
-
     private static int runVerify(
-            Path repo, Path goldenFile, Path actualWitnessDir, String target, Path manifestFile) throws IOException {
+            Path repo, Path goldenFile, Path actualWitnessDir, String target, Path manifestFile, Path reportOut)
+            throws IOException {
+        // The report of an earlier run must not pass for this one's
+        if (reportOut != null) Files.deleteIfExists(reportOut);
         if (!Files.exists(actualWitnessDir)) {
             System.err.println("[axiom] ERROR: --actual-witness-dir " + actualWitnessDir + " does not exist.");
             return 1;
@@ -3225,6 +3237,7 @@ public final class AxiomMain {
         Map<String, Map<String, Boolean>> outcomesByTask = new HashMap<>();
         int malformedLines = 0;
         Map<String, String> failedClasses = new TreeMap<>();
+        Set<String> flaky = new TreeSet<>();
         for (Path file : witnessFiles(actualWitnessDir)) {
             var inventory = CaptureInventory.open(file);
             try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
@@ -3270,6 +3283,7 @@ public final class AxiomMain {
                 outcomesByTask.getOrDefault(id, new HashMap<>()).replaceAll((t, p) -> false);
             }
             failedClasses.putAll(results.failedClasses());
+            if (reportOut != null) flaky.addAll(inventory.passedOnRetry());
         }
         if (outcomes.isEmpty() && failedClasses.isEmpty()) {
             System.err.println("[axiom] ERROR: no recorded tests in " + actualWitnessDir
@@ -3292,6 +3306,7 @@ public final class AxiomMain {
 
         int violations = malformedLines;
         int missing = 0;
+        Set<String> missed = new TreeSet<>();
         for (String skipped : res.toSkip) {
             Boolean passed = outcomes.get(skipped);
             if (passed == null) {
@@ -3302,6 +3317,7 @@ public final class AxiomMain {
             }
             if (!passed) {
                 violations++;
+                missed.add(skipped);
                 System.err.println("[axiom] P0 SOUNDNESS VIOLATION: Skipped test FAILED -> " + skipped);
                 continue;
             }
@@ -3325,6 +3341,7 @@ public final class AxiomMain {
                                 }
                             } else if (!tPassed) {
                                 violations++;
+                                missed.add(skipped);
                                 System.err.println("[axiom] P0 SOUNDNESS VIOLATION: Skipped test FAILED in " + tAtom + " -> " + skipped);
                             }
                         }
@@ -3339,13 +3356,38 @@ public final class AxiomMain {
                     && !res.toRun.contains(e.getKey())
                     && !res.toSkip.contains(e.getKey())) {
                 violations++;
+                missed.add(e.getKey());
                 System.err.println("[axiom] P0 SOUNDNESS VIOLATION: Unselected test FAILED -> " + e.getKey());
             }
         }
         System.out.printf("[axiom] Shadow verification: %d skipped tests checked, %d soundness violations, %d missing results%n",
                 Math.max(0, res.toSkip.size() - missing), violations, missing);
-        if (violations > 0) return 2;
-        return missing > 0 ? 1 : 0;
+        int code = violations > 0 ? 2 : missing > 0 ? 1 : 0;
+        if (reportOut != null) {
+            // Read by scripts/shadow-scorecard.py
+            Set<String> newFailures = new TreeSet<>();
+            int knownFailures = 0;
+            for (var e : outcomes.entrySet()) {
+                if (Boolean.TRUE.equals(e.getValue())) continue;
+                WitnessRecord before = golden.tests.get(e.getKey());
+                if (before == null || before.passed) newFailures.add(e.getKey());
+                else knownFailures++;
+            }
+            Map<String, Object> report = new LinkedHashMap<>();
+            report.put("axiomVerifyReport", 1);
+            report.put("result", code == 0 ? "verified" : code == 1 ? "incomplete" : "missed");
+            report.put("tests", outcomes.size());
+            report.put("selected", res.toRun.size());
+            report.put("missingResults", missing);
+            report.put("unreadableResults", malformedLines);
+            report.put("knownFailures", knownFailures);
+            report.put("newFailures", newFailures);
+            report.put("missedFailures", missed);
+            report.put("flaky", flaky);
+            Files.createDirectories(reportOut.toAbsolutePath().getParent());
+            Files.writeString(reportOut, new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(report) + "\n");
+        }
+        return code;
     }
 
     /**
@@ -4413,6 +4455,7 @@ public final class AxiomMain {
             "  merge-check --golden FILE --attestations FILE,... --trusted-batch TSV --repo-id ID --suite NAME --main-commit SHA",
             "              [--repo DIR [--manifest FILE] [--target NAME] --reused-out IDS]   (checks the compiled merge too)",
             "  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir> [--manifest <classpaths.tsv>] [--target android]",
+            "      [--report-out <verify.json>]",
             "",
             "  audit    --manifest <classpaths.tsv> --golden <golden.axg|.axb> [flags]",
             "      Runs a sample of tests each alone in a fresh JVM with the recorder attached. Code a test",

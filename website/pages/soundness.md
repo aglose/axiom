@@ -10,6 +10,7 @@ In the development build, use the same revision of the CLI, agent and Gradle scr
 
 - **File access.** File reads, checks such as `File.exists()` and directory listings inside the repository are recorded and compared at selection. `Files.walkFileTree`, `Files.find` and reads that cannot be resolved cause a rerun. Existence checks and listings outside the repository, and scratch files in the temporary directory, are not dependencies. Native code can still read files outside these hooks.
 - **Reflection and generated code.** Creating a dynamic proxy records its interfaces, including their annotations. Annotations read by reflection without a proxy, other code-generation mechanisms and dependencies accessed before instrumentation can escape recording.
+- **Packages that are never recorded.** Axiom adds no probes to test frameworks and libraries that run in every test, by package name: JUnit, Mockito, MockK, Robolectric, Hamcrest, SLF4J, Logback, Kotlin's own packages and the JDK's. If your repository has a class of its own in such a package, for example `org.mockito.configuration.MockitoConfiguration`, a change to it selects every test. Up to v0.11.0 it selected none.
 - **Test discovery.** Snapshot and verification reconcile Gradle’s independent task and invocation records. A task omitted from both the expected suite and the capture remains invisible. Compare that scope with the full Gradle job.
 
 See [rollout guidance](#4-honest-limitations--recommended-rollout) for additional boundaries. The audits below describe the changes and suites tested.
@@ -68,6 +69,8 @@ What it does not show:
 - **Changes were tested together.** A test that one change should have selected may have been selected because of another. The two rounds of logic flips are the weakest evidence: most tests were selected there.
 - **Not covered:** library upgrades, and the project's Konsist suite, which was not recorded.
 - **Version:** it ran on [#47](https://github.com/aglose/axiom/pull/47), before two later changes to JVM options ([#52](https://github.com/aglose/axiom/pull/52), [#53](https://github.com/aglose/axiom/pull/53)).
+
+More recent audits with isolated changes and real commits, and the runner to repeat them, are in [docs/EVIDENCE.md](https://github.com/aglose/axiom/blob/main/docs/EVIDENCE.md).
 
 ---
 

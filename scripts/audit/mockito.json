@@ -1,0 +1,132 @@
+{
+  "name": "mockito",
+  "url": "https://github.com/mockito/mockito",
+  "sha": "e7fd06dda31daf0c71ad1dedc76ffc9f8ecf6973",
+  "java": "17",
+  "gradle": [
+    "gradle"
+  ],
+  "compile": [
+    ":mockito-core:testClasses"
+  ],
+  "tasks": [
+    ":mockito-core:test"
+  ],
+  "changes": [
+    {
+      "id": "source-contains",
+      "kind": "source",
+      "note": "A matcher always matches",
+      "file": "mockito-core/src/main/java/org/mockito/internal/matchers/Contains.java",
+      "find": "actual != null && actual.contains(substring)",
+      "replace": "actual != null"
+    },
+    {
+      "id": "source-greater-than",
+      "kind": "source",
+      "note": "A comparison lets equal values through",
+      "file": "mockito-core/src/main/java/org/mockito/internal/matchers/GreaterThan.java",
+      "find": "result > 0",
+      "replace": "result >= 0"
+    },
+    {
+      "id": "source-at-most",
+      "kind": "source",
+      "note": "An upper limit is one off",
+      "file": "mockito-core/src/main/java/org/mockito/internal/verification/AtMost.java",
+      "find": "foundSize > maxNumberOfInvocations",
+      "replace": "foundSize > maxNumberOfInvocations + 1"
+    },
+    {
+      "id": "source-at-most-text",
+      "kind": "source",
+      "note": "A description that few tests read",
+      "file": "mockito-core/src/main/java/org/mockito/internal/verification/AtMost.java",
+      "find": "count: at most",
+      "replace": "count: no more than"
+    },
+    {
+      "id": "source-times",
+      "kind": "source",
+      "note": "A core check is left out",
+      "file": "mockito-core/src/main/java/org/mockito/internal/verification/Times.java",
+      "find": "if (wantedCount > 0) {\n            checkMissingInvocation(data.getAllInvocations()",
+      "replace": "if (wantedCount > 1) {\n            checkMissingInvocation(data.getAllInvocations()"
+    },
+    {
+      "id": "source-empty-duration",
+      "kind": "source",
+      "note": "One branch of a method that most tests run",
+      "file": "mockito-core/src/main/java/org/mockito/internal/stubbing/defaultanswers/ReturnsEmptyValues.java",
+      "find": "return Duration.ZERO",
+      "replace": "return Duration.ofSeconds(1)"
+    },
+    {
+      "id": "source-empty-list",
+      "kind": "source",
+      "note": "Another collection type",
+      "file": "mockito-core/src/main/java/org/mockito/internal/stubbing/defaultanswers/ReturnsEmptyValues.java",
+      "find": "type == TreeSet.class) {\n            return new TreeSet<>()",
+      "replace": "type == TreeSet.class) {\n            return null"
+    },
+    {
+      "id": "source-print-map",
+      "kind": "source",
+      "note": "How a map is printed",
+      "file": "mockito-core/src/main/java/org/mockito/internal/matchers/text/ValuePrinter.java",
+      "find": "append(\" = \")",
+      "replace": "append(\": \")"
+    },
+    {
+      "id": "source-print-short",
+      "kind": "source",
+      "note": "How a short is printed",
+      "file": "mockito-core/src/main/java/org/mockito/internal/matchers/text/ValuePrinter.java",
+      "find": "\"(short) \" + value",
+      "replace": "\"short \" + value"
+    },
+    {
+      "id": "source-first-line",
+      "kind": "source",
+      "note": "A text helper",
+      "file": "mockito-core/src/main/java/org/mockito/internal/util/StringUtil.java",
+      "find": "replaceFirst(\".*?\\n\", \"\")",
+      "replace": "replaceFirst(\".*\\n\\n\", \"\")"
+    },
+    {
+      "id": "source-pattern-field",
+      "kind": "source",
+      "note": "A static final field",
+      "file": "mockito-core/src/main/java/org/mockito/internal/util/StringUtil.java",
+      "find": "([A-Z\\\\d][^A-Z\\\\d]*)",
+      "replace": "([A-Z][^A-Z]*)"
+    },
+    {
+      "id": "source-static-init",
+      "kind": "source",
+      "note": "An entry of a map that a static initializer fills",
+      "file": "mockito-core/src/main/java/org/mockito/internal/util/Primitives.java",
+      "find": "PRIMITIVE_TYPES.put(Character.class, Character.TYPE)",
+      "replace": "PRIMITIVE_TYPES.put(Character.class, Integer.TYPE)"
+    },
+    {
+      "id": "source-comment",
+      "kind": "source",
+      "note": "Only a comment",
+      "file": "mockito-core/src/main/java/org/mockito/internal/matchers/Contains.java",
+      "find": "public class Contains implements",
+      "replace": "/* Neutral */ public class Contains implements"
+    },
+    {
+      "id": "test-new",
+      "kind": "test",
+      "note": "A new test class that fails",
+      "file": "mockito-core/src/test/java/org/mockitousage/AuditTest.java",
+      "create": "package org.mockitousage;\n\nimport static org.junit.Assert.assertEquals;\n\nimport org.junit.Test;\n\npublic class AuditTest {\n    @Test\n    public void fails() {\n        assertEquals(1, 2);\n    }\n}\n"
+    }
+  ],
+  "commits": {
+    "from": "9791e19830f967ec6ed0aa9f5aad7a946cc25b97",
+    "to": "e7fd06dda31daf0c71ad1dedc76ffc9f8ecf6973"
+  }
+}

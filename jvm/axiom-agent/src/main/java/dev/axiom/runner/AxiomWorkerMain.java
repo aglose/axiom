@@ -173,8 +173,8 @@ public final class AxiomWorkerMain {
                 }
             }
             // Leading newline prevents native/JNI output lacking a trailing '\n' from prefixing the reply
-            protoOut.println();
-            protoOut.println(PROTO_PREFIX + b64(reply.toString()));
+            // Not println: the task or a test may have set line.separator, and the runner reads lines
+            protoOut.print("\n" + PROTO_PREFIX + b64(reply.toString()) + "\n");
             protoOut.flush();
         }
         exit();

@@ -1,5 +1,6 @@
 package dev.axiom.merge;
 
+import dev.axiom.agent.AxiomClassTransformer;
 import dev.axiom.cli.AxiomMain;
 import dev.axiom.hash.DynamicAtoms;
 import java.io.BufferedInputStream;
@@ -233,7 +234,10 @@ public final class MergeQueueVerifier {
         Set<String> seen = new HashSet<>();
         boolean incomplete = batch.isEmpty() || batch.stream().anyMatch(pr -> !seen.add(pr.prId())
                 || mainDriftByBase.get(pr.baseCommit()) == null
-                || mainDriftByBase.get(pr.baseCommit()).stream().anyMatch(a -> a == null || a.isBlank()));
+                || mainDriftByBase.get(pr.baseCommit()).stream().anyMatch(a -> a == null || a.isBlank()
+                        || AxiomClassTransformer.isNeverRecorded(a))
+                // No witness names these classes, so every test may depend on them
+                || pr.deltaAtoms().stream().anyMatch(AxiomClassTransformer::isNeverRecorded));
         if (incomplete) {
             mustRun.addAll(golden.tests().keySet());
             mustRun.addAll(testToTouchingPrs.keySet());
