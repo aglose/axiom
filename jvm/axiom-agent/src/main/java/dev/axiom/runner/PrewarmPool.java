@@ -34,7 +34,7 @@ final class PrewarmPool {
         if (args.stream().anyMatch(a -> a.startsWith("-javaagent:")) || !WorkerLauncher.environmentOptions(row.envOverrides()).isEmpty()) {
             throw new IOException("startup agent or environment JVM options");
         }
-        return WorkerKey.compute(row, launcher.javaFor(row), args, null);
+        return WorkerKey.compute(row, launcher.javaFor(row), args);
     }
 
     synchronized void fill(List<ModuleClasspath> rows) {

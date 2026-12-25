@@ -1773,12 +1773,10 @@ public final class AxiomRunner {
         List<ModuleClasspath> rows = new ArrayList<>(classpaths.values());
         // Each row is scanned on its own and the results are merged in manifest order, so the
         // outcome does not depend on which scan finishes first
-        Map<ModuleClasspath, Set<String>> filteredPerRow = new java.util.concurrent.ConcurrentHashMap<>();
-        List<Map<String, Path>> perRow = rows.parallelStream()
-                .map(row -> testClassesOf(
-                        row,
-                        filteredPerRow.computeIfAbsent(row, r -> java.util.concurrent.ConcurrentHashMap.newKeySet()),
-                        enforceIncludes))
+        List<Set<String>> filteredPerRow = new ArrayList<>(rows.size());
+        for (int i = 0; i < rows.size(); i++) filteredPerRow.add(new HashSet<>());
+        List<Map<String, Path>> perRow = java.util.stream.IntStream.range(0, rows.size()).parallel()
+                .mapToObj(i -> testClassesOf(rows.get(i), filteredPerRow.get(i), enforceIncludes))
                 .toList();
         Map<String, List<ClassLocation>> index = new HashMap<>();
         for (int i = 0; i < rows.size(); i++) {
@@ -1787,7 +1785,7 @@ public final class AxiomRunner {
                     index.computeIfAbsent(cls, k -> new ArrayList<>(1)).add(new ClassLocation(key, file)));
         }
         if (filteredOut != null) {
-            for (Set<String> f : filteredPerRow.values()) {
+            for (Set<String> f : filteredPerRow) {
                 for (String cls : f) {
                     if (!index.containsKey(cls)) filteredOut.add(cls);
                 }
@@ -2649,21 +2647,7 @@ public final class AxiomRunner {
             RunSummary s;
             if (useForkedPool) {
                 List<ModuleClasspath> rows = byModule.keySet().stream().map(classpaths::get).toList();
-                try {
-                    launcher.prepare(rows);
-                } catch (WorkerPreflight.UnreadableArgs failure) {
-                    // Keep the launch-failure contract for an unreadable build argument file.
-                    int failed = 0;
-                    List<String> failures = new ArrayList<>();
-                    for (var entry : byModule.entrySet()) {
-                        String reason = failure.getMessage();
-                        if (xml != null) xml.error(entry.getKey(), entry.getValue(), reason);
-                        for (TestSpec spec : entry.getValue()) rec.reported(spec.id(), TestExecution.FAILED, 0, reason);
-                        failed += entry.getValue().size();
-                        failures.add(entry.getKey() + " -> [" + ForkedRun.DID_NOT_RUN_NO_JVM + "] " + reason);
-                    }
-                    return new RunSummary(testIds.size(), 0, failed, 0, 0, 0, failures).withReconciliation(rec.report());
-                }
+                launcher.prepare(rows);
                 s = new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec, xml)
                         .run(byModule, testIds.size(), tStart);
                 launcher.afterRun(rows, s.failed() == 0);

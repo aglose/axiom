@@ -2627,8 +2627,9 @@ public final class AxiomMain {
             if (reserve < 0L) {
                 throw new IllegalArgumentException("--memory-reserve expects a size such as 4g or 512m, got: " + flags.get("memory-reserve"));
             }
-        } else if (available > 0L) {
-            // Daemons of the build that just ran are still alive and may grow: leave them room
+        } else if (available > 0L && Files.isDirectory(Path.of("/proc/self"))) {
+            // Daemons of the build that just ran are still alive and may grow: leave them room.
+            // Without /proc (macOS) what they hold is unknown and counts as 0, so there is no need to look
             List<AxiomRunner.BuildDaemon> daemons = AxiomRunner.findBuildDaemons();
             long growth = AxiomRunner.daemonGrowthBytes(daemons);
             if (growth > 0L) {
@@ -4237,7 +4238,6 @@ public final class AxiomMain {
             "  run      --manifest <classpaths.tsv> [flags]",
             "      --junit-xml <dir>           per-task XML for run or daemon",
             "      --prewarm <n>               daemon only, single-use forked workers",
-            "      --aot-cache <dir>           JDK 25 JAR-only workers, first invocation trains",
             "      --tests <ALL|@file|id,id>   what to run (default ALL: every test of --golden)",
             "      --golden <golden.axg>       test durations for balancing, and the list behind ALL",
             "      --lane <all|fast|heavy>     all (default); heavy: only tests of heavy (ArchUnit) classes;",

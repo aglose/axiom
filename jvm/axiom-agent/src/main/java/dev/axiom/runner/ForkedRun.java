@@ -91,6 +91,7 @@ final class ForkedRun {
     static final String NO_RESULT = "no result from worker";
     static final String DID_NOT_RUN_NO_ROW = "did not run: no manifest row";
     static final String DID_NOT_RUN_NO_JVM = "did not run: worker JVM could not start";
+    static final String DID_NOT_RUN_REFUSED = "did not run: axiom run does not support its test task";
     /** Prefix of the note that counts failures per tag. */
     static final String FAILURES_BY_PATH = "failures by path: ";
     /** Prefix of the note (and stdout line) about each heavy class. */
@@ -212,6 +213,12 @@ final class ForkedRun {
         for (Map.Entry<String, List<TestSpec>> e : byModule.entrySet()) {
             ModuleClasspath mcp = classpaths.get(e.getKey());
             boolean rowKnown = mcp != null;
+            String refused = rowKnown ? WorkerPreflight.refusal(mcp) : null;
+            if (refused != null) {
+                // Only this task's tests fail; the other tasks run
+                failChunk(new ModuleChunk(e.getKey(), e.getValue(), 0L, 0), DID_NOT_RUN_REFUSED, refused);
+                continue;
+            }
             Map<String, List<TestSpec>> heavyByClass = new LinkedHashMap<>();
             Map<String, Boolean> isHeavy = new HashMap<>();
             List<TestSpec> rest = new ArrayList<>();
@@ -374,8 +381,12 @@ final class ForkedRun {
                     try {
                         worker = launcher.start(mcp, AxiomRunner.workerHeap(), WorkerLauncher.Kind.NORMAL);
                     } catch (IOException | RuntimeException e) {
+                        // This task's JVM cannot be started; that says nothing about the other tasks
                         memory.release(mem.normalMb());
-                        throw e;
+                        scheduler.leave(loadedRow);
+                        loadedRow = null;
+                        failChunk(chunk, DID_NOT_RUN_NO_JVM, cannotStart(chunk.moduleId(), e));
+                        continue;
                     }
                     liveNormalWorkers.add(worker);
                 }
@@ -463,12 +474,19 @@ final class ForkedRun {
         return false;
     }
 
+    /** Remembers why no JVM can be started for a row, so its other chunks fail without another attempt. */
+    private String cannotStart(String rowKey, Exception e) {
+        String reason = "its worker JVM could not be started: " + (e.getMessage() == null ? e : e.getMessage());
+        brokenRows.put(rowKey, reason);
+        return reason;
+    }
+
     private void failChunk(ModuleChunk chunk, String tag, String reason) {
         failedCount.addAndGet(chunk.specs().size());
         if (xml != null) xml.error(chunk.moduleId(), chunk.specs(), reason);
         reportAll(chunk.specs(), "did not run: " + reason);
         addFailure(tag, chunk.moduleId() + " -> " + chunk.specs().size() + " tests of "
-                + String.join(", ", chunk.classNames()) + " did not run: " + reason);
+                + AxiomRunner.sampleOf(chunk.classNames(), 10) + " did not run: " + reason);
     }
 
     /** Adds one failure with the tag that says how it came about, and counts it. */
@@ -589,6 +607,11 @@ final class ForkedRun {
             failChunk(chunk, DID_NOT_RUN_NO_ROW, "the manifest has no row " + chunk.moduleId());
             return;
         }
+        String broken = brokenRows.get(chunk.moduleId());
+        if (broken != null) {
+            failChunk(chunk, DID_NOT_RUN_NO_JVM, broken);
+            return;
+        }
         String heap = mem.heavyHeapFor(mcp.maxHeap());
         int permits = mem.heavyPermitsFor(heap);
         int missing = permits - memory.availablePermits();
@@ -607,7 +630,13 @@ final class ForkedRun {
         String lastOutput = "";
         long started = System.nanoTime();
         try {
-            Worker worker = launcher.start(mcp, heap, WorkerLauncher.Kind.HEAVY);
+            Worker worker;
+            try {
+                worker = launcher.start(mcp, heap, WorkerLauncher.Kind.HEAVY);
+            } catch (IOException | RuntimeException e) {
+                failChunk(chunk, DID_NOT_RUN_NO_JVM, cannotStart(chunk.moduleId(), e));
+                return;
+            }
             liveHeavyWorkers.add(worker);
             try {
                 reply = send(worker, chunk);
@@ -758,16 +787,19 @@ final class ForkedRun {
      * @param stats what the class cost, or null in a reply without the stats column
      * @param outcomes what each requested test came to, by id, or null in a reply without them
      * @param skipped requested tests that were skipped or aborted
+     * @param failuresById for a JUnit XML report: the entries of {@code failures} that belong to each requested
+     *     test, in the order they were sent; empty where the engine did not say
      */
     record ClassOutcome(
             String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats,
-            Map<String, TestExecution.Outcome> outcomes, int skipped, String stdout, String stderr, List<Long> nanos) {
+            Map<String, TestExecution.Outcome> outcomes, int skipped, String stdout, String stderr, List<Long> nanos,
+            List<List<String>> failuresById) {
         ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes) {
-            this(className, passed, failed, failures, notes, null, null, 0, "", "", List.of());
+            this(className, passed, failed, failures, notes, null, null, 0, "", "", List.of(), List.of());
         }
 
         ClassOutcome(String className, int passed, int failed, List<String> failures, List<String> notes, ClassStats stats) {
-            this(className, passed, failed, failures, notes, stats, null, 0, "", "", List.of());
+            this(className, passed, failed, failures, notes, stats, null, 0, "", "", List.of(), List.of());
         }
     }
 
@@ -795,7 +827,9 @@ final class ForkedRun {
                     outcomes, skipped, p.length > 8 ? AxiomWorkerMain.unb64(p[8]) : "",
                     p.length > 9 ? AxiomWorkerMain.unb64(p[9]) : "",
                     p.length > 10 && !p[10].isEmpty()
-                            ? java.util.Arrays.stream(p[10].split(",")).map(Long::valueOf).toList() : List.of()));
+                            ? java.util.Arrays.stream(p[10].split(",")).map(Long::valueOf).toList() : List.of(),
+                    p.length > 11 ? java.util.Arrays.stream(p[11].split(",", -1))
+                            .map(f -> lines(AxiomWorkerMain.unb64(f))).toList() : List.of()));
         }
         return out;
     }

@@ -1819,12 +1819,11 @@ class TaskEnvironmentsTest {
 
         // 2. Without sidecar: runner MUST fail closed (never silently skip and exit 0)
         Files.delete(sidecar);
-        Exception err = org.junit.jupiter.api.Assertions.assertThrows(
-                Exception.class,
-                () -> AxiomRunner.run(manifest, List.of("com.ex.EnvExecTest#failsWhenEnvEnabled"), null, 1),
-                "Missing .env sidecar must fail closed instead of silently skipping");
-        assertTrue(String.valueOf(err.getCause() != null ? err.getCause().getMessage() : err.getMessage())
-                .contains(".env sidecar"), "Error must explain missing .env sidecar: " + err);
+        AxiomRunner.RunSummary withoutEnv =
+                AxiomRunner.run(manifest, List.of("com.ex.EnvExecTest#failsWhenEnvEnabled"), null, 1);
+        assertEquals(1, withoutEnv.failed(), "Missing .env sidecar must fail closed instead of silently skipping");
+        assertTrue(withoutEnv.failures().get(0).contains(".env sidecar"),
+                "The failure must explain the missing .env sidecar: " + withoutEnv.failures());
     }
 
     @Test
