@@ -121,8 +121,11 @@ public final class AxiomJUnit5Listener implements TestExecutionListener {
         if (source == null) return;
         Spec spec = new Spec(source.getClassName());
         specs.put(id.getUniqueId(), spec);
-        // A pool runs the specs: what one constructs can fall between two others
-        if (Thread.currentThread() != planThread) AxiomProbes.markConcurrent();
+        // A pool runs the specs: what one constructs can fall between two others. Kotest reports specs that
+        // overlapped one after the other, so only a witness with all that ran before holds what they did
+        if (Thread.currentThread() != planThread || !AxiomProbes.isCumulative() && id.getUniqueId().startsWith("[engine:kotest]")) {
+            AxiomProbes.markConcurrent();
+        }
         AxiomProbes.beginTest(spec.className);
         if (specs.size() > 1) {
             AxiomProbes.markConcurrent();

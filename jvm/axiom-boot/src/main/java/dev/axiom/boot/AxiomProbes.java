@@ -486,6 +486,10 @@ public final class AxiomProbes {
         }
     }
 
+    public static boolean isCumulative() {
+        return cumulative;
+    }
+
     /** Registers a canonical atom key (e.g. {@code M:com/foo/Bar#baz()V}) and returns a dense integer ID. */
     public static int registerAtom(String atomKey) {
         Integer existing = ATOM_TO_ID.get(atomKey);
@@ -1040,6 +1044,9 @@ public final class AxiomProbes {
                         || lower.endsWith(".aar")
                         || lower.endsWith(".class")) {
                     recordTaint(reason);
+                } else {
+                    // `file.toURI().toURL().openStream()`. Resources are looked up by name, and build output is no source
+                    recordFileStat(decoded, false, reason.substring(reason.indexOf(':') + 1));
                 }
             }
         } catch (Throwable t) {
@@ -1817,6 +1824,13 @@ public final class AxiomProbes {
         }
     }
 
+    /** A reference to a method that takes the file as an argument: which file is not known here. */
+    public static void recordGroovyPointer(Object receiver, String name, String site) {
+        if (receiver == java.io.File.class || receiver == Path.class || receiver == Files.class) {
+            recordTaint("FILESYSTEM_READ:" + site);
+        }
+    }
+
     private static String groovyName(Object name) {
         if (name == null || name instanceof String) return name == null ? "" : (String) name;
         try {
@@ -1876,6 +1890,9 @@ public final class AxiomProbes {
             case "java.nio.file.Files":
                 if (first instanceof Path) groovyFileCall(first, name, site);
                 else if (any) recordTaint("FILESYSTEM_READ:" + site);
+                return;
+            case "io.github.classgraph.ClassGraph":
+                recordTaint("ARCHIVE_ENUMERATION:" + site);
                 return;
             case "java.nio.file.FileSystems":
                 if (any || name.startsWith("new")) recordTaint("ARCHIVE_ENUMERATION:" + site);

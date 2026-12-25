@@ -44,7 +44,9 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         "io/kotest/core/", "io/kotest/engine/", "io/kotest/runner/", "io/kotest/framework/", "io/kotest/common/",
         "io/kotest/mpp/",
         // How Groovy finds the method to call. Its helpers that read files for a test are elsewhere
-        "org/codehaus/groovy/reflection/", "org/codehaus/groovy/vmplugin/", "org/codehaus/groovy/runtime/m12n/",
+        "org/codehaus/groovy/reflection/", "org/codehaus/groovy/vmplugin/",
+        // Only what looks for extension modules: what loads their classes says which ones Groovy calls can end in
+        "org/codehaus/groovy/runtime/m12n/ExtensionModuleScanner",
         "org/codehaus/groovy/runtime/callsite/", "groovy/lang/GroovyClassLoader",
         // Kotest 5 looks for test classes with it in every run. A call from other code is a taint, see isClassGraph
         "io/github/classgraph/", "nonapi/io/github/classgraph/"
@@ -178,8 +180,10 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
      * Whether an {@code M:}, {@code F:} or {@code H:} atom belongs to a class that never gets probes because of its
      * name. A repository can have such a class (its own {@code org.mockito.configuration.MockitoConfiguration}, or
      * all of Mockito), and then no witness names it: a change to it says nothing about who depends on it.
+     * So does a class that starts or stops to be one that Kotest applies to every spec.
      */
     public static boolean isNeverRecorded(String atom) {
+        if (atom.startsWith(dev.axiom.hash.AxiomCanonicalHasher.SCANNED_PREFIX)) return true;
         if (!atom.startsWith("M:") && !atom.startsWith("F:") && !atom.startsWith("H:")) return false;
         int member = atom.indexOf('#');
         return !DEFAULTS.shouldInstrument(atom.substring(2, member < 0 ? atom.length() : member));
