@@ -405,7 +405,7 @@ class ReconciliationTest {
         Path manifest = manifest(temp);
         Path report = temp.resolve("r.tsv");
         Files.writeString(report, "stale\n");
-        Path tests = Files.writeString(temp.resolve("ids.txt"), "com.gone.A#t\nnonsense\n");
+        Path tests = Files.writeString(temp.resolve("ids.txt"), "com.gone.A#t\nno id\n");
         String[] args = {"run", "--manifest", manifest.toString(), "--tests", "@" + tests, "--in-process",
                 "--threads", "1", "--reconcile-out", report.toString()};
         try {
@@ -417,7 +417,7 @@ class ReconciliationTest {
         assertEquals(List.of(Reconciliation.HEADER), rows.subList(0, 1));
         assertEquals(3, rows.size(), rows.toString());
         assertTrue(rows.get(1).startsWith("com.gone.A#t\tunmatched"), rows.toString());
-        assertTrue(rows.get(2).startsWith("nonsense\tinvalid"), rows.toString());
+        assertTrue(rows.get(2).startsWith("no id\tinvalid"), rows.toString());
 
         // A refused run (missing manifest) leaves no report of an earlier run behind
         Files.writeString(report, "stale\n");
