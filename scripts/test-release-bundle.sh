@@ -56,13 +56,15 @@ fi
 # reset FORMULA_VERSION: a repository whose main CI built as 9.9.9 (run 7), its origin and its tap
 reset() {
   rm -rf "$STUB" "$tmp"/{repo,origin.git,tap.git,seed}
-  mkdir -p "$STUB"/{runs,artifacts,assets,ci/jars/axiom-{boot,agent,dsl}/build/libs} "$tmp/seed/Formula"
-  touch "$STUB"/ci/jars/{axiom-boot/build/libs/axiom-boot,axiom-agent/build/libs/axiom-agent-all,axiom-dsl/build/libs/axiom-dsl-0.1}.jar
+  mkdir -p "$STUB"/{runs,artifacts,assets,ci/jars/axiom-{boot,agent,dsl,maven}/build/libs} "$tmp/seed/Formula"
+  touch "$STUB"/ci/jars/{axiom-boot/build/libs/axiom-boot,axiom-agent/build/libs/axiom-agent-all,axiom-dsl/build/libs/axiom-dsl-0.1,axiom-maven/build/libs/axiom-maven}.jar
   for a in axiom-aarch64-apple-darwin axiom-x86_64-unknown-linux-musl; do
     mkdir "$STUB/ci/$a"
     cat > "$STUB/ci/$a/axiom" <<'AXIOM'
 #!/usr/bin/env bash
-if [[ "$1" == --version ]]; then echo "axiom 9.9.9"; else echo "$(dirname "$0")/../gradle/axiom-${2%-init}.init.gradle.kts"; fi
+if [[ "$1" == --version ]]; then echo "axiom 9.9.9"
+elif [[ "$2" == maven-extension ]]; then echo "$(dirname "$0")/../libexec/axiom-maven.jar"
+else echo "$(dirname "$0")/../gradle/axiom-${2%-init}.init.gradle.kts"; fi
 AXIOM
     echo "# $a" >> "$STUB/ci/$a/axiom" # so that a swap shows
   done
@@ -112,7 +114,7 @@ reset 9.9.8
 publish v9.9.9
 is "both tarballs" "$(cd "$STUB/assets" && echo *)" "axiom-v9.9.9-aarch64-apple-darwin.tar.gz axiom-v9.9.9-x86_64-unknown-linux-gnu.tar.gz"
 for t in "$STUB"/assets/*.tar.gz; do
-  is "contents of ${t##*/}" "$(tar -tzf "$t" | grep -v '/$' | sort | tr '\n' ' ')" "./bin/axiom ./gradle/axiom-build-status.init.gradle.kts ./gradle/axiom-export.init.gradle.kts ./gradle/axiom-filter.init.gradle.kts ./gradle/axiom-graph.init.gradle.kts ./gradle/axiom-shadow.init.gradle.kts ./libexec/axiom-agent-all.jar ./libexec/axiom-boot.jar ./libexec/axiom-dsl-0.1.jar "
+  is "contents of ${t##*/}" "$(tar -tzf "$t" | grep -v '/$' | sort | tr '\n' ' ')" "./bin/axiom ./gradle/axiom-build-status.init.gradle.kts ./gradle/axiom-export.init.gradle.kts ./gradle/axiom-filter.init.gradle.kts ./gradle/axiom-graph.init.gradle.kts ./gradle/axiom-shadow.init.gradle.kts ./libexec/axiom-agent-all.jar ./libexec/axiom-boot.jar ./libexec/axiom-dsl-0.1.jar ./libexec/axiom-maven.jar "
   is "the binary is executable" "$(tar -tvzf "$t" ./bin/axiom | cut -c1-10)" "-rwxr-xr-x"
   is "its sha256 follows its url in the formula" "$(git -C "$tmp/origin.git" show main:Formula/axiom.rb | grep -A1 "download/v9.9.9/${t##*/}\"" | tail -1)" \
     "    sha256 \"$(sha256sum "$t" | cut -d' ' -f1)\""

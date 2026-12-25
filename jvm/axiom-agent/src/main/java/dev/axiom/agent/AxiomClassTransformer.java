@@ -33,7 +33,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         "java/", "javax/", "sun/", "jdk/", "com/sun/",
         "dev/axiom/", "org/objectweb/asm/",
         "org/jacoco/", "com/vladium/emma/rt/",
-        "org/gradle/", "worker/org/gradle/",
+        "org/gradle/", "worker/org/gradle/", "org/apache/maven/surefire/",
         "org/junit/", "junit/",
         "kotlin/", "kotlinx/", "org/jetbrains/kotlin/", "_COROUTINE/", // the last: kotlinx.coroutines' stack-trace frames
         "org/robolectric/", "net/bytebuddy/", "io/mockk/", "org/mockito/",

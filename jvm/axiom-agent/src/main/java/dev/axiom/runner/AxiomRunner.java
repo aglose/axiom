@@ -204,6 +204,11 @@ public final class AxiomRunner {
                     includeGroups, excludeGroups, envOverridesHash, null);
         }
 
+        /** Whether the row is a Surefire or Failsafe execution, which only Maven can run. */
+        public boolean isMaven() {
+            return testFramework != null && testFramework.startsWith("maven-");
+        }
+
         /** This launch with other JVM arguments. */
         Launch withJvmArgs(List<String> args) {
             return new Launch(workingDir, javaExecutable, args, testClassesDirs, forkEvery, tmpDir, excludes,
@@ -219,6 +224,8 @@ public final class AxiomRunner {
          * or a directory it is in.
          */
         public boolean patternsAllow(String relativePath) {
+            // In Maven the include patterns alone tell the unit tests of a module from its integration tests
+            if (isMaven()) return patternsAllowIncludeAndExclude(relativePath);
             return !excludedBy(excludes, relativePath);
         }
 
@@ -2413,6 +2420,11 @@ public final class AxiomRunner {
             this.warm = warm;
             this.lane = lane == null ? Lane.ALL : lane;
             this.classpaths = readManifest(manifestFile);
+            if (classpaths.values().stream().anyMatch(row -> row.launch().isMaven())) {
+                launcher.invalidate();
+                throw new IllegalArgumentException("Axiom cannot run the tests of a Maven build itself. Run them in Maven with"
+                        + " -Daxiom.selected.file, the file that axiom select --gradle-filter-out writes.");
+            }
             if (goldenFile != null && Files.isRegularFile(goldenFile)) {
                 // Only ids and durations. The atoms and witnesses of the store are of no use here,
                 // and loading them costs this JVM hundreds of MB that it keeps while the workers run.

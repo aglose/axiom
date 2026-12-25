@@ -60,7 +60,7 @@ jobs:
         run: |
           # The debug CLI for the promotion test: the image's own stable Rust will do
           cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
-          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar :jvm:axiom-dsl:test --console=plain
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-maven:jar :jvm:axiom-dsl:jar :jvm:axiom-dsl:test --console=plain
           UNRELOCATED=$(jar tf jvm/axiom-agent/build/libs/axiom-agent-all.jar | awk '/^(org\/objectweb\/asm|com\/google\/(gson|errorprone))\// {n++} END {print n+0}')
           echo "Unrelocated dependency classes: $UNRELOCATED"
           test "$UNRELOCATED" -eq 0
@@ -76,6 +76,7 @@ jobs:
             jvm/axiom-boot/build/libs/axiom-boot.jar
             jvm/axiom-agent/build/libs/axiom-agent-all.jar
             jvm/axiom-dsl/build/libs/axiom-dsl-*.jar
+            jvm/axiom-maven/build/libs/axiom-maven.jar
           if-no-files-found: error
       - name: Exercise post-merge APKSim promotion on successive revisions
         run: bash scripts/test-promote-action.sh apksim-promote
@@ -91,7 +92,7 @@ jobs:
       - name: Build the jars and the CLI
         run: |
           cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
-          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-maven:jar --console=plain
           wait "$cargo"
       - name: Refuse selective execution for unsupported test engines
         run: bash scripts/test-engine-fallback.sh
@@ -101,6 +102,8 @@ jobs:
         run: bash scripts/test-merge-check.sh
       - name: Compare scoped and full preparation on a two-module Gradle project
         run: bash scripts/test-scoped-preparation.sh
+      - name: Capture, select and filter a multi-module Maven build
+        run: bash scripts/test-maven.sh
 
   rust-cli:
     name: Native Rust CLI (${{ matrix.target }})

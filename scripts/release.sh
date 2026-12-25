@@ -252,7 +252,7 @@ cmd_check() {
 
   # Gradle and cargo in parallel: different tools, separate output dirs. The configuration cache lets the
   # agent's test lanes (all of its tests) run side by side.
-  local gtasks=(:jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar)
+  local gtasks=(:jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar :jvm:axiom-maven:jar)
   [ $test = 1 ] && gtasks+=(:jvm:axiom-agent:testLanes :jvm:axiom-dsl:test --configuration-cache)
   local clog="$CACHE/cargo.log"
   ( { [ $test = 0 ] || cargo test -q --manifest-path crates/axiom-cli/Cargo.toml; } &&
@@ -281,10 +281,10 @@ cmd_check() {
   rm -rf "$dist"; mkdir -p "$dist/bin" "$dist/libexec" "$dist/gradle"
   cp "$bin" "$dist/bin/"
   cp jvm/axiom-boot/build/libs/axiom-boot.jar jvm/axiom-agent/build/libs/axiom-agent-all.jar "$dist/libexec/"
-  cp jvm/axiom-dsl/build/libs/axiom-dsl-*.jar "$dist/libexec/"
+  cp jvm/axiom-dsl/build/libs/axiom-dsl-*.jar jvm/axiom-maven/build/libs/axiom-maven.jar "$dist/libexec/"
   cp gradle/*.init.gradle.kts "$dist/gradle/"
   local what script
-  for what in shadow-init export-init graph-init filter-init build-status-init; do
+  for what in shadow-init export-init graph-init filter-init build-status-init maven-extension; do
     script="$(env -u AXIOM_HOME "$dist/bin/axiom" path "$what")"
     [ -f "$script" ] || die "bundle: axiom path $what -> $script does not exist"
   done
@@ -517,7 +517,7 @@ cmd_verify() {
   for t in "$mac" "$linux"; do
     [ -f "$d/$t" ] || die "release v$v lacks $t"
     list="$(tar -tzf "$d/$t")"
-    for f in ./bin/axiom ./libexec/axiom-boot.jar ./libexec/axiom-agent-all.jar; do
+    for f in ./bin/axiom ./libexec/axiom-boot.jar ./libexec/axiom-agent-all.jar ./libexec/axiom-maven.jar; do
       grep -qx "$f" <<<"$list" || die "$t lacks $f"
     done
     grep -qE '^\./libexec/axiom-dsl-.*\.jar$' <<<"$list" || die "$t lacks libexec/axiom-dsl-*.jar"
