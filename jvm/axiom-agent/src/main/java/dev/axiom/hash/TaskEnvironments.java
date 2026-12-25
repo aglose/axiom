@@ -816,6 +816,9 @@ public final class TaskEnvironments {
             if (underBuild && isStandardResourceDir(norm)) {
                 return EntryKind.REPO_RESOURCE_DIR;
             }
+            if (AxiomCanonicalHasher.isMavenClassesDir(entryPath)) {
+                return EntryKind.REPO_CLASSES_DIR;
+            }
             // Any other directory (custom build outputs, runtime_library_classes_dir, asm_instrumented,
             // non-build dirs): hash full content conservatively.
             return EntryKind.REPO_FULL_CONTENT;

@@ -1696,7 +1696,7 @@ public final class AxiomProbes {
     }
 
     private static boolean isBuildOutput(String path) {
-        return path.contains("/build/") || path.contains("/.") || path.contains("/node_modules/") || path.contains("%5c");
+        return path.contains("/build/") || path.contains("/target/") || path.contains("/.") || path.contains("/node_modules/") || path.contains("%5c");
     }
 
     // Stand-ins for method references (File::isFile), which leave no call to put a probe in front of

@@ -14,6 +14,7 @@ Prints the resolved path inside the installed Axiom bundle (symlink-safe for Hom
 - `axiom path export-init` — path to `axiom-export.init.gradle.kts`
 - `axiom path graph-init` — path to `axiom-graph.init.gradle.kts`
 - `axiom path filter-init` — path to `axiom-filter.init.gradle.kts` *(v0.3.0)*
+- `axiom path maven-extension` — path to `axiom-maven.jar`, the [experimental Maven extension](maven.md)
 - `axiom path agent-jar` — path to shaded `axiom-agent-all.jar`
 
 ### `axiom composites`

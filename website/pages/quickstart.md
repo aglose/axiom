@@ -13,6 +13,8 @@ brew install aglose/tap/axiom
 axiom --version
 ```
 
+For a Maven build, see [Maven (Experimental)](maven.md) instead of the steps below.
+
 See [Installation](installation.md) for direct macOS/Linux tarball installs without Homebrew.
 
 ## 2. Estimate change impact

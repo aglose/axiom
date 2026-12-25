@@ -369,6 +369,19 @@ public final class AxiomCanonicalHasher {
                 || normPath.contains("/intermediates/jacoco/");
     }
 
+    /**
+     * Whether {@code dir} holds the build outputs of a Maven module: a {@code target} directory beside a
+     * {@code pom.xml}. Any other directory of that name can be source.
+     */
+    static boolean isMavenOutputDir(Path dir) {
+        return dir.endsWith("target") && Files.isRegularFile(dir.resolveSibling("pom.xml"));
+    }
+
+    /** The two directories that Maven compiles into, below {@link #isMavenOutputDir}. */
+    static boolean isMavenClassesDir(Path dir) {
+        return (dir.endsWith("target/classes") || dir.endsWith("target/test-classes")) && isMavenOutputDir(dir.getParent());
+    }
+
     // ---- Repository walk --------------------------------------------------------------------
 
     /**
@@ -408,11 +421,11 @@ public final class AxiomCanonicalHasher {
             BasicFileAttributes attrs = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             boolean walkedAsDirectory = false;
             if (!attrs.isDirectory()) {
-                if (visitFile(root, true)) {
+                if (visitFile(root, true, false)) {
                     classFiles.add(hashClassFile(root, needEnclosures));
                 }
             } else if (!isSkippedDir(root)) {
-                new DirTask(root, false).invoke();
+                new DirTask(root, false, false).invoke();
                 walkedAsDirectory = true;
             }
             if (!failures.isEmpty()) {
@@ -430,10 +443,11 @@ public final class AxiomCanonicalHasher {
         }
 
         /**
-         * @param underBuildDir whether a directory between the root and {@code file} is named {@code build}
+         * @param underBuildDir whether {@code file} is in a build output directory below the root
+         * @param underMavenClasses whether it is in one that Maven compiles into
          * @return whether {@code file} is a class file to hash
          */
-        boolean visitFile(Path file, boolean underBuildDir) {
+        boolean visitFile(Path file, boolean underBuildDir, boolean underMavenClasses) {
             if (withStats && !underBuildDir) {
                 sourceFiles.add(file);
             }
@@ -441,6 +455,7 @@ public final class AxiomCanonicalHasher {
             if (withStats && pathStr.contains("/META-INF/services/")) {
                 serviceFiles.add(file);
             }
+            if (underMavenClasses) return pathStr.endsWith(".class");
             if (!pathStr.contains("/build/")) {
                 if (pathStr.contains("/composeResources/")) {
                     if (!pathStr.contains("/composeResources/values")) composeFiles.add(file);
@@ -494,10 +509,12 @@ public final class AxiomCanonicalHasher {
         private final class DirTask extends RecursiveAction {
             private final Path dir;
             private final boolean underBuildDir;
+            private final boolean underMavenClasses;
 
-            DirTask(Path dir, boolean underBuildDir) {
+            DirTask(Path dir, boolean underBuildDir, boolean underMavenClasses) {
                 this.dir = dir;
                 this.underBuildDir = underBuildDir;
+                this.underMavenClasses = underMavenClasses;
             }
 
             @Override
@@ -514,12 +531,13 @@ public final class AxiomCanonicalHasher {
                             continue;
                         }
                         if (!attrs.isDirectory()) {
-                            if (visitFile(entry, underBuildDir)) {
+                            if (visitFile(entry, underBuildDir, underMavenClasses)) {
                                 toHash.add(entry);
                             }
                         } else if (!isSkippedDir(entry)) {
-                            tasks.add(new DirTask(
-                                    entry, underBuildDir || "build".equals(entry.getFileName().toString())));
+                            tasks.add(new DirTask(entry,
+                                    underBuildDir || "build".equals(entry.getFileName().toString()) || isMavenOutputDir(entry),
+                                    underMavenClasses || isMavenClassesDir(entry)));
                         }
                     }
                 } catch (DirectoryIteratorException e) {
@@ -751,6 +769,10 @@ public final class AxiomCanonicalHasher {
         Path normRoot = repoRoot.toAbsolutePath().normalize();
         if (manifestCoveredClassDirs != null) {
             classFiles = filterOffClasspathCoverageCopies(classFiles, normRoot, manifestCoveredClassDirs);
+            // A Gradle build that also has a pom.xml: what Maven once compiled is not what its tests run
+            if (!manifestCoveredClassDirs.isEmpty() && manifestCoveredClassDirs.stream().noneMatch(d -> isMavenClassesDir(normRoot.resolve(d)))) {
+                classFiles = Arrays.stream(classFiles).filter(cf -> !isInMavenClassesDir(cf.file, normRoot)).toArray(AtomList[]::new);
+            }
         }
         List<Path> xmlResourceFiles = sorted(walk.xmlResourceFiles);
         List<Path> manifestFiles = sorted(walk.manifestFiles);
@@ -869,6 +891,15 @@ public final class AxiomCanonicalHasher {
             kept.add(cf);
         }
         return kept.size() == classFiles.length ? classFiles : kept.toArray(new AtomList[0]);
+    }
+
+    private static boolean isInMavenClassesDir(Path file, Path normRoot) {
+        String path = file.toString().replace('\\', '/');
+        if (!path.contains("/target/classes/") && !path.contains("/target/test-classes/")) return false;
+        for (Path dir = file.toAbsolutePath().normalize().getParent(); dir != null && dir.startsWith(normRoot); dir = dir.getParent()) {
+            if (isMavenClassesDir(dir)) return true;
+        }
+        return false;
     }
 
     private static boolean isUnderAnyDir(String relFile, java.util.Set<String> relDirs) {

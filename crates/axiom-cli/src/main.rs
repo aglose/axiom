@@ -136,11 +136,12 @@ fn print_installed_path(what: &str) {
     let target = match what {
         "home" => home,
         "agent-jar" => find_agent_jar().unwrap_or_else(|| home.join("libexec/axiom-agent-all.jar")),
+        "maven-extension" => maven_extension_path(&home),
         other => match init_script_file(other) {
             Some(file) => init_script_path(&home, file),
             None => {
                 let names: Vec<&str> = INIT_SCRIPTS.iter().map(|(name, _)| *name).collect();
-                eprintln!("Unknown path target '{other}'. Expected: home | {} | agent-jar", names.join(" | "));
+                eprintln!("Unknown path target '{other}'. Expected: home | {} | maven-extension | agent-jar", names.join(" | "));
                 process::exit(1);
             }
         },
@@ -158,6 +159,12 @@ fn init_script_file(what: &str) -> Option<&'static str> {
 fn init_script_path(home: &Path, file: &str) -> PathBuf {
     let pkg = home.join("share/axiom").join(file);
     if pkg.is_file() { pkg } else { home.join("gradle").join(file) }
+}
+
+/// The Maven extension: in `libexec/` when installed, a build output in a source checkout.
+fn maven_extension_path(home: &Path) -> PathBuf {
+    let built = home.join("jvm/axiom-maven/build/libs/axiom-maven.jar");
+    if built.is_file() { built } else { home.join("libexec/axiom-maven.jar") }
 }
 
 fn find_agent_jar() -> Option<PathBuf> {
@@ -644,7 +651,7 @@ fn require_flag(args: &[String], key: &str) -> PathBuf {
 
 fn print_usage() {
     println!("axiom {VERSION} — Select and run JVM tests for Kotlin, Java and Android Gradle builds");
-    println!("  axiom path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|agent-jar>");
+    println!("  axiom path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|maven-extension|agent-jar>");
     println!("  axiom composites  --repo <dir>");
     println!("  axiom hash-class  --file <Foo.class>");
     println!("  axiom select      --golden <golden.axg> --current <current.axg>");
@@ -692,6 +699,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_maven_extension_is_found_installed_and_in_a_checkout() {
+        let home = std::env::temp_dir().join(format!("axiom-maven-home-{}", std::process::id()));
+        assert_eq!(maven_extension_path(&home), home.join("libexec/axiom-maven.jar"));
+        let built = home.join("jvm/axiom-maven/build/libs/axiom-maven.jar");
+        fs::create_dir_all(built.parent().unwrap()).unwrap();
+        fs::write(&built, "").unwrap();
+        let found = maven_extension_path(&home);
+        fs::remove_dir_all(&home).ok();
+        assert_eq!(found, built);
+    }
 
     #[test]
     fn every_packaged_init_script_has_a_path_name() {

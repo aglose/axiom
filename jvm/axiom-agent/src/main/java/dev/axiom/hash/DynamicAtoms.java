@@ -37,7 +37,7 @@ import java.util.TreeMap;
  *       {@code H:} atom, which changes when the class is added, removed or reshaped. Classes
  *       outside the repository have no atom and are trusted like any other library code.</li>
  *   <li><b>{@code FILE}</b>: a path inside the repository and outside every {@code build}
- *       directory. Files elsewhere (the machine, generated outputs) cannot be re-hashed before
+ *       directory and Maven's {@code target}. Files elsewhere (the machine, generated outputs) cannot be re-hashed before
  *       the build runs, so the test stays unsealed.</li>
  *   <li><b>{@code STAT}</b> ({@code length}, a copy): as {@code FILE} inside the repository.
  *       <b>{@code TYPE}</b> ({@code exists}, {@code isDirectory}): what is there. Elsewhere, and for a build output that was not there, it is no dependency.</li>
@@ -228,7 +228,7 @@ public final class DynamicAtoms {
                     @Override
                     public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                         String n = dir.getFileName() != null ? dir.getFileName().toString() : "";
-                        return !dir.equals(repo) && isUntrackedDirName(n)
+                        return !dir.equals(repo) && (isUntrackedDirName(n) || AxiomCanonicalHasher.isMavenOutputDir(dir))
                                 ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
                     }
 
@@ -548,7 +548,7 @@ public final class DynamicAtoms {
                 BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class,
                         java.nio.file.LinkOption.NOFOLLOW_LINKS);
                 boolean directory = attrs.isDirectory() || attrs.isSymbolicLink() && Files.isDirectory(child);
-                if (directory && isUntrackedDirName(name)) continue;
+                if (directory && (isUntrackedDirName(name) || AxiomCanonicalHasher.isMavenOutputDir(child))) continue;
                 if (recursive && directory && attrs.isSymbolicLink()) return false;
                 if (out.size() >= MAX_TREE_ENTRIES) return false;
                 out.add(AxiomProbes.encodeField(root.relativize(child).toString().replace('\\', '/'))
@@ -569,7 +569,7 @@ public final class DynamicAtoms {
         Path real = realPath(abs);
         if (!real.startsWith(repo)) return null;
         String target = repo.relativize(real).toString().replace('\\', '/');
-        if (hasUntrackedSegment(target)) return "";
+        if (hasUntrackedSegment(repo, target)) return "";
         String rel = target;
         if (!abs.equals(real)) {
             for (Path dir = abs; dir != null; dir = dir.getParent()) {
@@ -581,7 +581,7 @@ public final class DynamicAtoms {
                     break;
                 }
             }
-            if (hasUntrackedSegment(rel)) return "";
+            if (hasUntrackedSegment(repo, rel)) return "";
         }
         return rel.isEmpty() ? "." : rel;
     }
@@ -593,9 +593,11 @@ public final class DynamicAtoms {
         return repo.relativize(real).toString().replace('\\', '/');
     }
 
-    private static boolean hasUntrackedSegment(String rel) {
+    private static boolean hasUntrackedSegment(Path repo, String rel) {
+        Path dir = repo;
         for (String segment : rel.split("/")) {
-            if (isUntrackedDirName(segment)) return true;
+            dir = dir.resolve(segment);
+            if (isUntrackedDirName(segment) || AxiomCanonicalHasher.isMavenOutputDir(dir)) return true;
         }
         return false;
     }
