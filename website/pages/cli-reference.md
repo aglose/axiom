@@ -470,6 +470,8 @@ The selection file is read when the tasks execute, not while the build is config
 
 The build fails if a class in the task-scoped TSV is in no `Test` task that ran for its owner, because the selection is then stale or belongs to another build. A selected test that Gradle does not report only prints a warning, since the build may disable or exclude it. So does an owner whose `Test` task is not part of this build, so CI jobs can share one selection. The filter widens parameterized names to a method pattern, and a request for a whole class includes its nested classes. Use the task-scoped TSV for multiple modules. A plain ID list applies the same requests to every invoked test task.
 
+JUnit reports a `@Nested` test that a class inherits under the class that declares it, so Gradle only finds it when the inheriting test classes pass the filter too. The task-scoped TSV lists those classes on lines that start with `#helper`. They are never expected as results, also not with `-Daxiom.filter.strict=true`. Gradle may run other tests of such a class as well. A plain ID list has no such lines, so inherited `@Nested` tests need the TSV.
+
 Gradle retains its test listeners, XML and HTML reports and configured JaCoCo agent. Reports and coverage reflect **only the selected run**. Use separate output directories or clean stale results before aggregating. A skipped task can leave old reports on disk. Use an unfiltered build to measure full-suite coverage.
 
 The patterns are task inputs, so a changed selection invalidates the previous task result. In a composite build, the manifest and the task-scoped TSV use absolute build-tree paths. Regenerate older manifests and selections together.

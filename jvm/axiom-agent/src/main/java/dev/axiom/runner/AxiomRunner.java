@@ -539,13 +539,32 @@ public final class AxiomRunner {
         }
     }
 
-    public record TestSpec(String className, String methodName, String uniqueId, long estimatedUs) {
+    /** See {@link TestExecution.Requested}. */
+    public record TestSpec(String className, String methodName, String uniqueId, long estimatedUs, String nestedClass) {
+        public TestSpec(String className, String methodName, String uniqueId, long estimatedUs) {
+            this(className, methodName, uniqueId, estimatedUs, null);
+        }
+
         public TestSpec(String className, String methodName, long estimatedUs) {
             this(className, methodName, null, estimatedUs);
         }
 
+        TestExecution.Requested requested() {
+            return new TestExecution.Requested(className, methodName, uniqueId, nestedClass);
+        }
+
         public String id() {
-            return new TestExecution.Requested(className, methodName, uniqueId).id();
+            return requested().id();
+        }
+
+        /** The class that Gradle reports the test under. */
+        String reportedClass() {
+            return nestedClass != null ? nestedClass : className;
+        }
+
+        /** This test of a nested class, run by a test class that inherits the nested class. */
+        TestSpec inheritedBy(String testClass) {
+            return new TestSpec(testClass, methodName, null, estimatedUs, className);
         }
     }
 
@@ -2224,9 +2243,10 @@ public final class AxiomRunner {
             this(moduleId, specs, totalUs, attempt, false);
         }
 
-        List<String> testIds() {
+        /** The tests as {@link TestExecution.Requested#parseRequest} reads them. */
+        List<String> requests() {
             List<String> ids = new ArrayList<>(specs.size());
-            for (TestSpec s : specs) ids.add(s.id());
+            for (TestSpec s : specs) ids.add(s.requested().request());
             return ids;
         }
 
@@ -2521,6 +2541,7 @@ public final class AxiomRunner {
         }
 
         private RunSummary executeUnlabelled(List<String> requestedIds, JunitXml xml) throws Exception {
+            InheritedNested nested = new InheritedNested(classIndex, classpaths);
             long tStart = System.nanoTime();
             List<String> testIds = requestedIds;
             if (testIds.size() == 1 && "ALL".equalsIgnoreCase(testIds.get(0))) {
@@ -2548,6 +2569,26 @@ public final class AxiomRunner {
                 if (!rec.add(rawId)) continue;
                 TestSpec spec = parseTestSpec(rawId, durations.getOrDefault(rawId, 1_000L));
                 List<ClassLocation> rows = spec == null ? List.of() : locateAll(classIndex, spec.className());
+                // The tests of an inherited nested class run in the classes that inherit it, also in other rows
+                Map<String, Map<String, Boolean>> hosts = spec == null || spec.uniqueId() != null || spec.methodName().isEmpty()
+                        ? null : nested.hostsOf(spec.className());
+                if (hosts != null && !hosts.isEmpty()) {
+                    for (var row : hosts.entrySet()) {
+                        List<TestSpec> specs = byModule.computeIfAbsent(row.getKey(), k -> new ArrayList<>());
+                        row.getValue().forEach((host, inherits) -> specs.add(inherits ? spec.inheritedBy(host) : spec));
+                    }
+                    if (!nested.isComplete()) {
+                        // A class file could not be read: this fails where no class runs the test
+                        for (ClassLocation row : rows) {
+                            if (!hosts.containsKey(row.moduleId())) {
+                                byModule.computeIfAbsent(row.moduleId(), k -> new ArrayList<>()).add(spec);
+                            }
+                        }
+                    }
+                    if (hosts.size() > 1) inSeveralRows++;
+                    matchedCount++;
+                    continue;
+                }
                 if (rows.isEmpty()) {
                     if (spec != null && filteredOut.contains(spec.className())) {
                         // The test task's include/exclude patterns leave the class out: Gradle does not run it
@@ -2643,9 +2684,9 @@ public final class AxiomRunner {
                 }
                 byModule = new TreeMap<>(mine);
             }
-            for (List<TestSpec> specs : byModule.values()) {
-                for (TestSpec spec : specs) rec.dispatched(spec.id());
-            }
+            byModule.forEach((row, specs) -> {
+                for (TestSpec spec : specs) rec.dispatched(spec.id(), row);
+            });
             rec.markUndispatched(Reconciliation.OTHER_LANE,
                     "the " + (lane == Lane.HEAVY ? "fast" : "heavy") + " lane runs it");
 
@@ -2792,7 +2833,7 @@ public final class AxiomRunner {
             URLClassLoader cl, ModuleClasspath mcp, String className, List<TestSpec> specs) {
         List<TestExecution.Requested> requested = new ArrayList<>(specs.size());
         for (TestSpec s : specs) {
-            requested.add(new TestExecution.Requested(s.className(), s.methodName(), s.uniqueId()));
+            requested.add(s.requested());
         }
         ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
         Thread.currentThread().setContextClassLoader(cl);

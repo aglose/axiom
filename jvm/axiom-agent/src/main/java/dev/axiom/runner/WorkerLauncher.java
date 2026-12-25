@@ -36,8 +36,8 @@ import java.util.jar.JarFile;
  * loading the classpath through a {@code URLClassLoader} inside a shared JVM: the JDK resolves
  * relative paths against the directory the process was started in.
  *
- * <p>The only thing added to the classpath is a directory with the three worker classes
- * ({@link AxiomWorkerMain}, {@link TestExecution}, {@code junit4.Junit4ClassRun}), last, so
+ * <p>The only thing added to the classpath is a directory with the worker classes
+ * ({@link AxiomWorkerMain}, {@link TestExecution}, {@link NestedClasses}, {@code junit4.Junit4ClassRun}), last, so
  * the rest of Axiom (the agent, its relocated ASM, its JUnit Platform listener registration)
  * never becomes visible to tests.
  */
@@ -45,7 +45,8 @@ final class WorkerLauncher implements AutoCloseable {
 
     /** Packages (as resource prefixes) whose classes a worker JVM needs. */
     private static final String[] WORKER_CLASS_PREFIXES = {
-        "dev/axiom/runner/AxiomWorkerMain", "dev/axiom/runner/TestExecution", "dev/axiom/runner/junit4/"
+        "dev/axiom/runner/AxiomWorkerMain", "dev/axiom/runner/TestExecution", "dev/axiom/runner/NestedClasses",
+        "dev/axiom/runner/junit4/"
     };
     /** JVM arguments of a Gradle test task that the runner decides itself or must not repeat. */
     private static final String[] DROPPED_ARG_PREFIXES = {

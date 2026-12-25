@@ -533,7 +533,26 @@ fn select_tests<'a>(
             }
         }
     }
+    // HEIR:<taskId>|<test class>|<testId>: a test class inherits the @Nested class of a test, whose id does not name it
+    for k in &changed {
+        let Some(rest) = k.strip_prefix("HEIR:") else { continue };
+        let Some(tid) = rest.splitn(3, '|').nth(2) else { continue };
+        if let Some((current, _)) = current_atoms.get_key_value(k) {
+            to_run.insert(&current[current.len() - tid.len()..]);
+        } else if let Some((recorded, _)) = tests.get_key_value(tid) {
+            to_run.insert(recorded.as_str());
+        }
+    }
     for (k, cur_hash) in current_atoms {
+        // SOLE: a condition too, but no other class of the task has the test, so a recorded run there is its own
+        if k.starts_with("HEIR:") && (cur_hash.starts_with("COND:") || cur_hash.starts_with("SOLE:")) {
+            let mut parts = k["HEIR:".len()..].splitn(3, '|');
+            if let (Some(task_id), Some(tid)) = (parts.next(), parts.nth(1)) {
+                let task_atom = format!("TASK:{task_id}");
+                let recorded = tests.get(tid).is_some_and(|r| r.atoms.contains(&task_atom));
+                if cur_hash.starts_with("COND:") || !recorded { to_run.insert(tid); }
+            }
+        }
         if let Some(rest) = k.strip_prefix("TMEM:") {
             if let Some((task_id, tid)) = rest.split_once('|') {
                 // Per-method TMEM:<taskId>|<testId> -> <discoveryHash>
@@ -807,6 +826,25 @@ mod tests {
         assert!(to_run.contains("com.ex.Jup#enabled"), "TASK: change must schedule unwitnessed TMEM: test");
         assert!(to_run.contains("com.ex.Tagged#slow"), "TMEM: hash change must schedule unwitnessed test");
         assert!(to_run.contains("com.ex.Sub#newInherited"), "new inherited TMEM: test must run");
+
+        // An existing test class starts or stops to inherit the nested class of a recorded test
+        let nested = "com.ex.Contract$Shared#one";
+        let heir = format!("HEIR:app:testDebug|com.ex.FeeTest|{nested}");
+        let atoms: BTreeMap<_, _> = [("TASK:app:testDebug".to_string(), "t".to_string()), ("H:a".to_string(), "h".to_string())].into();
+        let tests: BTreeMap<_, _> = [(nested.to_string(), TestRec {
+            passed: true, sealed: true, atoms: vec!["H:a".to_string(), "TASK:app:testDebug".to_string()] })].into();
+        let mut inherited = atoms.clone();
+        inherited.insert(heir, "d".to_string());
+        assert!(select_tests(&atoms, &tests, &atoms).1.is_empty());
+        assert!(select_tests(&inherited, &tests, &inherited).1.is_empty());
+        assert!(select_tests(&atoms, &tests, &inherited).1.contains(nested));
+        assert!(select_tests(&inherited, &tests, &atoms).1.contains(nested));
+        // With a condition, a recorded run counts only when no other class of the task can have made it
+        for (value, runs) in [("COND:d", true), ("SOLE:d", false)] {
+            for v in inherited.iter_mut().filter(|(k, _)| k.starts_with("HEIR:")) { *v.1 = value.to_string(); }
+            assert_eq!(select_tests(&inherited, &tests, &inherited).1.contains(nested), runs);
+            assert!(select_tests(&inherited, &BTreeMap::new(), &inherited).1.contains(nested));
+        }
     }
 
     #[test]

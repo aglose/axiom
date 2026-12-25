@@ -701,7 +701,7 @@ final class ForkedRun {
     /** Sends one chunk and waits for the reply; null if the worker died first. */
     private String send(Worker worker, ModuleChunk chunk) {
         long chunkStart = System.nanoTime();
-        String reply = worker.run(chunk.testIds());
+        String reply = worker.run(chunk.requests());
         if (TRACE && reply != null) {
             System.err.printf("[axiom-trace] t=%6d ms | chunk %6d ms | %-28s | %4d tests | est %6d ms | -Xmx%s | worker %d%s%n",
                     (System.nanoTime() - tStart) / 1_000_000L,

@@ -52,6 +52,7 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 | `ENV:robolectric` / `ENV:android` | `AndroidManifest.xml`, `res/raw/*`, `assets/*`, and `composeResources/files/*` digests | Manifest and binary/JSON asset changes for Robolectric and APKSim agent captures |
 | `TASK:<id>` / `TASK_RES:<id>` | Per-task runtime classpath, library JARs, `R.jar` schema, launch JVM args/properties, env-override digest, and task filters | Dependency upgrades, JVM option edits, and Gradle test-task configuration changes (when `--manifest` is supplied) |
 | `TDECL:<fqcn>#<method>` / `TMEM:<task>\|<test>` | Concrete `@Test` declarations and per-task test membership | Newly added, renamed, inherited, or newly enabled tests (`NEW_TEST` / `NEW_TASK_MEMBER`) |
+| `HEIR:<task>\|<test class>\|<test>` | That a concrete test class inherits a `@Nested` test of a base class or interface, with the supertypes and annotations on the way to it | A test class that starts or stops extending a class with `@Nested` tests, also through classes in between (`NEW_TASK_MEMBER`). JUnit reports such a test under the class that declares it, so its id does not change |
 
 ### Exact lookups, and taints for what cannot be tracked (`[UNSEALED]`)
 
@@ -103,6 +104,7 @@ Gradle `Test` tasks add daemon coordination and task-startup overhead even when 
   - **Memory-aware:** workers are sized from available memory (and cgroup limits on Linux), and paused or preempted under memory pressure. Heavy classes (such as ArchUnit) run on a dedicated heavy heap.
   - **Order-dependent retries:** classes that fail after other classes in the same JVM are retried alone before counting as failed.
   - **Reports:** console logs, JUnit XML (`--junit-xml`), and TSV and metrics files (`--reconcile-out`, `--metrics-out`). There is no HTML report and no coverage.
+  - **Inherited `@Nested` tests:** a selected `Contract$Shared#one` runs once in every concrete test class of the task that inherits it, as in Gradle. All of these runs have the same id, so the result fails if one of them fails.
   - **Limits:** `axiom run` does not run TestNG, and does not enforce Gradle `Test.include`, `TestFilter` include/exclude patterns, JUnit 4 categories, or closure `Spec`s (only `Test.exclude` and JUnit Platform tag/engine filters).
 - **`axiom daemon` / `axiom daemon-run` (`AxiomDaemon`):** Keeps per-task class loaders warm in-process on localhost for fast local edit-test loops on pure-JVM modules (measured at ~87 ms for 3 tests on HomeSafe; uses the daemon's own working directory and JVM arguments, so prefer `axiom run` in CI).
 - **Gradle-native filtering (`axiom-filter.init.gradle.kts`):** Runs selected tests inside Gradle's own `Test` tasks (`--gradle-filter-out` / `--gradle-tasks-out`) when you need HTML reports, coverage, TestNG, or Gradle's own test filters and listeners.

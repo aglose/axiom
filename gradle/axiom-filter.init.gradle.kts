@@ -24,6 +24,9 @@
 //   2. Plain test ID list (from `axiom select --out selected.txt`):
 //        com.example.FooTest#myMethod
 //      Applies method-level `includeTestsMatching` to every Test task.
+//      It does not find the classes that inherit a selected @Nested class from a superclass.
+// A scoped line that is repeated after `#helper<TAB>` is there so that Gradle finds another selected test, in a
+// @Nested class that this class inherits. No result is expected for the class itself.
 // Mixed scoped and plain lines run unfiltered, and so does a task whose test engine Axiom does not
 // support: no selection covers its tests. A selection is only a partial run, including its coverage.
 //
@@ -227,7 +230,8 @@ class AxiomRequestedResults(private val task: org.gradle.api.Task, patterns: Lis
 /**
  * What one Test task has to do, read from the selection file when the task is about to execute.
  * The first element is the mode, the rest are the requests, sorted. A request is three columns: the
- * kind of owner its line names (task, project or any), the class, the `includeTestsMatching` pattern.
+ * kind of owner its line names (task, project or any), the class, the `includeTestsMatching` pattern. A fourth
+ * column marks a helper line (see above).
  *   ["none"]            no selection file, or nothing in it: the task runs unchanged
  *   ["skip"]            module-scoped file without a line for this task: the task is skipped
  *   ["filter", r1, ...] run only the tests that match
@@ -246,12 +250,14 @@ abstract class AxiomSelectionSource :
         if (!file.isFile) return listOf("none")
 
         // A Kotlin backtick test name may end in a space.
-        val rawLines = file.readLines(Charsets.UTF_8).filter { it.isNotBlank() && !it.startsWith("#") }
+        val allLines = file.readLines(Charsets.UTF_8)
+        val helpers = allLines.filter { it.startsWith("#helper\t") }.map { it.removePrefix("#helper\t") }.toSet()
+        val rawLines = allLines.filter { it.isNotBlank() && !it.startsWith("#") }
         val isModuleScoped = rawLines.any { it.contains("\t") }
         val projectPath = parameters.projectPath.get()
         val taskPath = parameters.taskPath.get()
 
-        val selectedIds: List<Pair<String, String>> = if (isModuleScoped) {
+        val selectedIds: List<Triple<String, String, String>> = if (isModuleScoped) {
             if (rawLines.any { it.indexOf('\t') <= 0 }) return listOf("none")
             rawLines.mapNotNull { line ->
                 val tab = line.indexOf('\t')
@@ -259,28 +265,29 @@ abstract class AxiomSelectionSource :
                     null
                 } else {
                     val owner = line.substring(0, tab)
+                    val helper = if (line in helpers) "\thelper" else ""
                     when (owner) {
-                        taskPath -> "task" to line.substring(tab + 1)
-                        projectPath -> "project" to line.substring(tab + 1)
+                        taskPath -> Triple("task", line.substring(tab + 1), helper)
+                        projectPath -> Triple("project", line.substring(tab + 1), helper)
                         else -> null
                     }
                 }
             }
         } else {
-            rawLines.map { "any" to it }
+            rawLines.map { Triple("any", it, "") }
         }
 
         val requests = java.util.TreeSet<String>()
         // Gradle's pattern for a class does not run its @Nested classes
-        fun addClass(owner: String, cls: String) {
-            requests.add("$owner\t$cls\t$cls")
-            requests.add("$owner\t$cls\t$cls$*")
+        fun addClass(owner: String, cls: String, helper: String) {
+            requests.add("$owner\t$cls\t$cls$helper")
+            requests.add("$owner\t$cls\t$cls$*$helper")
         }
-        for ((owner, id) in selectedIds) {
+        for ((owner, id, helper) in selectedIds) {
             if (id.startsWith("[engine:")) {
                 // Extract class name from JUnit Platform unique ID ([runner:...] or [class:...])
                 val cls = Regex("\\[(?:runner|class):([^\\]]+)\\]").find(id)?.groupValues?.get(1) ?: return listOf("none")
-                addClass(owner, cls)
+                addClass(owner, cls, helper)
             } else {
                 val hash = id.indexOf('#')
                 if (hash > 0 && hash < id.length - 1) {
@@ -293,11 +300,11 @@ abstract class AxiomSelectionSource :
                     val cut = mtd.indexOfFirst { it == '[' || it == '(' }
                     val cleanMtd = if (cut > 0) mtd.substring(0, cut) + "*" else mtd
                     // Keep Outer$Inner: a pattern for Outer alone does not run its nested classes
-                    requests.add("$owner\t$cls\t$cls.$cleanMtd")
+                    requests.add("$owner\t$cls\t$cls.$cleanMtd$helper")
                 } else {
                     val cls = id.removeSuffix("#")
                     if (cls.isBlank()) return listOf("none")
-                    addClass(owner, cls)
+                    addClass(owner, cls, helper)
                 }
             }
         }
@@ -409,6 +416,7 @@ class AxiomHasSelectedTests(
         val classes = AxiomTestClasses(test)
         val stale = java.util.TreeSet<String>()
         for (request in selected.drop(1)) {
+            if (request.endsWith("\thelper")) continue
             val (owner, cls) = request.split('\t')
             val present = classes.has(cls)
             if (owner != "task") scope.requested(if (owner == "any") "" else projectPath, cls, present)
@@ -467,9 +475,13 @@ class AxiomApplySelection(
         val classes = AxiomTestClasses(test)
         val requests = selected.drop(1).map { it.split('\t') }
         val patterns = requests.map { it[2] }
+        val expected = requests.filter { request ->
+            val (_, cls, pattern) = request
+            if (request.size == 3) classes.has(cls) else pattern != cls && pattern != "$cls$*"
+        }
         task.logger.lifecycle("[axiom] ${task.path}: partial run, coverage applies only to executed tests")
         task.addTestListener(AxiomRequestedResults(
-            task, requests.filter { classes.has(it[1]) }.map { it[2] }, strict.orNull == "true"))
+            task, expected.map { it[2] }, strict.orNull == "true"))
         for (pattern in patterns) {
             filter.includeTestsMatching(pattern)
         }
