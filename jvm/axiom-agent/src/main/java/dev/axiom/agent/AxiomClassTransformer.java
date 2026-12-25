@@ -328,7 +328,11 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
         int hierarchyAtomId = lookupsOnly ? -1 : AxiomProbes.registerAtom(
                 "H:" + (className.endsWith("$-CC") ? className.substring(0, className.length() - 4) : className));
-        if (!lookupsOnly) registerSupers(hierarchyAtomId, cr);
+        if (!lookupsOnly) {
+            registerSupers(hierarchyAtomId, cr);
+            // A test engine loads the classes it looks for tests in. That makes no test depend on the others
+            if (AxiomProbes.inTest() || !hasTests(cr)) AxiomProbes.classLoaded(hierarchyAtomId);
+        }
         int roboSandboxAtomId = environmentAtom != null ? AxiomProbes.registerAtom(environmentAtom)
                 : inRobolectricSandbox ? AxiomProbes.registerAtom("ENV:robolectric") : -1;
         boolean isComposeResClass = isComposeResourceAccessorClass(className);
@@ -777,6 +781,13 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
 
                     @Override
                     public void visitLdcInsn(Object value) {
+                        if (ownCode && value instanceof org.objectweb.asm.Type type) {
+                            if (type.getSort() == org.objectweb.asm.Type.ARRAY) type = type.getElementType();
+                            if (type.getSort() == org.objectweb.asm.Type.OBJECT && shouldInstrument(type.getInternalName())) {
+                                mv.visitLdcInsn(AxiomProbes.registerAtom("H:" + type.getInternalName()));
+                                mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "hit", "(I)V", false);
+                            }
+                        }
                         // Direct CONSTANT_MethodHandle / CONSTANT_Dynamic loads (e.g. LDC constructor handle + invokeExact)
                         if (value instanceof org.objectweb.asm.Handle || value instanceof org.objectweb.asm.ConstantDynamic) {
                             String reason = findDynamicLookupTaint(
@@ -1377,6 +1388,31 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         getValue.run();
         mv.visitInsn(Opcodes.SWAP);
         mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "lazyDone", "(I)V", false);
+    }
+
+    /** Whether a test engine finds tests in the class. Missing a kind of test only selects more. */
+    private static boolean hasTests(ClassReader cr) {
+        if (cr.getSuperName() != null && (cr.getSuperName().startsWith("io/kotest/core/spec/")
+                || cr.getSuperName().equals("spock/lang/Specification") || cr.getSuperName().equals("junit/framework/TestCase"))) {
+            return true;
+        }
+        boolean[] found = new boolean[1];
+        cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                return found[0] ? null : new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public org.objectweb.asm.AnnotationVisitor visitAnnotation(String annotation, boolean visible) {
+                        if (dev.axiom.hash.AxiomCanonicalHasher.isTestAnnotation(annotation)
+                                || annotation.equals("Lorg/testng/annotations/Test;")) {
+                            found[0] = true;
+                        }
+                        return null;
+                    }
+                };
+            }
+        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG);
+        return found[0];
     }
 
     /** A use of a class is a use of what it inherits static state and dispatch from. */

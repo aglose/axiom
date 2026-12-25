@@ -38,6 +38,7 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 - **Memoized statics:** a static field written outside a static initializer (a hand-written cache, a lazily created singleton, a fixture stored by `@BeforeAll`) is state one test leaves for the next. A test that reads it without writing it first inherits the whole witness of the test that wrote it.
 - **When it cannot be known:** tests that overlap on different threads of one JVM, a finish without a start, and readers of a class whose initializer was still running when a test ended are marked `[UNSEALED]` and never skipped.
 - **Code a method creates without running it:** a lambda, a coroutine body, a local or anonymous class, a method reference. When it runs is up to whoever holds it, and that can be after the test ended. A test that ran the method depends on that code too (`axiom snapshot` adds it, transitively, from the class files' `EnclosingMethod` and `invokedynamic` method handles).
+- **Classes that were loaded but ran no code:** a JSON mapper or a validator reads the fields and annotations of a class by reflection. A test gets `H:<class>` of every repository class that was loaded while it ran, and of those its code names as `Type.class`. Loading a test class only to look for tests in it does not count.
 - **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture starts a new JVM every few test classes (4, or `-Daxiom.classesPerJvm`), and every witness also holds everything that ran earlier in that JVM: fixtures, earlier tests and earlier classes. That captures additional dependencies at the price of more tests selected; with one class per JVM fewer are, and the capture takes longer. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow.
 
 ### Canonical Semantic Atoms
@@ -47,7 +48,7 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 | Prefix | Meaning | What It Catches |
 |---|---|---|
 | `M:<cls>#<name><desc>` | Normalized method bytecode, control flow, try/catch, annotations | Behavioral changes inside an executed method (including `const val` / `inline fun` caller expansion) |
-| `H:<cls>` | Superclass, interfaces, modifiers, sorted vtable, `<clinit>` hash, static fields, class annotations | Newly added subclass overrides, interface changes, and cached `<clinit>` static-initializer mutations across tests via `GETSTATIC` |
+| `H:<cls>` | Superclass, interfaces, modifiers, sorted vtable, `<clinit>` hash, and what reflection sees: every field with its annotations, generic types, parameter names, method annotations, record components, nested classes, Kotlin metadata | Newly added subclass overrides, interface changes, a renamed or annotated field that a JSON mapper reads, and cached `<clinit>` static-initializer mutations across tests via `GETSTATIC` |
 | `F:<cls>#<field>` | Field descriptor, modifiers, constant initial value | Field layout and compile-time constant edits |
 | `R:compose:<key>` / `R:android:<type>:<key>` / `R:compose-file:<path>` | Per-key XML/drawable/font resources and Compose file reads | Single string/resource edits without invalidating unrelated UI tests |
 | `ENV:robolectric` / `ENV:android` | `AndroidManifest.xml`, `res/raw/*`, `assets/*`, and `composeResources/files/*` digests | Manifest and binary/JSON asset changes for Robolectric and APKSim agent captures |
@@ -85,7 +86,7 @@ A dynamic proxy records its interfaces and their annotations. Scratch files unde
 
 Any previously failed test (`PREVIOUSLY_FAILED`) or zero-atom test (`EMPTY_WITNESS`) is likewise never skipped.
 
-Because instrumentation only hooks a finite set of JDK/Kotlin APIs and tracks in-JVM state, reads through unmodeled file APIs, annotations read by reflection without a proxy, and external state can still be missed. See [Selection Model & Limits](soundness.md#4-honest-limitations--recommended-rollout).
+Because instrumentation only hooks a finite set of JDK/Kotlin APIs and tracks in-JVM state, reads through unmodeled file APIs, files read by a child process, and external state can still be missed. See [Selection Model & Limits](soundness.md#4-honest-limitations--recommended-rollout).
 
 ## Compact Binary Store (`.axb`) & Commit Deltas (`.axd`)
 

@@ -78,7 +78,7 @@ Use the CLI, the agent and the init scripts of one release. Upgrades can need a 
 
 ## Limits and recommended rollout
 
-- **Missed dependencies.** Axiom sees what instrumented code does. Native code, external services, state shared between processes, annotations read by reflection without a proxy, and paths that a test takes only sometimes can escape it.
+- **Missed dependencies.** Axiom sees what instrumented code does. Native code, external services, state shared between processes, and paths that a test takes only sometimes can escape it.
 - **Rollout.** Run `axiom verify` next to your full CI job first. `scripts/shadow-scorecard.py` adds up those runs over many pull requests. Then turn selection on one suite at a time.
 - **Safety net.** Keep an independent full run on the main branch or every night, and go back to it if results disagree. The action has a `full-suite` switch for that.
 - **When it does not pay.** A suite of a few seconds, or one where most tests always run, gains nothing. A change to a shared class can select most tests.

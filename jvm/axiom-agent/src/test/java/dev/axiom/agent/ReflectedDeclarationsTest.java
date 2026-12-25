@@ -1,0 +1,205 @@
+package dev.axiom.agent;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import dev.axiom.boot.AxiomProbes;
+import dev.axiom.cli.AxiomMain;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+import javax.tools.ToolProvider;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+/** A mapper, a validator or a test reads a class by reflection: no method of it runs, but its declarations count. */
+class ReflectedDeclarationsTest {
+    @TempDir Path repo;
+    @TempDir Path scratch;
+    private final AxiomClassTransformer transformer = new AxiomClassTransformer(List.of(), false);
+    private ClassLoader loader;
+
+    @BeforeEach void annotation() throws Exception {
+        compile("Limit", "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Limit { int value(); }");
+        compile("Hidden", "public @interface Hidden { int value(); }");
+        AxiomProbes.reset();
+    }
+
+    @AfterEach void clear() {
+        AxiomProbes.setCumulative(false);
+        AxiomProbes.reset();
+    }
+
+    /** Each edit changes what reflection sees of a class whose code no test runs. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "@Limit(1) public class RateTable { }                             | (1)       | (2)",
+            "public class RateTable { @Limit(1) int rate; }                   | (1)       | (2)",
+            "public class RateTable { @Limit(1) static int rate; }            | (1)       | (2)",
+            "public class RateTable { int rate; }                             | int rate; | int rate; int tax;",
+            "public class RateTable { int rate; }                             | int rate  | int cost",
+            "public class RateTable { int rate; int tax; }                    | int rate; int tax; | int tax; int rate;",
+            "public class RateTable { java.util.List<Integer> rates; }        | Integer   | Long",
+            "public class RateTable { void set(int rate) { } }                | int rate  | int cost",
+            "public class RateTable { void set(@Limit(1) int rate) { } }      | (1)       | (2)",
+            "public class RateTable { @Limit(1) int rate() { return 1; } }    | (1)       | (2)",
+            "public class RateTable { int rate() { return 1; } }              | 1; } }    | 1; } int tax() { return 1; } }",
+            "public class RateTable { java.util.List<Integer> all() { return null; } } | Integer | Long",
+            "public class RateTable { void all() throws java.io.IOException { } } | java.io.IOException | java.sql.SQLException",
+            "public enum RateTable { @Limit(1) LOW }                          | (1)       | (2)",
+            "public record RateTable(@Limit(1) int rate) { }                  | (1)       | (2)",
+            "public class RateTable { static class A { } }                    | class A { } | class A { } static class B { }",
+    })
+    void anEditOnlyReflectionSeesSelectsTheTestThatLoadedTheClass(String source, String before, String after) throws Exception {
+        assertTrue(source.contains(before), source);
+        compile("RateTable", source);
+        compile("Reader", "public class Reader { public static void other() { }\n"
+                + " public static void rates() throws Exception { Class.forName(\"fixture.\" + \"RateTable\", false, Reader.class.getClassLoader()).getDeclaredFields(); } }");
+        // forName records its class by itself: what counts here is the hash
+        Path golden = capture("Reader", "rates", "other");
+        compile("RateTable", source.replace(before, after));
+        assertEquals(Set.of("rates"), selected(golden));
+    }
+
+    @Test void whatReflectionCannotSeeSelectsNothing() throws Exception {
+        String source = "public class RateTable { @Hidden(1) int rate; @Hidden(1) void set(@Hidden(1) int rate) { } }";
+        compile("RateTable", source);
+        compile("Reader", "public class Reader { public static void rates() { RateTable.class.getDeclaredFields(); } }");
+        Path golden = capture("Reader", "rates");
+        compile("RateTable", "\n\n" + source.replace("(1)", "(2)"));
+        assertEquals(Set.of(), selected(golden));
+    }
+
+    @Test void aClassThatIsOnlyLoadedCounts() throws Exception {
+        compile("PriceList", "public class PriceList { @Limit(1) public int price; }");
+        compile("Order", "public class Order { public PriceList prices; }");
+        compile("Reader", "public class Reader { public static void other() { }\n"
+                + " public static void order() throws Exception { Order.class.getField(\"prices\").getType().getField(\"price\"); } }");
+        Path golden = capture("Reader", "order", "other");
+        compile("PriceList", "public class PriceList { @Limit(2) public int price; }");
+        assertEquals(Set.of("order"), selected(golden));
+    }
+
+    @Test void aLibraryCanKeepWhatItReadForLaterTests() throws Exception {
+        compile("PriceList", "public class PriceList { @Limit(1) public int price; }");
+        compile("Order", "public class Order { public PriceList prices; }");
+        compile("Reader", "public class Reader { public static void early() { }\n"
+                + " public static void order() throws Exception { Order.class.getField(\"prices\").getType().getField(\"price\"); }\n"
+                + " public static void later() { } }");
+        AxiomProbes.setCumulative(true);
+        Path golden = capture("Reader", "early", "order", "later");
+        compile("PriceList", "public class PriceList { @Limit(2) public int price; }");
+        assertEquals(Set.of("order", "later"), selected(golden));
+    }
+
+    @Test void whatAFixtureLoadsCountsForItsClass() throws Exception {
+        compile("PriceList", "public class PriceList { public int price; }");
+        compile("Reader", "public class Reader { public static void a() { } public static void b() { } }");
+        compile("Other", "public class Other { public static void c() { } }");
+        loader = loader();
+        Path out = scratch.resolve("w.jsonl");
+        AxiomProbes.configureOutput(out);
+        Class<?> reader = loader.loadClass("fixture.Reader");
+        Class<?> other = loader.loadClass("fixture.Other");
+        AxiomProbes.beginPlan();
+        loader.loadClass("fixture.PriceList");
+        for (String t : List.of("a", "b")) run(reader, t);
+        run(other, "c");
+        AxiomProbes.endPlan();
+        Path golden = scratch.resolve("base.axg");
+        AxiomMain.runSnapshot(repo, out, golden, null);
+        compile("PriceList", "public class PriceList { public int cost; }");
+        assertEquals(Set.of("a", "b"), selected(golden));
+    }
+
+    /** JUnit loads the test classes of a JVM before it runs the first test. */
+    @Test void testClassesFoundTogetherDoNotDependOnEachOther() throws Exception {
+        String rates = "public class RatesTest { @org.junit.jupiter.api.Test public void rates() { } }";
+        String prices = "public class PricesTest { @org.junit.jupiter.api.Test public void prices() { } }";
+        String names = "public class NamesTest { @org.junit.jupiter.api.Test public void names() { RatesTest.class.getDeclaredMethods(); } }";
+        compile("RatesTest", rates);
+        compile("PricesTest", prices);
+        compile("NamesTest", names);
+        AxiomProbes.setCumulative(true);
+        loader = loader();
+        Path out = scratch.resolve("w.jsonl");
+        AxiomProbes.configureOutput(out);
+        Class<?>[] found = {loader.loadClass("fixture.PricesTest"), loader.loadClass("fixture.RatesTest"), loader.loadClass("fixture.NamesTest")};
+        AxiomProbes.beginPlan();
+        run(found[0], "prices");
+        run(found[2], "names");
+        AxiomProbes.endPlan();
+        AxiomProbes.reset();
+        AxiomProbes.setCumulative(true);
+        run(loader().loadClass("fixture.RatesTest"), "rates");
+        Path golden = scratch.resolve("base.axg");
+        AxiomMain.runSnapshot(repo, out, golden, null);
+        assertEquals(Set.of(), selected(golden));
+        compile("RatesTest", rates.replace("{ @org", "{ int field; @org"));
+        assertEquals(Set.of("rates", "names"), selected(golden), "a class literal is a use of the class");
+        compile("RatesTest", rates.replace("@org", "@Limit(1) @org"));
+        assertFalse(selected(golden).contains("prices"));
+        assertTrue(selected(golden).contains("rates"));
+    }
+
+    private Path capture(String name, String... tests) throws Exception {
+        loader = loader();
+        Path out = scratch.resolve("w.jsonl");
+        AxiomProbes.configureOutput(out);
+        Class<?> type = loader.loadClass("fixture." + name);
+        AxiomProbes.beginPlan();
+        for (String test : tests) run(type, test);
+        AxiomProbes.endPlan();
+        Path golden = scratch.resolve("base.axg");
+        AxiomMain.runSnapshot(repo, out, golden, null);
+        assertEquals(Set.of(), selected(golden));
+        return golden;
+    }
+
+    private static void run(Class<?> type, String test) throws Exception {
+        String id = type.getName() + "#" + test;
+        var method = type.getMethod(test);
+        AxiomProbes.beginTest(id);
+        method.invoke(java.lang.reflect.Modifier.isStatic(method.getModifiers()) ? null : type.getConstructor().newInstance());
+        AxiomProbes.endTest(id, true, 1);
+    }
+
+    private Set<String> selected(Path golden) throws Exception {
+        Set<String> out = new TreeSet<>();
+        for (String id : AxiomMain.computeSelection(repo, golden, null).toRun()) out.add(id.substring(id.indexOf('#') + 1));
+        return out;
+    }
+
+    private ClassLoader loader() {
+        Path classes = repo.resolve("build/classes/java/main");
+        return new ClassLoader(getClass().getClassLoader()) {
+            @Override protected Class<?> findClass(String type) throws ClassNotFoundException {
+                String file = type.replace('.', '/');
+                try {
+                    byte[] raw = Files.readAllBytes(classes.resolve(file + ".class"));
+                    byte[] probed = transformer.transform(this, file, null, null, raw);
+                    byte[] bytes = probed != null ? probed : raw;
+                    return defineClass(type, bytes, 0, bytes.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(type, e);
+                }
+            }
+        };
+    }
+
+    private void compile(String name, String source) throws Exception {
+        Path src = Files.createDirectories(repo.resolve("src/main/java/fixture")).resolve(name + ".java");
+        Files.writeString(src, "package fixture; " + source);
+        Path classes = Files.createDirectories(repo.resolve("build/classes/java/main"));
+        String junit = Path.of(Test.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none", "-parameters",
+                "-cp", junit + File.pathSeparator + classes, "-d", classes.toString(), src.toString()));
+    }
+}

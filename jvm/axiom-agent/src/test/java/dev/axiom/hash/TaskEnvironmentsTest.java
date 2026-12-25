@@ -48,7 +48,7 @@ class TaskEnvironmentsTest {
                 row(":other", "test", repo.resolve("other"), List.of(other), List.of(other))));
         Path witnesses = Files.createDirectory(tmp.resolve("witness"));
         String free = """
-                {"capture_v":3,"test":"com.ex.FlavorTest#t1","task_dir":"%s","task_name":"testFree","passed":true,"sealed":true,"atoms":["H:com/ex/FlavorTest"]}
+                {"capture_v":4,"test":"com.ex.FlavorTest#t1","task_dir":"%s","task_name":"testFree","passed":true,"sealed":true,"atoms":["H:com/ex/FlavorTest"]}
                 """.formatted(repo.resolve("app"));
         String both = free + free.replace("testFree", "testPaid");
         Path file = Files.writeString(witnesses.resolve("all.jsonl"),

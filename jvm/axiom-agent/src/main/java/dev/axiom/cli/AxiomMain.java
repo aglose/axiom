@@ -3956,7 +3956,7 @@ public final class AxiomMain {
                     raw.archUnitAbsent = false;
                     continue;
                 }
-                if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 3)) {
+                if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 4)) {
                     throw new IOException(f + " was recorded by another version of Axiom. Run the capture again with this version.");
                 }
                 inventory.record(obj, requireCurrent);

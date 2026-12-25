@@ -408,6 +408,8 @@ public final class ReferenceHasherV032 {
                 Collections.sort(classAnnotations);
                 hierarchyPayload += "|CANN:" + String.join(";", classAnnotations);
             }
+            // Not in v0.3.2: what reflection sees of the class
+            hierarchyPayload += "|DECL:" + dev.axiom.hash.AxiomCanonicalHasher.declarationsOf(cr);
             outAtoms.put("H:" + meta[0], sha256Hex16(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
         }
     }

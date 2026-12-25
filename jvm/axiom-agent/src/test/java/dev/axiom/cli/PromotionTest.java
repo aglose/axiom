@@ -39,8 +39,8 @@ class PromotionTest {
         assertThrows(IOException.class, () -> AxiomMain.runCli(args));
         Files.writeString(revision, "head\n");
         String records = """
-                {"capture_v":3,"test":"A#changed","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
-                {"capture_v":3,"test":"D#new","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
+                {"capture_v":4,"test":"A#changed","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
+                {"capture_v":4,"test":"D#new","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
                 """;
         Path file = Files.writeString(witnesses.resolve("results.jsonl"), records.lines().findFirst().orElseThrow());
         assertThrows(IOException.class, () -> AxiomMain.runCli(args));

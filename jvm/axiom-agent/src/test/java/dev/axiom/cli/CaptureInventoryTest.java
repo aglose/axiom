@@ -111,7 +111,7 @@ class CaptureInventoryTest {
         Files.delete(Path.of(file + ".expected"));
         assertThrows(IOException.class, () -> CaptureInventory.checkTasks(w, rows));
         assertThrows(IOException.class, () -> CaptureInventory.open(file).record(
-                Map.of("capture_v", 3, "task_dir", root.toString(), "task_name", "test"), true));
+                Map.of("capture_v", 4, "task_dir", root.toString(), "task_name", "test"), true));
     }
 
     private static void write(Path file, String text) throws IOException {
