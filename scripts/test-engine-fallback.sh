@@ -21,6 +21,7 @@ project(':suiteSpock') {
     apply plugin: 'groovy'
     dependencies {
         testImplementation 'org.spockframework:spock-core:2.3-groovy-4.0'
+        testImplementation 'org.apache.groovy:groovy:4.0.24' // Spock's own Groovy cannot read JDK 21 classes
         testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
     }
     test { useJUnitPlatform() }
