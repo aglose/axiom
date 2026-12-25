@@ -466,6 +466,41 @@ fn is_task_metadata_atom(key: &str) -> bool {
     key.starts_with("TENV_TASK|") || key.starts_with("TENV_ENTRY|")
 }
 
+/// Name prefixes of the classes that never get probes: `IGNORED_PREFIXES` of the agent's `AxiomClassTransformer`.
+/// A test below compares the two lists.
+const NEVER_RECORDED_PREFIXES: &[&str] = &[
+    "java/", "javax/", "sun/", "jdk/", "com/sun/",
+    "dev/axiom/", "org/objectweb/asm/",
+    "org/jacoco/", "com/vladium/emma/rt/",
+    "org/gradle/", "worker/org/gradle/", "org/apache/maven/surefire/",
+    "org/junit/", "junit/",
+    "kotlin/", "kotlinx/", "org/jetbrains/kotlin/", "_COROUTINE/",
+    "org/robolectric/", "net/bytebuddy/", "io/mockk/", "org/mockito/",
+    "androidx/test/", "com/android/tools/", "org/hamcrest/",
+    "org/slf4j/", "ch/qos/logback/",
+    "org/testng/", "org/spockframework/", "spock/",
+    "io/kotest/core/", "io/kotest/engine/", "io/kotest/runner/", "io/kotest/framework/", "io/kotest/common/",
+    "io/kotest/mpp/",
+    "org/codehaus/groovy/reflection/", "org/codehaus/groovy/vmplugin/",
+    "org/codehaus/groovy/runtime/m12n/ExtensionModuleScanner",
+    "org/codehaus/groovy/runtime/callsite/", "groovy/lang/GroovyClassLoader",
+    "io/github/classgraph/", "nonapi/io/github/classgraph/",
+];
+
+/// Parts of a class name that keep probes out of the class: `shouldInstrument` of the same class.
+const NEVER_RECORDED_PARTS: &[&str] = &["$$Lambda", "$MockitoMock$", "$Subclass"];
+
+/// Whether no witness can name `atom`, so that a change to it says nothing about who depends on it. Like
+/// `AxiomClassTransformer.isNeverRecorded`, but without its few exceptions (`kotlin/io/path/`,
+/// `org/spockframework/mock/`), which only select more.
+fn is_never_recorded(atom: &str) -> bool {
+    if atom.starts_with("TSCAN:") { return true; }
+    let Some(name) = ["M:", "F:", "H:"].iter().find_map(|kind| atom.strip_prefix(kind)) else { return false };
+    let class = name.split('#').next().unwrap_or(name);
+    NEVER_RECORDED_PREFIXES.iter().any(|prefix| class.starts_with(prefix))
+        || NEVER_RECORDED_PARTS.iter().any(|part| class.contains(part))
+}
+
 fn select_tests<'a>(
     golden_atoms: &BTreeMap<String, String>,
     tests: &'a BTreeMap<String, TestRec>,
@@ -493,6 +528,9 @@ fn select_tests<'a>(
     }
 
     let mut to_run: BTreeSet<&str> = BTreeSet::new();
+    if changed.iter().any(|atom| is_never_recorded(atom)) {
+        to_run.extend(tests.keys().map(String::as_str));
+    }
     for atom in &changed {
         if let Some(impacted) = inverted.get(atom.as_str()) {
             for t in impacted { to_run.insert(*t); }
@@ -876,5 +914,65 @@ mod tests {
         assert!(changed_diff.contains("TASK:app:testDebug"));
         assert!(!changed_diff.iter().any(|k| k.starts_with("TENV_")));
         assert!(run_diff.contains("com.ex.A#ok"));
+    }
+
+    fn one_test(atom: &str) -> BTreeMap<String, TestRec> {
+        BTreeMap::from([("prices.RateTest#rate".to_string(), TestRec {
+            passed: true, sealed: true, atoms: vec![atom.to_string()],
+        })])
+    }
+
+    #[test]
+    fn native_select_runs_every_test_for_a_class_that_is_never_recorded() {
+        let tests = one_test("H:prices/RateTest");
+        let atoms = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let golden = atoms(&[("H:prices/RateTest", "1"), ("H:org/mockito/configuration/MockitoConfiguration", "1"),
+            ("H:prices/Unused", "1")]);
+        for (key, value) in [
+            ("H:org/mockito/configuration/MockitoConfiguration", "2"),
+            ("M:org/slf4j/impl/PriceLogger#log()V", "1"),
+            ("F:kotlin/PriceKt#rate", "1"),
+            ("H:prices/Discount$Subclass", "1"),
+            ("TSCAN:prices/ProjectConfig", "1"),
+        ] {
+            let mut current = golden.clone();
+            current.insert(key.to_string(), value.to_string());
+            let (_, to_run) = select_tests(&golden, &tests, &current);
+            assert!(to_run.contains("prices.RateTest#rate"), "{key}");
+        }
+        let mut current = golden.clone();
+        current.insert("H:prices/Unused".to_string(), "2".to_string());
+        assert!(select_tests(&golden, &tests, &current).1.is_empty());
+    }
+
+    /// The quoted strings of Java source, without those in comments.
+    fn java_strings(source: &str) -> Vec<&str> {
+        source.lines()
+            .flat_map(|line| line.split("//").next().unwrap_or("").split('"').skip(1).step_by(2))
+            .collect()
+    }
+
+    fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        let from = source.find(start).unwrap_or_else(|| panic!("no {start:?} in AxiomClassTransformer.java"));
+        let len = source[from..].find(end).expect("end of the section");
+        &source[from..from + len]
+    }
+
+    #[test]
+    fn never_recorded_classes_are_those_of_the_agent() {
+        let agent = include_str!("../../../jvm/axiom-agent/src/main/java/dev/axiom/agent/AxiomClassTransformer.java");
+        assert_eq!(java_strings(between(agent, "String[] IGNORED_PREFIXES = {", "};")), NEVER_RECORDED_PREFIXES,
+            "change NEVER_RECORDED_PREFIXES too");
+        let rule = java_strings(between(agent, "private boolean shouldInstrument(", "\n    }"));
+        let exceptions = ["org/spockframework/mock/"];
+        assert_eq!(rule.iter().filter(|s| !exceptions.contains(s)).copied().collect::<Vec<_>>(), NEVER_RECORDED_PARTS,
+            "shouldInstrument changed: change is_never_recorded too");
+        let atoms = between(agent, "public static boolean isNeverRecorded(", "\n    }");
+        assert!(atoms.contains("SCANNED_PREFIX"));
+        assert_eq!(java_strings(atoms), ["M:", "F:", "H:"]);
+        let hasher = include_str!("../../../jvm/axiom-agent/src/main/java/dev/axiom/hash/AxiomCanonicalHasher.java");
+        assert!(hasher.contains("SCANNED_PREFIX = \"TSCAN:\""));
     }
 }

@@ -501,7 +501,7 @@ public final class Stage1Selector {
                 continue;
             }
             if (isNonCodeFile(relPath, dynamicResourceOrFilePaths)) {
-                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "docs/meta"));
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "tooling"));
                 continue;
             }
             if (isModuleBuildScript(relPath)) {
@@ -779,13 +779,15 @@ public final class Stage1Selector {
 
     /**
      * Returns ALL module IDs whose directory owns {@code relPath} (for shared library directories
-     * included by multiple independent composites, e.g. {@code ../mono-libraries/http}).
+     * included by multiple independent composites, e.g. {@code ../mono-libraries/http}). Empty for a
+     * file that is only in a {@linkplain #isShared shared} directory.
      */
     private static List<String> locateModules(Path repoRoot, WorkspaceGraph graph, String relPath) {
         String normalizedRel = relPath.replace('\\', '/');
-        List<String> matched = matchModulesByPath(repoRoot.resolve(normalizedRel).normalize(), graph);
+        Path abs = repoRoot.resolve(normalizedRel).normalize();
+        List<String> matched = matchModulesByPath(abs, graph);
         if (!matched.isEmpty()) {
-            return matched;
+            return isShared(abs, graph, matched.get(0)) ? List.of() : matched;
         }
         // Auto-strip leading composite directory prefix when diff came from monorepo root
         // (e.g. `repoRoot = /ws/subapp` and `relPath = subapp/feature/Foo.kt`)
@@ -794,10 +796,45 @@ public final class Stage1Selector {
             String prefix = repoName.toString() + "/";
             if (normalizedRel.startsWith(prefix)) {
                 String stripped = normalizedRel.substring(prefix.length());
-                return matchModulesByPath(repoRoot.resolve(stripped).normalize(), graph);
+                abs = repoRoot.resolve(stripped).normalize();
+                matched = matchModulesByPath(abs, graph);
+                return !matched.isEmpty() && isShared(abs, graph, matched.get(0)) ? List.of() : matched;
             }
         }
         return matched;
+    }
+
+    /**
+     * Whether a file in the directory of {@code moduleId} has to count as in no module. For
+     * {@code include("services:rates")} Gradle makes a project {@code :services} too, so
+     * {@code services/config/today.txt} is in the directory of a module that nobody wrote and nothing
+     * depends on, while {@code :services:rates} may copy it. This holds for every file below a module
+     * that has other modules below it and no build script. With a build script, or with no modules below
+     * it, the module keeps the files in its {@code src}, and only a module with a build script and no
+     * modules below it keeps the others.
+     */
+    private static boolean isShared(Path file, WorkspaceGraph graph, String moduleId) {
+        Path dir = canonicalPath(graph.modules().get(moduleId).dir());
+        Path inModule = dir.relativize(canonicalPath(file));
+        boolean inSource = inModule.getNameCount() > 1 && inModule.startsWith("src");
+        boolean hasScript = hasBuildScript(dir);
+        if (hasScript && inSource) return false;
+        if (!hasScript && !inSource) return true;
+        for (ModuleNode other : graph.modules().values()) {
+            Path below = canonicalPath(other.dir());
+            if (!below.equals(dir) && below.startsWith(dir)) return true;
+        }
+        return false;
+    }
+
+    /** A build can name its scripts after the modules ({@code rates/rates.gradle}). */
+    private static boolean hasBuildScript(Path dir) {
+        if (findBuildFile(dir) != null) return true;
+        try (var scripts = Files.newDirectoryStream(dir, "*.{gradle,gradle.kts}")) {
+            return scripts.iterator().hasNext();
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static Path canonicalPath(Path p) {
@@ -880,6 +917,12 @@ public final class Stage1Selector {
         return isNonCodeFile(relPath, Set.of());
     }
 
+    /**
+     * Whether no test can depend on the file. A build can copy any other file onto a test's classpath, under
+     * another name too ({@code processResources { from("$rootDir/config"); rename(...) }}), and then no recorded
+     * name matches it. So documentation, images and files below {@code config/} or {@code docs/} count as a
+     * change: of their module, or of every module if they are in none.
+     */
     private static boolean isNonCodeFile(String relPath, Set<String> dynamicResourceOrFilePaths) {
         String norm = relPath.replace('\\', '/');
         String lower = norm.toLowerCase();
@@ -909,30 +952,13 @@ public final class Stage1Selector {
                 if (tracked.endsWith("/") && (tracked.equals("./") || norm.startsWith(tracked))) return false;
             }
         }
-        return lower.endsWith(".md")
-                || lower.endsWith(".txt")
-                || lower.endsWith(".png")
-                || lower.endsWith(".svg")
-                || lower.endsWith(".sh")
-                || lower.endsWith(".py")
-                || lower.endsWith(".swift")
-                || lower.endsWith(".plist")
+        return lower.endsWith(".swift")
                 || lower.endsWith(".pbxproj")
-                || lower.endsWith(".xcstrings")
-                || lower.endsWith(".editorconfig")
-                || lower.endsWith("dittomark.toml")
-                || lower.startsWith("docs/")
+                || slashNorm.endsWith("/.editorconfig")
                 || lower.startsWith(".github/")
                 || lower.startsWith(".claude/")
                 || lower.startsWith(".agents/")
-                || lower.startsWith(".codex/")
-                || lower.startsWith("iosapp/")
-                || lower.startsWith("scripts/")
-                || lower.startsWith("relay/")
-                || lower.startsWith("server/")
-                || lower.startsWith("design/")
-                || lower.startsWith("config/")
-                || lower.startsWith("journeys/");
+                || lower.startsWith(".codex/");
     }
 
     private static boolean isModuleBuildScript(String relPath) {

@@ -10,7 +10,7 @@ cli="$root/crates/axiom-cli/target/debug/axiom"
 source scripts/action-fallback.sh
 cd "$tmp"
 git init -q
-echo "include 'left', 'right'" > settings.gradle
+echo "include 'left', 'right', 'services:rates'" > settings.gradle
 printf 'build/\n.gradle/\n.axiom/\n' > .gitignore
 cat > build.gradle <<'GRADLE'
 subprojects {
@@ -19,6 +19,15 @@ subprojects {
     dependencies { testImplementation 'junit:junit:4.13.2' }
 }
 GRADLE
+# A test resource with another name in the repository, in a directory of no module
+mkdir -p config right services/config services/rates
+echo 1 > config/rates.txt
+cat > right/build.gradle <<'GRADLE'
+processTestResources { from("$rootDir/config") { rename { 'today.txt' } } }
+GRADLE
+# The same below services/, which Gradle makes a project of its own without a build script
+echo 1 > services/config/rates.txt
+sed 's|/config|/services/config|' right/build.gradle > services/rates/build.gradle
 mkdir .axiom
 for project in left right; do
   mkdir -p "$project/src/test/java/$project"
@@ -60,3 +69,23 @@ prepare full "$test_scope" testClasses axiomExportClasspath
 diff <(sort .axiom/scoped) <(sort .axiom/full)
 run full
 cmp .axiom/scoped.outcomes .axiom/full.outcomes
+
+# No recorded name matches config/rates.txt, so every module has to be prepared
+base=$(git rev-parse HEAD)
+echo 2 > config/rates.txt
+git -c user.name=CI -c user.email=ci@example.com commit -qam rates
+"$cli" stage1 --repo . --base "$base" --baseline-manifest .axiom/full --graph .axiom/graph \
+  --plan-out .axiom/plan --gradle-tasks-out .axiom/tasks --reused-manifest-out .axiom/scoped
+grep -Fxq axiomExportClasspath .axiom/tasks
+prepare full "$test_scope" testClasses axiomExportClasspath
+grep -Fxq 2 right/build/resources/test/today.txt
+
+# Nor is services/config/rates.txt a file of the project :services alone
+base=$(git rev-parse HEAD)
+echo 2 > services/config/rates.txt
+git -c user.name=CI -c user.email=ci@example.com commit -qam 'service rates'
+"$cli" stage1 --repo . --base "$base" --baseline-manifest .axiom/full --graph .axiom/graph \
+  --plan-out .axiom/plan --gradle-tasks-out .axiom/tasks --reused-manifest-out .axiom/scoped
+grep -Fxq axiomExportClasspath .axiom/tasks
+prepare full "$test_scope" testClasses axiomExportClasspath
+grep -Fxq 2 services/rates/build/resources/test/today.txt

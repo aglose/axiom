@@ -228,7 +228,7 @@ public final class DynamicAtoms {
                     @Override
                     public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                         String n = dir.getFileName() != null ? dir.getFileName().toString() : "";
-                        return !dir.equals(repo) && (isUntrackedDirName(n) || AxiomCanonicalHasher.isMavenOutputDir(dir))
+                        return !dir.equals(repo) && (isUntrackedDirName(n) || AxiomCanonicalHasher.isMavenOutputDir(repo, dir))
                                 ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
                     }
 
@@ -531,7 +531,7 @@ public final class DynamicAtoms {
         List<String> entries = new ArrayList<>();
         boolean recursive = !key.startsWith(DIR_PREFIX);
         try {
-            if (!list(dir, dir, recursive, entries)) return UNLISTED;
+            if (!list(repo, dir, dir, recursive, entries)) return UNLISTED;
         } catch (IOException | RuntimeException e) {
             return UNLISTED;
         }
@@ -540,7 +540,7 @@ public final class DynamicAtoms {
     }
 
     /** False when the tree is too large, or continues elsewhere through a link. */
-    private static boolean list(Path root, Path dir, boolean recursive, List<String> out) throws IOException {
+    private static boolean list(Path repo, Path root, Path dir, boolean recursive, List<String> out) throws IOException {
         try (var children = Files.newDirectoryStream(dir)) {
             for (Path child : children) {
                 String name = child.getFileName().toString();
@@ -548,12 +548,12 @@ public final class DynamicAtoms {
                 BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class,
                         java.nio.file.LinkOption.NOFOLLOW_LINKS);
                 boolean directory = attrs.isDirectory() || attrs.isSymbolicLink() && Files.isDirectory(child);
-                if (directory && (isUntrackedDirName(name) || AxiomCanonicalHasher.isMavenOutputDir(child))) continue;
+                if (directory && (isUntrackedDirName(name) || AxiomCanonicalHasher.isMavenOutputDir(repo, child))) continue;
                 if (recursive && directory && attrs.isSymbolicLink()) return false;
                 if (out.size() >= MAX_TREE_ENTRIES) return false;
                 out.add(AxiomProbes.encodeField(root.relativize(child).toString().replace('\\', '/'))
                         + (directory ? "/" : "") + (attrs.isSymbolicLink() ? "@" : ""));
-                if (recursive && directory && !list(root, child, true, out)) return false;
+                if (recursive && directory && !list(repo, root, child, true, out)) return false;
             }
         }
         return true;
@@ -597,7 +597,7 @@ public final class DynamicAtoms {
         Path dir = repo;
         for (String segment : rel.split("/")) {
             dir = dir.resolve(segment);
-            if (isUntrackedDirName(segment) || AxiomCanonicalHasher.isMavenOutputDir(dir)) return true;
+            if (isUntrackedDirName(segment) || AxiomCanonicalHasher.isMavenOutputDir(repo, dir)) return true;
         }
         return false;
     }

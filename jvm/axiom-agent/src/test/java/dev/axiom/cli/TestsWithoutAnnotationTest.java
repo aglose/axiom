@@ -1,6 +1,7 @@
 package dev.axiom.cli;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.axiom.runner.AxiomRunner;
 import java.io.File;
@@ -53,7 +54,7 @@ class TestsWithoutAnnotationTest {
                 package prices;
                 public class FeeTest extends PriceCase {
                     public void testFee() {}
-                    public static void testNothing() {}
+                    public static void testStatic() {}
                     void testHidden() {}
                     public void check() {}
                 }
@@ -65,7 +66,38 @@ class TestsWithoutAnnotationTest {
                 @org.junit.runner.RunWith(org.junit.runners.JUnit4.class)
                 public class RunnerTest extends PriceCase { public void testLeftOver() {} }
                 """);
-        assertEquals(Set.of("prices.FeeTest#testFee", "prices.FeeTest#testPrice"), selectedNew());
+        assertEquals(Set.of("prices.FeeTest#testFee", "prices.FeeTest#testPrice", "prices.FeeTest#testStatic"), selectedNew());
+    }
+
+    /** {@code @Deprecated} and Android's {@code @SmallTest} say nothing about whether JUnit 3 runs a method. */
+    @Test void newJUnit3TestsWithAnnotationsAreSelected() throws Exception {
+        compile(classes, "NotedCase",
+                "package prices; public abstract class NotedCase extends PriceCase { @Deprecated public void testNoted() {} }");
+        compile(classes, "FeeTest", """
+                package prices;
+                public class FeeTest extends NotedCase {
+                    @Deprecated public void testFee() {}
+                    @Deprecated public static void testStatic() {}
+                    @Deprecated void testHidden() {}
+                    @Deprecated public void testArgument(int fee) {}
+                    @Deprecated public void check() {}
+                }
+                """);
+        compile(classes, "PlainTable", "package prices; public class PlainTable { @Deprecated public void testTable() {} }");
+        assertEquals(Set.of("prices.FeeTest#testFee", "prices.FeeTest#testNoted", "prices.FeeTest#testPrice",
+                "prices.FeeTest#testStatic"), selectedNew());
+    }
+
+    @Test void testsAddedToAKnownJUnit3TestCaseAreSelected() throws Exception {
+        compile(classes, "FeeTest", "package prices; public class FeeTest extends PriceCase {}");
+        AxiomMain.runSnapshot(repo, temp.resolve("witness"), golden, null, null, true, manifest);
+        compile(classes, "FeeTest", """
+                package prices; public class FeeTest extends PriceCase {
+                    @Deprecated public void testNoted() {}
+                    public static void testStatic() {}
+                }
+                """);
+        assertTrue(selected().containsAll(Set.of("prices.FeeTest#testNoted", "prices.FeeTest#testStatic")));
     }
 
     @Test void newFeaturesOfSpock1AreSelected() throws Exception {

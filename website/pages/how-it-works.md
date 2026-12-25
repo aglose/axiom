@@ -14,6 +14,7 @@ Before invoking Gradle, `Stage1Selector` parses `settings.gradle(.kts)` and `bui
 
 - Supports multi-line `include(...)`, shared `projectDir`, `TYPESAFE_PROJECT_ACCESSORS`, dynamic `eachFile` module discovery (e.g., DuckDuckGo's 206 modules), and Groovy `project(':...')`.
 - Classifies every changed file conservatively (`NO_OP_NON_CODE`, `NO_OP_COMMENT_ONLY`, `BODY_ONLY_SAFE`, `ABI_OR_INLINE_PROPAGATE`, `RESOURCE_ONLY`, `BUILD_CONFIG_GLOBAL`).
+- Counts documentation, images and files in directories such as `config/` as changes too, because a build can copy them into a test's resources under another name. If such a file belongs to no module, every module is prepared.
 - Proposes which modules to prepare. The GitHub Action uses full preparation by default. Set `scoped-prep: true` to try the narrower plan with fallback checks.
 
 ## Stage 2: Bytecode & Environment Witness Engine
