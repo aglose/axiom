@@ -60,7 +60,7 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 | Call in application, test or library bytecode | Recorded as | Re-evaluated at `select` |
 |---|---|---|
 | `Class.forName(name)` | `H:<class>` | The class is added, removed or changes shape. Classes outside the repository are trusted like any library code. |
-| `Class/ClassLoader.getResource*(name)`, `getSystemResource*` | `RES:<resource name>` | Any source file in the repository whose path ends with that name changes, appears or disappears (so a file that would shadow the resource counts too). |
+| `Class/ClassLoader.getResource*(name)`, `getSystemResource*` | `RES:<resource name>` | Any source file in the repository whose path ends with that name changes, appears or disappears (so a file that would shadow the resource counts too). For a resource that was not found, with a manifest: it appears anywhere on the test task's classpath (`TASK:`). |
 | `Files.readString` / `readAllLines` / `readAllBytes` / `newInputStream` / `newBufferedReader` / `lines`, `FileInputStream`, `FileReader`, Kotlin `File.readText` / `readBytes` / `readLines` | `FILE:<repo path>` | The file's content changes, or it appears or disappears. |
 | `File.exists` / `isFile` / `isDirectory`, `Files.exists` and similar | `TYPE:<repo path>` | A file or directory appears there, disappears, or one replaces the other. |
 | `File.list` / `listFiles`, `Files.list` / `walk` | `DIR:<repo path>` / `TREE:<repo path>` | An entry of the directory (or of the tree below it) is added, removed or renamed. |
@@ -71,7 +71,8 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 - a file outside the repository, other than `/etc/*`, `/proc/version` and `/proc/cmdline`, whose content is compared between the capture, the snapshot and the PR; or under a `build` directory (`FILE_OUTSIDE_REPO`, `FILE_IN_BUILD_DIR`);
 - a classpath resource that exists only as build output, with no byte-identical source file: generated, or rewritten by resource filtering (`RESOURCE_HAS_NO_SOURCE_FILE`);
 - a service registration file that was generated when the test ran, for example by `@AutoService` (`SERVICE_FILE_GENERATED`);
-- a resource that was not found (except, with a manifest, the optional locale data that Android's own ICU looks for), or a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
+- a resource that was not found (`CLASSPATH_RESOURCE_LOOKUP`), unless the snapshot has a manifest, the lookup went through the JVM's own class loader, the test JVM had the classpath that the manifest lists, and the name is a file name with a dot in it, no directory and no class. Other class loaders can look anywhere, among them Robolectric's sandbox (the optional locale data that Android's own ICU looks for is tracked there);
+- a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
 - `ServiceLoader.load(ModuleLayer, ...)` (`REFLECTION_SERVICE_LOADER`) and `System.getenv` (`ENV_VAR_LOOKUP`), always.
 
 Scratch files under the JVM's temporary directory are not dependencies, unless the checkout itself is there. Keep external services and cross-process state on full runs. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
