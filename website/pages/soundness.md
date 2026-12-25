@@ -76,7 +76,7 @@ This audit makes one change at a time, or replays real commits, then runs every 
 
 | | Steps | New failures | Missed |
 |---|---:|---:|---:|
-| 39 isolated changes, 29 of which broke tests | 39 | 728 | **1 before a fix, 0 after it** |
+| 39 isolated changes, 29 of which broke tests | 39 | 732 | **1 before a fix, 0 after it** |
 | 20 consecutive real commits | 20 | 0 | 0 |
 
 The missed test led to the rule about packages that are never recorded, at the top of this page. In the first run, 595 of the 701 json-path tests always ran. Axiom now tracks resources that a test looks for and does not find, which leaves 75. The 25 isolated json-path changes were repeated with that: the same 518 new failures, and none missed. The evidence is still limited: a source change to mockito-core itself now selects everything, and none of the real commits broke a test. No Android project was run. The numbers for each project, the reports and the script to repeat it are in [docs/EVIDENCE.md](https://github.com/aglose/axiom/blob/main/docs/EVIDENCE.md).

@@ -15,6 +15,8 @@ Measured on 2026-12-25 with the code that became v0.12.0, before its last change
 
 "Selected" counts test methods. The new failures count each row of a parameterized test, and mockito's second run of a failed test.
 
+**All four audits were run again on the finished code of v0.12.0: 732 new failures, none missed.** json-path had 518 again. mockito had 214, because a repeated test counts each time. In json-path a source change now selects 123 to 714 tests, and 27 or fewer of them only because they always run. The linked reports are the earlier ones.
+
 ### The missed failure
 
 The first mockito change made `org.mockito.internal.matchers.Contains` match every string. `StringMatchersTest#stringDoesNotContain` failed and **was not selected**.
