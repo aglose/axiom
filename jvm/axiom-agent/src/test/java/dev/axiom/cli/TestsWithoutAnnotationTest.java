@@ -43,7 +43,7 @@ class TestsWithoutAnnotationTest {
         Path witnesses = Files.createDirectories(temp.resolve("witness"));
         Files.writeString(witnesses.resolve("app.jsonl"),
                 "{\"test\":\"prices.RateTest#rate\",\"task_dir\":\"" + repo.resolve("app") + "\",\"task_name\":\"test\",\"passed\":true,"
-                        + "\"capture_v\":3,\"cumulative\":true,\"rec_v\":2,\"duration_us\":1,\"sealed\":true,\"taints\":[],"
+                        + "\"capture_v\":4,\"cumulative\":true,\"rec_v\":2,\"duration_us\":1,\"sealed\":true,\"taints\":[],"
                         + "\"static_writes\":[],\"lookups\":[],\"atoms\":[\"H:prices/RateTest\",\"M:prices/RateTest#rate()V\"]}\n");
         golden = temp.resolve("golden.axg");
         AxiomMain.runSnapshot(repo, witnesses, golden, null, null, true, manifest);

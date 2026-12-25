@@ -1565,7 +1565,186 @@ public final class AxiomCanonicalHasher {
                 Collections.sort(classAnnotations);
                 hierarchyPayload += "|CANN:" + String.join(";", classAnnotations);
             }
+            hierarchyPayload += "|DECL:" + declarationsOf(cr, out);
             outAtoms.accept("H:" + meta[0], out.hash(hierarchyPayload.getBytes(StandardCharsets.UTF_8)));
+        }
+    }
+
+    /**
+     * What else reflection sees of a class: a mapper that reads {@code @JsonProperty} on a field, or a validator,
+     * runs none of its methods. Its instance fields in their order (which is the order of the written properties),
+     * generic types, annotations with runtime retention, parameter names, record components, nested classes and
+     * Kotlin's metadata. The annotations of a test method are for its engine and part of the test's own atoms.
+     */
+    public static String declarationsOf(ClassReader cr) {
+        return declarationsOf(cr, new Scratch());
+    }
+
+    private static String declarationsOf(ClassReader cr, Scratch out) {
+        List<String> ordered = new ArrayList<>();
+        List<String> methods = new ArrayList<>();
+        cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            private String self;
+
+            @Override
+            public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                self = name;
+                // The payload has them sorted. The order is that of getInterfaces()
+                if (interfaces != null && interfaces.length > 1) ordered.add("X" + String.join(",", interfaces));
+            }
+
+            @Override
+            public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                // The other class annotations are in the payload already
+                return "Lkotlin/Metadata;".equals(desc) ? single(desc) : null;
+            }
+
+            @Override
+            public AnnotationVisitor visitTypeAnnotation(int typeRef, org.objectweb.asm.TypePath path, String desc, boolean visible) {
+                return visible ? single("T" + typeRef + ":" + path + ":" + desc) : null;
+            }
+
+            private AnnotationVisitor single(String what) {
+                out.reset();
+                out.writeUTF(what);
+                return new AnnotationVisitor(Opcodes.ASM9, deterministicAnnotationVisitor(out)) {
+                    @Override
+                    public void visitEnd() {
+                        ordered.add("A" + out.hashWritten());
+                    }
+                };
+            }
+
+            @Override
+            public void visitInnerClass(String name, String outerName, String innerName, int access) {
+                // The other entries are the nested classes that the code of this one names
+                if (self.equals(outerName) || self.equals(name)) methods.add("I" + name + "|" + outerName + "|" + access);
+            }
+
+            @Override
+            public void visitPermittedSubclass(String permitted) {
+                ordered.add("P" + permitted);
+            }
+
+            @Override
+            public org.objectweb.asm.RecordComponentVisitor visitRecordComponent(String name, String descriptor, String signature) {
+                Member member = new Member(out, "R" + name + "|" + descriptor + "|" + signature, ordered);
+                return new org.objectweb.asm.RecordComponentVisitor(Opcodes.ASM9) {
+                    @Override
+                    public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                        return member.annotation(desc, visible);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitTypeAnnotation(int ref, org.objectweb.asm.TypePath path, String desc, boolean visible) {
+                        return member.annotation("T" + ref + ":" + path + ":" + desc, visible);
+                    }
+
+                    @Override
+                    public void visitEnd() {
+                        member.end();
+                    }
+                };
+            }
+
+            @Override
+            public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
+                if ((access & Opcodes.ACC_SYNTHETIC) != 0) return null;
+                Member member = new Member(out, "F" + access + "|" + name + "|" + descriptor + "|" + signature, ordered);
+                return new FieldVisitor(Opcodes.ASM9) {
+                    @Override
+                    public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                        return member.annotation(desc, visible);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitTypeAnnotation(int ref, org.objectweb.asm.TypePath path, String desc, boolean visible) {
+                        return member.annotation("T" + ref + ":" + path + ":" + desc, visible);
+                    }
+
+                    @Override
+                    public void visitEnd() {
+                        member.end();
+                    }
+                };
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                // Kotlin keeps the annotations of a property on a synthetic method
+                boolean plain = (access & Opcodes.ACC_SYNTHETIC) != 0 || signature == null && exceptions == null;
+                Member member = new Member(out, null, methods);
+                return new MethodVisitor(Opcodes.ASM9) {
+                    private boolean test;
+
+                    @Override
+                    public void visitParameter(String parameter, int parameterAccess) {
+                        member.add("N" + parameter + "|" + parameterAccess);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                        if (isTestAnnotation(desc)) test = true;
+                        return isSourcePositionAnnotation(desc) ? null : member.annotation(desc, visible);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitTypeAnnotation(int ref, org.objectweb.asm.TypePath path, String desc, boolean visible) {
+                        return member.annotation("T" + ref + ":" + path + ":" + desc, visible);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitParameterAnnotation(int parameter, String desc, boolean visible) {
+                        return member.annotation(parameter + ":" + desc, visible);
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitAnnotationDefault() {
+                        return member.annotation("DEFAULT", true);
+                    }
+
+                    @Override
+                    public void visitEnd() {
+                        // The payload lists every method: most have nothing to add to it
+                        if (test || plain && !member.details) return;
+                        member.declaration = "M" + name + descriptor + "|" + signature + "|"
+                                + (exceptions == null ? "" : String.join(",", exceptions));
+                        member.end();
+                    }
+                };
+            }
+        }, ClassReader.SKIP_CODE);
+        Collections.sort(methods);
+        return String.join(";", ordered) + "|" + String.join(";", methods);
+    }
+
+    /** A declaration, and a hash of its annotations if it has any that reflection sees. */
+    private static final class Member {
+        private final Scratch out;
+        private String declaration;
+        private final List<String> into;
+        boolean details;
+
+        Member(Scratch out, String declaration, List<String> into) {
+            this.out = out;
+            this.declaration = declaration;
+            this.into = into;
+        }
+
+        void add(String detail) {
+            if (!details) out.reset();
+            details = true;
+            out.writeUTF(detail);
+        }
+
+        AnnotationVisitor annotation(String desc, boolean visible) {
+            if (!visible) return null;
+            add("ANN:" + desc);
+            return deterministicAnnotationVisitor(out);
+        }
+
+        void end() {
+            into.add(details ? declaration + "|" + out.hashWritten() : declaration);
         }
     }
 
@@ -1594,7 +1773,18 @@ public final class AxiomCanonicalHasher {
         return new AnnotationVisitor(Opcodes.ASM9) {
             @Override
             public void visit(String n, Object v) {
-                out.writeUTF("AV:" + n + "=" + formatAnnotationValue(v));
+                String text = formatAnnotationValue(v);
+                int mark = out.beginUTF();
+                out.append("AV:");
+                out.append(n);
+                out.append("=");
+                out.append(text);
+                if (out.endUTF(mark)) return;
+                // Longer than writeUTF takes: a constant can be, and so can Kotlin's metadata
+                out.writeUTF("AV:" + n);
+                for (int at = 0; at < text.length(); at += 20_000) {
+                    out.writeUTF(text.substring(at, Math.min(text.length(), at + 20_000)));
+                }
             }
 
             @Override

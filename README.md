@@ -36,7 +36,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiom ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.12.0/axiom-v0.12.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
+curl -fsSL https://github.com/aglose/axiom/releases/download/v0.12.1/axiom-v0.12.1-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiom && \
 ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
 ```
 
@@ -78,7 +78,7 @@ Use the CLI, the agent and the init scripts of one release. Upgrades can need a 
 
 ## Limits and recommended rollout
 
-- **Missed dependencies.** Axiom sees what instrumented code does. Native code, external services, state shared between processes, annotations read by reflection without a proxy, and paths that a test takes only sometimes can escape it.
+- **Missed dependencies.** Axiom sees what instrumented code does. Native code, external services, state shared between processes, and paths that a test takes only sometimes can escape it.
 - **Rollout.** Run `axiom verify` next to your full CI job first. `scripts/shadow-scorecard.py` adds up those runs over many pull requests. Then turn selection on one suite at a time.
 - **Safety net.** Keep an independent full run on the main branch or every night, and go back to it if results disagree. The action has a `full-suite` switch for that.
 - **When it does not pay.** A suite of a few seconds, or one where most tests always run, gains nothing. A change to a shared class can select most tests.
@@ -104,7 +104,7 @@ permissions:
   contents: read
 jobs:
   promote:
-    uses: aglose/axiom/.github/workflows/promote.yml@v0.12.0
+    uses: aglose/axiom/.github/workflows/promote.yml@v0.12.1
     with:
       suites: |
         [
@@ -134,12 +134,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
-      - uses: aglose/axiom@v0.12.0
+      - uses: aglose/axiom@v0.12.1
         with:
           mode: restore-baseline
           baseline-name: host
           baseline-revision: ${{ github.event.pull_request.base.sha }}
-      - uses: aglose/axiom@v0.12.0
+      - uses: aglose/axiom@v0.12.1
         with:
           mode: pr
           target: android

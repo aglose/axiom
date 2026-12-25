@@ -72,10 +72,12 @@ public final class AxiomAgent {
         String isolation = opts.getOrDefault("isolation", System.getProperty("axiom.isolation", "jvm"));
         AxiomProbes.setCumulative("class".equalsIgnoreCase(isolation.trim()));
 
+        AxiomProbes.configureLoads(!"false".equals(opts.get("loads")));
+
         boolean debug = "true".equalsIgnoreCase(opts.getOrDefault("debug", "false"));
         // Only advertise full class-availability recorder capability (v2) when this agent is active
         // without a package filter that could exclude lookup/scanner helper classes.
-        AxiomProbes.configureCaptureVersion(3);
+        AxiomProbes.configureCaptureVersion(4);
         AxiomProbes.configureRecorderCapability(
                 includePrefixes.isEmpty() ? AxiomProbes.RECORDER_CAPABILITY_VERSION : 0);
         // Register as retransform-capable when supported so JVM transformer chaining runs

@@ -40,9 +40,9 @@ jobs:
           gradle-version: '8.14.2'
       # This workflow, the action and the CLI are one release: they share the format of the cached baseline.
       # scripts/release.sh bump sets all three.
-      - uses: aglose/axiom@v0.12.0
+      - uses: aglose/axiom@v0.12.1
         with:
-          version: v0.12.0
+          version: v0.12.1
           # A unique namespace forces a cold capture
           mode: ${{ matrix.suite.mode }}
           baseline-name: ${{ (inputs.full-suite || vars.AXIOM_FULL_SUITE == 'true') && format('{0}-recovery-{1}-{2}', matrix.suite.name, github.run_id, github.run_attempt) || matrix.suite.name }}
@@ -56,5 +56,5 @@ jobs:
           required: ${{ matrix.suite.required }}
       - name: Check the installed release
         env:
-          EXPECTED: v0.12.0
+          EXPECTED: v0.12.1
         run: test "$(axiom --version)" = "axiom ${EXPECTED#v}"

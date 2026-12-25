@@ -136,7 +136,7 @@ class WitnessAuditTest {
                 "--manifest", "/repo/classpaths.tsv", "--tests", "@" + temp.resolve("ids/0.txt"), "--threads", "1"),
                 cmd.subList(1, cmd.size() - 1));
         assertEquals("--worker-jvm-args=-Dfoo=bar -javaagent:/axiom/libexec/axiom-agent-all.jar=boot=/axiom/libexec/axiom-boot.jar,out="
-                + temp.resolve("witness/0.jsonl") + ",packages=com/demo/", cmd.get(cmd.size() - 1));
+                + temp.resolve("witness/0.jsonl") + ",loads=false,packages=com/demo/", cmd.get(cmd.size() - 1));
         assertTrue(Files.isDirectory(temp.resolve("logs")));
     }
 

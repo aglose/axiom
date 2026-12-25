@@ -14,7 +14,7 @@ class TrustedBatchTest {
         String main = "1".repeat(40), head = "2".repeat(40);
         Path witness = Files.createDirectory(dir.resolve("capture")).resolve("rate.jsonl");
         Path golden = dir.resolve("base.axg"), proof = dir.resolve("pr.axp");
-        String line = "{\"capture_v\":3,\"test\":\"Rate#t\",\"passed\":true,\"sealed\":true,\"atoms\":[\"H:Rate\"]}";
+        String line = "{\"capture_v\":4,\"test\":\"Rate#t\",\"passed\":true,\"sealed\":true,\"atoms\":[\"H:Rate\"]}";
         Files.writeString(witness, line);
         AxiomMain.runSnapshot(dir, witness, golden, null);
         String[] args = {"attest", "--repo", dir.toString(), "--golden", golden.toString(), "--pr", "42",
@@ -97,7 +97,7 @@ class TrustedBatchTest {
     }
 
     private static String line(String id, String... atoms) {
-        return "{\"capture_v\":3,\"test\":\"" + id + "\",\"passed\":true,\"sealed\":true,\"atoms\":[\"" + String.join("\",\"", atoms) + "\"]}\n";
+        return "{\"capture_v\":4,\"test\":\"" + id + "\",\"passed\":true,\"sealed\":true,\"atoms\":[\"" + String.join("\",\"", atoms) + "\"]}\n";
     }
 
     /** A binary store: the text one is somebody else's format. */
