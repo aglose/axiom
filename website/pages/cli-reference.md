@@ -39,7 +39,7 @@ Hashes all compiled `.class` files, XML resource keys, manifests, raw assets, an
 axiom snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--manifest <classpaths.tsv>] [--target android|desktop] [--unsealed-out <file.tsv>]
 ```
 
-- **One version for everything.** Use the CLI, both JARs and the init scripts of one release. A store that v0.11.0 or older wrote is refused with a message: record a new one, and change the cache key if you chose it yourself.
+- **One version for everything.** Use the CLI, both JARs and the init scripts of one release. A store that v0.11.0 or older wrote is refused with a message: record a new one, and change the cache key if you chose it yourself. A store of v0.12.0 is read, but selects every test until you record a new one. Witness files of v0.12.0 are refused.
 - **Complete captures only.** Snapshot compares the witnesses with the results that Gradle reported and refuses a capture that lost some. The files `*.jsonl.expected` and `*.jsonl.gradle` belong to the capture.
 - **Tasks the capture did not run.** If the manifest has such a test task, snapshot warns and its tests are always selected. If `-Daxiom.export.tasks` was set in the capture, that is an error, except for a task that the build's own `onlyIf` turned off.
 - **Failed setup or teardown.** If a class fails in `@BeforeAll`, `@BeforeClass` or their counterparts, all its tests are selected until a capture in which they pass. `axiom promote` refuses such a capture.
@@ -282,11 +282,11 @@ On a change, build the same APKs and use the ordinary `axiom select --repo . --t
 - `{pid}` in `out=` is replaced by the process id, which keeps shards and restarted processes apart.
 - `env=android` makes every test depend on `ENV:android`: the manifests, Android resources, assets, `jniLibs` and `META-INF/services` files in the repository, as one value. A change to any of them selects every test. A Java resource (`src/*/resources`) is tracked when code in `packages=` looks it up.
 - `packages=` lists the code to follow, separated by `;`. Code compiled from the repository that is outside these packages leaves no witness, and a change to it selects nothing, so list every package of your own. Add the package of the generated Compose resource accessors when it is not under the app's own.
-- `isolation=jvm` says that test classes share a process, which is how APKSim runs them. The [limits of shared processes](soundness.md) apply: a value an earlier test left in a map held by a singleton is not followed. Keep a job that runs everything.
+- `isolation=jvm` says that test classes share a process, which is how APKSim runs them. The [limits of shared processes](soundness.md) apply: a value an earlier test left in a map held by a singleton is not followed, nor is a class that was loaded before the test and that the test neither runs nor names. Keep a job that runs everything.
 - Library and plugin versions are not in these witnesses, because no Gradle classpath manifest describes an APK. Run every test when a build file, the version catalog or the APKSim version changes.
 - On macOS, APKSim's sandbox lets a process write only to the temporary directory, so put the witness files there.
 
-The `apksim-*` commands below work from APKSim's own class-level recording instead and need no agent.
+The `apksim-*` commands below work from APKSim's own class-level recording instead and need no agent. They know only the classes that APKSim lists for a test. If a test only reads a class by reflection and APKSim does not list it, a change to its fields or annotations does not select the test. Keep a full run for these suites, or record with the agent.
 
 ### Incremental baseline promotion
 

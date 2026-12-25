@@ -62,8 +62,12 @@ class Audit:
         self.work = Path(args.work).resolve()
         self.repo, self.results = self.work / "repo", self.work / "results"
         # --no-scan: some projects upload a build scan of every build, with the name of this machine in it
-        self.gradle = config.get("gradle", ["./gradlew"]) + ["--console=plain", "--no-build-cache", "--no-scan", *args.gradle_args.split()]
+        excluded = config.get("exclude", [])
+        self.gradle = [*config.get("gradle", ["./gradlew"]), *(arg for task in excluded for arg in ("-x", task)),
+                       "--console=plain", "--no-build-cache", "--no-scan", *args.gradle_args.split()]
         self.tasks = config["tasks"]
+        # Only builds with the export script have these tasks. A row for a test task that does not run makes `snapshot` fail.
+        self.export_excludes = [arg for task in excluded for arg in ("-x", task.rpartition(":")[0] + ":axiomExportClasspath")]
         self.export_tasks = sorted({task.rpartition(":")[0] + ":axiomExportClasspath" if ":" in task else "axiomExportClasspath"
                                     for task in self.tasks})
         self.axiom = os.environ.get("AXIOM", "axiom")
@@ -133,7 +137,7 @@ class Audit:
         rc, ms = self.run("capture", [*self.gradle, *self.init("shadow"), *self.init("export"), "--continue",
                                       f"-Daxiom.home={self.env['AXIOM_HOME']}", f"-Daxiom.witness.dir={base / 'witness'}",
                                       f"-Daxiom.manifest={base / 'classpaths.tsv'}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
-                                      *self.tasks, *self.export_tasks])
+                                      *self.tasks, *self.export_tasks, *self.export_excludes])
         target = ["--target", self.config["target"]] if "target" in self.config else []
         self.target = target
         error = None
@@ -161,7 +165,7 @@ class Audit:
             return {"ms": 0, "fallback": "no baseline: " + self.base["error"]}
         rc, ms = self.run("export", [*self.gradle, *self.init("export"), *self.init("build-status"), f"-Daxiom.manifest={manifest}",
                                      f"-Daxiom.buildStatus={status}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
-                                     *self.export_tasks])
+                                     *self.export_tasks, *self.export_excludes])
         if rc:
             return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom cannot")}
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),

@@ -19,6 +19,13 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 
 **Use one release everywhere.** The reusable workflow, the action and the CLI of a release share the format of the cached baseline, so move every `aglose/axiom` reference to the same tag. Leave the `version` input out, or set it to that tag. The action replaces a `version` of an earlier minor release by its own and warns. After an upgrade the first promotion records a new baseline. Until then pull requests run the full suite.
 
+**Upgrading from v0.12.0.** v0.12.1 records more: [what reflection sees of a class](soundness.md). Move every `aglose/axiom` reference to the new tag. No cache key, input or suite name has to change.
+
+- **Remove `version: v0.12.0`** if you set it. The action installs a version of its own minor release as asked, and v0.12.0 can still skip a test that reads a class by reflection.
+- **The first promotion runs and records every test,** because every class looks changed next to an older baseline. Pull requests whose base commit has an older baseline also run everything, until they are based on a newer commit. Plan for a few long jobs.
+- **Refresh baselines that you store yourself** (`axiom snapshot`, `mode: update-golden`): nothing else replaces them, and every selection stays full until then. `axiom snapshot` refuses witness files of v0.12.0, so capture again.
+- **Start shadow verification over once the new baseline is there.** Against an older one everything is selected, so a comparison finds no missed failure and proves nothing.
+
 **Upgrading from v0.11.0 or older.** These versions wrote another baseline format, which is refused.
 
 - The action's cache keys now start with `axiom-v2` instead of `axiom-v1`. Replace a hand-written restore step by [`mode: restore-baseline`](#automatic-promotion-after-merges). If you cache baselines under keys of your own, change those keys.

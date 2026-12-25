@@ -17,6 +17,12 @@ Measured on 2026-12-25 with the code that became v0.12.0, before its last change
 
 **All four audits were run again on the finished code of v0.12.0: 732 new failures, none missed.** json-path had 518 again. mockito had 214, because a repeated test counts each time. In json-path a source change now selects 123 to 714 tests, and 27 or fewer of them only because they always run. The linked reports are the earlier ones.
 
+**The isolated changes were run a third time with v0.12.1,** which also records what reflection sees of a class: 518 new failures in json-path and 214 in mockito, none missed. 23 of the 25 json-path changes selected as many tests as with v0.12.0. A new superclass selected 711 instead of 443, a changed test base class 662 instead of 596. The commits were not replayed, and the reports were not kept.
+
+### The gap that these audits did not find
+
+Up to v0.12.0 a test that only reads a class by reflection was not selected when that class changed: rename the value of `@JsonProperty` on a field, and the test of the mapper was skipped and failed. None of the 39 changes was of this kind. An analysis of the design found it, and v0.12.1 fixes it. `ReflectedDeclarationsTest` has the cases.
+
 ### The missed failure
 
 The first mockito change made `org.mockito.internal.matchers.Contains` match every string. `StringMatchersTest#stringDoesNotContain` failed and **was not selected**.
@@ -35,7 +41,7 @@ Such a change now selects every test and says so. `ShadowInitCaptureTest` and `M
 - **json-path hardly tests skipping.** 595 of its 701 tests always run, most of them because a library looks for a resource that does not exist. Still, all 518 failures were selected *because of the change*, not only because the test always runs. Since then, resources that a test looks for and does not find are tracked when there is a manifest. That leaves 75 tests that always run. The 25 changes were run again: still 518 failures and none missed, and the 16 source changes select 123 to 714 tests, with a median of 269. Before, every change selected 643 or more.
 - **In mockito, 114 of the 210 failures belong to tests that always run anyway.** The others were selected with everything else.
 - **None of the 20 real commits broke a test**, as one expects on a main branch. So they say nothing about finding failures, only about time and how much is selected.
-- **We chose the changes and the projects.** Two libraries do not stand for an application. Android was not run: [element-x-android.json](../scripts/audit/element-x-android.json) is a config that nobody has run yet.
+- **We chose the changes and the projects.** Two libraries do not stand for an application. No audit of an Android app is complete. With v0.12.1, Element X was recorded and seven changes were selected, but the full suite was not run after each. Six selected as many of its 4,923 tests as with v0.12.0, the seventh 123 instead of 116, and no test that v0.12.0 selected was left out. That compares two versions of Axiom and says nothing about missed failures. The config is [element-x-android.json](../scripts/audit/element-x-android.json).
 - Older json-path commits need Gradle 7, which Axiom's scripts do not support. They were left out.
 
 ## 2. How long do the runs take?

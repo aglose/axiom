@@ -74,8 +74,10 @@ axiom audit --manifest .axiom/base/classpaths.tsv --golden golden.axb --tests @i
 - Exit 2: `.axiom/audit/missing.tsv` names the code that the recording lost. This often means that an earlier test in
   the same JVM had already done the work, which `-Daxiom.isolation=jvm` allows. Record without that option and repeat
   step 1. If the test is selected now, you have found the cause.
-- Exit 0: the code is recorded. The test depends on something else, such as a file, a resource, a system property or
-  another process. Compare with the [known limits](website/pages/soundness.md#4-honest-limitations--recommended-rollout).
+- Exit 0: the code is recorded. The test depends on something else, such as a file, a resource, a system property,
+  another process, or a class that it loads but does not run: `axiom audit` does not compare those. If `BAD` changed
+  only fields, annotations or signatures, check that the baseline was recorded with v0.12.1 or newer, and without
+  `-Daxiom.isolation=jvm`. Compare with the [known limits](website/pages/soundness.md#4-honest-limitations--recommended-rollout).
 - Exit 1: nothing was compared. The log says why.
 
 **4. Make it small.** Start from an empty Gradle project with one class, the test that is missed, and one test that has
