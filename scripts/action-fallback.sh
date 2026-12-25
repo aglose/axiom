@@ -70,7 +70,8 @@ gradle_export() {
   if [[ -z "$scope" || "$IN_GRADLE_ARGS" == *-Daxiom.export.tasks=* ]]; then "$@"; return; fi
   log=$(mktemp "$RUNNER_TEMP/axiom-export.XXXXXXXX")
   "$@" "-Daxiom.export.tasks=$scope" 2>&1 | tee "$log" || rc=$?
-  if [[ $rc == 0 ]] || ! grep -q 'No enabled Gradle Test task exported for' "$log"; then return "$rc"; fi
+  # The export script's two messages: none of the names, or only some of them, is a Test task
+  if ! grep -qE 'names no enabled Gradle Test task|did not match an enabled Gradle Test task' "$log"; then return "$rc"; fi
   if [[ -n "$IN_TEST_TASKS" ]]; then
     # shellcheck disable=SC2086
     resolved=$(set -f; list_test_tasks run $IN_TEST_TASKS | tr '\n' ' ') || resolved=''

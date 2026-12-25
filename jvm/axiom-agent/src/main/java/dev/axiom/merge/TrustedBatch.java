@@ -77,7 +77,7 @@ public record TrustedBatch(List<MergeQueueVerifier.PrAttestation> prs, Map<Strin
             check((row.length == 3) == mainDigest.equals(baselineByCommit.get(row[1])));
             Set<String> atoms = new HashSet<>();
             for (int i = 3; i < row.length; i++) {
-                check(row[i].matches("[A-Z][A-Z0-9_]*:.+") && atoms.add(MergeQueueVerifier.unescape(row[i])));
+                check(row[i].matches("[A-Z][A-Z0-9_]*:.+") && atoms.add(AxiomMain.decodeField(row[i])));
             }
             drift.put(row[1], Set.copyOf(atoms));
         }
@@ -142,7 +142,7 @@ public record TrustedBatch(List<MergeQueueVerifier.PrAttestation> prs, Map<Strin
                 continue;
             }
             text.append("DRIFT\t").append(base.getKey()).append('\t').append(atoms.size());
-            for (String atom : atoms) text.append('\t').append(MergeQueueVerifier.escape(atom));
+            for (String atom : atoms) text.append('\t').append(AxiomMain.encodeField(atom));
             text.append('\n');
         }
         if (out.toAbsolutePath().getParent() != null) Files.createDirectories(out.toAbsolutePath().getParent());

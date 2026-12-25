@@ -94,29 +94,19 @@ public final class MergeQueueVerifier {
             w.write("PR\t" + att.prId() + "\t" + att.baseCommit() + "\t" + att.headCommit()
                     + "\t" + att.repoId() + "\t" + att.suite() + "\t" + att.baseDigest() + "\n");
             for (String a : new TreeSet<>(att.deltaAtoms())) {
-                w.write("D\t" + escape(a) + "\t" + att.deltaHashes().getOrDefault(a, NO_HASH) + "\n");
+                w.write("D\t" + AxiomMain.encodeField(a) + "\t" + att.deltaHashes().getOrDefault(a, NO_HASH) + "\n");
             }
             for (String t : new TreeSet<>(att.passedTests())) {
                 Evidence e = att.evidence() == null ? null : att.evidence().get(t);
                 // Without evidence nobody can tell what the test ran: "?" matches no witness
-                w.write("P\t" + escape(t) + "\t" + (e == null ? "?" : e.baseWitness()) + "\n");
+                w.write("P\t" + AxiomMain.encodeField(t) + "\t" + (e == null ? "?" : e.baseWitness()) + "\n");
                 if (e == null) continue;
-                for (String a : new TreeSet<>(e.extraAtoms())) w.write("X\t" + escape(t) + "\t" + escape(a) + "\n");
+                for (String a : new TreeSet<>(e.extraAtoms())) w.write("X\t" + AxiomMain.encodeField(t) + "\t" + AxiomMain.encodeField(a) + "\n");
             }
             for (String t : new TreeSet<>(att.addedOrModifiedTests())) {
-                w.write("N\t" + escape(t) + "\n");
+                w.write("N\t" + AxiomMain.encodeField(t) + "\n");
             }
         }
-    }
-
-    /** Ids and atoms can hold a display name, so also a tab or a line break. */
-    static String escape(String s) {
-        return s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D");
-    }
-
-    static String unescape(String s) {
-        return s.indexOf('%') < 0 ? s
-                : s.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%");
     }
 
     /** Identifies the atoms of a test in a golden store, {@code "-"} if the store does not have it. */
@@ -124,7 +114,7 @@ public final class MergeQueueVerifier {
         if (record == null) return NO_HASH;
         try {
             var hash = java.security.MessageDigest.getInstance("SHA-256");
-            for (String atom : new TreeSet<>(record.atoms())) hash.update((escape(atom) + "\n").getBytes(StandardCharsets.UTF_8));
+            for (String atom : new TreeSet<>(record.atoms())) hash.update((AxiomMain.encodeField(atom) + "\n").getBytes(StandardCharsets.UTF_8));
             return java.util.HexFormat.of().formatHex(hash.digest(), 0, 16);
         } catch (java.security.NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
@@ -160,7 +150,7 @@ public final class MergeQueueVerifier {
                     if (p.length != fields || p[1].isBlank() || p[fields - 1].isBlank()) {
                         throw new IOException("Malformed attestation row");
                     }
-                    String key = unescape(p[1]);
+                    String key = AxiomMain.decodeField(p[1]);
                     boolean added = switch (p[0]) {
                         case "D" -> {
                             if (!p[2].equals(NO_HASH)) deltaHashes.put(key, p[2]);
@@ -168,7 +158,7 @@ public final class MergeQueueVerifier {
                         }
                         case "P" -> passed.add(key) && evidence.put(key, new Evidence(p[2], new TreeSet<>())) == null;
                         case "N" -> modified.add(key);
-                        default -> evidence.containsKey(key) && evidence.get(key).extraAtoms().add(unescape(p[2]));
+                        default -> evidence.containsKey(key) && evidence.get(key).extraAtoms().add(AxiomMain.decodeField(p[2]));
                     };
                     if (!added) throw new IOException("Malformed attestation row");
                 }
