@@ -51,12 +51,13 @@ inventory="$GITHUB_ACTION_PATH/scripts/promotion-inventory.py"
 
 if [[ "$IN_MODE" == promote ]]; then
   [[ -n "$IN_TEST_TASKS" ]] || fail "Set test-tasks for JVM capture"
+  scope=$(export_scope "$IN_TEST_TASKS")
   # shellcheck disable=SC2206
-  compile+=(-I "$(axiom path export-init)" "-Daxiom.export.tasks=$IN_TEST_TASKS" $IN_EXPORT_TASKS)
+  compile+=(-I "$(axiom path export-init)" $IN_EXPORT_TASKS)
 else
   [[ -n "$IN_TARGET" && -n "$IN_VARIANT" && -x "$IN_APKSIM_CAPTURE" ]] || fail "Set target, variant and apksim-capture"
 fi
-"${gradle[@]}" -I "$(axiom path build-status-init)" "${compile[@]}"
+gradle_export "${scope:-}" "${gradle[@]}" -I "$(axiom path build-status-init)" "${compile[@]}"
 [[ -s "$AXIOM_BUILD_STATUS" ]] || fail "Missing build status"
 if [[ -n "$IN_INVENTORY_COMMAND" ]]; then
   "$IN_INVENTORY_COMMAND" > "$AXIOM_INVENTORY"
@@ -129,7 +130,7 @@ if [[ "$IN_MODE" == promote ]]; then
       capture+=(-I "$GITHUB_ACTION_PATH/scripts/inventory.init.gradle.kts")
     fi
     if [[ "$AXIOM_FULL_CAPTURE" == false ]]; then
-      capture+=(-I "$(axiom path filter-init)" "-Daxiom.selected.file=$AXIOM_FILTER")
+      capture+=(-I "$(axiom path filter-init)" "-Daxiom.selected.file=$AXIOM_FILTER" -Daxiom.filter.requireAll=true)
     fi
     # shellcheck disable=SC2086
     "${gradle[@]}" "${capture[@]}" $IN_TEST_TASKS

@@ -23,6 +23,11 @@ cat > build.gradle <<'GRADLE'
 plugins { id 'java' }
 repositories { mavenCentral() }
 dependencies { testImplementation 'junit:junit:4.13.2' }
+tasks.register('integrationTest', Test) {
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+}
+tasks.register('unitTests') { dependsOn 'test' }
 GRADLE
 for name in First Second; do
   echo "package demo; public class $name { @org.junit.Test public void ok() { org.junit.Assert.assertEquals(1, 1); } }" > "src/test/java/demo/$name.java"
@@ -154,6 +159,11 @@ fi
   IN_FULL_SUITE=true promote
   [[ $(tail -1 "$GITHUB_OUTPUT") == full-capture=true ]]
   cmp expected "$CACHE_PATH/inventory"
+  # test-tasks can be a lifecycle task with options. Only the Test tasks it runs are exported and captured.
+  IN_TEST_TASKS='unitTests --continue' IN_GRADLE_ARGS='--console=plain --configuration-cache' CACHE_HIT=false \
+    CACHE_PATH=.axiom/lifecycle promote
+  cmp expected .axiom/lifecycle/inventory
+  [[ $(axiom test-tasks --golden .axiom/lifecycle/golden.axb) == test ]]
 )
 if [[ "$modes" == promote ]]; then exit 0; fi
 CACHE_PATH=.axiom/apksim-promote-demo

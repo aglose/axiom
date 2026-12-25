@@ -1,25 +1,35 @@
-name: Trusted Gradle reuse exercises
+name: Two-machine exercises
+# What only separate machines can show: a configuration cache that another runner reads, and a selection split over
+# runners. Both use a generated project.
 on:
   push:
     branches: [main]
-    paths:
+    paths: &paths
       - '.github/workflows/gradle-reuse.yml'
       - 'gradle/*.init.gradle.kts'
-      - 'scripts/*worker*'
+      - 'scripts/shard-tests.py'
+      - 'scripts/test-shards-hosted.sh'
       - 'scripts/test-configuration-cache.sh'
+  pull_request:
+    paths: *paths
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Only this throwaway fixture has a public test key. Never use it for real builds.
+concurrency:
+  group: two-machines-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
-  GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY || 'AAAAAAAAAAAAAAAAAAAAAA==' }}
-  CACHE_KEY: axiom-cc-test-${{ github.run_id }}-${{ github.run_attempt }}
+  # A public key for this generated project. Never use it for a real build.
+  GRADLE_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAA==
+  # Not the attempt: the second job can be run again alone
+  CACHE_KEY: axiom-cc-test-${{ github.run_id }}
 
 jobs:
   seed:
-    if: github.ref == 'refs/heads/main'
+    name: Store a configuration cache
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +50,7 @@ jobs:
       - run: echo "Configuration upload $(( $(date +%s%3N) - START )) ms" >> "$GITHUB_STEP_SUMMARY"
 
   restore:
+    name: Reuse it on another runner
     needs: seed
     runs-on: ubuntu-24.04
     steps:
@@ -61,13 +72,78 @@ jobs:
       - run: echo "Configuration restore $(( $(date +%s%3N) - START )) ms" >> "$GITHUB_STEP_SUMMARY"
       - run: bash scripts/test-configuration-cache.sh restore
 
-  compiler:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  plan:
+    name: Plan the shards
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    env:
+      AXIOM_HOME: ${{ github.workspace }}/work/bundle
+      EXCHANGE: work/exchange
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21'}
-      - uses: gradle/actions/setup-gradle@v4
-        with: {gradle-version: '8.14.2', cache-disabled: true}
-      - run: bash scripts/test-compiler-worker.sh
+      - uses: ./.github/actions/gradle
+        with: {cache: jars}
+      - name: Build a bundle
+        run: |
+          cargo build --manifest-path crates/axiom-cli/Cargo.toml & cargo=$!
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain
+          wait "$cargo"
+          mkdir -p "$AXIOM_HOME"/{bin,libexec,gradle}
+          cp crates/axiom-cli/target/debug/axiom "$AXIOM_HOME/bin/"
+          cp jvm/axiom-boot/build/libs/axiom-boot.jar jvm/axiom-agent/build/libs/axiom-agent-all.jar "$AXIOM_HOME/libexec/"
+          cp gradle/*.init.gradle.kts "$AXIOM_HOME/gradle/"
+      - id: plan
+        run: |
+          bash scripts/test-shards-hosted.sh plan
+          echo "matrix=$(python3 -c 'import json; print(list(range(len(json.load(open("work/exchange/plan.json"))["shards"]))))')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-plan
+          path: |
+            work/bundle
+            work/exchange
+          retention-days: 1
+
+  shard:
+    name: Shard ${{ matrix.index }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        index: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      AXIOM_HOME: ${{ github.workspace }}/work/bundle
+      EXCHANGE: work/exchange
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gradle
+        with: {cache: jars}
+      - uses: actions/download-artifact@v4
+        with: {name: shard-plan, path: work}
+      - run: |
+          chmod +x "$AXIOM_HOME/bin/axiom" # artifacts lose file modes
+          bash scripts/test-shards-hosted.sh run ${{ matrix.index }}
+          echo "Shard ${{ matrix.index }} on $RUNNER_NAME" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-result-${{ matrix.index }}
+          path: work/exchange/results/${{ matrix.index }}.json
+          overwrite: true
+          retention-days: 1
+
+  join:
+    name: Join the shards
+    needs: shard
+    runs-on: ubuntu-24.04
+    env:
+      AXIOM_HOME: ${{ github.workspace }}/work/bundle
+      EXCHANGE: work/exchange
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: shard-plan, path: work}
+      - uses: actions/download-artifact@v4
+        with: {pattern: shard-result-*, path: work/exchange/results, merge-multiple: true}
+      - run: bash scripts/test-shards-hosted.sh join | tee -a "$GITHUB_STEP_SUMMARY"

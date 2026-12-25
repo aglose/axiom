@@ -205,6 +205,22 @@ public final class AxiomMain {
                     Path.of(require(flags, "golden")),
                     require(flags, "attestations"),
                     flags);
+            case "merge-batch" -> dev.axiom.merge.TrustedBatch.write(
+                    Path.of(require(flags, "out")), require(flags, "repo-id"), require(flags, "suite"),
+                    require(flags, "main-commit"), Path.of(require(flags, "golden")), require(flags, "attestations"),
+                    require(flags, "heads"), flags.getOrDefault("base-stores", ""));
+            case "test-tasks" -> {
+                // For action.yml: the names of the Gradle Test tasks a baseline was captured from
+                Set<String> names = new TreeSet<>();
+                Path golden = Path.of(require(flags, "golden"));
+                for (String atom : golden.toString().endsWith(".axb")
+                        ? AxiomBinaryStore.readIndexed(golden).hashedAtomMap().keySet() : readGolden(golden).atoms().keySet()) {
+                    if (TaskEnvironments.isTaskAtom(atom)) {
+                        names.add(dev.axiom.boot.AxiomProbes.decodeField(atom.substring(atom.lastIndexOf(':') + 1)));
+                    }
+                }
+                names.forEach(System.out::println);
+            }
             case "verify" -> {
                 return runVerify(
                         Path.of(require(flags, "repo")),
@@ -2839,6 +2855,47 @@ public final class AxiomMain {
         for (String t : res.testsToRunInMergeGroup()) {
             System.out.println("  -> MERGE_RUN " + t + " " + res.conflictReasons().getOrDefault(t, List.of()));
         }
+        if (flags.containsKey("reused-out")) {
+            Set<String> reused = new TreeSet<>(res.testsReusedFromPrProofs());
+            reused.removeIf(id -> id.indexOf('\n') >= 0 || id.indexOf('\r') >= 0); // the file has one id per line
+            int proven = reused.size();
+            keepSameCodeAsOnPr(Path.of(require(flags, "repo")), flags, golden, batch, reused);
+            if (reused.size() < proven) {
+                System.out.printf("[axiom-mq] %d test(s) run again: the merged classes differ from what their pull request tested%n",
+                        proven - reused.size());
+            }
+            Files.writeString(Path.of(flags.get("reused-out")), reused.isEmpty() ? "" : String.join("\n", reused) + "\n");
+        }
+    }
+
+    /**
+     * Keeps in {@code reused} the tests whose code is, in the compiled merge, what it was on their PR. The compiler
+     * copies constants and inline functions into their callers, so one PR can change a method that only the other
+     * PR has, and no recorded atom overlaps.
+     */
+    private static void keepSameCodeAsOnPr(Path repo, Map<String, String> flags, GoldenStore golden,
+            List<MergeQueueVerifier.PrAttestation> batch, Set<String> reused) throws IOException {
+        if (reused.isEmpty()) return;
+        var rows = flags.containsKey("manifest") ? AxiomRunner.readManifest(Path.of(flags.get("manifest")))
+                : Map.<String, AxiomRunner.ModuleClasspath>of();
+        Map<String, String> merged = AxiomCanonicalHasher.hashRepositoryWithStats(repo, flags.get("target"),
+                rows.isEmpty() ? null : TaskEnvironments.prepareManifestContext(repo, rows).coveredClassDirs()).atoms();
+        Set<String> same = new HashSet<>();
+        for (var pr : batch) {
+            for (String id : pr.passedTests()) {
+                if (!reused.contains(id) || same.contains(id)) continue;
+                var before = golden.tests.get(id);
+                Set<String> ran = new HashSet<>(before == null ? List.of() : before.atoms());
+                ran.addAll(pr.evidence().get(id).extraAtoms());
+                // Environments and lookups are compared as changes: the hasher of the classes does not know them
+                ran.removeIf(atom -> TaskEnvironments.isTaskEnvironmentAtom(atom) || DynamicAtoms.isDynamic(atom));
+                if (ran.stream().allMatch(atom -> java.util.Objects.equals(merged.get(atom),
+                        pr.deltaAtoms().contains(atom) ? pr.deltaHashes().get(atom) : golden.atoms.get(atom)))) {
+                    same.add(id);
+                }
+            }
+        }
+        reused.retainAll(same);
     }
 
     public static void runDelta(Path baseFile, Path headFile, String baseSha, String headSha, Path outAxd)
@@ -2909,7 +2966,14 @@ public final class AxiomMain {
         if (headCommit != null && goldenHasTasks && rows.isEmpty()) {
             throw new IOException("Task-aware attestation requires a current manifest");
         }
-        WitnessSet actualSet = settleWitnesses(witnessDir, null, file -> true, headCommit != null, null);
+        // The witnesses as `axiom snapshot` would store them, so that they compare with the golden ones
+        TaskEnvironments.ManifestContext manifestCtx = rows.isEmpty() ? null : TaskEnvironments.prepareManifestContext(repo, rows);
+        AxiomCanonicalHasher.HashStats stats = AxiomCanonicalHasher.hashRepositoryWithStats(
+                repo, target, manifestCtx != null ? manifestCtx.coveredClassDirs() : null);
+        Map<String, String> headAtoms = stats.atoms();
+        Map<String, Boolean> jarsWithOwnClasses = new java.util.concurrent.ConcurrentHashMap<>();
+        WitnessSet actualSet = settleWitnesses(witnessDir, new DynamicAtoms.RepoIndex(repo, stats, manifestCtx != null),
+                file -> manifestCtx != null && externalJarsHoldNoneOf(file, headAtoms, jarsWithOwnClasses), headCommit != null, null);
         if (headCommit != null && actualSet.records().values().stream().anyMatch(r -> !r.passed())) {
             throw new IOException("Cannot attest a failed or incomplete test run");
         }
@@ -3003,10 +3067,24 @@ public final class AxiomMain {
             }
             passed.add(rec.testId());
         }
-        var att = headCommit == null
-                ? new MergeQueueVerifier.PrAttestation(prId, baseCommit, sel.changedAtoms(), passed, newTests)
-                : new MergeQueueVerifier.PrAttestation(prId, baseCommit, sel.changedAtoms(), passed, newTests,
-                        headCommit, repoId, suite, dev.axiom.merge.TrustedBatch.digest(goldenFile));
+        // A change can make a test reach code its golden witness lacks. Another PR or main may change that code.
+        Map<String, WitnessRecord> ran = withCreatedCode(actualSet.records(), stats.enclosures(), headAtoms);
+        Map<String, MergeQueueVerifier.Evidence> evidence = new TreeMap<>();
+        for (String id : passed) {
+            WitnessRecord before = golden.tests.get(id);
+            Set<String> extra = new TreeSet<>(ran.get(id).atoms());
+            if (before != null) before.atoms().forEach(extra::remove);
+            evidence.put(id, new MergeQueueVerifier.Evidence(MergeQueueVerifier.witnessDigest(before), extra));
+            // No other PR can report a change to a file that only this one looks up, or to what a test did unseen
+            if (!ran.get(id).sealed() || extra.stream().anyMatch(DynamicAtoms::isDynamic)) newTests.add(id);
+        }
+        Map<String, String> deltaHashes = new HashMap<>();
+        for (String atom : sel.changedAtoms()) {
+            if (headAtoms.containsKey(atom)) deltaHashes.put(atom, headAtoms.get(atom));
+        }
+        var att = new MergeQueueVerifier.PrAttestation(prId, baseCommit, sel.changedAtoms(), passed, newTests,
+                headCommit == null ? "unbound" : headCommit, repoId == null ? "unbound" : repoId,
+                suite == null ? "unbound" : suite, dev.axiom.merge.TrustedBatch.digest(goldenFile), evidence, deltaHashes);
         MergeQueueVerifier.writeAttestation(outAxp, att);
         long ms = (System.nanoTime() - t0) / 1_000_000L;
         System.out.printf("[axiom-attest] Wrote %s in %d ms | pr=%s | deltaAtoms=%d | passedTests=%d | newTests=%d%n",
@@ -3088,9 +3166,6 @@ public final class AxiomMain {
                             System.err.println("[axiom] Malformed witness line in " + file);
                         }
                         continue;
-                    }
-                    if (obj.containsKey("capture_error")) {
-                        throw captureError(file, obj);
                     }
                     inventory.record(obj, true);
                     Object testVal = obj.get("test");
@@ -3473,9 +3548,6 @@ public final class AxiomMain {
                     raw.archUnitAbsent = false;
                     continue;
                 }
-                if (obj.containsKey("capture_error")) {
-                    throw captureError(f, obj);
-                }
                 if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 3)) {
                     throw new IOException(f + " was recorded by another version of Axiom. Run the capture again with this version.");
                 }
@@ -3543,11 +3615,6 @@ public final class AxiomMain {
         else results.failedClasses().forEach((cls, name) ->
                 raws.computeIfAbsent(cls + "#" + name, k -> new RawWitness()).passed = false);
         return raws;
-    }
-
-    private static IOException captureError(Path file, Map<String, Object> obj) {
-        return new IOException("The capture in " + file + " is incomplete: " + obj.get("capture_error")
-                + ". Run the capture again with the agent of this version.");
     }
 
     private static List<String> asStringList(Object val) {
@@ -4266,7 +4333,9 @@ public final class AxiomMain {
             "                                  when the normal workers and the heavy classes were done, worker JVM cost",
             "",
             "  attest --repo DIR --golden FILE --witness-dir DIR --pr ID --base-commit SHA --head-commit SHA --repo-id ID --suite NAME --out FILE",
+            "  merge-batch --golden FILE --main-commit SHA --attestations FILE,... --heads SHA,... [--base-stores FILE,...] --repo-id ID --suite NAME --out TSV",
             "  merge-check --golden FILE --attestations FILE,... --trusted-batch TSV --repo-id ID --suite NAME --main-commit SHA",
+            "              [--repo DIR [--manifest FILE] [--target NAME] --reused-out IDS]   (checks the compiled merge too)",
             "  verify   --repo <dir> --golden <golden.axg> --actual-witness-dir <dir> [--manifest <classpaths.tsv>] [--target android]",
             "",
             "  audit    --manifest <classpaths.tsv> --golden <golden.axg|.axb> [flags]",
@@ -4297,7 +4366,7 @@ public final class AxiomMain {
             "      [--export-task <name>] [--baseline-manifest <prev.tsv>] [--reused-manifest-out <out.tsv>]",
             "      [--expected-java-home <dir>]",
             "",
-            "  Also: daemon, daemon-run, graph, pack, replay, delta, apply-delta, attest, merge-check.",
+            "  Also: daemon, daemon-run, graph, pack, replay, delta, apply-delta, attest, merge-batch, merge-check, test-tasks.",
             "",
             "  Exit codes: 0 ok; 1 test failures, requested tests that did not run, incomplete verification or a",
             "              usage error; 2 verify found a soundness violation or audit an incomplete witness;",

@@ -78,7 +78,7 @@ The [development integration notes](docs/selection-integration.md) cover baselin
 
 ## Automatic baseline promotion after merges
 
-The v0.11.0 reusable workflow invokes `aglose/axiom@main` internally. The development workflow pins its nested action. Check the revision before adopting it.
+Use the same release tag for the reusable workflow and every `aglose/axiom` step: they share the format of the cached baseline.
 
 Use this workflow when setting up Axiom in a consuming repository. It refreshes the baseline on each push to the default branch. **Test inventory discovery is automatic.** Leave `inventory-command` unset unless you have a custom runner or a filtered suite.
 
@@ -107,7 +107,7 @@ jobs:
 
 - **JVM and Compose host tests** use `promote`. Supply compile and test tasks covering the whole suite. Omit `target` for a plain JVM project. Axiom checks Gradle's dry-run listing against recorded and selected IDs. If they disagree, it records the full suite.
 - **APKSim UI and E2E tests** use `apksim-promote` with class-level recordings. Supply an executable capture script. It runs all tests when `AXIOM_FULL_CAPTURE=true`, otherwise passes the contents of `$AXIOM_FILTER` as one `-e class` argument. Write dependencies to `$AXIOM_FRESH_DEPS` and JUnit XML under `$AXIOM_XML`. For incremental runs, make APKSim available before discovery and build one matching app/test APK pair. If either is unavailable, Axiom requests a full capture and reads its XML.
-- **PR jobs** should restore the cache for the PR's base SHA using the same suite name and runner OS. Follow the [cache restore example](website/pages/ci-and-merge-queue.md#automatic-promotion-after-merges). Run the full suite on a cache miss.
+- **PR jobs** should restore the baseline of the PR's base SHA with `mode: restore-baseline` and the same suite name. Follow the [example](website/pages/ci-and-merge-queue.md#automatic-promotion-after-merges). Run the full suite on a cache miss.
 
 The first push or a missing parent cache triggers a full capture. Later pushes reuse dependencies for skipped tests and publish a new cache entry under the merged SHA. Failed validation leaves the previous baseline intact. For custom CI, see the [CLI commands and required artifacts](website/pages/cli-reference.md#incremental-baseline-promotion).
 
