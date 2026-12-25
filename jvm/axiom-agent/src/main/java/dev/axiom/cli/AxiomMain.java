@@ -624,10 +624,15 @@ public final class AxiomMain {
             for (Map.Entry<String, String> e : atoms.entrySet()) {
                 w.write("A\t" + encodeField(e.getKey()) + "\t" + e.getValue() + "\n");
             }
-            for (WitnessRecord rec : witnesses.values()) {
-                w.write("T\t" + encodeField(rec.testId) + "\t" + (rec.passed ? "1" : "0")
-                        + "\t" + (rec.sealed ? "1" : "0") + "\t" + rec.durationUs + "\t"
-                        + joinAtoms(rec.atoms) + "\n");
+            // Lines are made in parallel and written in order, some at a time: together they can take gigabytes
+            List<WitnessRecord> records = new ArrayList<>(witnesses.values());
+            for (int from = 0; from < records.size(); from += 256) {
+                for (String line : records.subList(from, Math.min(from + 256, records.size())).parallelStream()
+                        .map(rec -> "T\t" + encodeField(rec.testId) + "\t" + (rec.passed ? "1" : "0")
+                                + "\t" + (rec.sealed ? "1" : "0") + "\t" + rec.durationUs + "\t"
+                                + joinAtoms(rec.atoms) + "\n").toList()) {
+                    w.write(line);
+                }
             }
         }
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
@@ -3726,9 +3731,11 @@ public final class AxiomMain {
             Map<String, WitnessRecord> witnesses, AxiomCanonicalHasher.Enclosures enclosures, Map<String, String> hashed) {
         if (enclosures == null || enclosures.isEmpty()) return witnesses;
         Map<String, WitnessRecord> out = new TreeMap<>();
-        for (WitnessRecord rec : witnesses.values()) {
-            out.put(rec.testId, new WitnessRecord(rec.testId, rec.passed, rec.sealed, rec.durationUs,
-                    new ArrayList<>(enclosures.expand(rec.atoms, hashed))));
+        // Reads the maps only. The atoms of a large suite take longer to expand than its classes to hash
+        for (WitnessRecord rec : witnesses.values().parallelStream()
+                .map(rec -> new WitnessRecord(rec.testId, rec.passed, rec.sealed, rec.durationUs,
+                        new ArrayList<>(enclosures.expand(rec.atoms, hashed)))).toList()) {
+            out.put(rec.testId, rec);
         }
         return out;
     }
