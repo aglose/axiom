@@ -311,4 +311,27 @@ class ExternalCodeTest {
         }
         return "missing";
     }
+
+    /** Kotest scans with ClassGraph, whose own code has no probes. Any other caller depends on what a scan finds. */
+    @Test
+    void aCallToClassGraphIsATaint() throws Exception {
+        var cw = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+        cw.visit(61, 1, "prices/Rates", null, "java/lang/Object", null);
+        var mv = cw.visitMethod(9, "scan", "()V", null, null);
+        mv.visitCode();
+        mv.visitTypeInsn(187, "io/github/classgraph/ClassGraph");
+        mv.visitInsn(89);
+        mv.visitMethodInsn(183, "io/github/classgraph/ClassGraph", "<init>", "()V", false);
+        mv.visitInsn(87);
+        mv.visitInsn(177);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        byte[] caller = cw.toByteArray();
+        assertTrue(AxiomClassTransformer.needsLookupProbes(new org.objectweb.asm.ClassReader(caller), null,
+                ExternalCode.Origin.LIBRARY));
+        var transformer = new AxiomClassTransformer(List.of(), false);
+        byte[] probed = transformer.transform(getClass().getClassLoader(), "prices/Rates", null, null, caller);
+        assertTrue(new String(probed, StandardCharsets.ISO_8859_1).contains("ARCHIVE_ENUMERATION:prices/Rates#scan"));
+        assertNull(transformer.transform(getClass().getClassLoader(), "io/github/classgraph/Scanner", null, null, caller));
+    }
 }

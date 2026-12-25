@@ -23,7 +23,8 @@ Axiom injects a zero-dependency bootstrap bridge (`axiom-boot.jar`) into the JVM
 ### Automatic Test Framework Hooks
 - **JUnit 4 & Robolectric 4.x:** Automatically instruments `RunNotifier` (`fireTestStarted`, `fireTestFailure`, `fireTestFinished`) and hooks `InstrumentationConfiguration$Builder.build()` to call `doNotAcquirePackage("dev.axiom.")`. Skips synthetic `$$robo$$*` trampoline entry probes while scanning moved bodies for `R$*`, `PUTSTATIC`, and taints.
 - **JUnit 5 / JUnit Platform:** Registers a `TestExecutionListener` automatically via `META-INF/services`.
-- **Unsupported engines:** TestNG and custom non-JUnit test runners that do not report through JUnit 4 `RunNotifier` or JUnit Platform `TestExecutionListener` are not hooked.
+- **TestNG, Spock and Kotest:** One witness per test class or spec, whose id is the class name. It covers shared fields, setup, data rows, inherited features and nested contexts, and it passes only if all of them passed. A change that affects one case selects the whole class. TestNG hands all classes of a JVM to one run, so each of them gets what the others ran too. Tests that overlap (`parallel`, concurrent specs) and specs with a skipped case always run.
+- **Unsupported engines:** Axiom does not select the tests of other engines, such as jqwik and Cucumber, and runs their tasks in full.
 - **Multi-thread / Coroutine Capture:** `AxiomProbes` uses a JVM-wide probe array, capturing method and resource hits from spawned `Dispatchers.IO`, `Dispatchers.Default`, and executor threads.
 
 ### Values Computed Once, Read by Later Tests

@@ -1758,7 +1758,7 @@ public final class AxiomMain {
                     + "|" + String.join(";", classAnns);
             String headerDigest = AxiomCanonicalHasher.sha256Hex16(hdr.getBytes(StandardCharsets.UTF_8));
             ParentSummary summary = new ParentSummary(parents, testMethods, envCondMethods, headerDigest, classEnvCond,
-                    enginesByClass(internalName, raw));
+                    row == null || row.launch().byClass().isEmpty() ? Set.of() : enginesByClass(internalName, raw));
             byRowAndInternal.put(rowCacheKey, summary);
             return summary;
         }

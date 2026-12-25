@@ -372,7 +372,11 @@ The exporter discovers enabled tasks of type `Test`, including custom suites suc
 
 A bare task name matches across projects. Absolute paths include the build name for included builds. Invoke those builds' export tasks explicitly. Gradle options in the list are ignored. A name that matches no enabled `Test` task, such as a lifecycle task, is reported in a warning, and the export fails if nothing in the list matches.
 
-Axiom selects tests of JUnit 4, Jupiter, Vintage and ArchUnit, in any combination. A task that uses another framework or engine (TestNG, Spock, Kotest) or JUnit Platform `@Suite` classes is left out of the manifest with a warning: run it in Gradle for every change. The export fails if `-Daxiom.export.tasks` names such a task by its path. The filter script runs all tests of such a task instead of skipping it.
+Axiom selects tests of JUnit 4, Jupiter, Vintage and ArchUnit, and whole classes of TestNG, Spock and Kotest. Engines can be mixed in one task. Selecting TestNG, Spock and Kotest classes needs `--manifest` for both `snapshot` and `select`. The filter script needs the file from `--gradle-filter-out`: with a plain list of ids it runs these tasks in full, because the list cannot say that a new spec is missing.
+
+TestNG can run methods of one class for others. A TestNG task is left out of the manifest when it uses suite XML files, or when a class that its other test classes do not extend has suite, test or group setup methods, `@Listeners`, `dependsOnGroups`, or methods that depend on another class. The same goes for a test class that only a factory in another class can create. The warning names the class.
+
+A task that uses another framework or engine (jqwik, Cucumber) or JUnit Platform `@Suite` classes is left out of the manifest with a warning: run it in Gradle for every change. The export fails if `-Daxiom.export.tasks` names such a task by its path. The filter script runs all tests of such a task instead of skipping it.
 
 Each matching task contributes its classpath, system properties, heap settings and launch information. The exporter appends rows, so start with a fresh path. Keep the accompanying `<manifest>.env` private. It can contain task-specific environment overrides. The full process environment is not exported.
 

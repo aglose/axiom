@@ -35,7 +35,7 @@ project(':suiteKotest') {
         testImplementation 'io.kotest:kotest-runner-junit5-jvm:5.9.1'
         testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
     }
-    test { useJUnitPlatform() }
+    test { useJUnitPlatform(); filter { excludeTestsMatching '*SlowKo' } }
 }
 project(':suiteGroup') {
     dependencies {
@@ -197,6 +197,19 @@ import io.kotest.matchers.shouldBe
 class PriceKo : io.kotest.core.spec.style.StringSpec({ "a price" { PriceList.value(3) shouldBe 3 } })
 KOTLIN
 
+# Two that the build and the class turn off: not selected although they have no witness
+cat > "$kotest/SlowKo.kt" <<'KOTLIN'
+package prices
+class SlowKo : io.kotest.core.spec.style.StringSpec({ "slow" { throw AssertionError() } })
+KOTLIN
+cat > "$spock/OffSpec.groovy" <<'GROOVY'
+package prices
+@spock.lang.Ignore
+class OffSpec extends spock.lang.Specification {
+    def "off"() { expect: false }
+}
+GROOVY
+
 cat > "$shared/SetupNgTest.java" <<'JAVA'
 package prices;
 public class SetupNgTest {
@@ -336,6 +349,7 @@ restore() { git checkout -q . && git clean -qfd; }
 
 check "no change" "EnvSpec "
 cp "$tmp/ids" "$tmp/unchanged.ids"
+[[ $(cat "$tmp/ids") == prices.EnvSpec ]] || fail "$tmp/select.log" "Classes that are turned off must not be selected"
 if axiom select --repo . --golden "$tmp/baseline.axg" --out "$tmp/ids" >"$tmp/select.log" 2>&1 || ! grep -q 'Pass --manifest' "$tmp/select.log"; then
   fail "$tmp/select.log" "A selection without a manifest cannot find new specs and must fail"
 fi
