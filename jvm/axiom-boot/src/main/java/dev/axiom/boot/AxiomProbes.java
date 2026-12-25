@@ -140,7 +140,10 @@ public final class AxiomProbes {
     /** The {@code H:} ids given to {@link #classLoaded}. Never cleared: a class stays loaded. */
     private static int[] loadedClasses = new int[1024];
     private static int loadedCount;
-    /** The clock of the test that loaded each of them, 0 if none ran. */
+    private static final int BY_OWN_CODE = -1;
+    private static final int BY_DISCOVERY_CODE = -2;
+    private static volatile boolean recordLoads = true;
+    /** The clock of the test that loaded each of them; if none ran, 0 or one of the constants above. */
     private static int[] loadedIn = new int[1024];
     /** Without cumulative witnesses: where the loads of the current test class's fixtures start. */
     private static int fixtureLoads;
@@ -549,7 +552,27 @@ public final class AxiomProbes {
     /** Tells which other instrumented classes ({@code H:} ids) a class extends or implements: a use of it is a use of them. */
     public static void registerSupers(int classId, int[] superIds) {
         synchronized (LOCK) {
-            metaFor(classId).supers = superIds.clone();
+            Meta m = metaFor(classId);
+            if (m.supers == null) {
+                m.supers = superIds.clone();
+                return;
+            }
+            // Another class loader, or classes registered as nested
+            for (int id : superIds) registerNested(classId, id);
+        }
+    }
+
+    /** A use of the class {@code classId} is a use of the class {@code nestedId}, too. */
+    public static void registerNested(int classId, int nestedId) {
+        synchronized (LOCK) {
+            Meta m = metaFor(classId);
+            int[] ids = m.supers == null ? new int[0] : m.supers;
+            for (int id : ids) {
+                if (id == nestedId) return;
+            }
+            ids = Arrays.copyOf(ids, ids.length + 1);
+            ids[ids.length - 1] = nestedId;
+            m.supers = ids;
         }
     }
 
@@ -606,16 +629,24 @@ public final class AxiomProbes {
      * A class of the repository was loaded: from now on reflection can find it without running its code. Every
      * later witness gets it if they are cumulative, else those of this test, or of the test class whose fixture
      * loads it. Only its declarations count, not what its initializer ran.
+     *
+     * @param byOwnCode between tests: code of the repository is running, not only a test engine
      */
-    public static void classLoaded(int hierarchyAtomId) {
+    public static void classLoaded(int hierarchyAtomId, boolean byOwnCode) {
+        if (!recordLoads) return;
         synchronized (LOCK) {
             if (loadedCount == loadedClasses.length) {
                 loadedClasses = Arrays.copyOf(loadedClasses, loadedCount * 2);
                 loadedIn = Arrays.copyOf(loadedIn, loadedCount * 2);
             }
-            loadedIn[loadedCount] = openTests > 0 ? phase.startClock : 0;
+            loadedIn[loadedCount] = openTests > 0 ? phase.startClock : byOwnCode ? BY_OWN_CODE : 0;
             loadedClasses[loadedCount++] = hierarchyAtomId;
         }
+    }
+
+    /** Whether witnesses hold classes that were only loaded. {@code axiom audit} compares what ran. */
+    public static void configureLoads(boolean on) {
+        recordLoads = on;
     }
 
     /** Whether a test is running. Classes are also loaded before the first one, when a test engine looks for tests. */
@@ -2198,6 +2229,9 @@ public final class AxiomProbes {
             foldGap(plan);
             startGap();
             fixtureLoads = loadedCount;
+            for (int i = 0; i < loadedCount; i++) {
+                if (loadedIn[i] == BY_OWN_CODE) loadedIn[i] = BY_DISCOVERY_CODE;
+            }
             return true;
         }
     }
@@ -2524,7 +2558,8 @@ public final class AxiomProbes {
             }
             if (withLoaded) {
                 for (int i = 0; i < loadedCount; i++) {
-                    if (!cumulative && !(loadedIn[i] == 0 ? i >= fixtureLoads : loadedIn[i] == self.startClock)) continue;
+                    int in = loadedIn[i];
+                    if (!cumulative && in != BY_DISCOVERY_CODE && in != self.startClock && (in > 0 || i < fixtureLoads)) continue;
                     int id = loadedClasses[i];
                     if (id >= marks.length || marks[id]) continue;
                     marks[id] = true;

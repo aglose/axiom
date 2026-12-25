@@ -60,6 +60,9 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
     private final ExternalCode external;
     /** With {@link #external}: classes seen that may be the repository's, and types library classes refer to. */
     private final java.util.Set<String> ownClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Classes of the repository whose loading was seen, and those with tests in them. */
+    private final java.util.Set<String> loadedClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> testClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> namedByLibraries = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public AxiomClassTransformer(List<String> includePrefixes, boolean debug) {
@@ -330,8 +333,8 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 "H:" + (className.endsWith("$-CC") ? className.substring(0, className.length() - 4) : className));
         if (!lookupsOnly) {
             registerSupers(hierarchyAtomId, cr);
-            // A test engine loads the classes it looks for tests in. That makes no test depend on the others
-            if (AxiomProbes.inTest() || !hasTests(cr)) AxiomProbes.classLoaded(hierarchyAtomId);
+            // Compose resources are followed by key: the accessor class changes with every string that is added
+            if (!isComposeResourceAccessorClass(className)) classLoaded(className, cr, hierarchyAtomId);
         }
         int roboSandboxAtomId = environmentAtom != null ? AxiomProbes.registerAtom(environmentAtom)
                 : inRobolectricSandbox ? AxiomProbes.registerAtom("ENV:robolectric") : -1;
@@ -783,7 +786,8 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                     public void visitLdcInsn(Object value) {
                         if (ownCode && value instanceof org.objectweb.asm.Type type) {
                             if (type.getSort() == org.objectweb.asm.Type.ARRAY) type = type.getElementType();
-                            if (type.getSort() == org.objectweb.asm.Type.OBJECT && shouldInstrument(type.getInternalName())) {
+                            if (type.getSort() == org.objectweb.asm.Type.OBJECT && shouldInstrument(type.getInternalName())
+                                    && !isComposeResourceAccessorClass(type.getInternalName())) {
                                 mv.visitLdcInsn(AxiomProbes.registerAtom("H:" + type.getInternalName()));
                                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "hit", "(I)V", false);
                             }
@@ -1390,9 +1394,37 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         mv.visitMethodInsn(Opcodes.INVOKESTATIC, PROBES_OWNER, "lazyDone", "(I)V", false);
     }
 
+    /**
+     * Counts a class as visible to reflection. A test engine loads the test classes of a JVM, and the classes
+     * nested in them, to look for tests: that makes no test depend on the others. What is nested in a test
+     * class counts for the tests of that class.
+     */
+    private void classLoaded(String className, ClassReader cr, int hierarchyAtomId) {
+        loadedClasses.add(className.replace('/', '.'));
+        if (AxiomProbes.inTest()) {
+            AxiomProbes.classLoaded(hierarchyAtomId, false);
+            return;
+        }
+        if (hasTests(cr)) {
+            testClasses.add(className);
+            return;
+        }
+        for (int at = className.indexOf('$'); at > 0; at = className.indexOf('$', at + 1)) {
+            String outer = className.substring(0, at);
+            if (testClasses.contains(outer)) {
+                AxiomProbes.registerNested(AxiomProbes.registerAtom("H:" + outer), hierarchyAtomId);
+                return;
+            }
+        }
+        // Discovery can run code of the repository, such as the parameters of a JUnit 4 test
+        boolean byOwnCode = !AxiomProbes.isCumulative() && StackWalker.getInstance().walk(frames ->
+                frames.anyMatch(f -> loadedClasses.contains(f.getClassName())));
+        AxiomProbes.classLoaded(hierarchyAtomId, byOwnCode);
+    }
+
     /** Whether a test engine finds tests in the class. Missing a kind of test only selects more. */
-    private static boolean hasTests(ClassReader cr) {
-        if (cr.getSuperName() != null && (cr.getSuperName().startsWith("io/kotest/core/spec/")
+    private boolean hasTests(ClassReader cr) {
+        if (cr.getSuperName() != null && (testClasses.contains(cr.getSuperName()) || cr.getSuperName().startsWith("io/kotest/core/spec/")
                 || cr.getSuperName().equals("spock/lang/Specification") || cr.getSuperName().equals("junit/framework/TestCase"))) {
             return true;
         }

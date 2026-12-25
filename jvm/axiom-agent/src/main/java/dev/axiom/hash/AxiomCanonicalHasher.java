@@ -1589,6 +1589,8 @@ public final class AxiomCanonicalHasher {
             @Override
             public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
                 self = name;
+                // The payload has them sorted. The order is that of getInterfaces()
+                if (interfaces != null && interfaces.length > 1) ordered.add("X" + String.join(",", interfaces));
             }
 
             @Override
@@ -1671,8 +1673,7 @@ public final class AxiomCanonicalHasher {
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
                 // Kotlin keeps the annotations of a property on a synthetic method
                 boolean plain = (access & Opcodes.ACC_SYNTHETIC) != 0 || signature == null && exceptions == null;
-                Member member = new Member(out, "M" + name + descriptor + "|" + signature + "|"
-                        + (exceptions == null ? "" : String.join(",", exceptions)), methods);
+                Member member = new Member(out, null, methods);
                 return new MethodVisitor(Opcodes.ASM9) {
                     private boolean test;
 
@@ -1704,7 +1705,11 @@ public final class AxiomCanonicalHasher {
 
                     @Override
                     public void visitEnd() {
-                        if (!test && (!plain || member.details)) member.end();
+                        // The payload lists every method: most have nothing to add to it
+                        if (test || plain && !member.details) return;
+                        member.declaration = "M" + name + descriptor + "|" + signature + "|"
+                                + (exceptions == null ? "" : String.join(",", exceptions));
+                        member.end();
                     }
                 };
             }
@@ -1716,7 +1721,7 @@ public final class AxiomCanonicalHasher {
     /** A declaration, and a hash of its annotations if it has any that reflection sees. */
     private static final class Member {
         private final Scratch out;
-        private final String declaration;
+        private String declaration;
         private final List<String> into;
         boolean details;
 
@@ -1768,7 +1773,18 @@ public final class AxiomCanonicalHasher {
         return new AnnotationVisitor(Opcodes.ASM9) {
             @Override
             public void visit(String n, Object v) {
-                out.writeUTF("AV:" + n + "=" + formatAnnotationValue(v));
+                String text = formatAnnotationValue(v);
+                int mark = out.beginUTF();
+                out.append("AV:");
+                out.append(n);
+                out.append("=");
+                out.append(text);
+                if (out.endUTF(mark)) return;
+                // Longer than writeUTF takes: a constant can be, and so can Kotlin's metadata
+                out.writeUTF("AV:" + n);
+                for (int at = 0; at < text.length(); at += 20_000) {
+                    out.writeUTF(text.substring(at, Math.min(text.length(), at + 20_000)));
+                }
             }
 
             @Override

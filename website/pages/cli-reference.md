@@ -113,6 +113,7 @@ axiom audit \
 
 - Only tests recorded as passed and sealed are sampled: the others run on every PR whatever their witness says.
 - Only executed code (`M:`, `H:`) that the golden store hashes is compared, so classes of the JDK and of library jars outside the repository are not reported. `--witness-dir <dir>` compares with raw witnesses instead, without that filter. Their lookups are not settled, so a test that read a file, a resource or a service registration counts as unsealed and is not sampled: audit those with `--golden`, or name them with `--tests`.
+- A class that was loaded but ran no code is not compared: which test loads it first depends on the order.
 - `--packages` must be what the witnesses were recorded with (`-Daxiom.packages`), if anything.
 - `--out` keeps `missing.tsv` (test id, missing atom), the isolated witnesses and the log of every isolated run. A test that passes in the recorded run and fails alone is listed in `failed-alone.txt`: it needs state another test leaves, and is not compared.
 - Each isolated run is one `axiom run` of one test: about half a second per test for plain JVM tests, `--jobs` at a time. `--sample 100000` or `--tests ALL` runs every candidate.

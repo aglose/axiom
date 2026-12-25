@@ -55,6 +55,7 @@ class ReflectedDeclarationsTest {
             "public class RateTable { void all() throws java.io.IOException { } } | java.io.IOException | java.sql.SQLException",
             "public enum RateTable { @Limit(1) LOW }                          | (1)       | (2)",
             "public record RateTable(@Limit(1) int rate) { }                  | (1)       | (2)",
+            "public class RateTable implements java.io.Serializable, Cloneable { } | java.io.Serializable, Cloneable | Cloneable, java.io.Serializable",
             "public class RateTable { static class A { } }                    | class A { } | class A { } static class B { }",
     })
     void anEditOnlyReflectionSeesSelectsTheTestThatLoadedTheClass(String source, String before, String after) throws Exception {
@@ -65,6 +66,16 @@ class ReflectedDeclarationsTest {
         // forName records its class by itself: what counts here is the hash
         Path golden = capture("Reader", "rates", "other");
         compile("RateTable", source.replace(before, after));
+        assertEquals(Set.of("rates"), selected(golden));
+    }
+
+    @Test void aValueTooLongForWriteUtfCounts() throws Exception {
+        compile("Doc", "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Doc { String value(); }");
+        String source = "public class RateTable { @Doc(\"" + "a".repeat(65_530) + "\") int rate; }";
+        compile("RateTable", source);
+        compile("Reader", "public class Reader { public static void rates() { RateTable.class.getDeclaredFields(); } }");
+        Path golden = capture("Reader", "rates");
+        compile("RateTable", source.replace("aa\")", "ab\")"));
         assertEquals(Set.of("rates"), selected(golden));
     }
 
@@ -117,6 +128,73 @@ class ReflectedDeclarationsTest {
         AxiomMain.runSnapshot(repo, out, golden, null);
         compile("PriceList", "public class PriceList { public int cost; }");
         assertEquals(Set.of("a", "b"), selected(golden));
+    }
+
+    /** JUnit 4 computes the parameters of all classes before the first test runs. */
+    @Test void whatRepositoryCodeLoadsDuringDiscoveryCounts() throws Exception {
+        compile("PriceList", "public class PriceList { public int price; }");
+        compile("Unused", "public class Unused { public int price; }");
+        compile("Order", "public class Order { public PriceList prices; }");
+        compile("Reader", "public class Reader { public static void a() { } public static void data() throws Exception {\n"
+                + " Order.class.getField(\"prices\").getType().getFields(); } }");
+        loader = loader();
+        Path out = scratch.resolve("w.jsonl");
+        AxiomProbes.configureOutput(out);
+        Class<?> reader = loader.loadClass("fixture.Reader");
+        loader.loadClass("fixture.Unused");
+        reader.getMethod("data").invoke(null);
+        AxiomProbes.beginPlan();
+        run(reader, "a");
+        AxiomProbes.endPlan();
+        Path golden = scratch.resolve("base.axg");
+        AxiomMain.runSnapshot(repo, out, golden, null);
+        compile("Unused", "public class Unused { public int cost; }");
+        assertEquals(Set.of(), selected(golden));
+        compile("PriceList", "public class PriceList { public int cost; }");
+        assertEquals(Set.of("a"), selected(golden));
+    }
+
+    @Test void aClassNestedInATestClassCountsForThatClass() throws Exception {
+        String rates = "public class RatesTest { public static class Row { public int rate; }\n"
+                + " @org.junit.jupiter.api.Test public void rates() { } }";
+        compile("RatesTest", rates);
+        compile("PricesTest", "public class PricesTest { @org.junit.jupiter.api.Test public void prices() { } }");
+        for (boolean cumulative : new boolean[] {true, false}) {
+            AxiomProbes.reset();
+            AxiomProbes.setCumulative(cumulative);
+            loader = loader();
+            Path out = scratch.resolve(cumulative + ".jsonl");
+            AxiomProbes.configureOutput(out);
+            Class<?> ratesTest = loader.loadClass("fixture.RatesTest");
+            ratesTest.getDeclaredClasses();
+            Class<?> pricesTest = loader.loadClass("fixture.PricesTest");
+            AxiomProbes.beginPlan();
+            run(pricesTest, "prices");
+            run(ratesTest, "rates");
+            AxiomProbes.endPlan();
+            Path golden = scratch.resolve(cumulative + ".axg");
+            AxiomMain.runSnapshot(repo, out, golden, null);
+            assertEquals(Set.of(), selected(golden));
+            compile("RatesTest", rates.replace("int rate;", "int cost;"));
+            assertEquals(Set.of("rates"), selected(golden));
+            compile("RatesTest", rates);
+        }
+    }
+
+    /** The generated class changes with every string that is added: its tests depend on the keys they read. */
+    @Test void theAccessorsOfComposeResourcesAreNotCountedAsAWhole() throws Exception {
+        String res = "package fixture.generated.resources; public class String0 {\n"
+                + " public static class StringResource { } public static StringResource getTitle() { return null; } }";
+        compileRaw("generated/resources/String0", res);
+        compile("Reader", "public class Reader { public static void title() { fixture.generated.resources.String0.class.getName();"
+                + " fixture.generated.resources.String0.getTitle(); } }");
+        AxiomProbes.setCumulative(true);
+        loader = loader();
+        AxiomProbes.beginTest("fixture.Reader#title");
+        loader.loadClass("fixture.Reader").getMethod("title").invoke(null);
+        List<String> atoms = AxiomProbes.endTest("fixture.Reader#title", true, 1);
+        assertTrue(atoms.contains("H:fixture/Reader") && atoms.contains("R:compose:title"), atoms::toString);
+        assertFalse(atoms.contains("H:fixture/generated/resources/String0"), atoms::toString);
     }
 
     /** JUnit loads the test classes of a JVM before it runs the first test. */
@@ -195,8 +273,13 @@ class ReflectedDeclarationsTest {
     }
 
     private void compile(String name, String source) throws Exception {
-        Path src = Files.createDirectories(repo.resolve("src/main/java/fixture")).resolve(name + ".java");
-        Files.writeString(src, "package fixture; " + source);
+        compileRaw(name, "package fixture; " + source);
+    }
+
+    private void compileRaw(String name, String source) throws Exception {
+        Path src = repo.resolve("src/main/java/fixture").resolve(name + ".java");
+        Files.createDirectories(src.getParent());
+        Files.writeString(src, source);
         Path classes = Files.createDirectories(repo.resolve("build/classes/java/main"));
         String junit = Path.of(Test.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none", "-parameters",

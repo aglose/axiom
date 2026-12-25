@@ -281,7 +281,9 @@ public final class WitnessAudit {
         /** The {@code axiom run} of one test; the witness goes to {@code witness}. */
         List<String> command(Path idFile, Path witness) {
             StringBuilder agent = new StringBuilder("-javaagent:").append(agentJar)
-                    .append("=boot=").append(bootJar).append(",out=").append(witness);
+                    .append("=boot=").append(bootJar).append(",out=").append(witness)
+                    // What a test loads without running depends on what the JVM had loaded: only alone it loads it all
+                    .append(",loads=false");
             if (!packagePrefixes.isEmpty()) {
                 agent.append(",packages=").append(String.join(";", packagePrefixes));
             }
