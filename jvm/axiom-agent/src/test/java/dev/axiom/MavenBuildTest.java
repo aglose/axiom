@@ -110,6 +110,25 @@ class MavenBuildTest {
         }
     }
 
+    /** The path of the checkout says nothing about the project: only the path inside the repository does. */
+    @Test
+    void aCheckoutBelowADirectoryNamedLikeTestDataIsHashedLikeAnyOther() throws Exception {
+        for (String parent : List.of("src/test/shop", "src/main/resources/shop")) {
+            repo = Files.createDirectories(temp.toRealPath().resolve(parent));
+            Files.createDirectories(repo.resolve("rates"));
+            Files.writeString(repo.resolve("rates/pom.xml"), "<project/>");
+            writeClass("rates/target/classes", "demo/RateTable", 10);
+            assertNotNull(price(null), parent);
+            Path manifest = manifest(row("test@default-test", "maven-surefire-plugin 3.5.4"));
+            assertEquals(Set.of("rates/target/classes"),
+                    TaskEnvironments.manifestCoveredClassDirs(repo, AxiomRunner.readManifest(manifest)), parent);
+            assertNull(price(Set.of("rates/build/classes/java/main")), parent);
+            Files.writeString(repo.resolve("rates/target/generated.txt"), "1");
+            assertFalse(sealed("rates/target/generated.txt"), parent);
+            theMavenProjectThatIsTestDataHasNoBuildOutput();
+        }
+    }
+
     private boolean sealed(String file) throws Exception {
         Path witnesses = Files.createDirectories(temp.resolve("witnesses"));
         Files.writeString(witnesses.resolve("w.jsonl"), "{\"test\":\"demo.RateTableTest#reads\",\"passed\":true,\"duration_us\":1,"

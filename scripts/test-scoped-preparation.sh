@@ -19,6 +19,12 @@ subprojects {
     dependencies { testImplementation 'junit:junit:4.13.2' }
 }
 GRADLE
+# A test resource with another name in the repository, in a directory of no module
+mkdir config right
+echo 1 > config/rates.txt
+cat > right/build.gradle <<'GRADLE'
+processTestResources { from("$rootDir/config") { rename { 'today.txt' } } }
+GRADLE
 mkdir .axiom
 for project in left right; do
   mkdir -p "$project/src/test/java/$project"
@@ -60,3 +66,13 @@ prepare full "$test_scope" testClasses axiomExportClasspath
 diff <(sort .axiom/scoped) <(sort .axiom/full)
 run full
 cmp .axiom/scoped.outcomes .axiom/full.outcomes
+
+# No recorded name matches config/rates.txt, so every module has to be prepared
+base=$(git rev-parse HEAD)
+echo 2 > config/rates.txt
+git -c user.name=CI -c user.email=ci@example.com commit -qam rates
+"$cli" stage1 --repo . --base "$base" --baseline-manifest .axiom/full --graph .axiom/graph \
+  --plan-out .axiom/plan --gradle-tasks-out .axiom/tasks --reused-manifest-out .axiom/scoped
+grep -Fxq axiomExportClasspath .axiom/tasks
+prepare full "$test_scope" testClasses axiomExportClasspath
+grep -Fxq 2 right/build/resources/test/today.txt

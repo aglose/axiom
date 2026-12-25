@@ -119,6 +119,32 @@ class ManifestReusePlannerTest {
         assertEquals(Set.of(":leaf", ":other"), testPlan.modulesSkipped());
     }
 
+    /** {@code processResources { from("$rootDir/config") { rename { "prices/today.json" } } }}: no recorded name matches. */
+    @Test
+    void aFileThatTheBuildMayCopyUnderAnotherNameIsAChange() throws Exception {
+        WorkspaceFixture fx = createWorkspace();
+        Path golden = Files.writeString(tmp.resolve("golden.axg"), "#AXIOM-GOLDEN-V3 2 1\nA\tH:demo/Other\t1\n"
+                + "A\tRES:prices/today.json\t1\nT\tdemo.OtherTest#k\t1\t1\t1\tH:demo/Other,RES:prices/today.json\n");
+        Path tasks = tmp.resolve("tasks.txt");
+        for (String file : List.of("config/rates.json", "docs/rates.json", "server/rates.json", "scripts/rates.py",
+                "design/rate.svg", "templates/rates.txt", "CHANGELOG.md")) {
+            assertEquals(0, stage1(fx, golden, file, tasks));
+            assertEquals("axiomExportClasspath\n", Files.readString(tasks), file + " belongs to no module, so any may copy it");
+        }
+        assertEquals(0, stage1(fx, golden, "core/data/rates.txt", tasks));
+        assertEquals(":core:axiomExportClasspath\n:leaf:axiomExportClasspath\n", Files.readString(tasks));
+        assertEquals(0, stage1(fx, golden, ".github/workflows/ci.yml", tasks));
+        assertEquals("", Files.readString(tasks), "no build copies the CI configuration");
+    }
+
+    private int stage1(WorkspaceFixture fx, Path golden, String file, Path tasks) throws Exception {
+        Path diff = Files.writeString(tmp.resolve("change.patch"), "diff --git a/" + file + " b/" + file + "\n--- a/" + file
+                + "\n+++ b/" + file + "\n@@ -1,1 +1,1 @@\n-1\n+2\n");
+        return AxiomMain.runCli("stage1", "--repo", fx.repo.toString(), "--graph", fx.graphTsv.toString(),
+                "--golden", golden.toString(), "--diff-file", diff.toString(),
+                "--baseline-manifest", fx.baselineManifest.toString(), "--gradle-tasks-out", tasks.toString());
+    }
+
     @Test
     void globalBuildLogicCleanCheckoutMissingGraphAndChangedToolchainFallbackToFull() throws Exception {
         WorkspaceFixture fx = createWorkspace();

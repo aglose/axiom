@@ -285,7 +285,7 @@ public final class TaskEnvironments {
             return new ManifestContext.EntryInfo(
                     rawEntry, p, realP, exists, isDir, isFile, null, EntryKind.EXTERNAL_CONTENT);
         }
-        EntryKind kind = classifyRepoEntry(realP, rel, isDir);
+        EntryKind kind = classifyRepoEntry(realRepo, realP, rel, isDir);
         return new ManifestContext.EntryInfo(rawEntry, p, realP, exists, isDir, isFile, rel, kind);
     }
 
@@ -803,7 +803,7 @@ public final class TaskEnvironments {
                 || norm.contains("/.gradle/wrapper/");
     }
 
-    private static EntryKind classifyRepoEntry(Path entryPath, String rel, boolean isDirectory) {
+    private static EntryKind classifyRepoEntry(Path realRepo, Path entryPath, String rel, boolean isDirectory) {
         String norm = rel.replace('\\', '/');
         boolean underBuild = norm.startsWith("build/") || norm.contains("/build/");
         if (isDirectory) {
@@ -816,7 +816,7 @@ public final class TaskEnvironments {
             if (underBuild && isStandardResourceDir(norm)) {
                 return EntryKind.REPO_RESOURCE_DIR;
             }
-            if (AxiomCanonicalHasher.isMavenClassesDir(entryPath)) {
+            if (AxiomCanonicalHasher.isMavenClassesDir(realRepo, entryPath)) {
                 return EntryKind.REPO_CLASSES_DIR;
             }
             // Any other directory (custom build outputs, runtime_library_classes_dir, asm_instrumented,

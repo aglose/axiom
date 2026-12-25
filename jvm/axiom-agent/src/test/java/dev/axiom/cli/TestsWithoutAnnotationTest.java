@@ -1,6 +1,7 @@
 package dev.axiom.cli;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.axiom.runner.AxiomRunner;
 import java.io.File;
@@ -66,6 +67,33 @@ class TestsWithoutAnnotationTest {
                 public class RunnerTest extends PriceCase { public void testLeftOver() {} }
                 """);
         assertEquals(Set.of("prices.FeeTest#testFee", "prices.FeeTest#testPrice"), selectedNew());
+    }
+
+    /** {@code @Deprecated} and Android's {@code @SmallTest} say nothing about whether JUnit 3 runs a method. */
+    @Test void newJUnit3TestsWithAnnotationsAreSelected() throws Exception {
+        compile(classes, "NotedCase",
+                "package prices; public abstract class NotedCase extends PriceCase { @Deprecated public void testNoted() {} }");
+        compile(classes, "FeeTest", """
+                package prices;
+                public class FeeTest extends NotedCase {
+                    @Deprecated public void testFee() {}
+                    @Deprecated public static void testNothing() {}
+                    @Deprecated void testHidden() {}
+                    @Deprecated public void testArgument(int fee) {}
+                    @Deprecated public void check() {}
+                }
+                """);
+        compile(classes, "PlainTable", "package prices; public class PlainTable { @Deprecated public void testTable() {} }");
+        assertEquals(Set.of("prices.FeeTest#testFee", "prices.FeeTest#testNoted", "prices.FeeTest#testPrice"), selectedNew());
+    }
+
+    @Test void anAnnotatedTestAddedToAKnownJUnit3TestCaseIsSelected() throws Exception {
+        compile(classes, "FeeTest", "package prices; public class FeeTest extends PriceCase {}");
+        AxiomMain.runSnapshot(repo, temp.resolve("witness"), golden, null, null, true, manifest);
+        compile(classes, "FeeTest", """
+                package prices; public class FeeTest extends PriceCase { @Deprecated public void testNoted() {} }
+                """);
+        assertTrue(selected().contains("prices.FeeTest#testNoted"));
     }
 
     @Test void newFeaturesOfSpock1AreSelected() throws Exception {

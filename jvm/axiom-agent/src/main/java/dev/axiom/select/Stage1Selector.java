@@ -501,7 +501,7 @@ public final class Stage1Selector {
                 continue;
             }
             if (isNonCodeFile(relPath, dynamicResourceOrFilePaths)) {
-                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "docs/meta"));
+                classifications.add(new FileClassification(relPath, primaryModId, ChangeKind.NO_OP_NON_CODE, "tooling"));
                 continue;
             }
             if (isModuleBuildScript(relPath)) {
@@ -880,6 +880,12 @@ public final class Stage1Selector {
         return isNonCodeFile(relPath, Set.of());
     }
 
+    /**
+     * Whether no test can depend on the file. A build can copy any other file onto a test's classpath, under
+     * another name too ({@code processResources { from("$rootDir/config"); rename(...) }}), and then no recorded
+     * name matches it. So documentation, images and files below {@code config/} or {@code docs/} count as a
+     * change: of their module, or of every module if they are in none.
+     */
     private static boolean isNonCodeFile(String relPath, Set<String> dynamicResourceOrFilePaths) {
         String norm = relPath.replace('\\', '/');
         String lower = norm.toLowerCase();
@@ -909,30 +915,13 @@ public final class Stage1Selector {
                 if (tracked.endsWith("/") && (tracked.equals("./") || norm.startsWith(tracked))) return false;
             }
         }
-        return lower.endsWith(".md")
-                || lower.endsWith(".txt")
-                || lower.endsWith(".png")
-                || lower.endsWith(".svg")
-                || lower.endsWith(".sh")
-                || lower.endsWith(".py")
-                || lower.endsWith(".swift")
-                || lower.endsWith(".plist")
+        return lower.endsWith(".swift")
                 || lower.endsWith(".pbxproj")
-                || lower.endsWith(".xcstrings")
-                || lower.endsWith(".editorconfig")
-                || lower.endsWith("dittomark.toml")
-                || lower.startsWith("docs/")
+                || slashNorm.endsWith("/.editorconfig")
                 || lower.startsWith(".github/")
                 || lower.startsWith(".claude/")
                 || lower.startsWith(".agents/")
-                || lower.startsWith(".codex/")
-                || lower.startsWith("iosapp/")
-                || lower.startsWith("scripts/")
-                || lower.startsWith("relay/")
-                || lower.startsWith("server/")
-                || lower.startsWith("design/")
-                || lower.startsWith("config/")
-                || lower.startsWith("journeys/");
+                || lower.startsWith(".codex/");
     }
 
     private static boolean isModuleBuildScript(String relPath) {

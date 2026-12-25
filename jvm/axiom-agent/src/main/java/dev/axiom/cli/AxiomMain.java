@@ -1522,13 +1522,16 @@ public final class AxiomMain {
         private static final String SPOCK = "S:";
 
         /**
-         * Methods without an annotation for tests that a JUnit 4 runner may run, with a hash each: the {@code testX}
-         * of a JUnit 3 {@code TestCase}, and the features of a Spock 1 specification ({@link #SPOCK}).
+         * Methods without {@code @Test} that a JUnit 4 runner may run, with a hash each: the {@code testX} of a
+         * JUnit 3 {@code TestCase}, whatever annotations they carry ({@code @Deprecated}, Android's
+         * {@code @SmallTest}), and the features of a Spock 1 specification ({@link #SPOCK}).
          */
         private static Map<String, String> testsByRunner(RawClassMeta raw) {
             Map<String, String> out = null;
             for (RawMethod m : raw.methods) {
-                boolean junit3 = m.annDescs.isEmpty() && (m.access & org.objectweb.asm.Opcodes.ACC_STATIC) == 0;
+                boolean junit3 = m.feature == null && m.name.startsWith("test") && "()V".equals(m.desc)
+                        && (m.access & org.objectweb.asm.Opcodes.ACC_PUBLIC) != 0
+                        && (m.access & org.objectweb.asm.Opcodes.ACC_STATIC) == 0;
                 if (!junit3 && m.feature == null) continue;
                 String hash = AxiomCanonicalHasher.sha256Hex16((m.access + "|" + String.join(";", m.annPayloads))
                         .getBytes(StandardCharsets.UTF_8));
