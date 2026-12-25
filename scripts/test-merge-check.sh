@@ -100,17 +100,21 @@ action merge-check 1 1 # only the test that both pull requests reach, and it fai
 [[ $(cat .axiom/selected.txt) == demo.RateTableTest#ok ]]
 echo "merge-check runs the test that two pull requests break together, and only that one"
 
-# Signed results. A record is one line of signatures.tsv: digest, repository, workflow, commit.
+# Signed results. A record is one line of signatures.tsv: digest, repository and commit, then the workflow with its branch.
 cat > "$AXIOM_HOME/bin/gh" <<'STUB'
 #!/usr/bin/env bash
-[[ $# == 10 && "$1 $2 $3 $5 $7 $9" == "attestation verify --repo --signer-workflow --source-digest --" ]] || exit 9
-grep -qxF "$(shasum -a 256 < "${10}" | cut -c1-64)"$'\t'"$4"$'\t'"$6"$'\t'"$8" "$RUNNER_TEMP/signatures.tsv"
+[[ $# == 10 && "$1 $2 $3 $5 $7 $9" == "attestation verify --repo --cert-identity-regex --source-digest --" ]] || exit 9
+while IFS=$'\t' read -r record signer; do
+  [[ "$record" == "$(shasum -a 256 < "${10}" | cut -c1-64) $4 $8" ]] && grep -qE -- "$6" <<<"$signer" && exit 0
+done < "$RUNNER_TEMP/signatures.tsv"
+exit 1
 STUB
 chmod +x "$AXIOM_HOME/bin/gh"
 workflow=owner/project/.github/workflows/axiom-results.yml
 one=$(git rev-parse one) two=$(git rev-parse two)
 sign() { # FILE COMMIT [REPO [WORKFLOW]]
-  printf '%s\t%s\t%s\t%s\n' "$(shasum -a 256 < "$1" | cut -c1-64)" "${3:-owner/project}" "${4:-$workflow}" "$2" >> "$tmp/signatures.tsv"
+  printf '%s %s %s\thttps://github.com/%s@refs/heads/one\n' "$(shasum -a 256 < "$1" | cut -c1-64)" "${3:-owner/project}" "$2" \
+    "${4:-$workflow}" >> "$tmp/signatures.tsv"
 }
 signed_check() { # EXPECTED_RC SELECTED
   : > "$GITHUB_OUTPUT"
@@ -136,6 +140,7 @@ refused 'two.axp is not a result that'
 sign "$tmp/two.axp" "$one" # replayed: signed, but by a run of another commit
 sign "$tmp/two.axp" "$two" owner/other
 sign "$tmp/two.axp" "$two" owner/project owner/project/.github/workflows/other.yml
+sign "$tmp/two.axp" "$two" owner/project "$workflow-2.yml" # a file whose name starts the same
 refused "two.axp is not a result that $workflow signed for commit $two of owner/project"
 sign "$tmp/two.axp" "$two"
 signed_check 1 1

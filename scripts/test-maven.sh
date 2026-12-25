@@ -305,6 +305,70 @@ fails "axiom run refuses a Maven manifest" "$axiom" run --manifest "$tmp/now.tsv
 says "and says what to do" "Run them in Maven"
 undo
 
+# Display names: Surefire 3.5.4 reports them as the name of the class. Two nested classes have the same one here
+cat > shop/src/test/java/demo/NamedTest.java <<'JAVA'
+package demo;
+import org.junit.jupiter.api.*;
+@DisplayName("A price list 😀")
+class NamedTest {
+  @Test @DisplayName("has a name") void name() { Assertions.assertEquals("list", new PriceList().name()); }
+  @Nested @DisplayName("when empty") class Empty { @Test void size() { } }
+  @Nested class Full { @Nested @DisplayName("when empty") class Later { @Test void size() { new PriceList().name(); } } }
+}
+JAVA
+capture || die "a capture with display names"
+snapshot > "$tmp/out" 2>&1 || { cat "$tmp/out"; die "the snapshot of a capture with display names"; }
+cp "$tmp/hole.axg" "$tmp/golden.axg"
+edit shop/src/main/java/demo/PriceList.java 'return "list"' 'return "lists"'
+got=$(select_tests)
+has "a test in a class with a display name is selected" "$got" "$unit demo.NamedTest#name"
+has "and one in a nested class" "$got" "$unit demo.NamedTest\$Full\$Later#size"
+fails "and fails the build" filtered
+undo
+
+# A JUnit 4 suite runs a class that no include pattern has. A selection of that class would run nothing.
+cat > rates/src/test/java/demo/AllTests.java <<'JAVA'
+package demo;
+import org.junit.runner.RunWith; import org.junit.runners.Suite;
+@RunWith(Suite.class) @Suite.SuiteClasses(FeeChecks.class) public class AllTests { }
+JAVA
+cat > rates/src/test/java/demo/FeeChecks.java <<'JAVA'
+package demo;
+public class FeeChecks { @org.junit.Test public void fee() { org.junit.Assert.assertEquals(2, new RateTable().fee()); } }
+JAVA
+capture || die "a capture with a suite"
+says "a suite is not supported" "$rates has JUnit 4 suites"
+snapshot > "$tmp/out" 2>&1 || { cat "$tmp/out"; die "the snapshot of a capture with a suite"; }
+cp "$tmp/hole.axg" "$tmp/golden.axg"
+edit rates/src/main/java/demo/RateTable.java "return 2;" "return 3;"
+select_tests > /dev/null
+fails "its tests always run" filtered
+[[ $(ran) == *FeeChecks#fee* || $(ran) == *AllTests#fee* ]] || die "the test of the suite did not run: $(ran)"
+git checkout -q rates/src/main
+sed -i.bak 's/AllTests/SuiteBase/' rates/src/test/java/demo/AllTests.java
+mv rates/src/test/java/demo/AllTests.java rates/src/test/java/demo/SuiteBase.java
+echo 'package demo; public class AllTests extends SuiteBase { }' > rates/src/test/java/demo/AllTests.java
+fails "a capture with a suite that is not recognized is refused" capture
+says "and says why" "runs [demo.FeeChecks] through another class"
+undo
+
+# So does a test class that inherits @Nested classes
+cat > shop/src/test/java/demo/ContractBaseTest.java <<'JAVA'
+package demo;
+import org.junit.jupiter.api.*;
+abstract class ContractBaseTest { @Nested class Shared { @Test void name() { Assertions.assertEquals("list", new PriceList().name()); } } }
+JAVA
+echo 'package demo; class ContractTest extends ContractBaseTest { @org.junit.jupiter.api.Test void own() { } }' > shop/src/test/java/demo/ContractTest.java
+capture || die "a capture with inherited nested classes"
+says "inherited nested classes are not supported" "$unit has test classes that inherit the @Nested classes of [demo/Contract"
+snapshot > "$tmp/out" 2>&1 || { cat "$tmp/out"; die "the snapshot of a capture with inherited nested classes"; }
+cp "$tmp/hole.axg" "$tmp/golden.axg"
+edit shop/src/main/java/demo/PriceList.java 'return "list"' 'return "lists"'
+select_tests > /dev/null
+fails "these tests always run" filtered
+[[ $(ran) == *'ContractBaseTest$Shared#name'* ]] || die "the inherited test did not run: $(ran)"
+undo
+
 # A jar that holds more than the classes directory: a build for select cannot see that, so its tests always run
 edit shop/pom.xml "</dependencies>" "</dependencies><build><plugins>
   <plugin><artifactId>maven-resources-plugin</artifactId><executions><execution><id>pack</id><phase>prepare-package</phase>

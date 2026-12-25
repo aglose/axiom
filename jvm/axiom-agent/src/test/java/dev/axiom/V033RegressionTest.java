@@ -174,6 +174,34 @@ class V033RegressionTest {
         assertEquals(0, filter.unlocatedTests());
     }
 
+    /** Gradle scans only the classes a pattern names, and nobody runs the nested classes of a superclass by themselves. */
+    @Test
+    void aNestedClassOfASuperclassIsSelectedWithTheClassesThatInheritIt(@TempDir Path temp) throws Exception {
+        Map<String, byte[]> classes = new LinkedHashMap<>();
+        for (String[] c : new String[][] {
+                {"Contract", "java/lang/Object"}, {"Contract$Shared", "java/lang/Object"}, {"Middle", "fixture/Contract"},
+                {"RateTableTest", "fixture/Middle"}, {"PriceListTest", "java/lang/Object"}, {"PriceListTest$Empty", "fixture/Contract"},
+                {"OtherTest", "java/lang/Object"}}) {
+            var cw = new org.objectweb.asm.ClassWriter(0);
+            cw.visit(org.objectweb.asm.Opcodes.V17, 0, "fixture/" + c[0], null, c[1], null);
+            cw.visitMethod(org.objectweb.asm.Opcodes.ACC_ABSTRACT, "price", "()V", null, null).visitEnd();
+            cw.visitEnd();
+            classes.put("fixture/" + c[0], cw.toByteArray());
+        }
+        Path dir = writeClasses(temp.resolve("classes/test"), classes);
+        var index = AxiomRunner.indexTestClassRows(AxiomRunner.readManifest(
+                manifest(temp, List.of(row(":app", "test", temp, dir.toString(), Map.of(), null)))));
+        for (var expected : Map.of(
+                "fixture.Contract$Shared#price", Set.of(":app\tfixture.Contract$Shared#price", ":app\tfixture.Middle",
+                        ":app\tfixture.RateTableTest", ":app\tfixture.PriceListTest"),
+                "fixture.PriceListTest$Empty#price", Set.of(":app\tfixture.PriceListTest$Empty#price")).entrySet()) {
+            Set<String> toRun = Set.of(expected.getKey());
+            var filter = AxiomMain.buildGradleFilterForRows(
+                    new AxiomMain.SelectionResult(Set.of(), toRun, Set.of(), Map.of(), 1), index);
+            assertEquals(expected.getValue(), Set.copyOf(filter.lines()));
+        }
+    }
+
     @Test
     void aManifestThatWasAppendedToTwiceUsesTheLatestRowOfEachTask(@TempDir Path temp) throws Exception {
         Path oldDir = Files.createDirectories(temp.resolve("old/test"));

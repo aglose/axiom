@@ -1,5 +1,7 @@
 package dev.axiom.maven;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -70,7 +72,9 @@ record TestRun(String module, String name, Path testClasses, List<String> includ
             reason = "runs TestNG suite files";
         }
         if (reason == null) reason = unsupportedFramework(classpath, testClasses);
-        return new TestRun(module, nameOf(execution), testClasses, classFiles(includes), classFiles(excludes), reason);
+        var run = new TestRun(module, nameOf(execution), testClasses, classFiles(includes), classFiles(excludes), reason);
+        if (reason == null) reason = run.testsOutsideThePatterns();
+        return reason == null ? run : new TestRun(module, run.name, testClasses, run.includes, run.excludes, reason);
     }
 
     private static List<String> patterns(Params params, String list, String file) {
@@ -128,6 +132,56 @@ record TestRun(String module, String name, Path testClasses, List<String> includ
         } catch (IOException e) {
             return true;
         }
+    }
+
+    /**
+     * How this execution can run tests of a class that its patterns leave out, or null. A selection of such a class
+     * would run nothing. What this does not see, a capture refuses when it happens.
+     */
+    private String testsOutsideThePatterns() {
+        if (!Files.isDirectory(testClasses)) return null;
+        var withNested = new HashSet<String>();
+        var superclasses = new HashSet<String>();
+        try (var files = Files.walk(testClasses)) {
+            for (Path file : files.filter(f -> f.toString().endsWith(".class")).toList()) {
+                String path = testClasses.relativize(file).toString().replace(File.separatorChar, '/');
+                String name = path.substring(0, path.length() - ".class".length());
+                byte[] bytes = Files.readAllBytes(file);
+                String text = new String(bytes, StandardCharsets.ISO_8859_1);
+                if (text.contains("org/junit/runners/Suite$SuiteClasses") && has(name.replace('/', '.'))) return "has JUnit 4 suites (@SuiteClasses)";
+                if (name.contains("$") && text.contains("Lorg/junit/jupiter/api/Nested;")) withNested.add(name.substring(0, name.lastIndexOf('$')));
+                superclasses.add(superclass(bytes));
+            }
+        } catch (IOException | RuntimeException e) {
+            return "has test classes that Axiom cannot read (" + e + ")";
+        }
+        withNested.retainAll(superclasses);
+        return withNested.isEmpty() ? null : "has test classes that inherit the @Nested classes of " + withNested;
+    }
+
+    /** The superclass that a class file names, with slashes. */
+    private static String superclass(byte[] classFile) throws IOException {
+        var in = new DataInputStream(new ByteArrayInputStream(classFile));
+        in.readLong(); // magic number and version
+        var constants = new Object[in.readUnsignedShort()];
+        for (int i = 1; i < constants.length; i++) {
+            int tag = in.readUnsignedByte();
+            switch (tag) {
+                case 1 -> constants[i] = in.readUTF();
+                case 7 -> constants[i] = in.readUnsignedShort();
+                case 8, 16, 19, 20 -> in.readUnsignedShort();
+                case 15 -> in.skipBytes(3);
+                case 3, 4, 9, 10, 11, 12, 17, 18 -> in.readInt();
+                case 5, 6 -> {
+                    in.readLong();
+                    i++; // takes two places
+                }
+                default -> throw new IOException("constant " + tag);
+            }
+        }
+        in.readInt(); // access flags and the class itself
+        int superclass = in.readUnsignedShort();
+        return superclass == 0 ? "" : (String) constants[(Integer) constants[superclass]];
     }
 
     private static List<String> enginesOf(Path entry) {

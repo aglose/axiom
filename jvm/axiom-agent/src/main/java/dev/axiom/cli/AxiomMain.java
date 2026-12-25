@@ -2492,6 +2492,7 @@ public final class AxiomMain {
         // Per row: does any selected test there exist because of the change itself?
         Map<String, Boolean> rowHasImpactedTest = new TreeMap<>();
         Map<String, Set<String>> methodNames = new HashMap<>();
+        Map<String, Map<String, Set<String>>> subclasses = new HashMap<>();
         int floorTests = 0;
         int wholeClass = 0;
         int unlocated = 0;
@@ -2515,6 +2516,9 @@ public final class AxiomMain {
                 } else {
                     lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + idLine(tid));
                 }
+                for (String heir : heirsOfOuterClasses(index, loc.moduleId(), spec.className(), subclasses)) {
+                    lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + heir);
+                }
             }
             if (whole) wholeClass++;
         }
@@ -2522,6 +2526,56 @@ public final class AxiomMain {
         return new GradleFilter(
                 new ArrayList<>(lines), rowHasImpactedTest.size(), (int) floorOnlyRows, floorTests, wholeClass,
                 new java.util.LinkedHashSet<>(rowHasImpactedTest.keySet()), unlocated);
+    }
+
+    /**
+     * The test classes that inherit the nested class {@code className} from a superclass. Its tests are recorded
+     * under the class that declares it, but Gradle scans only the classes a pattern names: a pattern for
+     * {@code Contract$Shared} alone runs nothing when {@code ContractTest extends Contract} is what runs it.
+     */
+    private static Set<String> heirsOfOuterClasses(
+            Map<String, List<AxiomRunner.ClassLocation>> index, String row, String className,
+            Map<String, Map<String, Set<String>>> cache) {
+        if (className.indexOf('$') <= 0) return Set.of();
+        Map<String, Set<String>> subclasses = cache.computeIfAbsent(row, r -> {
+            Set<Path> dirs = new HashSet<>();
+            for (List<AxiomRunner.ClassLocation> locs : index.values()) {
+                for (AxiomRunner.ClassLocation loc : locs) if (loc.moduleId().equals(r)) dirs.add(loc.classFile().getParent());
+            }
+            Map<String, Set<String>> found = new java.util.concurrent.ConcurrentHashMap<>();
+            dirs.parallelStream().forEach(dir -> {
+                List<Path> classFiles = new ArrayList<>();
+                try (var files = Files.newDirectoryStream(dir, "*.class")) {
+                    files.forEach(classFiles::add);
+                } catch (IOException | java.nio.file.DirectoryIteratorException unreadable) {
+                    // the build would not run its tests either
+                }
+                for (Path file : classFiles) {
+                    try {
+                        var cr = new org.objectweb.asm.ClassReader(Files.readAllBytes(file));
+                        if (cr.getSuperName() == null || cr.getSuperName().equals("java/lang/Object")) continue;
+                        found.computeIfAbsent(cr.getSuperName().replace('/', '.'), k -> java.util.concurrent.ConcurrentHashMap.newKeySet())
+                                .add(cr.getClassName().replace('/', '.'));
+                    } catch (IOException | RuntimeException unreadable) {
+                        // likewise
+                    }
+                }
+            });
+            return found;
+        });
+        Set<String> heirs = new TreeSet<>();
+        Set<String> visited = new HashSet<>();
+        java.util.ArrayDeque<String> open = new java.util.ArrayDeque<>();
+        for (int i = className.lastIndexOf('$'); i > 0; i = className.lastIndexOf('$', i - 1)) open.add(className.substring(0, i));
+        while (!open.isEmpty()) {
+            for (String heir : subclasses.getOrDefault(open.poll(), Set.of())) {
+                if (visited.add(heir)) {
+                    open.add(heir);
+                    heirs.add(AxiomRunner.outerClassName(heir));
+                }
+            }
+        }
+        return heirs;
     }
 
     /**

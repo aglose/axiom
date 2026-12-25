@@ -70,10 +70,11 @@ axiom verify --repo . --golden "$AXIOM_DIR/golden.axg" --actual-witness-dir "$AX
 ## Limits
 
 - **Maven has to run the tests.** `axiom run`, `axiom stage1`, `axiom promote` and the GitHub Action are for Gradle builds.
-- **Always run in full:** TestNG, JUnit Platform suites and engines other than Jupiter, Vintage and ArchUnit, `dependenciesToScan`, and include or exclude patterns with `%`, `!` or `#`. The build names each execution that this affects.
+- **Always run in full:** TestNG, JUnit 4 suites, JUnit Platform suites and engines other than Jupiter, Vintage and ArchUnit, test classes that inherit `@Nested` classes, `dependenciesToScan`, and include or exclude patterns with `%`, `!` or `#`. The build names each execution that this affects.
 - **Versions:** tested with Maven 3.9 and with Surefire and Failsafe 3.5.4 and 3.2.5. With 2.22.2, a test class with parameterized JUnit 5 tests always runs.
 - **Tests that run in parallel in one JVM** cannot be told apart, so they are always selected.
 - **A change to a `pom.xml` or to a resource selects all tests of the modules that use it.** So does a class that is added or removed. This is coarser than for Gradle.
+- **A capture stops at tests that come from another module or that the include patterns leave out**, for example `@Nested` classes inherited from a test JAR, and names them. Axiom could not select them.
 - **Values that differ in every build**, such as a build number, a timestamp or a random port in a property or a filtered resource, select everything every time.
 - **A module jar that is not just the classes directory** (shaded or repackaged) cannot be checked before it is built. The tests that use it always run.
 - Tests that a build starts outside `mvn verify`, such as `mvn surefire:test`, are neither recorded nor filtered.

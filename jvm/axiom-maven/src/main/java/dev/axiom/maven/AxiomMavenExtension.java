@@ -487,7 +487,7 @@ public final class AxiomMavenExtension extends AbstractMavenLifecycleParticipant
         }
         params.setIfPresent("disableXmlReport", false);
         params.setIfPresent("statelessTestsetReporter", null); // can put other names into the reports
-        running.put(execution, new Running(run, new Reports(params.file("reportsDirectory")), witness, null, params.text("reportNameSuffix")));
+        running.put(execution, new Running(run, new Reports(params.file("reportsDirectory"), run.testClasses()), witness, null, params.text("reportNameSuffix")));
     }
 
     /** As in axiom-shadow.init.gradle.kts: such a short JVM ends before the optimizing compiler pays off. */
@@ -536,7 +536,7 @@ public final class AxiomMavenExtension extends AbstractMavenLifecycleParticipant
         params.setIfPresent("failIfNoSpecifiedTests", false); // a selected test can be disabled
         LOG.info("[axiom] {}: running {} selected test(s).", run.path(), lines.size());
         running.put(event.getExecution(),
-                new Running(run, new Reports(params.file("reportsDirectory")), null, lines, params.text("reportNameSuffix")));
+                new Running(run, new Reports(params.file("reportsDirectory"), run.testClasses()), null, lines, params.text("reportNameSuffix")));
     }
 
     /** Failsafe's verify goal reads this file. One of an earlier build says nothing about this one; one of this build does. */
@@ -587,6 +587,14 @@ public final class AxiomMavenExtension extends AbstractMavenLifecycleParticipant
             throw new IOException("Surefire wrote no XML reports for " + done.run.path());
         }
         var ledger = new StringBuilder("AXIOM1\t" + base64(project.getBasedir().getAbsolutePath()) + "\t" + base64(done.run.name()) + "\n");
+        var others = new TreeSet<String>();
+        for (Reports.Result r : results == null ? List.<Reports.Result>of() : results) {
+            if (!r.className().isEmpty() && !done.run.has(r.className())) others.add(r.className());
+        }
+        if (!others.isEmpty()) {
+            throw new IOException(done.run.path() + " runs " + others + " through another class, such as a suite: they are not among"
+                    + " the module's own test classes that its patterns include, so a selection of them would run nothing");
+        }
         int count = 0;
         for (Reports.Result r : results == null ? List.<Reports.Result>of() : results) {
             ledger.append(r.state()).append('\t').append(base64(r.className() + "#" + r.name())).append('\n');
