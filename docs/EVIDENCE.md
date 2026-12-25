@@ -30,7 +30,7 @@ Such a change now selects every test and says so. `ShadowInitCaptureTest` and `M
 
 ### What this does not show
 
-- **json-path hardly tests skipping.** 595 of its 701 tests always run, most of them because a library looks for a resource that does not exist. Still, all 518 failures were selected *because of the change*, not only because the test always runs.
+- **json-path hardly tests skipping.** 595 of its 701 tests always run, most of them because a library looks for a resource that does not exist. Still, all 518 failures were selected *because of the change*, not only because the test always runs. Since then, resources that a test looks for and does not find are tracked when there is a manifest. That leaves 75 tests that always run. The 25 changes were run again: still 518 failures and none missed, and the 16 source changes select 123 to 714 tests, with a median of 269. Before, every change selected 643 or more.
 - **In mockito, 114 of the 210 failures belong to tests that always run anyway.** The others were selected with everything else.
 - **None of the 20 real commits broke a test**, as one expects on a main branch. So they say nothing about finding failures, only about time and how much is selected.
 - **We chose the changes and the projects.** Two libraries do not stand for an application. Android was not run: [element-x-android.json](../scripts/audit/element-x-android.json) is a config that nobody has run yet.

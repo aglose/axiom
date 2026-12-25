@@ -796,7 +796,7 @@ public final class TaskEnvironments {
         REPO_FULL_CONTENT
     }
 
-    private static boolean isWorkspaceGradleCache(String rel) {
+    static boolean isWorkspaceGradleCache(String rel) {
         String norm = rel.replace('\\', '/');
         return norm.startsWith(".gradle/")
                 || norm.contains("/.gradle/caches/")

@@ -179,7 +179,7 @@ class ExactLookupTest {
     }
 
     @Test
-    void onlyAndroidsOwnOptionalDataMayBeMissingWithoutUnsealingTheTest() throws Exception {
+    void androidsOwnOptionalDataMayBeMissingWithoutUnsealingTheTest() throws Exception {
         String list = "android/icu/impl/data/icudt74b/fullLocaleNames.lst";
         AxiomProbes.configureOutput(repo.resolve("rec.jsonl"));
         AxiomProbes.beginTest(TEST_ID);
@@ -220,7 +220,9 @@ class ExactLookupTest {
             AxiomProbes.beginTest(TEST_ID);
             AxiomProbes.recordResourceLookup(getClass().getClassLoader(), c[0], false, c[1]);
             AxiomProbes.endTest(TEST_ID, true, 10L);
-            assertTrue(Files.readString(out).contains("CLASSPATH_RESOURCE_LOOKUP:" + c[1]), c[0]);
+            // Not the framework's: AbsentResourceTest has what it takes to track these
+            assertEquals(List.of("CLASSPATH_RESOURCE_LOOKUP @ " + c[1]),
+                    AxiomMain.readWitnesses(out, repo).unsealedTests().get(TEST_ID), c[0]);
         }
     }
 

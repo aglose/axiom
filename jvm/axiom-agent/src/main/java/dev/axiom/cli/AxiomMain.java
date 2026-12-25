@@ -2,6 +2,7 @@ package dev.axiom.cli;
 
 import dev.axiom.apksim.ApksimBridge;
 import dev.axiom.apksim.ApksimCli;
+import dev.axiom.hash.AbsentResources;
 import dev.axiom.hash.AxiomCanonicalHasher;
 import dev.axiom.hash.BytecodeSymbolGraph;
 import dev.axiom.hash.DynamicAtoms;
@@ -563,7 +564,8 @@ public final class AxiomMain {
         Map<String, Boolean> jarsWithOwnClasses = new java.util.concurrent.ConcurrentHashMap<>();
         var gradleResults = new CaptureInventory.Reconciliation();
         WitnessSet witnessSet = settleWitnesses(witnessDir, sources,
-                file -> manifestCtx != null && externalJarsHoldNoneOf(file, atoms, jarsWithOwnClasses), requireCurrent, gradleResults);
+                file -> manifestCtx != null && externalJarsHoldNoneOf(file, atoms, jarsWithOwnClasses),
+                manifestCtx != null ? new AbsentResources(manifestCtx, manifestRows) : null, requireCurrent, gradleResults);
         if (!allowEmpty && witnessSet.records().isEmpty()) {
             throw new IOException("No recorded tests in " + witnessDir + ". Run the full test suite with the shadow"
                     + " init script first. For an APKSim seed, pass --allow-empty.");
@@ -3062,7 +3064,8 @@ public final class AxiomMain {
         Map<String, String> headAtoms = stats.atoms();
         Map<String, Boolean> jarsWithOwnClasses = new java.util.concurrent.ConcurrentHashMap<>();
         WitnessSet actualSet = settleWitnesses(witnessDir, new DynamicAtoms.RepoIndex(repo, stats, manifestCtx != null),
-                file -> manifestCtx != null && externalJarsHoldNoneOf(file, headAtoms, jarsWithOwnClasses), headCommit != null, null);
+                file -> manifestCtx != null && externalJarsHoldNoneOf(file, headAtoms, jarsWithOwnClasses),
+                manifestCtx != null ? new AbsentResources(manifestCtx, rows) : null, headCommit != null, null);
         if (headCommit != null && actualSet.records().values().stream().anyMatch(r -> !r.passed())) {
             throw new IOException("Cannot attest a failed or incomplete test run");
         }
@@ -4014,12 +4017,13 @@ public final class AxiomMain {
     }
 
     private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index) throws IOException {
-        return settleWitnesses(witnessDir, index, file -> true, false, null);
+        return settleWitnesses(witnessDir, index, file -> true, null, false, null);
     }
 
-    /** @param externalTracked whether the library code that ran for a witness file without probes is tracked otherwise */
+    /** @param externalTracked whether the library code that ran for a witness file without probes is tracked otherwise
+     * @param absent tells which resources that were not found can be tracked; null without a manifest */
     private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index,
-            java.util.function.Predicate<Path> externalTracked, boolean requireCurrent,
+            java.util.function.Predicate<Path> externalTracked, AbsentResources absent, boolean requireCurrent,
             CaptureInventory.Reconciliation gradleResults) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
         List<Path> files = witnessFiles(witnessDir);
@@ -4037,6 +4041,7 @@ public final class AxiomMain {
                                         if (w.externalUnprobed) w.taints.add("EXTERNAL_CODE_NEEDS_MANIFEST");
                                     }
                                 }
+                                for (RawWitness w : fileRaws.values()) settleAbsentResources(f, w, absent);
                                 return fileRaws;
                             } catch (IOException e) {
                                 throw new java.io.UncheckedIOException(e);
@@ -4131,6 +4136,23 @@ public final class AxiomMain {
         return new WitnessSet(
                 records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks,
                 testsWithUntaggedTask, testRecorderVersions, archUnitAbsent);
+    }
+
+    /** Leaves the lookups of absent resources that can be tracked without their class path, and taints for the others. */
+    private static void settleAbsentResources(Path file, RawWitness raw, AbsentResources absent) {
+        List<String> settled = new ArrayList<>();
+        for (java.util.Iterator<String> it = raw.lookups.iterator(); it.hasNext(); ) {
+            DynamicAtoms.Lookup lookup = DynamicAtoms.Lookup.parse(it.next());
+            if (lookup == null || !lookup.kind().equals("RES") || !lookup.urls().startsWith(dev.axiom.boot.AxiomProbes.ABSENT)) continue;
+            it.remove();
+            String digest = lookup.urls().substring(dev.axiom.boot.AxiomProbes.ABSENT.length());
+            if (absent != null && !raw.hasUntaggedTask && absent.tracked(file, digest, lookup.target(), raw.tasks)) {
+                settled.add("RES|" + dev.axiom.boot.AxiomProbes.encodeField(lookup.target()) + "||" + dev.axiom.boot.AxiomProbes.encodeField(lookup.site()));
+            } else {
+                raw.taints.add("CLASSPATH_RESOURCE_LOOKUP:" + lookup.site());
+            }
+        }
+        raw.lookups.addAll(settled);
     }
 
     private static void checkFreshTasks(Set<String> fresh, WitnessSet attached, Map<String, String> atoms,

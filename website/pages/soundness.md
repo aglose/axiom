@@ -88,7 +88,7 @@ CI runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main
 8. **Dynamic reflection** → `Class.forName(name)` records `H:<class>` for the named class; `ServiceLoader.load` records the service's registration files (`RES:`) and registered repository classes (`SVC:`), and stays `[UNSEALED]`, never skipped, when a registration file was generated.
 9. **Cached `<clinit>` across tests in the same JVM** → `GETSTATIC` records `H:<owner>` (which folds `<clinit>`), so a second test in the same worker JVM still re-runs when `<clinit>` changes. What the initializer *called* is recorded against the class too, see below.
 10. **Newly added or renamed `@Test` methods** → automatically discovered via `TDECL:` (`NEW_TEST`).
-11. **Supported classpath resources and file reads** → recorded as `RES:<name>` / `FILE:<repo path>` and re-hashed from source at `select`; a lookup that cannot be tracked (outside the repository, build output only, not found) and `System.getenv` taint `[UNSEALED]`, never skipped.
+11. **Supported classpath resources and file reads** → recorded as `RES:<name>` / `FILE:<repo path>` and re-hashed from source at `select`; a lookup that cannot be tracked (outside the repository, build output only, not found without a manifest or by another class loader) and `System.getenv` taint `[UNSEALED]`, never skipped.
 12. **Binary/JSON asset edits (`assets/`, `res/raw/`)** → invalidates `ENV:robolectric` without touching pure JVM tests.
 
 ### Values computed once and read by later tests

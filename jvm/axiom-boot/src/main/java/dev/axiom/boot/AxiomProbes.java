@@ -1367,8 +1367,10 @@ public final class AxiomProbes {
     /**
      * {@code Class/ClassLoader.getResource*(name)}; {@code receiver} is the {@code Class} or
      * {@code ClassLoader} the call was made on, or null for {@code ClassLoader.getSystemResource*}.
-     * A resource that is not found stays a taint: there is no file whose appearance could be watched
-     * (Android's own optional data excepted, {@link #isFrameworkOnlyResource}).
+     * A resource that is not found on the JVM's own class path is recorded with the name of that class
+     * path ({@link #ABSENT}): with a manifest, {@code axiom snapshot} can watch it. Any other loader may
+     * look anywhere, so the lookup is a taint (Android's own optional data excepted,
+     * {@link #isFrameworkOnlyResource}).
      * Custom {@link ClassLoader} overrides are conservatively tainted without re-invoking the loader
      * so stateful overrides execute exactly once.
      */
@@ -1421,8 +1423,11 @@ public final class AxiomProbes {
                 }
             }
             if (urls.length() == 0 && !isFrameworkOnlyResource(absolute, site)) {
-                recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
-                return;
+                if (!looksOnlyOnClassPath(receiver, checkLoader)) {
+                    recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                    return;
+                }
+                urls.append(ABSENT).append(classPathDigest());
             }
             addLookup("RES", absolute, urls.toString(), site);
         } catch (Throwable t) {
@@ -1430,6 +1435,36 @@ public final class AxiomProbes {
         } finally {
             IN_RESOURCE_PROBE.set(Boolean.FALSE);
         }
+    }
+
+    /** Before the {@link #classPathDigest} in the third field of a lookup that found nothing. */
+    public static final String ABSENT = "absent:";
+    /** Between the name of a witness file and a digest: the class path with that digest, one entry per line. */
+    public static final String CLASSPATH_SUFFIX = ".classpath-";
+    /** As the JVM was started: tests can set the property. */
+    private static final String CLASS_PATH = classPath();
+    private static volatile String classPathDigest;
+
+    private static String classPath() {
+        StringBuilder out = new StringBuilder();
+        for (String entry : System.getProperty("java.class.path", "").split(java.io.File.pathSeparator, -1)) {
+            out.append(encodeField(new java.io.File(entry).getAbsolutePath())).append('\n');
+        }
+        return out.toString();
+    }
+
+    private static String classPathDigest() throws java.security.NoSuchAlgorithmException {
+        String digest = classPathDigest;
+        if (digest == null) classPathDigest = digest = sha256Hex(CLASS_PATH.getBytes(StandardCharsets.UTF_8));
+        return digest;
+    }
+
+    /** Whether the lookup went through the JDK's application loader, and no module hides resources from it. */
+    private static boolean looksOnlyOnClassPath(Object receiver, ClassLoader loader) {
+        return loader != null && loader == ClassLoader.getSystemClassLoader()
+                && "jdk.internal.loader.ClassLoaders$AppClassLoader".equals(loader.getClass().getName())
+                && !(receiver instanceof Class<?> && ((Class<?>) receiver).getModule().isNamed())
+                && System.getProperty("jdk.module.path") == null;
     }
 
     /**
@@ -2509,6 +2544,11 @@ public final class AxiomProbes {
                 if (externalUnprobed && (jars.length() > 0 || !jarsListed)) {
                     append(Path.of(out + EXTERNAL_JARS_SUFFIX), jars.toString());
                     jarsListed = true;
+                }
+                String digest = classPathDigest;
+                if (digest != null) {
+                    Path list = Path.of(out + CLASSPATH_SUFFIX + digest);
+                    if (!java.nio.file.Files.exists(list)) append(list, CLASS_PATH);
                 }
                 append(out, sb.toString());
             } catch (IOException e) {

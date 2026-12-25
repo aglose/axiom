@@ -305,8 +305,8 @@ public final class DynamicAtoms {
             }
             case "RES": {
                 String name = lookup.target();
-                // Not found (the framework's optional data): a source file that appears is seen here, a
-                // generated one or one in a new jar only through TASK:
+                // Not found (AbsentResources has checked where, or it is the framework's optional data): a source
+                // file that appears is seen here, a generated one or one in a new jar only through TASK:
                 if (lookup.urls().isBlank() && !index.classpathTracked) {
                     return Resolution.untracked("CLASSPATH_RESOURCE_LOOKUP");
                 }
