@@ -130,6 +130,27 @@ class ReflectedDeclarationsTest {
         assertEquals(Set.of("a", "b"), selected(golden));
     }
 
+    /** Its base class loads after it, and its nested class later still. */
+    @Test void aClassWhoseTestsAreInheritedOrNestedIsATestClass() throws Exception {
+        String junit = "org.junit.jupiter.api.";
+        compile("Contract", "public abstract class Contract { @" + junit + "Nested class Shared { @" + junit + "Test void one() { } } }");
+        compile("Rounds", "public interface Rounds { @" + junit + "Test default void rounds() { } }");
+        String[] heirs = {"public class FeeTest extends Contract { }", "public class TaxTest implements Rounds { }",
+                "public class NetTest { @" + junit + "Nested class Deep extends Contract { } }", "public class Plain { }"};
+        String[] names = {"FeeTest", "TaxTest", "NetTest", "Plain"};
+        for (int i = 0; i < heirs.length; i++) compile(names[i], heirs[i]);
+        compile("PricesTest", "public class PricesTest { @" + junit + "Test public void prices() { } }");
+        AxiomProbes.setCumulative(true);
+        loader = loader();
+        for (String name : names) loader.loadClass("fixture." + name);
+        Class<?> prices = loader.loadClass("fixture.PricesTest");
+        AxiomProbes.beginPlan();
+        AxiomProbes.beginTest("fixture.PricesTest#prices");
+        prices.getMethod("prices").invoke(prices.getConstructor().newInstance());
+        List<String> atoms = AxiomProbes.endTest("fixture.PricesTest#prices", true, 1);
+        assertEquals(List.of("H:fixture/Plain", "H:fixture/PricesTest"), atoms.stream().filter(a -> a.startsWith("H:")).toList());
+    }
+
     /** JUnit 4 computes the parameters of all classes before the first test runs. */
     @Test void whatRepositoryCodeLoadsDuringDiscoveryCounts() throws Exception {
         compile("PriceList", "public class PriceList { public int price; }");
@@ -258,6 +279,14 @@ class ReflectedDeclarationsTest {
     private ClassLoader loader() {
         Path classes = repo.resolve("build/classes/java/main");
         return new ClassLoader(getClass().getClassLoader()) {
+            @Override protected java.net.URL findResource(String name) {
+                try {
+                    return Files.exists(classes.resolve(name)) ? classes.resolve(name).toUri().toURL() : null;
+                } catch (java.net.MalformedURLException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+
             @Override protected Class<?> findClass(String type) throws ClassNotFoundException {
                 String file = type.replace('.', '/');
                 try {

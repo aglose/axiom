@@ -62,6 +62,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
     private final java.util.Set<String> ownClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** Classes of the repository whose loading was seen, and those with tests in them. */
     private final java.util.Set<String> loadedClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Map<String, Boolean> withTests = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Set<String> testClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> namedByLibraries = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
@@ -334,7 +335,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         if (!lookupsOnly) {
             registerSupers(hierarchyAtomId, cr);
             // Compose resources are followed by key: the accessor class changes with every string that is added
-            if (!isComposeResourceAccessorClass(className)) classLoaded(className, cr, hierarchyAtomId);
+            if (!isComposeResourceAccessorClass(className)) classLoaded(className, cr, loader, hierarchyAtomId);
         }
         int roboSandboxAtomId = environmentAtom != null ? AxiomProbes.registerAtom(environmentAtom)
                 : inRobolectricSandbox ? AxiomProbes.registerAtom("ENV:robolectric") : -1;
@@ -1399,13 +1400,13 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
      * nested in them, to look for tests: that makes no test depend on the others. What is nested in a test
      * class counts for the tests of that class.
      */
-    private void classLoaded(String className, ClassReader cr, int hierarchyAtomId) {
+    private void classLoaded(String className, ClassReader cr, ClassLoader loader, int hierarchyAtomId) {
         loadedClasses.add(className.replace('/', '.'));
         if (AxiomProbes.inTest()) {
             AxiomProbes.classLoaded(hierarchyAtomId, false);
             return;
         }
-        if (hasTests(cr)) {
+        if (hasTests(className, cr, loader)) {
             testClasses.add(className);
             return;
         }
@@ -1422,14 +1423,24 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         AxiomProbes.classLoaded(hierarchyAtomId, byOwnCode);
     }
 
-    /** Whether a test engine finds tests in the class. Missing a kind of test only selects more. */
-    private boolean hasTests(ClassReader cr) {
-        if (cr.getSuperName() != null && (testClasses.contains(cr.getSuperName()) || cr.getSuperName().startsWith("io/kotest/core/spec/")
-                || cr.getSuperName().equals("spock/lang/Specification") || cr.getSuperName().equals("junit/framework/TestCase"))) {
-            return true;
-        }
+    /**
+     * Whether a test engine finds tests in the class: its own, inherited ones or {@code @Nested} ones. Its supertypes
+     * load after it, so they are read here. Missing a kind of test only selects more.
+     */
+    private boolean hasTests(String type, ClassReader cr, ClassLoader loader) {
+        Boolean known = withTests.get(type);
+        if (known != null) return known;
+        withTests.put(type, false); // a cycle ends here
         boolean[] found = new boolean[1];
+        java.util.Set<String> inner = new java.util.LinkedHashSet<>();
+        if (cr == null) cr = readClass(type, loader);
+        if (cr == null) return false;
         cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public void visitInnerClass(String name, String outerName, String innerName, int access) {
+                if (type.equals(outerName) && (access & Opcodes.ACC_STATIC) == 0) inner.add(name);
+            }
+
             @Override
             public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
                 return found[0] ? null : new MethodVisitor(Opcodes.ASM9) {
@@ -1444,7 +1455,29 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 };
             }
         }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG);
-        return found[0];
+        String parent = cr.getSuperName();
+        boolean tests = found[0] || parent != null && (parent.startsWith("io/kotest/core/spec/")
+                || parent.equals("spock/lang/Specification") || parent.equals("junit/framework/TestCase")
+                || shouldInstrument(parent) && hasTests(parent, null, loader));
+        for (String supertype : cr.getInterfaces()) tests = tests || shouldInstrument(supertype) && hasTests(supertype, null, loader);
+        for (String name : inner) tests = tests || isNested(name, loader) && hasTests(name, null, loader);
+        withTests.put(type, tests);
+        return tests;
+    }
+
+    private static boolean isNested(String type, ClassLoader loader) {
+        ClassReader cr = readClass(type, loader);
+        boolean[] nested = new boolean[1];
+        if (cr != null) {
+            cr.accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public org.objectweb.asm.AnnotationVisitor visitAnnotation(String annotation, boolean visible) {
+                    nested[0] |= annotation.equals("Lorg/junit/jupiter/api/Nested;");
+                    return null;
+                }
+            }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG);
+        }
+        return nested[0];
     }
 
     /** A use of a class is a use of what it inherits static state and dispatch from. */

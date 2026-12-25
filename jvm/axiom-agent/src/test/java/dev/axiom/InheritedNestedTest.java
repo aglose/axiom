@@ -215,7 +215,8 @@ class InheritedNestedTest {
     }
 
     private GradleRunner gradle(String... args) {
-        List<String> command = new ArrayList<>(List.of("--configuration-cache", "--offline", "--max-workers=2"));
+        // Each build follows an edit at once: on a busy machine, watching the files can tell Gradle of it too late
+        List<String> command = new ArrayList<>(List.of("--configuration-cache", "--offline", "--max-workers=2", "--no-watch-fs"));
         command.addAll(List.of(args));
         return GradleRunner.create().withProjectDir(root.toFile()).withArguments(command);
     }
