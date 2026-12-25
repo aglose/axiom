@@ -2796,23 +2796,22 @@ public final class AxiomMain {
                 : Map.<String, AxiomRunner.ModuleClasspath>of();
         Map<String, String> merged = AxiomCanonicalHasher.hashRepositoryWithStats(repo, flags.get("target"),
                 rows.isEmpty() ? null : TaskEnvironments.prepareManifestContext(repo, rows).coveredClassDirs()).atoms();
+        Set<String> same = new HashSet<>();
         for (var pr : batch) {
             for (String id : pr.passedTests()) {
-                if (!reused.contains(id)) continue;
+                if (!reused.contains(id) || same.contains(id)) continue;
                 var before = golden.tests.get(id);
                 Set<String> ran = new HashSet<>(before == null ? List.of() : before.atoms());
                 ran.addAll(pr.evidence().get(id).extraAtoms());
-                for (String atom : ran) {
-                    // Those are compared as changes: the hasher of the classes does not know them
-                    if (TaskEnvironments.isTaskEnvironmentAtom(atom) || DynamicAtoms.isDynamic(atom)) continue;
-                    String onPr = pr.deltaAtoms().contains(atom) ? pr.deltaHashes().get(atom) : golden.atoms.get(atom);
-                    if (!java.util.Objects.equals(onPr, merged.get(atom))) {
-                        reused.remove(id);
-                        break;
-                    }
+                // Environments and lookups are compared as changes: the hasher of the classes does not know them
+                ran.removeIf(atom -> TaskEnvironments.isTaskEnvironmentAtom(atom) || DynamicAtoms.isDynamic(atom));
+                if (ran.stream().allMatch(atom -> java.util.Objects.equals(merged.get(atom),
+                        pr.deltaAtoms().contains(atom) ? pr.deltaHashes().get(atom) : golden.atoms.get(atom)))) {
+                    same.add(id);
                 }
             }
         }
+        reused.retainAll(same);
     }
 
     public static void runDelta(Path baseFile, Path headFile, String baseSha, String headSha, Path outAxd)

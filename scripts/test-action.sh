@@ -171,12 +171,13 @@ if grep -q stage1 log; then exit 1; fi
 export IN_VALIDATED_SUITES=other
 run 0 normal
 scope ':lib:test :other:test'
+says "'-Daxiom.export.tasks=:lib:test :other:test')" # the printed command is what a configuration cache is seeded with
 IN_TEST_TASKS='allTests --continue' BAD_SCOPE=allTests run 0 normal
 scope ':lib:test'
 IN_TEST_TASKS='' run 0 normal
-scope 'unitTest '
-IN_TEST_TASKS='' BAD_SCOPE='unitTest ' run 0 normal
-says "::warning::'unitTest ' does not name Gradle Test tasks"
+scope unitTest
+IN_TEST_TASKS='' BAD_SCOPE=unitTest run 0 normal
+says "::warning::'unitTest' does not name Gradle Test tasks"
 [[ $(grep -c testClasses log) == 2 && $(grep -c axiom.export.tasks log) == 1 ]]
 IN_TEST_TASKS='' NO_TASKS=1 run 0 normal
 if grep -q axiom.export.tasks log; then exit 1; fi

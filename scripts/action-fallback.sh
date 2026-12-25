@@ -17,7 +17,7 @@ quarantine() {
 
 # Whether an Axiom up to 0.11 wrote this baseline. The current CLI refuses it: record it again.
 old_baseline() {
-  case "$(head -c 18 "$1" 2>/dev/null | tr -d '\0')" in
+  case "$(head -c 18 "$1" 2>/dev/null | LC_ALL=C tr -d "\0")" in
     AXB1* | '#AXIOM-GOLDEN-V1'* | '#AXIOM-GOLDEN-V2'*) return 0 ;;
     *) return 1 ;;
   esac
@@ -38,16 +38,19 @@ reason_text() {
 }
 
 # list_test_tasks all|run [ARG...]: Gradle paths of every Test task, or of those the arguments would run.
+# Call it in a subshell: it turns glob expansion off.
 list_test_tasks() {
-  local all=false list args=(--dry-run --no-configuration-cache --console=plain)
+  local all=false list word args=()
+  set -f
+  # Gradle refuses both --configuration-cache and its opposite. This build must configure.
+  for word in $IN_GRADLE_ARGS; do [[ "$word" == *configuration-cache* ]] || args+=("$word"); done
+  args+=(--dry-run --no-configuration-cache)
   if [[ "$1" == all ]]; then all=true; args+=(help); fi
   shift
   list=$(mktemp "$RUNNER_TEMP/axiom-tasks.XXXXXXXX")
-  set -f
   # shellcheck disable=SC2086 # words, as everywhere in this action
-  (cd "$IN_REPO" && AXIOM_TASK_LIST="$list" AXIOM_TASK_LIST_ALL="$all" $IN_GRADLE_COMMAND $IN_GRADLE_ARGS \
+  (cd "$IN_REPO" && AXIOM_TASK_LIST="$list" AXIOM_TASK_LIST_ALL="$all" $IN_GRADLE_COMMAND \
     -I "$GITHUB_ACTION_PATH/scripts/test-tasks.init.gradle.kts" "${args[@]}" "$@") >&2 || return 1
-  set +f
   sort -u "$list"
 }
 

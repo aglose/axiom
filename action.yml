@@ -668,7 +668,7 @@ runs:
                 EXPORT_SCOPE=$SCOPED_EXPORT
               elif [[ -z "$EXPORT_SCOPE" && -z "${AXIOM_EXPORT_TASKS:-}" ]]; then
                 # Only the baseline's suite: another one, such as integration tests, has no witness to select by
-                EXPORT_SCOPE=$(axiom test-tasks --golden "$GOLDEN" | tr '\n' ' ') || EXPORT_SCOPE=''
+                EXPORT_SCOPE=$(axiom test-tasks --golden "$GOLDEN" | paste -sd, -) || EXPORT_SCOPE=''
                 echo "[axiom-action] test-tasks is not set. Test tasks in the baseline: ${EXPORT_SCOPE:-unknown}"
               fi
               GRADLE+=(-I "$BUILD_STATUS_INIT" "-Daxiom.buildStatus=$STATUS")
@@ -696,7 +696,7 @@ runs:
                 fi
               fi
 
-              echo "[axiom-action] (cd $REPO && ${GRADLE[*]})"
+              echo "[axiom-action] (cd $REPO && ${GRADLE[*]}${EXPORT_SCOPE:+ '-Daxiom.export.tasks=$EXPORT_SCOPE'})"
               set +e
               (cd "$REPO" && gradle_export "$EXPORT_SCOPE" run_phase compile "${GRADLE[@]}")
               GRADLE_RC=$?

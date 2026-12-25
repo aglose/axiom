@@ -210,6 +210,7 @@ Maintain compact `.axd` commit deltas on `main`, generate unsigned `.axp` PR rec
 axiom delta --base <m0.axb> --head <m1.axb> --base-sha <sha0> --head-sha <sha1> --out <m0_m1.axd>
 axiom apply-delta --base <m0.axb> --deltas <d1.axd,d2.axd> --out <mN.axb>
 axiom attest --repo <dir> --golden <base.axb> --witness-dir <pr-witness> --pr <id> --base-commit <sha> --head-commit <sha> --repo-id <owner/repo> --suite <name> --out <pr.axp>
+axiom merge-batch --golden <main.axb> --main-commit <sha> --attestations <pr1.axp,pr2.axp> --heads <sha1,sha2> [--base-stores <base.axb,...>] --repo-id <owner/repo> --suite <name> --out <batch.tsv>
 axiom merge-check --golden <golden.axb> --attestations <pr1.axp,pr2.axp> --trusted-batch <batch.tsv> --main-commit <sha> --repo-id <owner/repo> --suite <name>
 ```
 

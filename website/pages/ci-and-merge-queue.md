@@ -15,9 +15,8 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 | Unsupported engines | Failing Gradle builds with TestNG 7.10.2, Spock 2.3 and Kotest 5.9.1 | The exporter refuses these tasks. Run them directly in Gradle. |
 | Native CLI | Linux x86-64 and macOS arm64 release builds | The composite installer supports these runner architectures. |
 | Android | JVM host tests and APKSim promotion protocol fixtures | The CI fixture stubs device listing and capture. It cannot verify an actual device or your APK pair. |
-| Compiler reuse | Dedicated JVM project with Kotlin 2.3.20 and KSP 2.3.16 | Opt in on trusted workers only. See [compiler state](#compiler-state-on-trusted-workers). |
 
-**Version boundary.** The v0.11.0 workflow still resolves its nested action from the default branch and uses `axiom-v1` caches. The pinned workflow, `axiom-v2` stores, rollback, scoped suite approval and trusted merge metadata below require the updated action **and** its matching CLI. Use the released pair once available. Do not point a newer action at an older bundle to enable these checks.
+**Use one release everywhere.** The reusable workflow, the action and the CLI of a release share the format of the cached baseline, so move every `aglose/axiom` reference to the same tag. Leave the `version` input out, or set it to that tag. The action replaces a `version` of an earlier minor release by its own and warns. After an upgrade the first promotion records a new baseline. Until then pull requests run the full suite.
 
 ## Turnkey GitHub Action (`aglose/axiom`)
 
@@ -48,7 +47,7 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
     target: android
 ```
 
-Supported modes include `install`, `pr`, `shadow`, `select`, `update-golden`, `promote`, `apksim-promote` and `merge-check`.
+Supported modes include `install`, `restore-baseline`, `pr`, `shadow`, `select`, `update-golden`, `promote`, `apksim-promote` and `merge-check`.
 
 ## Automatic promotion after merges
 
@@ -75,7 +74,7 @@ jobs:
         ]
 ```
 
-The updated reusable workflow pins the nested action to a reviewed commit and passes the CLI version explicitly. The release check compares the action and promotion scripts with that commit. For stricter change control, replace the outer tag with a reviewed commit SHA too.
+The reusable workflow of a release calls the action and the CLI of that same release by tag. If you need commit SHAs only, call the action directly by SHA instead of the reusable workflow.
 
 Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@v@VERSION@` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiom's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
 
@@ -87,16 +86,15 @@ The action discovers the inventory automatically. No inventory script is require
 - **APKSim** calls `apksim-capture` only when tests need to run. Use the APKs from the compile step. When `AXIOM_FULL_CAPTURE=true`, run the full inventory. Otherwise pass the contents of `$AXIOM_FILTER` as a single `-e class` argument. Write a version 1 recording with `--record-deps "$AXIOM_FRESH_DEPS"` and JUnit XML shards under `$AXIOM_XML`. Exit nonzero on failure. The script owns APKSim setup and execution. An optional `required` file lists mandatory smoke tests.
 - **Cache** uses separate immutable keys per runner OS, mode, suite name and commit SHA. Change the name when changing instrumentation, variant or suite scope. A missing first-parent cache (including eviction or overlapping jobs) starts a full capture. When discovery allows reuse, the action runs impacted tests against the merged checkout, validates the results, then saves the new bundle. A failed run leaves the parent cache intact. Outputs are `baseline-dir`, `baseline-key` and `full-capture`.
 
-Restore the exact base commit for a PR before running `mode: pr`. For example, for the host suite above, use these steps after checkout and toolchain setup.
+Restore the baseline of the exact base commit before running `mode: pr`. `mode: restore-baseline` knows the cache key, so it stays right when the key changes in a new release. For the host suite above, use these steps after checkout and toolchain setup.
 
 ```yaml
-- uses: actions/cache/restore@v4
-  id: host
+- uses: aglose/axiom@v@VERSION@
   with:
-    path: .axiom/promote-host
-    key: axiom-v2-${{ runner.os }}-promote-host-${{ github.event.pull_request.base.sha }}
-- if: steps.host.outputs.cache-hit == 'true'
-  uses: aglose/axiom@v@VERSION@
+    mode: restore-baseline
+    baseline-name: host
+    baseline-revision: ${{ github.event.pull_request.base.sha }}
+- uses: aglose/axiom@v@VERSION@
   with:
     mode: pr
     target: android
@@ -105,15 +103,15 @@ Restore the exact base commit for a PR before running `mode: pr`. For example, f
     full-suite: ${{ vars.AXIOM_FULL_SUITE == 'true' }}
     test-tasks: :app:testDebugUnitTest
     compile-tasks: :app:compileDebugUnitTestKotlin
-- if: steps.host.outputs.cache-hit != 'true'
-  run: ./gradlew :app:testDebugUnitTest
 ```
 
-For APKSim use `.axiom/apksim-promote-device` and the corresponding `axiom-v2-${{ runner.os }}-apksim-promote-device-${{ github.event.pull_request.base.sha }}` key. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](cli-reference.md#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
+Without a baseline, `mode: pr` runs `test-tasks` in full. If `test-tasks` is not set, it uses the tasks named `test`, `jvmTest`, `testAndroidHostTest` or `*DebugUnitTest` and says so. The outputs of `restore-baseline` are `baseline-hit`, `baseline-dir` and `baseline-key`.
+
+For APKSim set `baseline-mode: apksim-promote` and `baseline-name: device`, which restores `.axiom/apksim-promote-device`. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](cli-reference.md#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
 
 ### Rollback and recovery
 
-Wire the repository variable `AXIOM_FULL_SUITE` to the `full-suite` input on PRs and merge checks. The reusable promotion workflow reads it automatically. To suspend selection, set it to `true` and re-run the affected jobs. For a PR or merge group, provide the complete unfiltered `test-tasks`. The emergency path runs these tasks directly under Gradle with no build cache or selection filters. A compile failure, rejected build stamp or failing selected test still fails the job.
+Wire the repository variable `AXIOM_FULL_SUITE` to the `full-suite` input on PRs and merge checks. The reusable promotion workflow reads it automatically. To suspend selection, set it to `true` and re-run the affected jobs. For a PR or merge group, provide the complete unfiltered `test-tasks`. The emergency path runs these tasks directly under Gradle with your `gradle-args`, but without the build cache and without arguments that leave tests out (`--tests`, `-x`). A compile failure, rejected build stamp or failing selected test still fails the job.
 
 On a missing, stale or corrupt parent the action quarantines the restored bundle for this job and switches to the full suite or a fresh capture. It retains a seven-day diagnostic artifact with the revision, reason and store digest if available. Checksums detect damage. They do not establish trust in an artifact producer. Use protected default-branch writers and exact SHA restores only. Shadow mismatches still fail verification.
 
@@ -159,17 +157,11 @@ For a trusted change, restore the entry before `mode: pr`. Keep both the key and
     gradle-args: --configuration-cache
 ```
 
-Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. The [two-worker exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) stores a fresh configuration, restores it on another hosted worker at the same absolute workspace and Gradle home paths, requires a reported cache hit and changes build logic to require a miss. The job summaries include transfer times. Its fallback key is public and only suitable for the generated fixture. Use a private encryption key for actual builds.
-
-### Compiler state on trusted workers
-
-Gradle already reuses its daemon on a persistent machine. For a dedicated Linux or macOS checkout, try [compiler-worker.py](https://github.com/aglose/axiom/blob/main/scripts/compiler-worker.py) as the `gradle-command`. Supply an absolute `AXIOM_COMPILER_HOME` outside the checkout, initially empty. The default executable is `./gradlew`. Set `AXIOM_GRADLE` to override it. The helper refuses GitHub events other than a trusted branch push. Keep pull requests and unrelated jobs on different machines. Set `stop-build-daemons: false` if the runner needs to retain this worker.
-
-The wrapper serializes access, runs Kotlin in Gradle’s JVM, limits its heap to 1 GiB and metaspace to 512 MiB, and requests shutdown after two idle minutes. These limits exclude native allocations and child processes. Build script, processor, launcher and Gradle configuration changes restart the dedicated daemon. Set `AXIOM_TOOLCHAIN_ID` to an immutable JDK and custom generator version when those live outside the tracked inputs. Compare incremental results against clean builds before enabling it. The compiler fixture checks ABI edits, inline changes, KSP generator edits and toolchain configuration changes. No daemon or compiler state is uploaded.
+Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. The [two-worker exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) stores a fresh configuration, restores it on another hosted worker at the same absolute workspace and Gradle home paths, requires a reported cache hit and changes build logic to require a miss. The job summaries include transfer times. Its key is public and only suitable for the generated fixture. Use a private encryption key for actual builds.
 
 ## Phase 1. Shadow verification (`axiom verify`)
 
-Keep the unfiltered Gradle job required. Compare its task list, test IDs and outcomes with the recorded tests. The updated action fails verification when the baseline is missing. Seed a fresh baseline from an independent unfiltered run before enabling the check.
+Keep the unfiltered Gradle job required. Compare its task list, test IDs and outcomes with the recorded tests. Without a baseline that this version can read, the action's `mode: shadow` checks nothing: it warns, succeeds and sets the output `verified` to `false`, so that a later step can record one. Seed a fresh baseline from an independent unfiltered run before enabling the check.
 
 With the exact base store restored, run the following after installing Axiom. Replace the example test task with your full suite. Save the Gradle exit status so verification can run on failing tests without masking the failure.
 
@@ -240,18 +232,19 @@ Use `mode: pr` to compile, export the classpath manifest, select tests and run t
 
 Each `.axp` is an **unsigned** record. A protected workflow must independently obtain the actual PRs, base and head revisions in the merge group, and verify that trusted jobs produced the records for those exact revisions, suite and store. Never accept a batch descriptor from PR code or artifacts. On GitHub Actions write it under `RUNNER_TEMP` outside the checkout.
 
+In each PR job, record the affected tests and write the attestation (`axiom attest`, see the [CLI reference](cli-reference.md)). Then, in the protected job of the merge group:
+
 ```bash
+axiom merge-batch --golden .axiom/golden.axb --main-commit "$MAIN_SHA" \
+  --attestations pr1.axp,pr2.axp --heads "$PR1_HEAD,$PR2_HEAD" --base-stores older-base.axb \
+  --repo-id "$GITHUB_REPOSITORY" --suite host --out "$RUNNER_TEMP/group.tsv"
 axiom merge-check --golden .axiom/golden.axb --attestations pr1.axp,pr2.axp \
   --trusted-batch "$RUNNER_TEMP/group.tsv" --main-commit "$MAIN_SHA" \
   --repo-id "$GITHUB_REPOSITORY" --suite host
 ```
 
-Write tab-separated fields, with these rows in order.
+`merge-batch` compares the baselines and writes the batch file, so you never write it by hand. List **every** PR of the merge group, with its head commit from the merge queue in the same order: a PR that is left out is not checked, and a record of an older push is refused. `--base-stores` takes the exact baselines that `attest` read for PRs whose base is not the current main. It is not needed if they all used the baseline in `--golden`.
 
-| Row | Fields after the row name |
-| --- | --- |
-| `AXIOM1` | repository ID, suite, main commit, SHA-256 of the exact golden file, PR count |
-| `PR` | PR ID, base commit, head commit, SHA-256 of the exact attestation, SHA-256 of the PR base store. One row per record in argument order. |
-| `DRIFT` | base commit, atom count, then one field per changed atom since that base. One row per distinct base. A zero count requires that base to equal main. |
+`merge-check` prints decisions and runs no test. A PR result counts only if nothing the test ran on that PR, new code included, was changed by another PR or on main.
 
-Use full lowercase hexadecimal commit IDs (40 or 64 characters) and SHA-256 digests (64 characters). The CLI checks the records and prints decisions. It does not execute tests. The action accepts the same inputs without leading dashes, plus `test-tasks`. Missing evidence, a rejected batch or a request to rerun tests triggers the full suite. Keep the trusted metadata step separate from any step executing PR code.
+The action's `mode: merge-check` takes the same inputs without leading dashes. Add `compile-tasks`, and it compiles the merge, selects on it, leaves out the tests that a PR has proven and runs the rest. This also catches constants and inline functions that the compiler copied from one PR into the code of another, which the recorded data alone cannot show. Without `compile-tasks` it only passes a group in which no test must run, and otherwise runs `test-tasks` in full. It also runs the full suite if evidence is missing or refused. Keep the trusted step separate from any step executing PR code.
