@@ -27,6 +27,9 @@ for path, pattern in ((workflow, r"uses: aglose/axiom@(\S+)$"), (workflow, r"^ +
     require(actual == version,
             f"{path} names {actual}, but Cargo.toml has {version}. Run scripts/release.sh bump to set every version.")
 
+for pin in re.findall(r"uses: aglose/axiom(?:/\S+)?@(\S+)", Path("README.md").read_text()):
+    require(pin == version, f"README.md pins {pin}, but Cargo.toml has {version}. The examples must use one release.")
+
 description = one(cargo, r'^description = "([^"]+)"$')
 require(f"axiom {{VERSION}} — {description}" in Path("crates/axiom-cli/src/main.rs").read_text(),
         "CLI help banner differs from Cargo.toml")

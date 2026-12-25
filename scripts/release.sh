@@ -217,7 +217,7 @@ cmd_bump() {
   for f in README.md website/pages/*.md; do
     [ "$f" != website/pages/changelog.md ] && [ -f "$f" ] && latest+=("$f")
   done
-  perl -pi -e 's{releases/download/v[0-9][0-9A-Za-z.-]*/axiom-v[0-9][0-9A-Za-z.-]*?-(aarch64|x86_64)}{releases/download/v$ENV{NEW}/axiom-v$ENV{NEW}-$1}g; s{aglose/axiom\@v[0-9][0-9A-Za-z.-]*}{aglose/axiom\@v$ENV{NEW}}g' "${latest[@]}"
+  perl -pi -e 's{releases/download/v[0-9][0-9A-Za-z.-]*/axiom-v[0-9][0-9A-Za-z.-]*?-(aarch64|x86_64)}{releases/download/v$ENV{NEW}/axiom-v$ENV{NEW}-$1}g; s{(aglose/axiom(?:/\.github/workflows/promote\.yml)?\@)v[0-9][0-9A-Za-z.-]*}{$1v$ENV{NEW}}g' "${latest[@]}"
   perl -pi -e 's{^( +ACTION_RELEASE: )v\S+$}{$1v$ENV{NEW}}' action.yml
   perl -pi -e 's{(uses: aglose/axiom\@|^ +version: |^ +EXPECTED: )v[0-9]\S*$}{$1v$ENV{NEW}}' .github/workflows/promote.yml
   python3 scripts/check-distribution.py || die "the bump left versions that differ (see above)"
