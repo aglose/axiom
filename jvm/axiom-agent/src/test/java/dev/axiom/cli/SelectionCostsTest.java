@@ -7,25 +7,27 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class SelectionCostsTest {
-    @Test void reportsExactlyOnceWithNoPrivateLookupDetails(@TempDir Path dir) throws Exception {
-        var ids = List.of("A#t", "B#t", "C#t", "D#t", "E#t");
+    @Test void reportsWhatSelectedATestOnceWithNoPrivateLookupDetails(@TempDir Path dir) throws Exception {
+        var reasons = new LinkedHashMap<String, List<String>>();
+        reasons.put("A#t", List.of("H:A", "UNSEALED"));
+        reasons.put("B#t", List.of("FILE:/private/path"));
+        reasons.put("C#t", List.of("TASK:a", "PREVIOUSLY_FAILED"));
+        reasons.put("D#t", List.of("M:D#t()V"));
+        reasons.put("E#t", List.of("UNSEALED"));
+        reasons.put("F#t", List.of("NEW_TASK_MEMBER:TASK:a"));
         Map<String,AxiomMain.WitnessRecord> tests = new TreeMap<>();
-        for (String id : ids) tests.put(id, new AxiomMain.WitnessRecord(id, true, true,
-                1 + ids.indexOf(id), List.of("H:A","TASK:a", "TASK:b")));
-        var store = new AxiomMain.GoldenStore(Map.of("DIAG|B#t","parallel-jupiter",
-                "DIAG|C#t","cumulative-capture"), tests);
-        var selected = new AxiomMain.SelectionResult(Set.of(), Set.copyOf(ids), Set.of(),
-                Map.of("A#t", List.of("FILE:/private/path", "H:A")), 5);
+        for (String id : reasons.keySet()) tests.put(id, new AxiomMain.WitnessRecord(id, true, true,
+                1 + tests.size(), List.of("H:A","TASK:a", "TASK:b")));
+        var selected = new AxiomMain.SelectionResult(Set.of(), reasons.keySet(), Set.of(), reasons, 6);
         Path out = dir.resolve("cost.tsv");
-        SelectionCosts.write(out, selected, store, Map.of("TASK:a",":a:test","TASK:b",":b:test"), Set.of("D#t"));
-        String text = Files.readString(out);
-        for (String reason : List.of("archunit","external-state","cumulative-capture","parallel-jupiter","code-change")) {
-            assertTrue(text.contains(reason));
-        }
-        assertFalse(text.contains("/private"));
-        var rows = Files.readAllLines(out).stream().skip(1).map(s -> s.split("\t")).toList();
-        assertEquals(5, rows.stream().mapToInt(r -> Integer.parseInt(r[2])).sum());
-        assertEquals(15, rows.stream().mapToLong(r -> Long.parseLong(r[3])).sum());
-        assertEquals("5", rows.get(0)[3]);
+        SelectionCosts.write(out, selected, new AxiomMain.GoldenStore(Map.of(), tests),
+                Map.of("TASK:a",":a:test","TASK:b",":b:test"), Set.of("D#t"));
+        assertEquals(List.of("tasks\treason\tlane\tselected\thistorical_us",
+                ":a:test,:b:test\tdiscovery\tfast\t1\t6",
+                ":a:test,:b:test\tunsealed\tfast\t1\t5",
+                ":a:test,:b:test\tcode-change\theavy\t1\t4",
+                ":a:test,:b:test\ttask-change\tfast\t1\t3",
+                ":a:test,:b:test\tfile-or-resource-change\tfast\t1\t2",
+                ":a:test,:b:test\tcode-change\tfast\t1\t1"), Files.readAllLines(out));
     }
 }

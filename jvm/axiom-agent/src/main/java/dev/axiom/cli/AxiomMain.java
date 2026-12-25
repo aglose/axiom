@@ -41,7 +41,8 @@ import java.util.TreeSet;
  * identically with the native Rust {@code axiom-cli} binary:
  * <pre>
  * A\t<atomKey>\t<hash128>
- * T\t<testId>\t<passed:1|0>\t<sealed:1|0>\t<duration_us>\t<atom1,atom2,...>   (in an atom, % and , are percent-encoded)
+ * T\t<testId>\t<passed:1|0>\t<sealed:1|0>\t<duration_us>\t<atom1,atom2,...>
+ * (%, tab, CR and LF are percent-encoded in keys, ids and atoms, and the comma in the atoms of a T line)
  * </pre>
  */
 public final class AxiomMain {
@@ -49,17 +50,33 @@ public final class AxiomMain {
     private AxiomMain() {}
 
     public static void main(String[] args) throws Exception {
-        int code = runCli(args);
+        int code;
+        try {
+            code = runCli(args);
+        } catch (IOException | IllegalArgumentException e) {
+            // What the user can act on: a wrong flag, a stale baseline, an incomplete capture
+            if ("true".equalsIgnoreCase(System.getenv("AXIOM_DEBUG"))) throw e;
+            System.err.println("[axiom] ERROR: " + describe(e));
+            code = 1;
+        }
         if (code != 0) {
             System.exit(code);
         }
+    }
+
+    /** The JDK's file exceptions have only the path as their message. */
+    static String describe(Exception e) {
+        String message = e.getMessage();
+        if (e instanceof java.nio.file.NoSuchFileException) return "File not found: " + message;
+        if (message != null && (e.getClass() == IOException.class || e.getClass() == IllegalArgumentException.class)) return message;
+        return e.getClass().getSimpleName() + (message == null ? "" : ": " + message);
     }
 
     /**
      * Runs one command and returns its exit code: 0, 1 for test failures (or a usage error), 2
      * for verify violations, {@value BuildStatus#EXIT_BUILD_NOT_SOUND} when {@code --build-status}
      * refuses the build. {@link #main} exits with it; tests call this instead. An exception is
-     * left to the caller (from {@code main} it ends the JVM with exit code 1 and a stack trace).
+     * left to the caller ({@code main} prints an IOException as one message and exits with 1).
      */
     public static int runCli(String... args) throws Exception {
         if (args.length == 0) {
@@ -104,7 +121,7 @@ public final class AxiomMain {
                     target,
                     flags.containsKey("unsealed-out") ? Path.of(flags.get("unsealed-out")) : null,
                     true,
-                    flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null, null, true, flags.containsKey("allow-empty"), flags.containsKey("native-index"));
+                    flags.containsKey("manifest") ? Path.of(flags.get("manifest")) : null, null, true, flags.containsKey("allow-empty"));
             case "select" -> {
                 return runSelect(
                         Path.of(require(flags, "repo")),
@@ -474,7 +491,7 @@ public final class AxiomMain {
      */
     public static void runSnapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut,
             boolean createdCode, Path manifestFile) throws IOException {
-        snapshot(repo, witnessDir, outFile, target, unsealedOut, createdCode, manifestFile, null, false, true, false);
+        snapshot(repo, witnessDir, outFile, target, unsealedOut, createdCode, manifestFile, null, false, true);
     }
 
     private static void promote(Promotion input, Map<String, String> flags, Path stage) throws IOException {
@@ -498,14 +515,14 @@ public final class AxiomMain {
         Path witnesses = Promotion.file(flags, "witness-dir");
         if (!Files.isDirectory(witnesses)) throw new IOException("Missing fresh witness directory");
         snapshot(input.repo(), witnesses, stage.resolve("golden.axb"), input.target(), null, true, manifest,
-                new Refresh(input, reusable, base.tests(), base.atoms()), true, true, false);
+                new Refresh(input, reusable, base.tests()), true, true);
     }
 
-    private record Refresh(Promotion input, Set<String> skipped, Map<String, WitnessRecord> previous, Map<String, String> metadata) {}
+    private record Refresh(Promotion input, Set<String> skipped, Map<String, WitnessRecord> previous) {}
 
     private static void snapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut,
-            boolean createdCode, Path manifestFile, Refresh promotion, boolean requireCurrent, boolean allowEmpty,
-            boolean nativeIndex) throws IOException {
+            boolean createdCode, Path manifestFile, Refresh promotion, boolean requireCurrent, boolean allowEmpty)
+            throws IOException {
         long t0 = System.nanoTime();
         Map<String, AxiomRunner.ModuleClasspath> manifestRows = Map.of();
         if (manifestFile != null) {
@@ -514,7 +531,7 @@ public final class AxiomMain {
             }
             manifestRows = AxiomRunner.readManifest(manifestFile);
         }
-        if (promotion == null) CaptureInventory.checkTasks(witnessDir, manifestRows);
+        if (promotion == null) manifestRows = CaptureInventory.checkTasks(witnessDir, manifestRows);
         TaskEnvironments.ManifestContext manifestCtx = (manifestFile != null && !manifestRows.isEmpty())
                 ? TaskEnvironments.prepareManifestContext(repo, manifestRows) : null;
         Set<String> manifestCoveredDirs = manifestCtx != null ? manifestCtx.coveredClassDirs() : null;
@@ -527,15 +544,20 @@ public final class AxiomMain {
         // external jar is then part of TASK:. That holds only with the manifest, and not for a jar with
         // this repository's classes, whose edits have to reach the test through its own witness
         Map<String, Boolean> jarsWithOwnClasses = new java.util.concurrent.ConcurrentHashMap<>();
-        Map<String, String> diagnostics = new HashMap<>();
+        var gradleResults = new CaptureInventory.Reconciliation();
         WitnessSet witnessSet = settleWitnesses(witnessDir, sources,
-                file -> manifestCtx != null && externalJarsHoldNoneOf(file, atoms, jarsWithOwnClasses), requireCurrent, diagnostics);
+                file -> manifestCtx != null && externalJarsHoldNoneOf(file, atoms, jarsWithOwnClasses), requireCurrent, gradleResults);
         if (!allowEmpty && witnessSet.records().isEmpty()) {
-            throw new IOException("Empty capture. Run the full suite or use --allow-empty for an APKSim seed.");
+            throw new IOException("No recorded tests in " + witnessDir + ". Run the full test suite with the shadow"
+                    + " init script first. For an APKSim seed, pass --allow-empty.");
         }
         Map<String, WitnessRecord> witnesses = witnessSet.records();
         Map<String, WitnessRecord> carried = new TreeMap<>();
         if (promotion != null) {
+            if (!gradleResults.failedClasses().isEmpty()) {
+                throw new IOException("Setup or teardown failed in " + gradleResults.failedClasses().keySet()
+                        + ". Promote a run in which every selected test passes.");
+            }
             if (stats.classFileCount() == 0) throw new IOException("No compiled classes for promotion");
             promotion.input().checkCoverage(witnesses.keySet(), promotion.skipped());
             for (WitnessRecord record : witnesses.values()) {
@@ -568,18 +590,8 @@ public final class AxiomMain {
         if (!carried.isEmpty() && manifestFile == null) witnesses.putAll(carried);
         if (createdCode) witnesses = withCreatedCode(witnesses, stats.enclosures(), atoms);
 
-        if (nativeIndex) {
-            if (manifestFile != null || target != null || stats.looseFileByteHashes().isEmpty()) {
-                throw new IOException("--native-index requires compiled classes, no manifest and no target filter");
-            }
-            stats.looseFileByteHashes().forEach((file, hash) -> atoms.put("NATIVE|" + file, hash));
-        }
-        if (requireCurrent) atoms.putAll(diagnostics);
+        rerunUnrecordedClasses(gradleResults, atoms, witnesses, manifestFile != null, repo, target);
         if (promotion != null) {
-            for (String id : carried.keySet()) {
-                String key = "DIAG|" + id;
-                if (promotion.metadata().containsKey(key)) atoms.put(key, promotion.metadata().get(key));
-            }
             AxiomBinaryStore.writeBinary(outFile, new GoldenStore(atoms, witnesses));
             return;
         }
@@ -589,10 +601,10 @@ public final class AxiomMain {
         try (BufferedWriter w = Files.newBufferedWriter(outFile, StandardCharsets.UTF_8)) {
             w.write("#AXIOM-GOLDEN-V3 " + atoms.size() + " " + witnesses.size() + "\n");
             for (Map.Entry<String, String> e : atoms.entrySet()) {
-                w.write("A\t" + e.getKey() + "\t" + e.getValue() + "\n");
+                w.write("A\t" + encodeField(e.getKey()) + "\t" + e.getValue() + "\n");
             }
             for (WitnessRecord rec : witnesses.values()) {
-                w.write("T\t" + rec.testId + "\t" + (rec.passed ? "1" : "0")
+                w.write("T\t" + encodeField(rec.testId) + "\t" + (rec.passed ? "1" : "0")
                         + "\t" + (rec.sealed ? "1" : "0") + "\t" + rec.durationUs + "\t"
                         + joinAtoms(rec.atoms) + "\n");
             }
@@ -614,10 +626,65 @@ public final class AxiomMain {
             if (unsealedOut.getParent() != null) Files.createDirectories(unsealedOut.getParent());
             StringBuilder sb = new StringBuilder("# test id\twhy it is unsealed: KIND @ call site; ...\n");
             for (Map.Entry<String, List<String>> e : witnessSet.unsealedTests().entrySet()) {
-                sb.append(e.getKey()).append('\t').append(String.join("; ", e.getValue())).append('\n');
+                sb.append(encodeField(e.getKey())).append('\t').append(encodeField(String.join("; ", e.getValue()))).append('\n');
             }
             Files.writeString(unsealedOut, sb.toString(), StandardCharsets.UTF_8);
         }
+    }
+
+    /**
+     * Makes {@code select} run every test of a class whose setup or teardown failed, or that has a result
+     * without a witness. A test without a witness runs when the baseline does not know its declaration.
+     */
+    private static void rerunUnrecordedClasses(CaptureInventory.Reconciliation results, Map<String, String> atoms,
+            Map<String, WitnessRecord> witnesses, boolean withManifest, Path repo, String target) throws IOException {
+        Set<String> classes = new TreeSet<>(results.unrecordedClasses());
+        classes.addAll(results.failedClasses().keySet());
+        if (classes.isEmpty()) return;
+        Set<String> forgotten = new HashSet<>();
+        atoms.keySet().removeIf(key -> {
+            String id = key.startsWith("TDECL:") ? key.substring("TDECL:".length())
+                    : key.startsWith(TaskEnvironments.TMEM_PREFIX) ? key.substring(key.indexOf('|') + 1) : null;
+            String cls = id == null ? null : classIn(id, classes);
+            if (cls != null) forgotten.add(cls);
+            return cls != null;
+        });
+        for (var failed : results.failedClasses().entrySet()) {
+            String cls = failed.getKey();
+            if (target == null && !atoms.containsKey("H:" + cls.replace('.', '/'))) {
+                throw new IOException("Gradle reported " + failed.getValue() + " for " + cls + ", which is not a class under"
+                        + " --repo " + repo + ": the test engine failed. Fix the failure in Gradle's test report and capture again.");
+            }
+            for (var e : witnesses.entrySet()) {
+                WitnessRecord r = e.getValue();
+                if (cls.equals(classIn(r.testId, Set.of(cls)))) {
+                    e.setValue(new WitnessRecord(r.testId, false, r.sealed, r.durationUs, r.atoms));
+                }
+            }
+            // Without a manifest an inherited test is not known by its class: keep the class itself as failed
+            if (!withManifest || !forgotten.contains(cls)) {
+                String id = cls + "#" + failed.getValue();
+                witnesses.put(id, new WitnessRecord(id, false, false, 0, List.of("H:" + cls.replace('.', '/'))));
+            }
+        }
+        if (!results.failedClasses().isEmpty()) {
+            System.err.println("[axiom] WARNING: setup or teardown failed in " + results.failedClasses().size()
+                    + " test class(es): " + AxiomRunner.sampleOf(results.failedClasses().keySet(), 10)
+                    + ". All their tests will be selected until a capture in which they pass.");
+        }
+    }
+
+    /** The class of {@code classes} that has the test, also through a nested class; null if none does. */
+    private static String classIn(String testId, Set<String> classes) {
+        AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(testId, 0L);
+        if (spec == null) return null;
+        String cls = spec.className();
+        while (!classes.contains(cls)) {
+            int dollar = cls.lastIndexOf('$');
+            if (dollar <= 0) return null;
+            cls = cls.substring(0, dollar);
+        }
+        return cls;
     }
 
     /** The unsealed floor, broken down so it can be acted on: these tests run on every PR. */
@@ -1040,9 +1107,7 @@ public final class AxiomMain {
         if (atoms == null || atoms.isEmpty()) return 0;
         if (atoms instanceof java.util.SortedMap && ((java.util.SortedMap<String, String>) atoms).comparator() == null) {
             return dev.axiom.hash.AscendingMaps.keysWithPrefix(atoms, TaskEnvironments.TENV_TASK_PREFIX).size()
-                    + dev.axiom.hash.AscendingMaps.keysWithPrefix(atoms, TaskEnvironments.TENV_ENTRY_PREFIX).size()
-                    + dev.axiom.hash.AscendingMaps.keysWithPrefix(atoms, "DIAG|").size()
-                    + dev.axiom.hash.AscendingMaps.keysWithPrefix(atoms, "NATIVE|").size();
+                    + dev.axiom.hash.AscendingMaps.keysWithPrefix(atoms, TaskEnvironments.TENV_ENTRY_PREFIX).size();
         }
         int count = 0;
         for (String k : atoms.keySet()) {
@@ -1866,6 +1931,22 @@ public final class AxiomMain {
         return new HeavySelection(tests, classes);
     }
 
+    /**
+     * A test id for a file with one id per line. A parameterized name with a line end or a tab in it
+     * becomes its method, which runs every invocation.
+     */
+    private static String idLine(String id) {
+        if (id.indexOf('\n') < 0 && id.indexOf('\r') < 0 && id.indexOf('\t') < 0) return id;
+        String method = baseMethodTestId(id);
+        return method != null && method.equals(encodeField(method)) ? method : encodeField(id);
+    }
+
+    private static java.util.Collection<String> idLines(java.util.Collection<String> ids) {
+        Set<String> lines = new java.util.LinkedHashSet<>(ids.size() * 2);
+        for (String id : ids) lines.add(idLine(id));
+        return lines;
+    }
+
     /** {@code axiom select}; returns the exit code (0, or {@value BuildStatus#EXIT_BUILD_NOT_SOUND} for a refused build). */
     private static int runSelect(
             Path repo,
@@ -1983,7 +2064,7 @@ public final class AxiomMain {
             }
             Files.writeString(
                     outFile,
-                    res.toRun.isEmpty() ? "" : String.join("\n", res.toRun) + "\n",
+                    res.toRun.isEmpty() ? "" : String.join("\n", idLines(res.toRun)) + "\n",
                     StandardCharsets.UTF_8);
         }
         if (gradleFilterOut != null || gradleTasksOut != null) {
@@ -2052,7 +2133,7 @@ public final class AxiomMain {
                 String sample = why.size() > 3
                         ? String.join(", ", why.subList(0, 3)) + " (+" + (why.size() - 3) + " more)"
                         : String.join(", ", why);
-                System.out.println("  -> RUN " + test + "  [" + sample + "]");
+                System.out.println("  -> RUN " + (idLine(test).equals(test) ? test : encodeField(test)) + "  [" + sample + "]");
             }
         }
 
@@ -2074,7 +2155,7 @@ public final class AxiomMain {
                 if (heavyOut.getParent() != null) Files.createDirectories(heavyOut.getParent());
                 Files.writeString(
                         heavyOut,
-                        heavy.tests().isEmpty() ? "" : String.join("\n", heavy.tests()) + "\n",
+                        heavy.tests().isEmpty() ? "" : String.join("\n", idLines(heavy.tests())) + "\n",
                         StandardCharsets.UTF_8);
             }
         }
@@ -2082,7 +2163,9 @@ public final class AxiomMain {
             var durations = readTestDurations(goldenFile);
             Files.createDirectories(durationsOut.toAbsolutePath().getParent());
             try (var writer = Files.newBufferedWriter(durationsOut)) {
-                for (String id : res.toRun) writer.write(id + "\t" + durations.getOrDefault(id, 0L) + "\n");
+                Map<String, Long> perLine = new TreeMap<>();
+                for (String id : res.toRun) perLine.merge(idLine(id), durations.getOrDefault(id, 0L), Long::sum);
+                for (var e : perLine.entrySet()) writer.write(e.getKey() + "\t" + e.getValue() + "\n");
             }
         }
         if (reasonsOut != null) {
@@ -2250,7 +2333,7 @@ public final class AxiomMain {
             boolean floorOnly = ALWAYS_RUN_REASONS.containsAll(res.reasons.getOrDefault(tid, List.of()));
             if (floorOnly) floorTests++;
             if (locs.isEmpty()) {
-                lines.add(tid);
+                lines.add(idLine(tid));
                 unlocated++;
                 continue;
             }
@@ -2261,7 +2344,7 @@ public final class AxiomMain {
                     whole = true;
                     lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + spec.className());
                 } else {
-                    lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + tid);
+                    lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + idLine(tid));
                 }
             }
             if (whole) wholeClass++;
@@ -2969,6 +3052,7 @@ public final class AxiomMain {
         Map<String, AxiomRunner.ModuleClasspath> rows =
                 manifestFile != null && Files.isRegularFile(manifestFile)
                         ? AxiomRunner.readManifest(manifestFile) : Map.of();
+        // An uncaptured task has no results: its skipped tests are reported as missing below
         CaptureInventory.checkTasks(actualWitnessDir, rows);
         if (goldenHasTasks && rows.isEmpty()) {
             System.err.println(
@@ -2985,6 +3069,7 @@ public final class AxiomMain {
         Map<String, Boolean> outcomes = new HashMap<>();
         Map<String, Map<String, Boolean>> outcomesByTask = new HashMap<>();
         int malformedLines = 0;
+        Map<String, String> failedClasses = new TreeMap<>();
         for (Path file : witnessFiles(actualWitnessDir)) {
             var inventory = CaptureInventory.open(file);
             try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
@@ -3004,7 +3089,7 @@ public final class AxiomMain {
                         continue;
                     }
                     if (obj.containsKey("capture_error")) {
-                        throw new IOException("Incomplete capture in " + file + ": " + obj.get("capture_error"));
+                        throw captureError(file, obj);
                     }
                     inventory.record(obj, true);
                     Object testVal = obj.get("test");
@@ -3027,11 +3112,30 @@ public final class AxiomMain {
                     }
                 }
             }
-            inventory.finish();
+            var results = inventory.finish();
+            for (String id : results.failedTests()) {
+                outcomes.put(id, false);
+                outcomesByTask.getOrDefault(id, new HashMap<>()).replaceAll((t, p) -> false);
+            }
+            failedClasses.putAll(results.failedClasses());
         }
-        if (outcomes.isEmpty()) {
-            System.err.println("[axiom] Empty verification capture");
+        if (outcomes.isEmpty() && failedClasses.isEmpty()) {
+            System.err.println("[axiom] ERROR: no recorded tests in " + actualWitnessDir
+                    + ". Run the full test suite with the shadow init script first.");
             return 1;
+        }
+        for (var failed : failedClasses.entrySet()) {
+            System.err.println("[axiom] " + failed.getKey() + " failed in class setup or teardown (" + failed.getValue()
+                    + " in Gradle's report): counted as a failure of each of its tests.");
+            Set<String> cls = Set.of(failed.getKey());
+            boolean known = false;
+            for (String id : res.toRun) known |= classIn(id, cls) != null;
+            for (String id : res.toSkip) {
+                if (classIn(id, cls) == null) continue;
+                known = true;
+                outcomes.put(id, false);
+            }
+            if (!known) outcomes.put(failed.getKey() + "#" + failed.getValue(), false);
         }
 
         int violations = malformedLines;
@@ -3094,18 +3198,15 @@ public final class AxiomMain {
 
     /**
      * A test's atoms on its {@code T} line of a {@code .axg}, comma-separated. An atom can hold a
-     * comma (a Kotlin test named {@code `a, b`} gives {@code M:...#a, b()V}), so {@code %} and
-     * {@code ,} in an atom are percent-encoded.
+     * comma (a Kotlin test named {@code `a, b`} gives {@code M:...#a, b()V}), so {@code ,} is
+     * percent-encoded as well as what {@link #encodeField} encodes.
      */
     static String joinAtoms(java.util.Collection<String> atoms) {
         StringBuilder sb = new StringBuilder(atoms.size() * 48);
         for (String a : atoms) {
             if (sb.length() > 0) sb.append(',');
-            if (a.indexOf(',') < 0 && a.indexOf('%') < 0) {
-                sb.append(a);
-            } else {
-                sb.append(a.replace("%", "%25").replace(",", "%2C"));
-            }
+            String field = encodeField(a);
+            sb.append(field.indexOf(',') < 0 ? field : field.replace(",", "%2C"));
         }
         return sb.toString();
     }
@@ -3115,9 +3216,27 @@ public final class AxiomMain {
         if (field.isEmpty()) return List.of();
         String[] parts = field.split(",");
         for (int i = 0; i < parts.length; i++) {
-            if (parts[i].indexOf('%') >= 0) parts[i] = parts[i].replace("%2C", ",").replace("%25", "%");
+            if (parts[i].indexOf('%') >= 0) parts[i] = decodeField(parts[i].replace("%2C", ","));
         }
         return List.of(parts);
+    }
+
+    /** One column of a tab-separated line. A parameterized test name can hold a tab or a line end. */
+    public static String encodeField(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' || c == '\t' || c == '\n' || c == '\r') {
+                return s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D");
+            }
+        }
+        return s;
+    }
+
+    /** Inverse of {@link #encodeField}. */
+    public static String decodeField(String s) {
+        if (s.indexOf('%') < 0) return s;
+        // %25 last: every other % starts an escape
+        return s.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%");
     }
 
     /**
@@ -3137,6 +3256,8 @@ public final class AxiomMain {
         return out;
     }
 
+    private static final String RESNAPSHOT = "Run `axiom snapshot` again, or restore a complete copy of the file.";
+
     public static GoldenStore readGolden(Path goldenFile) throws IOException {
         if (goldenFile.toString().endsWith(".axb")) {
             return AxiomBinaryStore.readGoldenStore(goldenFile);
@@ -3146,28 +3267,34 @@ public final class AxiomMain {
         try (BufferedReader r = Files.newBufferedReader(goldenFile, StandardCharsets.UTF_8)) {
             String header = r.readLine();
             if (header == null || !header.startsWith("#AXIOM-GOLDEN-V3 ")) {
-                throw new IOException("Stale AXG baseline. Recapture with the current agent.");
+                throw new IOException((header != null && header.startsWith("#AXIOM-GOLDEN-V")
+                        ? goldenFile + " was made by another version of Axiom" : goldenFile + " is not an .axg baseline")
+                        + ". Run a full capture and `axiom snapshot` with this version, and change the cache key if CI"
+                        + " restores this file.");
             }
+            int number = 1;
             for (String line; (line = r.readLine()) != null;) {
+                number++;
                 String[] p = line.split("\t", -1);
                 if (p.length == 3 && p[0].equals("A") && !p[1].isEmpty() && !p[2].isEmpty()
-                        && atoms.putIfAbsent(p[1], p[2]) == null) continue;
-                if (p.length == 6 && p[0].equals("T") && !p[1].isEmpty() && !tests.containsKey(p[1])
+                        && atoms.putIfAbsent(decodeField(p[1]), p[2]) == null) continue;
+                String id = p.length == 6 && p[0].equals("T") ? decodeField(p[1]) : "";
+                if (!id.isEmpty() && !tests.containsKey(id)
                         && ("1".equals(p[2]) || "0".equals(p[2])) && ("1".equals(p[3]) || "0".equals(p[3]))) {
-                    tests.put(p[1], new WitnessRecord(p[1], "1".equals(p[2]), "1".equals(p[3]),
+                    tests.put(id, new WitnessRecord(id, "1".equals(p[2]), "1".equals(p[3]),
                             Long.parseLong(p[4]), splitAtoms(p[5])));
                     continue;
                 }
-                throw new IOException("Malformed or duplicate AXG record in " + goldenFile);
+                throw new IOException("Malformed or duplicate record on line " + number + " of " + goldenFile + ". " + RESNAPSHOT);
             }
             if (!header.equals("#AXIOM-GOLDEN-V3 " + atoms.size() + " " + tests.size())) {
-                throw new IOException("Incomplete AXG baseline. Recapture with the current agent.");
+                throw new IOException(goldenFile + " is incomplete. " + RESNAPSHOT);
             }
         }
         try (var channel = Files.newByteChannel(goldenFile)) {
             var last = java.nio.ByteBuffer.allocate(1);
             if (channel.position(channel.size() - 1).read(last) != 1 || last.get(0) != '\n') {
-                throw new IOException("Truncated AXG baseline");
+                throw new IOException(goldenFile + " is truncated. " + RESNAPSHOT);
             }
         }
         return new GoldenStore(atoms, tests);
@@ -3231,7 +3358,7 @@ public final class AxiomMain {
         String line = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(head, 0, headLen)).toString();
         int idEnd = line.indexOf('\t', 2);
         int durationStart = line.lastIndexOf('\t') + 1;
-        durations.put(line.substring(2, idEnd), Long.parseLong(line.substring(durationStart)));
+        durations.put(decodeField(line.substring(2, idEnd)), Long.parseLong(line.substring(durationStart)));
     }
 
     /**
@@ -3306,7 +3433,6 @@ public final class AxiomMain {
         final TreeSet<String> tasks = new TreeSet<>();
         boolean hasUntaggedTask;
         boolean hasEmptyExecution;
-        boolean parallel, cumulative;
         int minRecorderVersion = Integer.MAX_VALUE;
         boolean archUnitAbsent = true;
         /** Library code got no method probes ({@code "ext":true}): its jars must be tracked otherwise. */
@@ -3323,7 +3449,8 @@ public final class AxiomMain {
     }
 
     /** The witnesses of one file by test id; lines of the same test are merged. */
-    private static Map<String, RawWitness> readWitnessFile(Path f, boolean requireCurrent) throws IOException {
+    private static Map<String, RawWitness> readWitnessFile(Path f, boolean requireCurrent,
+            CaptureInventory.Reconciliation gradleResults) throws IOException {
         var inventory = CaptureInventory.open(f);
         Map<String, RawWitness> raws = new HashMap<>();
         try (BufferedReader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
@@ -3346,10 +3473,10 @@ public final class AxiomMain {
                     continue;
                 }
                 if (obj.containsKey("capture_error")) {
-                    throw new IOException("Incomplete capture in " + f + ": " + obj.get("capture_error"));
+                    throw captureError(f, obj);
                 }
                 if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 3)) {
-                    throw new IOException("Stale capture in " + f + ". Rerun with the current agent.");
+                    throw new IOException(f + " was recorded by another version of Axiom. Run the capture again with this version.");
                 }
                 inventory.record(obj, requireCurrent);
                 Object testVal = obj.get("test");
@@ -3391,8 +3518,6 @@ public final class AxiomMain {
                 if (!hasNonTaskAtom(safeAtoms) && safeLookups.isEmpty()) {
                     raw.hasEmptyExecution = true;
                 }
-                raw.parallel |= Boolean.TRUE.equals(obj.get("parallel"));
-                raw.cumulative |= Boolean.TRUE.equals(obj.get("cumulative"));
                 raw.atoms.addAll(safeAtoms);
                 raw.taints.addAll(safeTaints);
                 raw.lookups.addAll(safeLookups);
@@ -3409,8 +3534,19 @@ public final class AxiomMain {
                 }
             }
         }
-        inventory.finish();
+        var results = inventory.finish();
+        results.unsealed().forEach((id, reason) -> raws.get(id).taints.add(reason));
+        for (String id : results.failedTests()) raws.get(id).passed = false;
+        // Callers that only need pass or fail find a failed class under Gradle's name for it
+        if (gradleResults != null) gradleResults.addClasses(results);
+        else results.failedClasses().forEach((cls, name) ->
+                raws.computeIfAbsent(cls + "#" + name, k -> new RawWitness()).passed = false);
         return raws;
+    }
+
+    private static IOException captureError(Path file, Map<String, Object> obj) {
+        return new IOException("The capture in " + file + " is incomplete: " + obj.get("capture_error")
+                + ". Run the capture again with the agent of this version.");
     }
 
     private static List<String> asStringList(Object val) {
@@ -3697,7 +3833,8 @@ public final class AxiomMain {
 
     /** @param externalTracked whether the library code that ran for a witness file without probes is tracked otherwise */
     private static WitnessSet settleWitnesses(Path witnessDir, DynamicAtoms.RepoIndex index,
-            java.util.function.Predicate<Path> externalTracked, boolean requireCurrent, Map<String, String> diagnostics) throws IOException {
+            java.util.function.Predicate<Path> externalTracked, boolean requireCurrent,
+            CaptureInventory.Reconciliation gradleResults) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
         List<Path> files = witnessFiles(witnessDir);
         if (!files.isEmpty()) {
@@ -3708,7 +3845,7 @@ public final class AxiomMain {
                 perFile = files.parallelStream()
                         .map(f -> {
                             try {
-                                Map<String, RawWitness> fileRaws = readWitnessFile(f, requireCurrent);
+                                Map<String, RawWitness> fileRaws = readWitnessFile(f, requireCurrent, gradleResults);
                                 if (fileRaws.values().stream().anyMatch(w -> w.externalUnprobed) && !externalTracked.test(f)) {
                                     for (RawWitness w : fileRaws.values()) {
                                         if (w.externalUnprobed) w.taints.add("EXTERNAL_CODE_NEEDS_MANIFEST");
@@ -3730,8 +3867,6 @@ public final class AxiomMain {
                     if (raw != null) {
                         raw.passed &= more.passed;
                         raw.durationUs = Math.max(raw.durationUs, more.durationUs);
-                        raw.parallel |= more.parallel;
-                        raw.cumulative |= more.cumulative;
                         raw.atoms.addAll(more.atoms);
                         raw.taints.addAll(more.taints);
                         raw.lookups.addAll(more.lookups);
@@ -3798,12 +3933,6 @@ public final class AxiomMain {
             // cannot mask it. (A standalone empty execution is flagged by the empty-witness floor.)
             if (raw.hasEmptyExecution && hasNonTaskAtom(new ArrayList<>(raw.atoms))) {
                 reasons.add("EMPTY_WITNESS");
-            }
-            if (diagnostics != null) {
-                String label = raw.parallel ? "parallel-jupiter"
-                        : reasons.stream().anyMatch(SelectionCosts::external) ? "external-state"
-                        : raw.cumulative ? "cumulative-capture" : null;
-                if (label != null) diagnostics.put("DIAG|" + e.getKey(), label);
             }
             boolean sealed = reasons.isEmpty();
             if (!sealed) {
@@ -4086,7 +4215,6 @@ public final class AxiomMain {
             "Usage: axiom <command> [flags]   (a flag whose value starts with -- is written --flag=value)",
             "",
             "  snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--manifest <classpaths.tsv>] [--target android] [--unsealed-out <file.tsv>]",
-            "      --native-index              index a manifest-free compiled tree for native select",
             "      --allow-empty               allow a zero-witness APKSim seed",
             "",
             "  select   --repo <dir> --golden <golden.axg|.axb> [flags]",
@@ -4104,7 +4232,6 @@ public final class AxiomMain {
             "      --profile                   print internal selection phase timings, counts, and byte totals",
             "      --durations-out <file>      selected IDs and historical durations (microseconds) for sharding",
             "      --reasons-out <file>        per-task selected counts and historical durations by reason",
-            "      --native-index              try native selection on an indexed unchanged class-only tree",
             "      --profile-out <file>        write selection phase timings as key=value lines (no local paths)",
             "",
             "  run      --manifest <classpaths.tsv> [flags]",

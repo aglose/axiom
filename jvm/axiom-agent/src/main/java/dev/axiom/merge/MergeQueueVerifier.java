@@ -77,13 +77,13 @@ public final class MergeQueueVerifier {
             w.write("PR\t" + att.prId() + "\t" + att.baseCommit() + "\t" + att.headCommit()
                     + "\t" + att.repoId() + "\t" + att.suite() + "\t" + att.baseDigest() + "\n");
             for (String a : new TreeSet<>(att.deltaAtoms())) {
-                w.write("D\t" + a + "\n");
+                w.write("D\t" + AxiomMain.encodeField(a) + "\n");
             }
             for (String t : new TreeSet<>(att.passedTests())) {
-                w.write("P\t" + t + "\n");
+                w.write("P\t" + AxiomMain.encodeField(t) + "\n");
             }
             for (String t : new TreeSet<>(att.addedOrModifiedTests())) {
-                w.write("N\t" + t + "\n");
+                w.write("N\t" + AxiomMain.encodeField(t) + "\n");
             }
         }
     }
@@ -113,7 +113,7 @@ public final class MergeQueueVerifier {
                         case "N" -> added;
                         default -> throw new IOException("Unknown attestation row");
                     };
-                    if (p.length != 2 || p[1].isBlank() || !target.add(p[1])) {
+                    if (p.length != 2 || p[1].isBlank() || !target.add(AxiomMain.decodeField(p[1]))) {
                         throw new IOException("Malformed attestation row");
                     }
                 }

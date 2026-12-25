@@ -28,8 +28,12 @@ class BaselineVersionTest {
                 data.writeInt(0);
             }
         }
-        assertThrows(IOException.class, () -> AxiomMain.computeSelection(root, packed, null));
-        assertThrows(IOException.class, () -> AxiomBinaryStore.readDelta(delta));
+        for (org.junit.jupiter.api.function.Executable read : List.<org.junit.jupiter.api.function.Executable>of(
+                () -> AxiomMain.computeSelection(root, packed, null), () -> AxiomMain.readTestDurations(packed),
+                () -> AxiomBinaryStore.readAtomHashes(packed), () -> AxiomBinaryStore.readDelta(delta))) {
+            String message = assertThrows(IOException.class, read).getMessage();
+            assertTrue(message.contains("v0.11.0 or older") && message.contains("capture"), message);
+        }
         var old = new AxiomMain.GoldenStore(Map.of("H:A","1"), Map.of(
                 "A#t", new AxiomMain.WitnessRecord("A#t",true,true,1,List.of("H:A"))));
         var head = new AxiomMain.GoldenStore(Map.of(), Map.of());

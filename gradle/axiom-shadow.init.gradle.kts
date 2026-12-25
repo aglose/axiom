@@ -57,6 +57,9 @@ gradle.lifecycle.beforeProject {
         ?: "4").trim().toLongOrNull()?.takeIf { it > 0L }
         ?: error("axiom.classesPerJvm must be a positive number")
     val moduleDir = project.projectDir.absolutePath
+    // Lets `axiom snapshot` tell a test task the user asked for by name from one that is only in the build
+    val requested = if ((System.getProperty("axiom.export.tasks") ?: System.getenv("AXIOM_EXPORT_TASKS")).isNullOrBlank()) ""
+        else "\tREQUESTED"
     val axiomDebug = System.getProperty("axiom.debug")
         ?: System.getenv("AXIOM_DEBUG")
         ?: "false"
@@ -101,18 +104,21 @@ gradle.lifecycle.beforeProject {
         val witnessFilePath = java.io.File("$axiomOut/${safeModule}_${dirHash}_${name}.jsonl").absolutePath
         // Record NO-SOURCE separately: Gradle omits doFirst for those tasks. A task with class
         // files but none left by its configured include/exclude rules is explicitly excluded.
+        // SKIPPED stays only if another onlyIf of the build keeps the task from starting.
         val identity = java.util.Base64.getUrlEncoder().withoutPadding()
             .encodeToString("$moduleDir\n$name".toByteArray(Charsets.UTF_8))
         onlyIf("record Axiom task inventory") {
             val test = it as org.gradle.api.tasks.testing.Test
-            if (test.candidateClassFiles.isEmpty) {
-                val state = if (test.testClassesDirs.asFileTree.isEmpty) "NO-SOURCE" else "EXCLUDED"
-                val witness = File(witnessFilePath)
-                witness.parentFile.mkdirs()
-                witness.delete()
-                File("$witnessFilePath.gradle").delete()
-                File("$witnessFilePath.expected").writeText("$state\t$identity")
+            val state = when {
+                !test.candidateClassFiles.isEmpty -> "SKIPPED"
+                test.testClassesDirs.asFileTree.isEmpty -> "NO-SOURCE"
+                else -> "EXCLUDED"
             }
+            val witness = File(witnessFilePath)
+            witness.parentFile.mkdirs()
+            witness.delete()
+            File("$witnessFilePath.gradle").delete()
+            File("$witnessFilePath.expected").writeText("$state\t$identity$requested")
             true
         }
         val bPath = bootJarPath
@@ -120,7 +126,7 @@ gradle.lifecycle.beforeProject {
         doFirst {
             val wf = java.io.File(witnessFilePath)
             wf.parentFile?.mkdirs()
-            File("$witnessFilePath.expected").writeText("EXPECTED\t$identity")
+            File("$witnessFilePath.expected").writeText("EXPECTED\t$identity$requested")
             wf.writeText("")
             (this as org.gradle.api.tasks.testing.Test).addTestListener(
                 AxiomResults(File("$witnessFilePath.gradle"), moduleDir, name)
