@@ -251,7 +251,7 @@ What to read from it:
 - **How early a failure is known.** The first failures are printed when they are final (`FAIL at 12.3 s`), and `firstFailureMs` is in `--metrics-out`.
 - **What a capture costs over the test job you already run.** Measure both with the same tasks and the same cache state. The shadow init script already makes every `Test` task run again, so `--rerun-tasks` is not needed and makes Gradle recompile everything as well.
 
-Compare like with like: same runner size, same Gradle build cache and daemon state, same test inventory, and the median of several runs. [`scripts/bench/phases.sh`](https://github.com/aglose/axiom/blob/main/scripts/bench/phases.sh) does all of the above on a generated project.
+Compare like with like: same runner size, same Gradle build cache and daemon state, same test inventory, and the median of several runs. [`scripts/bench/phases.sh`](https://github.com/aglose/axiom/blob/main/scripts/bench/phases.sh) does all of the above on a generated project. [`capture-matrix.sh`](https://github.com/aglose/axiom/blob/main/scripts/bench/capture-matrix.sh) compares the recording modes: time, CPU, memory and how many tests each selects for the same edit.
 
 ## Phase 2. PR selection
 
