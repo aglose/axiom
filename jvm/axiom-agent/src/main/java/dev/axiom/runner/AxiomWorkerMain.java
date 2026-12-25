@@ -35,10 +35,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * </pre>
  * {@code outcomes} has one line per requested test of the class, {@code kind \t invocations \t id}
  * (see {@link TestExecution.Outcome}); the id comes last because a test name may hold a tab.
- * {@code stats} is {@code key=value} pairs separated by commas: {@code wallMs}, {@code gcMs}
- * and {@code gcCount} (what the class cost, collector pauses included), {@code maxHeap} and,
- * when the coordinator sent {@code PEAK_HEAP}, {@code peakHeap} (the most heap the class had
- * in use, in bytes). A reader ignores keys it does not know, and a reply without the stats
+ * {@code stats} is {@code key=value} pairs separated by commas: {@code wallMs}, {@code maxHeap}
+ * and, when the coordinator sent {@code PEAK_HEAP}, {@code gcMs} and {@code gcCount} (its collections,
+ * 0 otherwise) and {@code peakHeap} (the most heap the class had in use, in bytes). A reader ignores keys it does not know, and a reply without the stats
  * column (an older worker) is still a valid reply.
  *
  * <p>Everything the tests print goes to stderr, so the protocol stream stays clean.
@@ -46,7 +45,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class AxiomWorkerMain {
 
     public static final String PROTO_PREFIX = "AXIOM_DONE\t";
-    /** Third field of a {@code RUN_CHUNK} line: measure the peak heap of each class. */
+    /** Third field of a {@code RUN_CHUNK} line: measure the collections and the peak heap of each class. */
     public static final String WANT_PEAK_HEAP = "PEAK_HEAP";
 
     private AxiomWorkerMain() {}
@@ -55,7 +54,6 @@ public final class AxiomWorkerMain {
     private static void preload() throws ClassNotFoundException {
         ClassLoader loader = ClassLoader.getSystemClassLoader();
         Class.forName("dev.axiom.runner.TestExecution", true, loader);
-        gcTotals();
         for (String name : List.of("org.junit.runner.JUnitCore", "org.junit.platform.launcher.core.LauncherFactory",
                 "org.robolectric.RobolectricTestRunner", "org.robolectric.internal.bytecode.Sandbox")) {
             try {
@@ -115,8 +113,10 @@ public final class AxiomWorkerMain {
             }
             String[] fields = line.split("\t", -1);
             String testsRaw = unb64(fields[1]);
-            // Only heavy workers ask: the listener costs a little on every collection
-            boolean wantPeak = fields.length > 2 && WANT_PEAK_HEAP.equals(fields[2]) && followHeapPeak();
+            // Only heavy workers ask. Loading the management classes takes a normal worker longer than
+            // many a test, and the peak listener costs a little on every collection
+            boolean wantGc = fields.length > 2 && WANT_PEAK_HEAP.equals(fields[2]);
+            boolean wantPeak = wantGc && followHeapPeak();
 
             // Group the requested tests by class, in the order they were sent
             Map<String, List<TestExecution.Requested>> byClass = new LinkedHashMap<>();
@@ -133,7 +133,7 @@ public final class AxiomWorkerMain {
             for (Map.Entry<String, List<TestExecution.Requested>> ce : byClass.entrySet()) {
                 Thread.currentThread().setContextClassLoader(loader);
                 Thread.currentThread().setName("Test worker");
-                long[] gcBefore = gcTotals();
+                long[] gcBefore = wantGc ? gcTotals() : new long[2];
                 if (wantPeak) HeapPeak.reset();
                 long start = System.nanoTime();
                 Capture stdout = xml ? new Capture(log) : null;
@@ -152,7 +152,7 @@ public final class AxiomWorkerMain {
                     }
                 }
                 long wallMs = (System.nanoTime() - start) / 1_000_000L;
-                long[] gcAfter = gcTotals();
+                long[] gcAfter = wantGc ? gcTotals() : new long[2];
                 if (reply.length() > 0) reply.append('\n');
                 reply.append(ce.getKey()).append('\t')
                         .append(r.passed()).append('\t')
