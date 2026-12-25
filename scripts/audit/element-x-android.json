@@ -5,14 +5,17 @@
   "java": "21",
   "target": "android",
   "gradle": [
-    "./gradlew",
-    "-x",
+    "./gradlew"
+  ],
+  "exclude": [
     ":tests:konsist:testDebugUnitTest"
   ],
   "compile": [
     ":libraries:core:testClasses",
     ":app:compileGplayDebugUnitTestSources",
-    "compileDebugUnitTestSources"
+    "compileDebugUnitTestSources",
+    "-x",
+    ":tests:konsist:compileDebugUnitTestSources"
   ],
   "tasks": [
     ":libraries:core:test",

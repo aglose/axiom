@@ -15,7 +15,9 @@ It needs `axiom` on the PATH (or `$AXIOM`), Python 3.9 and the JDK of the config
 
 ## A config
 
-`url`, `sha`, `java` (the version `java` must report), `gradle` (the command), `compile` and `tasks`; optional `target`, `env`, `changes` and `commits` (`from`, `to`). A change has an `id`, a `kind` (`source`, `resource`, `test`, `build`), a `note`, a `file` and one of `find` with `replace`, `create` or `delete`; or a list of those in `edits`. Put exclusions into `gradle`, as [element-x-android.json](element-x-android.json) does with `-x`.
+`url`, `sha`, `java` (the version `java` must report), `gradle` (the command), `compile` and `tasks`; optional `exclude`, `target`, `env`, `changes` and `commits` (`from`, `to`). A change has an `id`, a `kind` (`source`, `resource`, `test`, `build`), a `note`, a `file` and one of `find` with `replace`, `create` or `delete`; or a list of those in `edits`.
+
+Name test tasks that must not run in `exclude`, by their full path. That leaves out every test task of their module. Leave the module's test classes out of `compile` too, as [element-x-android.json](element-x-android.json) does with `-x`: Axiom refuses to select when there are test classes that no exported task runs.
 
 ## What it writes
 

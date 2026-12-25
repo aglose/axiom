@@ -25,9 +25,10 @@ mvn "$EXT" clean verify -Daxiom.out="$AXIOM_DIR/witness" -Daxiom.manifest="$AXIO
 axiom snapshot --repo . --witness-dir "$AXIOM_DIR/witness" --manifest "$AXIOM_DIR/base.tsv" --out "$AXIOM_DIR/golden.axg"
 ```
 
-- Each test class runs in a JVM of its own, so a capture takes longer than a normal build. `-Daxiom.isolation=jvm` keeps the forks your build has. It is faster and selects fewer tests, but a value that one test leaves for another in a shared JVM is then not always followed ([limits](soundness.md)).
+- Each test class runs in a JVM of its own, so a capture takes longer than a normal build. `-Daxiom.isolation=jvm` keeps the forks your build has. It is faster and selects fewer tests, but a value that one test leaves for another in a shared JVM is then not always followed, and neither is a class that was loaded before the test and that the test neither runs nor names ([limits](soundness.md)).
 - Your own `argLine` stays, also one like `@{argLine}` that JaCoCo sets.
 - A capture has to be complete. It refuses `-Dtest` and `-Dit.test`, and `axiom snapshot` refuses it if a test JVM crashed or was stopped, or if the build ended early. To record a build that has failed tests, add `-Dmaven.test.failure.ignore`. Failed tests stay selected until they pass.
+- After an upgrade from v0.12.0 or older, record a new baseline. `axiom snapshot` refuses witness files of an older version.
 - Always give `axiom.manifest`. Without it no test can be skipped.
 
 ## Select and run the tests of a change

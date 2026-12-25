@@ -38,14 +38,19 @@ jobs:
         run: |
           gradle -p .axiom-src :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain -q
 
+      # Another version can record more or write another format: never mix their baselines.
+      - name: Read the Axiom version
+        id: axiom
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' .axiom-src/crates/axiom-cli/Cargo.toml)" >> "$GITHUB_OUTPUT"
+
       - name: Restore main Golden Witness Store (.axb)
         id: golden
         uses: actions/cache@v4
         with:
           path: .axiom-cache/golden.axb
-          key: axiom-golden-${{ github.base_ref || 'main' }}-${{ github.sha }}
+          key: axiom-golden-${{ steps.axiom.outputs.version }}-${{ github.base_ref || 'main' }}-${{ github.sha }}
           restore-keys: |
-            axiom-golden-${{ github.base_ref || 'main' }}-
+            axiom-golden-${{ steps.axiom.outputs.version }}-${{ github.base_ref || 'main' }}-
 
       - name: Run HomeSafe unit tests under Axiom Shadow Mode
         env:

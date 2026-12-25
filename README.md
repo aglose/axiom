@@ -170,7 +170,7 @@ They are from specific projects and versions. Yours depend on how much of a job 
 | Eight commits that select about 660 of 2,350 tests, run in Gradle | mockito-core, shared Mac, `v0.12.0` | 37.6 s → 13.1 s, compiling not included. Four other commits selected every test |
 | Suite of 1.5 s | json-path, the same | no gain |
 | 207 breaking changes in seven rounds | Element X Android, `#47` | 6,820 new failures, none missed |
-| 39 isolated changes and 20 real commits | json-path and mockito-core, `v0.12.0` | 732 new failures. One was missed at first, none after the fix |
+| 39 isolated changes and 20 real commits | json-path and mockito-core, `v0.12.0` | 732 new failures. One was missed at first, none after the fix. The isolated changes were repeated with `v0.12.1`: none missed |
 | 50 bytecode mutations | HomeSafe, 3,679 tests, `v0.1.1` | 499 failures, none missed |
 
 An audit only speaks for the changes it made: read [what these do not show](docs/EVIDENCE.md) with them. There is no comparison with Develocity Predictive Test Selection. [Benchmarks](https://axiom-ci.web.app/benchmarks/) has the methods and more results.

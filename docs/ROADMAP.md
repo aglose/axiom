@@ -43,7 +43,7 @@ This repository's CI exercises the shards and the configuration cache on separat
 - **Comparison with Develocity Predictive Test Selection (23).** It needs a licence and a build history to learn from. The [audit](../scripts/audit/README.md#comparing-with-another-tool-such-as-develocity-predictive-test-selection) has a slot for it. Until then Axiom makes no claim about PTS.
 - **A pilot over 100 pull requests (24).** The scorecard is ready and has only seen made-up reports.
 - **A second maintainer (25)** who reproduces a missed test and rehearses the rollback with the guide.
-- **An audit of an Android app** with isolated changes. The configuration for Element X Android exists, and nobody has run it.
+- **An audit of an Android app** with isolated changes. The configuration for Element X Android exists. Only its recording and selection have been run, not the full suite after each change.
 
 ## Latency goals
 
