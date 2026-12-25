@@ -194,6 +194,47 @@ class ExportInitScriptTest {
         assertEquals(List.of(":instrumented|test", ":plain|integrationTest", ":plain|test"), rows(manifest).keySet().stream().sorted().toList());
     }
 
+    @Test
+    void anAndroidProjectExportsOnlyTheDebugUnitTestsUnlessOthersAreNamed(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, false);
+        Files.writeString(project.resolve("settings.gradle"), "include 'app', 'lib'\n", java.nio.file.StandardOpenOption.APPEND);
+        // The task names of AGP: a flavor (free, freeTrial) and a build type. freeTrial has no debug variant.
+        write(project.resolve("app/build.gradle"), """
+                plugins { id 'com.android.base' }
+                for (n in ['testFreeDebugUnitTest', 'testFreeReleaseUnitTest', 'testFreeStagingUnitTest',
+                           'testFreeTrialReleaseUnitTest', 'integrationTest']) {
+                    tasks.register(n, Test) {
+                        testClassesDirs = sourceSets.test.output.classesDirs
+                        classpath = sourceSets.test.runtimeClasspath
+                    }
+                }
+                """);
+        write(project.resolve("lib/build.gradle"), """
+                plugins { id 'com.android.base' }
+                for (n in ['testDebugUnitTest', 'testReleaseUnitTest']) {
+                    tasks.register(n, Test) {
+                        testClassesDirs = sourceSets.test.output.classesDirs
+                        classpath = sourceSets.test.runtimeClasspath
+                    }
+                }
+                """);
+        Path manifest = temp.resolve("classpaths.tsv");
+        String isolated = "-Dorg.gradle.unsafe.isolated-projects=true";
+
+        BuildResult r = export(project, manifest, isolated).build();
+        assertEquals(List.of(":app|integrationTest", ":app|test", ":app|testFreeDebugUnitTest", ":app|testFreeTrialReleaseUnitTest",
+                        ":lib|test", ":lib|testDebugUnitTest"),
+                rows(manifest).keySet().stream().filter(k -> k.matches(":(app|lib).*")).sorted().toList());
+        List<String> notes = r.getOutput().lines().filter(l -> l.contains("[axiom]")).toList();
+        assertEquals(1, notes.size(), notes.toString());
+        assertTrue(notes.get(0).contains("testFreeReleaseUnitTest, testFreeStagingUnitTest, testReleaseUnitTest in 2 project(s)"),
+                notes.get(0));
+
+        Files.delete(manifest);
+        export(project, manifest, isolated, "-Daxiom.export.tasks=testReleaseUnitTest").build();
+        assertEquals(List.of(":lib|testReleaseUnitTest"), List.copyOf(rows(manifest).keySet()));
+    }
+
     // ---- fixture ---------------------------------------------------------------------------
 
     private static GradleRunner export(Path project, Path manifest, String... args) {
@@ -215,10 +256,28 @@ class ExportInitScriptTest {
                             id = 'fixture.instrumented-tests'
                             implementationClass = 'fixture.InstrumentedTestsPlugin'
                         }
+                        androidBase {
+                            id = 'com.android.base'
+                            implementationClass = 'fixture.AndroidBasePlugin'
+                        }
                     }
                 }
                 """);
         write(root.resolve("buildSrc/src/main/java/fixture/InstrumentedTestsPlugin.java"), PLUGIN);
+        // What the exporter asks of the Android plugin
+        write(root.resolve("buildSrc/src/main/java/fixture/AndroidBasePlugin.java"), """
+                package fixture;
+                import org.gradle.api.*;
+                public class AndroidBasePlugin implements Plugin<Project> {
+                    public interface BuildType extends Named {}
+                    public interface Android { NamedDomainObjectContainer<BuildType> getBuildTypes(); }
+                    @Override public void apply(Project project) {
+                        project.getPluginManager().apply("java");
+                        Android android = project.getExtensions().create("android", Android.class);
+                        for (String type : new String[] {"debug", "release", "staging"}) android.getBuildTypes().create(type);
+                    }
+                }
+                """);
         write(root.resolve("plain/build.gradle"), """
                 plugins { id 'java' }
                 tasks.named('test') {

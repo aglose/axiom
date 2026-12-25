@@ -361,7 +361,7 @@ A task with no sources or with every class excluded may have only a marker. Disa
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
 ### `axiom-export.init.gradle.kts`
-The exporter discovers enabled tasks of type `Test`, including custom suites such as `integrationTest`, Android variants such as `testReleaseUnitTest`, and Kotlin Multiplatform JVM tasks. By default it considers every enabled `Test` in projects whose export task runs. For a narrower suite, pass the same scope when capturing the baseline and preparing changes. For example, to build two sets of test inputs without resolving other test variants, run the following from your project.
+The exporter discovers enabled tasks of type `Test`, including custom suites such as `integrationTest`, Android variants such as `testReleaseUnitTest`, and Kotlin Multiplatform JVM tasks. By default it considers every enabled `Test` in projects whose export task runs, except Android unit tests of other build types when the same flavor has a debug variant (one line names what was left out). For a narrower suite, pass the same scope when capturing the baseline and preparing changes. For example, to build two sets of test inputs without resolving other test variants, run the following from your project.
 
 ```bash
 ./gradlew -I "$(axiom path export-init)" \
@@ -370,7 +370,9 @@ The exporter discovers enabled tasks of type `Test`, including custom suites suc
   :app:axiomExportClasspath :lib:axiomExportClasspath
 ```
 
-A bare task name matches across projects. Absolute paths include the build name for included builds. Invoke those builds' export tasks explicitly. Unmatched requests fail the export. For TestNG, mixed JUnit Platform engines, or engines the scripts cannot identify, run the affected tasks directly with Gradle, without the selection scripts. The exporter and filter reject those configurations to avoid silently skipping tests.
+A bare task name matches across projects. Absolute paths include the build name for included builds. Invoke those builds' export tasks explicitly. Gradle options in the list are ignored. A name that matches no enabled `Test` task, such as a lifecycle task, is reported in a warning, and the export fails if nothing in the list matches.
+
+Axiom selects tests of JUnit 4, Jupiter, Vintage and ArchUnit, in any combination. A task that uses another framework or engine (TestNG, Spock, Kotest) or JUnit Platform `@Suite` classes is left out of the manifest with a warning: run it in Gradle for every change. The export fails if `-Daxiom.export.tasks` names such a task by its path. The filter script runs all tests of such a task instead of skipping it.
 
 Each matching task contributes its classpath, system properties, heap settings and launch information. The exporter appends rows, so start with a fresh path. Keep the accompanying `<manifest>.env` private. It can contain task-specific environment overrides. The full process environment is not exported.
 
@@ -381,7 +383,7 @@ It also registers `axiomPrepareTests`, which builds every input of those `Test` 
 | System Property / Env Var | Default | Description |
 |---|---|---|
 | `-Daxiom.export.file` / `-Daxiom.manifest` / `AXIOM_MANIFEST` | `$TMPDIR/axiom-classpaths.tsv` | Destination TSV manifest path |
-| `-Daxiom.export.tasks` / `AXIOM_EXPORT_TASKS` | *(all enabled Test tasks)* | Comma- or space-separated task names or absolute build-tree task paths. Quote a space-separated value. |
+| `-Daxiom.export.tasks` / `AXIOM_EXPORT_TASKS` | *(all enabled Test tasks, Android: debug only)* | Comma- or space-separated task names or absolute build-tree task paths. Quote a space-separated value. |
 | `-Daxiom.export.allowUnresolved` | `false` | `true`: a `Test` task whose classpath cannot be resolved is left out of the manifest with a warning instead of failing the export |
 
 ### `axiom-graph.init.gradle.kts`
@@ -399,7 +401,7 @@ The selection file is read when the tasks execute, not while the build is config
 - **The task list.** Gradle keeps one cache entry per list of requested tasks as typed, order included. A fixed list (`testDebugUnitTest`) can reuse the entry if other configuration inputs are unchanged, but Gradle then checks or builds everything every test task depends on. The tasks from `--gradle-tasks-out` (sorted) build only what the selection needs, and miss the cache whenever the set of tasks is new. Use the fixed list where compilation is warm or build-cached and the selected tasks on cold runners.
 - **The init scripts.** A different set of `-I` scripts for the same task list rewrites the entry. Keep the recording (`shadow-init`), export and filter invocations on different task lists or accept the miss when alternating.
 
-A filtered task must report each requested method or class. Gradle fails on an unmatched request, including a partial match where other tests ran. The filter can widen parameterized names to a method pattern and nested selections to the enclosing class. Use the task-scoped TSV for multiple modules. A plain ID list applies the same requests to every invoked test task.
+The build fails if a class in the task-scoped TSV is in no `Test` task that ran for its owner, because the selection is then stale or belongs to another build. A selected test that Gradle does not report only prints a warning, since the build may disable or exclude it. So does an owner whose `Test` task is not part of this build, so CI jobs can share one selection. The filter widens parameterized names to a method pattern, and a request for a whole class includes its nested classes. Use the task-scoped TSV for multiple modules. A plain ID list applies the same requests to every invoked test task.
 
 Gradle retains its test listeners, XML and HTML reports and configured JaCoCo agent. Reports and coverage reflect **only the selected run**. Use separate output directories or clean stale results before aggregating. A skipped task can leave old reports on disk. Use an unfiltered build to measure full-suite coverage.
 
@@ -409,3 +411,5 @@ The patterns are task inputs, so a changed selection invalidates the previous ta
 |---|---|---|
 | `-Daxiom.selected.file` / `AXIOM_SELECTED_FILE` | *(required)* | Path to `selected-by-module.tsv` or `selected.txt` |
 | `-Daxiom.force.rerun` | `false` | Set `true` to disable Gradle up-to-date caching on matched tasks |
+| `-Daxiom.filter.strict` | `false` | `true`: fail when Gradle did not report a selected test |
+| `-Daxiom.filter.requireAll` | `false` | `true`: fail when a project or task in the selection ran no `Test` task in this build |

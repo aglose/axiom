@@ -12,7 +12,7 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 | --- | --- | --- |
 | Gradle and JDK | CI uses Gradle 8.14.2, Temurin 21 on Ubuntu 24.04. The local promotion fixture also runs on JDK 17 on Apple silicon. | Verify your wrapper, JVM flags and plugin versions before filtering. |
 | JVM engines | JUnit 4.13.2, JUnitParams 1.1.1, Jupiter 5.11.3 and Vintage 5.11.3 runner fixtures | Compare invocation IDs, exclusions, lifecycle hooks and outcomes for your own engines. Run custom engines unfiltered until validated. |
-| Unsupported engines | Failing Gradle builds with TestNG 7.10.2, Spock 2.3 and Kotest 5.9.1 | The exporter refuses these tasks. Run them directly in Gradle. |
+| Unsupported engines | Failing Gradle builds with TestNG 7.10.2, Spock 2.3 and Kotest 5.9.1 | The exporter leaves these tasks out with a warning, and the filter script runs them in full. Run them in Gradle for every change. |
 | Native CLI | Linux x86-64 and macOS arm64 release builds | The composite installer supports these runner architectures. |
 | Android | JVM host tests and APKSim promotion protocol fixtures | The CI fixture stubs device listing and capture. It cannot verify an actual device or your APK pair. |
 | Compiler reuse | Dedicated JVM project with Kotlin 2.3.20 and KSP 2.3.16 | Opt in on trusted workers only. See [compiler state](#compiler-state-on-trusted-workers). |
