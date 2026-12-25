@@ -85,13 +85,23 @@ final class JunitXml {
         suite.stderr.append(o.stderr());
         int index = 0;
         int failuresBefore = suite.failures;
+        List<List<String>> own = new ArrayList<>();
+        List<String> noTest = new ArrayList<>(o.failures());
+        for (TestSpec spec : specs) {
+            int i = own.size();
+            List<String> lines = i < o.failuresById().size() ? o.failuresById().get(i) : List.of();
+            if (lines.isEmpty()) lines = o.failures().stream().filter(f -> f.startsWith(spec.id() + " ->")).toList();
+            own.add(lines);
+            noTest.removeAll(lines);
+        }
+        // A class that cannot be loaded or an engine that fails has no failure per test
+        String otherFailures = String.join("\n", noTest.isEmpty() ? o.failures() : noTest);
         for (TestSpec spec : specs) {
             TestExecution.Outcome outcome = o.outcomes() == null ? null : o.outcomes().get(spec.id());
             String kind = outcome != null ? outcome.kind()
                     : o.outcomes() == null && o.failed() == 0 && o.passed() >= specs.size() ? TestExecution.PASSED : "error";
             String reason = switch (kind) {
-                case TestExecution.FAILED -> o.failures().stream().filter(f -> f.startsWith(spec.id() + " ->"))
-                        .findFirst().orElse(String.join("\n", o.failures()));
+                case TestExecution.FAILED -> own.get(index).isEmpty() ? otherFailures : String.join("\n", own.get(index));
                 case "error" -> "No outcome from worker";
                 default -> kind;
             };
@@ -104,8 +114,7 @@ final class JunitXml {
         // A platform container can fail in addition to the individual method outcomes.
         if (o.outcomes() != null) {
             for (int i = suite.failures - failuresBefore; i < o.failed(); i++) {
-                suite.add(o.className(), "container failure " + (i + 1), TestExecution.FAILED,
-                        String.join("\n", o.failures()), -1);
+                suite.add(o.className(), "container failure " + (i + 1), TestExecution.FAILED, otherFailures, -1);
             }
         }
     }

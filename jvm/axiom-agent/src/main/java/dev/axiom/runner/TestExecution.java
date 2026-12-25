@@ -67,8 +67,13 @@ public final class TestExecution {
      *     invocations of a parameterized test or the tests of a {@code @TestFactory}, the tests
      *     of the class for {@link #CLASS}, none for a skipped test
      * @param nanos elapsed method time for XML, or -1 when unavailable
+     * @param failures for XML, the lines of {@link ClassResult#failures} that belong to this test; empty when unknown
      */
-    public record Outcome(String kind, int invocations, long nanos) {
+    public record Outcome(String kind, int invocations, long nanos, List<String> failures) {
+        public Outcome(String kind, int invocations, long nanos) {
+            this(kind, invocations, nanos, List.of());
+        }
+
         public Outcome(String kind, int invocations) {
             this(kind, invocations, -1);
         }
@@ -307,10 +312,12 @@ public final class TestExecution {
     static Outcome worse(Outcome a, Outcome b) {
         long nanos = a.nanos() < 0 || b.nanos() < 0 ? -1 : a.nanos() + b.nanos();
         int invocations = a.invocations() + b.invocations();
+        List<String> failures = new ArrayList<>(a.failures());
+        failures.addAll(b.failures());
         for (String kind : new String[] {FAILED, PASSED, CLASS, ABORTED, SKIPPED}) {
-            if (kind.equals(a.kind()) || kind.equals(b.kind())) return new Outcome(kind, invocations, nanos);
+            if (kind.equals(a.kind()) || kind.equals(b.kind())) return new Outcome(kind, invocations, nanos, failures);
         }
-        return new Outcome(a.kind(), invocations, nanos);
+        return new Outcome(a.kind(), invocations, nanos, failures);
     }
 
     private static final class Tally {
@@ -576,7 +583,7 @@ public final class TestExecution {
         if (planIndex == null) planIndex = p.index(plan);
 
         // The recorder starts from the plan that runs, so it only reads what each event adds
-        Platform.Recorder recorder = p.recorder(planIndex);
+        Platform.Recorder recorder = p.recorder(planIndex, testClass.getName());
         Object summaryListener = p.summaryListener();
         p.execute(launcher, plan, request, recorder, summaryListener);
         Index ran = recorder.snapshot();
@@ -675,6 +682,7 @@ public final class TestExecution {
         final Method methodSourceClassName;
         final Method methodSourceMethodName;
         final Method resultStatus;
+        final Method resultThrowable;
         final Method create;
         /** {@code LauncherFactory.openSession()} and {@code LauncherSession.getLauncher()}; null before JUnit Platform 1.8. */
         final Method openSession;
@@ -723,6 +731,7 @@ public final class TestExecution {
             methodSourceClassName = methodSourceCls.getMethod("getClassName");
             methodSourceMethodName = methodSourceCls.getMethod("getMethodName");
             resultStatus = cl.loadClass("org.junit.platform.engine.TestExecutionResult").getMethod("getStatus");
+            resultThrowable = cl.loadClass("org.junit.platform.engine.TestExecutionResult").getMethod("getThrowable");
             create = factory.getMethod("create");
             Method open = null;
             Method sessionGet = null;
@@ -969,9 +978,13 @@ public final class TestExecution {
             List<String> out = new ArrayList<>();
             for (Object f : (List<?>) getFailures.invoke(getSummary.invoke(summaryListener))) {
                 String display = String.valueOf(getDisplayName.invoke(failureIdentifier.invoke(f)));
-                out.add(className + "#" + display + " -> " + failureException.invoke(f));
+                out.add(failureLine(className, display, failureException.invoke(f)));
             }
             return out;
+        }
+
+        private static String failureLine(String className, String display, Object exception) {
+            return className + "#" + display + " -> " + exception;
         }
 
         /** What a plan holds, before anything ran. */
@@ -1015,8 +1028,8 @@ public final class TestExecution {
             }
         }
 
-        Recorder recorder(Index plan) {
-            return new Recorder(plan);
+        Recorder recorder(Index plan, String className) {
+            return new Recorder(plan, className);
         }
 
         /** The node of an identifier the index has, or a new one for it. */
@@ -1029,10 +1042,12 @@ public final class TestExecution {
         final class Recorder implements java.lang.reflect.InvocationHandler {
             final Object proxy;
             private final Index seen;
+            private final String className;
             volatile boolean started;
 
-            Recorder(Index plan) {
+            Recorder(Index plan, String className) {
                 this.seen = plan;
+                this.className = className;
                 this.proxy = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[] {execListenerIface}, this);
             }
 
@@ -1071,6 +1086,10 @@ public final class TestExecution {
                         Node node = nodeIn(seen, args[0]);
                         node.status = String.valueOf(resultStatus.invoke(args[1]));
                         if (TIMED && node.started) node.nanos = System.nanoTime() - node.startNs;
+                        if (TIMED && node.failed()) {
+                            Object thrown = ((java.util.Optional<?>) resultThrowable.invoke(args[1])).orElse(null);
+                            node.failure = failureLine(className, String.valueOf(getDisplayName.invoke(args[0])), thrown);
+                        }
                     }
                     default -> {
                         // reporting entries, file entries, plan finished
@@ -1095,6 +1114,8 @@ public final class TestExecution {
         boolean skipped;
         long startNs;
         long nanos;
+        /** Its line in the class's failures; only recorded for XML. */
+        String failure;
         /** SUCCESSFUL, ABORTED or FAILED once it finished. */
         String status;
         /** Set for nodes with a method or field source. */
@@ -1214,6 +1235,7 @@ public final class TestExecution {
         Outcome outcome(Set<String> covered, Set<String> matched) {
             int invocations = 0;
             long nanos = TIMED ? 0 : -1;
+            List<String> failures = new ArrayList<>();
             boolean failed = false;
             boolean passed = false;
             boolean aborted = false;
@@ -1227,6 +1249,7 @@ public final class TestExecution {
                     nanos += node.nanos;
                 }
                 failed |= node.failed();
+                if (node.failure != null) failures.add(node.failure);
                 passed |= node.test && "SUCCESSFUL".equals(node.status);
                 aborted |= "ABORTED".equals(node.status);
                 skipped |= node.skipped;
@@ -1235,10 +1258,11 @@ public final class TestExecution {
             for (Node up : ancestors(matched)) {
                 // @BeforeAll / @AfterAll / class initialization: the tests under it fail with it
                 failed |= up.failed();
+                if (up.failure != null) failures.add(up.failure);
                 aborted |= "ABORTED".equals(up.status);
                 skipped |= up.skipped;
             }
-            if (failed) return new Outcome(FAILED, invocations, nanos);
+            if (failed) return new Outcome(FAILED, invocations, nanos, failures);
             if (passed) return new Outcome(PASSED, invocations, nanos);
             if (aborted) return new Outcome(ABORTED, invocations, nanos);
             if (skipped) return new Outcome(SKIPPED, invocations, nanos);
@@ -1256,6 +1280,7 @@ public final class TestExecution {
         Outcome standInOutcome(Set<String> claimed) {
             int ran = 0;
             int standIns = 0;
+            List<String> failures = new ArrayList<>();
             boolean passed = false;
             boolean failed = false;
             boolean skipped = false;
@@ -1278,10 +1303,11 @@ public final class TestExecution {
                 if (node.test && node.started) standIns++;
                 passed |= node.test && "SUCCESSFUL".equals(node.status);
                 failed |= node.failed();
+                if (node.failure != null) failures.add(node.failure);
                 skipped |= node.skipped;
                 aborted |= "ABORTED".equals(node.status);
             }
-            if (failed) return new Outcome(FAILED, standIns);
+            if (failed) return new Outcome(FAILED, standIns, -1, failures);
             // Covered only if a test that stands in for it passed: one that only aborted proves nothing
             if (passed) return new Outcome(CLASS, standIns);
             // Nothing passed in its place: what replaced it aborted or is disabled, or an assumption in @BeforeAll stopped the class

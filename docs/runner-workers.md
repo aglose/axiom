@@ -11,9 +11,14 @@ axiom daemon-run --tests @selected.txt
 
 ## Compatibility checks
 
-Before dispatching a forked selection, Axiom checks each selected task's working directory, Java executable and release metadata, exported environment overrides, argument files, launcher switches, agents and test framework. An explicit toolchain must resolve to a readable JDK 17 or newer. When the manifest records the JDK release fingerprint, the worker checks that too. An older export that omits a Java executable uses the JVM running Axiom.
+A problem with one test task fails only that task's tests, and the failure says why. The other tasks run.
 
-Re-export if the JDK, arguments, or environment changed. A missing or inconsistent environment sidecar, a native agent, an unsupported framework such as TestNG or incomplete launch metadata stops the run. Use the full Gradle task named in the diagnostic, for example `gradle :prices:test`. These checks cover exported launch data. They cannot reproduce arbitrary Gradle plugin hooks, and the JVM still validates its own flags when it starts.
+- **Java version.** A task runs on the `java` its Gradle task uses. Workers need Java 17, so a task with an older toolchain, or with a `java` that is not on this machine, runs on the JDK that runs Axiom. A line on stderr says so. A JDK whose version cannot be read is used as it is.
+- **JVM arguments.** Flags that the worker's JVM does not know are ignored. Debug and native agents in the build's arguments, also those in an `@file`, are left out. Agents that you pass with `--worker-jvm-args` or `JAVA_TOOL_OPTIONS` are used. If the JVM refuses to start, the failure quotes its message.
+- **Environment.** A task with its own environment variables needs the `<manifest>.env` file from the same export. If it is missing, export again.
+- **TestNG.** TestNG tasks are refused. Run them with the Gradle command in the message, for example `gradle :prices:test`.
+
+These checks cover exported launch data. They cannot reproduce arbitrary Gradle plugin hooks.
 
 ## JUnit XML
 
@@ -23,7 +28,8 @@ Use a dedicated directory per job or lane. Publish `TEST-axiom-*.xml` even when 
 - Suite time sums class durations, including setup and teardown. It can exceed elapsed time with parallel workers. Each measured class also has a `.wallMs` property. Method timings are included when the engine reports events. A lone request without an individual timing can use its full class duration.
 - Aborted tests and disabled tests are skipped. Assertions produce failures. Worker crashes and missing results produce errors. Unmatched requests that fail the command appear in an additional Axiom suite.
 - Java standard output and error are captured separately, up to 64 KiB each per class. Truncated output is marked. Treat the resulting files as sensitive test logs.
-- Reporting, prewarming and AOT use forked workers. Omit `--in-process` with these flags.
+- A failed case has the messages of its own test, one line per failing invocation. A failure that belongs to no single test, such as a class that cannot be loaded, appears in each case it stopped.
+- Reporting and prewarming use forked workers. Omit `--in-process` with these flags.
 
 ## Single-use prewarmed workers
 
@@ -31,22 +37,7 @@ Use a dedicated directory per job or lane. Publish `TEST-axiom-*.xml` even when 
 
 The daemon checks the JDK, task, working directory, environment, JVM and SDK properties, ordered classpath and compiled resources before handing out an idle process. For local archives on Unix, the key includes device, inode, change time, modification time and size. Other files use content digests. Startup agents and environment JVM flags disable prewarming for that task. A failed request, changed export or `daemon-run --reload true` clears idle workers. Use reload after adding or removing classes. Comparing this mode to plain daemon requests can be misleading because small plain requests may run in-process.
 
-## JDK 25 Leyden experiment
-
-```sh
-axiom run --manifest classpaths.tsv --tests @selected.txt --threads 1 --aot-cache .axiom/aot --trace
-```
-
-The supported configuration uses JDK 25, normal forked workers, a runtime classpath made entirely of JARs, and exported `testClassesDirs` for discovery. Ordinary Gradle outputs often include directories. Those launches continue without AOT, as do heavy forks, agent-instrumented JVMs, tasks with environment overrides and JVMs with conflicting archive options.
-
-On a cache miss, a separate process trains by loading the runner and available framework classes. It never executes the selected tests. Axiom keys the archive by the JDK, task, arguments, worker code and ordered classpath contents. Keep the cache private and local, since it contains executable code. A new key requires new training. A training failure uses normal launch. The JVM's automatic AOT mode falls back when an archive is incompatible. Remove stale archives manually when reclaiming space.
-
-Both startup options are off by default. Include training, classpath verification, idle memory and the first request in local comparisons. The integration test exercises training, archive loading and a damaged archive with a real JDK 25 installation.
-
-```sh
-AXIOM_TEST_JDK25=/path/to/jdk-25 gradle :jvm:axiom-agent:test --tests dev.axiom.runner.WorkerAotTest
-gradle :jvm:axiom-agent:test --tests dev.axiom.runner.WorkerFeaturesTest
-```
+Prewarming is off by default. Include idle memory and the first request in local comparisons.
 
 ## Local smoke measurements
 
@@ -60,5 +51,3 @@ For the daemon comparison, both sides used one forked worker. Requests alternate
 | JDK 21, Robolectric 4.18.1, SDK 34, six paired requests after startup | 1,993 ms | 1,836 ms | 216.4 MB | 216.0 MB |
 
 The Robolectric fixture shuffled requests that changed preferences and system properties and left a daemon thread running with requests that checked clean preferences, properties, threads, SDK and Android resources. The final request checked clean state. Both modes passed. A separate JVM fixture checks static state isolation.
-
-For a single JDK 25 JUnit 4 method on a JAR-only classpath, the original command took 0.35 s and 81.6 MB. In the updated runner the default launch took 0.40 s and 82.5 MB, training plus the first run took 0.90 s and 106.1 MB, and a trained launch took 0.33 s and 86.5 MB. Training alone accounted for 565 ms. This small sample does not establish when training pays for itself.

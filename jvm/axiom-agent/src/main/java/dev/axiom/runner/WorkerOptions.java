@@ -3,9 +3,9 @@ package dev.axiom.runner;
 import java.nio.file.Path;
 import java.util.Map;
 
-/** Command-scoped so embedded runCli calls cannot turn on reporting or training in a later run. */
-record WorkerOptions(Path xml, Path cache, int prewarm, boolean allowUnmatched) {
-    static final WorkerOptions DEFAULT = new WorkerOptions(null, null, 0, false);
+/** Command-scoped so embedded runCli calls cannot turn on reporting or prewarming in a later run. */
+record WorkerOptions(Path xml, int prewarm, boolean allowUnmatched) {
+    static final WorkerOptions DEFAULT = new WorkerOptions(null, 0, false);
 
     static WorkerOptions parse(Map<String, String> flags, boolean daemon) {
         int prewarm = 0;
@@ -18,16 +18,16 @@ record WorkerOptions(Path xml, Path cache, int prewarm, boolean allowUnmatched) 
                 throw new IllegalArgumentException("--prewarm expects a positive worker count");
             }
         }
-        WorkerOptions options = new WorkerOptions(directory(flags, "junit-xml"), directory(flags, "aot-cache"),
-                prewarm, !daemon && flags.containsKey("allow-unmatched") && !flags.containsKey("strict-reconcile"));
+        WorkerOptions options = new WorkerOptions(directory(flags, "junit-xml"), prewarm,
+                !daemon && flags.containsKey("allow-unmatched") && !flags.containsKey("strict-reconcile"));
         if (options.needsForks() && flags.containsKey("in-process")) {
-            throw new IllegalArgumentException("Reporting, AOT and prewarming require forked workers. Remove --in-process.");
+            throw new IllegalArgumentException("--junit-xml and --prewarm need forked workers. Remove --in-process.");
         }
         return options;
     }
 
     boolean needsForks() {
-        return xml != null || cache != null || prewarm > 0;
+        return xml != null || prewarm > 0;
     }
 
     private static Path directory(Map<String, String> flags, String name) {

@@ -4110,7 +4110,6 @@ public final class AxiomMain {
             "  run      --manifest <classpaths.tsv> [flags]",
             "      --junit-xml <dir>           per-task XML for run or daemon",
             "      --prewarm <n>               daemon only, single-use forked workers",
-            "      --aot-cache <dir>           JDK 25 JAR-only workers, first invocation trains",
             "      --tests <ALL|@file|id,id>   what to run (default ALL: every test of --golden)",
             "      --golden <golden.axg>       test durations for balancing, and the list behind ALL",
             "      --lane <all|fast|heavy>     all (default); heavy: only tests of heavy (ArchUnit) classes;",

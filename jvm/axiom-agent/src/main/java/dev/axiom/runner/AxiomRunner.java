@@ -2649,21 +2649,7 @@ public final class AxiomRunner {
             RunSummary s;
             if (useForkedPool) {
                 List<ModuleClasspath> rows = byModule.keySet().stream().map(classpaths::get).toList();
-                try {
-                    launcher.prepare(rows);
-                } catch (WorkerPreflight.UnreadableArgs failure) {
-                    // Keep the launch-failure contract for an unreadable build argument file.
-                    int failed = 0;
-                    List<String> failures = new ArrayList<>();
-                    for (var entry : byModule.entrySet()) {
-                        String reason = failure.getMessage();
-                        if (xml != null) xml.error(entry.getKey(), entry.getValue(), reason);
-                        for (TestSpec spec : entry.getValue()) rec.reported(spec.id(), TestExecution.FAILED, 0, reason);
-                        failed += entry.getValue().size();
-                        failures.add(entry.getKey() + " -> [" + ForkedRun.DID_NOT_RUN_NO_JVM + "] " + reason);
-                    }
-                    return new RunSummary(testIds.size(), 0, failed, 0, 0, 0, failures).withReconciliation(rec.report());
-                }
+                launcher.prepare(rows);
                 s = new ForkedRun(classpaths, classIndex, threads, executor, launcher, rec, xml)
                         .run(byModule, testIds.size(), tStart);
                 launcher.afterRun(rows, s.failed() == 0);

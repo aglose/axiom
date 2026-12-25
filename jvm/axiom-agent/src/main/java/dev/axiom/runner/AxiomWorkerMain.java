@@ -30,7 +30,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * coordinator: RUN_CHUNK \t base64(test ids, one per line) [\t PEAK_HEAP]
  * worker:      AXIOM_DONE \t base64(one line per class:
  *                  class \t passed \t failed \t base64(failures) \t base64(notes) \t stats
- *                  \t base64(outcomes) \t skipped [\t base64(stdout) \t base64(stderr) \t elapsed nanos CSV])
+ *                  \t base64(outcomes) \t skipped [\t base64(stdout) \t base64(stderr) \t elapsed nanos CSV
+ *                  \t base64(failures of the test) CSV])
  * </pre>
  * {@code outcomes} has one line per requested test of the class, {@code kind \t invocations \t id}
  * (see {@link TestExecution.Outcome}); the id comes last because a test name may hold a tab.
@@ -96,10 +97,7 @@ public final class AxiomWorkerMain {
         // The name of the thread Gradle runs tests on; it shows up in logs, thread dumps and
         // the occasional assertion
         Thread.currentThread().setName("Test worker");
-        if (args.length > 0) {
-            preload();
-            if ("--train".equals(args[0])) return;
-        }
+        if (args.length > 0) preload();
         boolean xml = Boolean.getBoolean("axiom.worker.xml");
         PrintStream log = System.err;
         PrintStream protoOut = System.out;
@@ -168,6 +166,10 @@ public final class AxiomWorkerMain {
                 if (xml) {
                     reply.append('\t').append(b64(stdout.text())).append('\t').append(b64(stderr.text())).append('\t');
                     for (TestExecution.Outcome outcome : r.outcomes()) reply.append(outcome.nanos()).append(',');
+                    reply.append('\t');
+                    for (TestExecution.Outcome outcome : r.outcomes()) {
+                        reply.append(b64(String.join("\n", flatten(outcome.failures())))).append(',');
+                    }
                 }
             }
             // Leading newline prevents native/JNI output lacking a trailing '\n' from prefixing the reply

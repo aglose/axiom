@@ -39,7 +39,7 @@ final class WorkerKey {
 
     // An idle worker is local to this process. On Unix a write changes inode ctime even if
     // mtime is restored. Avoid streaming hundreds of MB of dependencies for every daemon RPC.
-    // For a persisted AOT archive, or filesystems without ctime, always digest the full bytes.
+    // Filesystems without ctime digest the full bytes.
     private void localArchive(Path file) throws IOException {
         try {
             var attrs = Files.readAttributes(file, "unix:dev,ino,ctime,lastModifiedTime,size");
@@ -50,7 +50,7 @@ final class WorkerKey {
         }
     }
 
-    static String compute(ModuleClasspath row, String java, List<String> args, Path worker) throws IOException {
+    static String compute(ModuleClasspath row, String java, List<String> args) throws IOException {
         WorkerKey key = new WorkerKey();
         Path binary = Path.of(java).toRealPath();
         key.file(binary);
@@ -70,10 +70,9 @@ final class WorkerKey {
                         if (Files.isRegularFile(file)) key.file(file);
                     }
                 }
-            } else if (worker == null && path.endsWith(".jar")) key.localArchive(root);
+            } else if (path.endsWith(".jar")) key.localArchive(root);
             else key.file(root);
         }
-        if (worker != null) key.file(worker);
         return HexFormat.of().formatHex(key.digest.digest());
     }
 }

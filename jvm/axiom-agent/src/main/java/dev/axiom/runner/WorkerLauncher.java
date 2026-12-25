@@ -18,6 +18,7 @@ import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarEntry;
@@ -35,7 +36,7 @@ import java.util.jar.JarFile;
  * loading the classpath through a {@code URLClassLoader} inside a shared JVM: the JDK resolves
  * relative paths against the directory the process was started in.
  *
- * <p>The only thing added to the classpath is a directory (or an AOT-only JAR) with the three worker classes
+ * <p>The only thing added to the classpath is a directory with the three worker classes
  * ({@link AxiomWorkerMain}, {@link TestExecution}, {@code junit4.Junit4ClassRun}), last, so
  * the rest of Axiom (the agent, its relocated ASM, its JUnit Platform listener registration)
  * never becomes visible to tests.
@@ -62,7 +63,7 @@ final class WorkerLauncher implements AutoCloseable {
     final JvmStats stats = new JvmStats();
     final WorkerOptions options;
     private final PrewarmPool prewarm;
-    private final WorkerAot aot;
+    private final Map<String, String> javaByExecutable = new ConcurrentHashMap<>();
     private Path runDir;
     private Path workerClasses;
 
@@ -72,7 +73,6 @@ final class WorkerLauncher implements AutoCloseable {
 
     WorkerLauncher(WorkerOptions options, int threads) {
         this.options = options;
-        this.aot = options.cache() == null ? null : new WorkerAot(options.cache());
         this.prewarm = options.prewarm() == 0 ? null : new PrewarmPool(this, Math.min(threads, options.prewarm()));
         this.extraJvmArgs = splitArgs(System.getProperty("axiom.worker.jvmargs", ""));
         this.trace = Boolean.getBoolean("axiom.runner.trace");
@@ -176,6 +176,8 @@ final class WorkerLauncher implements AutoCloseable {
      */
     List<String> jvmArgs(AxiomRunner.ModuleClasspath row, String heap, int workerId, Kind kind) {
         List<String> args = new ArrayList<>();
+        // A flag of another JDK version in the build's arguments must not stop the worker from starting
+        args.add("-XX:+IgnoreUnrecognizedVMOptions");
         for (Map.Entry<String, String> e : row.systemProperties().entrySet()) {
             args.add("-D" + e.getKey() + "=" + e.getValue());
         }
@@ -269,7 +271,7 @@ final class WorkerLauncher implements AutoCloseable {
         return out;
     }
 
-    static boolean isDropped(String arg) {
+    private static boolean isDropped(String arg) {
         for (String prefix : DROPPED_ARG_PREFIXES) {
             if (arg.startsWith(prefix)) return true;
         }
@@ -352,13 +354,33 @@ final class WorkerLauncher implements AutoCloseable {
         }
     }
 
+    /**
+     * The java binary for a row: the one the Gradle task launches (its toolchain) when the
+     * manifest names it and it can run the worker classes, otherwise this JVM's.
+     */
     String javaFor(AxiomRunner.ModuleClasspath row) {
         String wanted = row.launch().javaExecutable();
-        return wanted == null || wanted.isBlank() ? defaultJava : wanted;
+        if (wanted == null || wanted.isBlank()) return defaultJava;
+        return javaByExecutable.computeIfAbsent(wanted, exe -> {
+            Path bin = Path.of(exe);
+            if (!Files.isRegularFile(bin) || !Files.isExecutable(bin)) {
+                System.err.printf("[axiom-runner] %s cannot be run on this machine: its tests run on %s instead%n",
+                        exe, defaultJava);
+                return defaultJava;
+            }
+            int feature = javaFeatureVersion(bin);
+            // The worker classes are compiled for Java 17
+            if (feature > 0 && feature < 17) {
+                System.err.printf(
+                        "[axiom-runner] %s is Java %d, older than the 17 the worker needs: its tests run on %s instead%n",
+                        exe, feature, defaultJava);
+                return defaultJava;
+            }
+            return exe;
+        });
     }
 
-    void prepare(List<AxiomRunner.ModuleClasspath> rows) throws IOException {
-        for (var row : rows) WorkerPreflight.check(row, javaFor(row), extraJvmArgs);
+    void prepare(List<AxiomRunner.ModuleClasspath> rows) {
         if (prewarm != null) prewarm.restrict(rows);
     }
 
@@ -499,10 +521,8 @@ final class WorkerLauncher implements AutoCloseable {
         // An argument file that is still here goes on the command line, where the launcher reads it or names it in its error
         for (String a : jvmArgs(row, heap, id, kind)) (a.startsWith("@") ? command : args).add(a);
         if (options.xml() != null) args.add("-Daxiom.worker.xml=true");
-        Path classes = workerClasses();
-        if (aot != null && kind == Kind.NORMAL) classes = aot.configure(row, javaFor(row), args, classes, runDir());
         args.add("-cp");
-        args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + classes);
+        args.add(String.join(File.pathSeparator, row.rawEntries()) + File.pathSeparator + workerClasses());
         args.add("dev.axiom.runner.AxiomWorkerMain");
         if (warm) args.add("--prewarm");
         // The classpath of an Android module is far longer than a command line may be. `axiom phase`
