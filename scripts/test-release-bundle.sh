@@ -177,8 +177,8 @@ version() {
   mkdir -p crates/axiom-cli/src scripts website/pages .github/workflows
   if [[ ! -f action.yml ]]; then
     cp "$source_root"/scripts/{check-distribution.py,release-bundle.sh} scripts/
-    cp "$source_root"/README.md .
   fi
+  sed -E "s/(uses: aglose\/axiom[^@ ]*@)v.*$/\\1v$1/" "$source_root/README.md" > README.md
   echo "version = \"$1\"" > crates/axiom-cli/Cargo.toml
   grep '^description =' "$source_root/crates/axiom-cli/Cargo.toml" >> crates/axiom-cli/Cargo.toml
   grep -q '  desc ' Formula/axiom.rb || grep '  desc ' "$source_root/Formula/axiom.rb" >> Formula/axiom.rb
@@ -203,6 +203,9 @@ for old in 'uses: aglose\/axiom@' ' version: ' 'EXPECTED: '; do
   fails "a promotion with another release in '$old'" python3 scripts/check-distribution.py
   git checkout -q .github/workflows/promote.yml
 done
+sed 's/promote.yml@v9.9.8$/promote.yml@v9.9.7/' README.md > half && mv half README.md
+fails "a README example with another release" python3 scripts/check-distribution.py
+git checkout -q README.md
 echo 'Measured on v@VERSION@' > website/pages/benchmarks.md
 fails "moving benchmark label" python3 scripts/check-distribution.py
 echo '100% sound' > website/pages/benchmarks.md
