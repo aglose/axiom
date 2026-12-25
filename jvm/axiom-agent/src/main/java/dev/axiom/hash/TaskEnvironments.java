@@ -1190,10 +1190,7 @@ public final class TaskEnvironments {
             SelectionProfile profile) {
         if (profile != null) profile.taskClassesDirs.incrementAndGet();
         try {
-            List<Path> files;
-            try (Stream<Path> walk = Files.walk(dir)) {
-                files = walk.filter(Files::isRegularFile).sorted().toList();
-            }
+            List<Path> files = filesBelow(dir);
             MessageDigest md = sha256();
             MessageDigest supMd = sha256();
             MessageDigest cbytesMd = sha256();
@@ -1221,7 +1218,7 @@ public final class TaskEnvironments {
                         h = precomputed;
                         looseReuses++;
                     } else {
-                        h = sha256Hex16(Files.readAllBytes(f));
+                        h = sha256Hex16(contentOf(f));
                         looseFallbacks++;
                     }
                     Set<String> tracked = looseClassByteHashes.get(internalName);
@@ -1233,7 +1230,7 @@ public final class TaskEnvironments {
                     updateField(cbytesMd, "CBYTES", h);
                     continue;
                 }
-                byte[] bytes = Files.readAllBytes(f);
+                byte[] bytes = contentOf(f);
                 updateField(md, "SUP", rel);
                 updateLenPrefixed(md, bytes);
                 updateField(supMd, "SUP", rel);
@@ -1335,16 +1332,13 @@ public final class TaskEnvironments {
      */
     private static String hashResourceDir(Path dir) {
         try {
-            List<Path> files;
-            try (Stream<Path> walk = Files.walk(dir)) {
-                files = walk.filter(Files::isRegularFile).sorted().toList();
-            }
+            List<Path> files = filesBelow(dir);
             MessageDigest md = sha256();
             for (Path f : files) {
                 String rel = dir.relativize(f).toString().replace('\\', '/');
                 if (rel.startsWith("META-INF/") && rel.endsWith(".kotlin_module")) continue;
                 updateField(md, "RES", rel);
-                updateLenPrefixed(md, Files.readAllBytes(f));
+                updateLenPrefixed(md, contentOf(f));
             }
             return hex16(md.digest());
         } catch (IOException e) {
@@ -1410,16 +1404,13 @@ public final class TaskEnvironments {
             }
             // Also hash any sibling files in configDir (e.g. junit-platform.properties placed
             // alongside com/android/tools/test_config.properties in a shared resource directory).
-            List<Path> siblings;
-            try (Stream<Path> walk = Files.walk(configDir)) {
-                siblings = walk.filter(Files::isRegularFile).sorted().toList();
-            }
+            List<Path> siblings = filesBelow(configDir);
             for (Path f : siblings) {
                 String rel = configDir.relativize(f).toString().replace('\\', '/');
                 if ("com/android/tools/test_config.properties".equals(rel)) continue;
                 if (rel.startsWith("META-INF/") && rel.endsWith(".kotlin_module")) continue;
                 updateField(cfgMd, "siblingRes", rel);
-                updateLenPrefixed(cfgMd, Files.readAllBytes(f));
+                updateLenPrefixed(cfgMd, contentOf(f));
             }
         } catch (IOException e) {
             updateField(cfgMd, "err", e.getClass().getName());
@@ -1576,16 +1567,34 @@ public final class TaskEnvironments {
         return hexFull(md.digest());
     }
 
-    private static String hashDirectory(Path dir) throws IOException {
-        List<Path> files;
+    /**
+     * The files below {@code dir}, and the links that lead to no file. The walk does not enter a linked
+     * directory, but a class loader finds the files in it, so at least the link has to count.
+     */
+    private static List<Path> filesBelow(Path dir) throws IOException {
         try (Stream<Path> walk = Files.walk(dir)) {
-            files = walk.filter(Files::isRegularFile).sorted().toList();
+            return walk.filter(p -> Files.isRegularFile(p) || Files.isSymbolicLink(p)).sorted().toList();
         }
+    }
+
+    private static byte[] contentOf(Path file) throws IOException {
+        try {
+            return Files.readAllBytes(file);
+        } catch (IOException e) {
+            if (Files.isSymbolicLink(file) && !Files.isRegularFile(file)) return LINK_TO_NO_FILE;
+            throw e;
+        }
+    }
+
+    private static final byte[] LINK_TO_NO_FILE = "\0link".getBytes(StandardCharsets.UTF_8);
+
+    private static String hashDirectory(Path dir) throws IOException {
+        List<Path> files = filesBelow(dir);
         MessageDigest md = sha256();
         for (Path f : files) {
             String rel = dir.relativize(f).toString().replace('\\', '/');
             updateLenPrefixed(md, rel);
-            updateLenPrefixed(md, Files.readAllBytes(f));
+            updateLenPrefixed(md, contentOf(f));
         }
         return hex16(md.digest());
     }
@@ -1792,7 +1801,7 @@ public final class TaskEnvironments {
         return "path:" + normalizeRepoText(javaExecutable, repoPrefixes);
     }
 
-    private static final String JAVA_AGENT = "-javaagent:";
+    private static final String JAVA_AGENT = AxiomProbes.JAVA_AGENT;
     /** Arguments that name a file of more options. An {@code @file} is only here if it could not be expanded. */
     private static final List<String> OPTION_FILES = List.of("@", "-XX:VMOptionsFile=", "-XX:Flags=");
 

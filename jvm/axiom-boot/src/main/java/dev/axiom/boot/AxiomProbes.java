@@ -1375,7 +1375,7 @@ public final class AxiomProbes {
      * {@code Class/ClassLoader.getResource*(name)}; {@code receiver} is the {@code Class} or
      * {@code ClassLoader} the call was made on, or null for {@code ClassLoader.getSystemResource*}.
      * A resource that is not found on the JVM's own class path is recorded with the name of that class
-     * path ({@link #ABSENT}): with a manifest, {@code axiom snapshot} can watch it. Any other loader may
+     * path and the JVM's options ({@link #ABSENT}): with a manifest, {@code axiom snapshot} can watch it. Any other loader may
      * look anywhere, so the lookup is a taint (Android's own optional data excepted,
      * {@link #isFrameworkOnlyResource}).
      * Custom {@link ClassLoader} overrides are conservatively tainted without re-invoking the loader
@@ -1446,23 +1446,51 @@ public final class AxiomProbes {
 
     /** Before the {@link #classPathDigest} in the third field of a lookup that found nothing. */
     public static final String ABSENT = "absent:";
-    /** Between the name of a witness file and a digest: the class path with that digest, one entry per line. */
+    /**
+     * Between the name of a witness file and a digest: how the JVM with that digest was started. First
+     * its class path, one entry per line, then {@link #JVM_OPTIONS}, then its options.
+     */
     public static final String CLASSPATH_SUFFIX = ".classpath-";
+    /** The line between the class path and the options. */
+    public static final String JVM_OPTIONS = "--";
     /** As the JVM was started: tests can set the property. */
-    private static final String CLASS_PATH = classPath();
+    private static final String CLASS_PATH = System.getProperty("java.class.path", "");
+    /** Null until a lookup needs it, because reading the options loads the management classes. */
+    private static volatile String jvmStart;
     private static volatile String classPathDigest;
 
-    private static String classPath() {
+    private static String jvmStart() {
         StringBuilder out = new StringBuilder();
-        for (String entry : System.getProperty("java.class.path", "").split(java.io.File.pathSeparator, -1)) {
+        for (String entry : CLASS_PATH.split(java.io.File.pathSeparator, -1)) {
             out.append(encodeField(new java.io.File(entry).getAbsolutePath())).append('\n');
+        }
+        out.append(JVM_OPTIONS).append('\n');
+        // What the JVM parsed: with JAVA_TOOL_OPTIONS and the like, and the options in files instead of their names
+        for (String option : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+            out.append(encodeField(withoutValue(option))).append('\n');
         }
         return out.toString();
     }
 
+    /** Values can be secret, and differ between the JVMs of one task. The jar of an agent is not a value. */
+    public static String withoutValue(String option) {
+        int eq = option.indexOf('=');
+        String name = eq < 0 ? option : option.substring(0, eq + 1);
+        if (!name.startsWith(JAVA_AGENT)) return name;
+        String jar = name.substring(JAVA_AGENT.length(), eq < 0 ? name.length() : eq);
+        return JAVA_AGENT + new java.io.File(jar).getAbsolutePath() + (eq < 0 ? "" : "=");
+    }
+
+    public static final String JAVA_AGENT = "-javaagent:";
+
     private static String classPathDigest() throws java.security.NoSuchAlgorithmException {
         String digest = classPathDigest;
-        if (digest == null) classPathDigest = digest = sha256Hex(CLASS_PATH.getBytes(StandardCharsets.UTF_8));
+        if (digest == null) {
+            String start = jvmStart();
+            digest = sha256Hex(start.getBytes(StandardCharsets.UTF_8));
+            jvmStart = start;
+            classPathDigest = digest;
+        }
         return digest;
     }
 
@@ -2565,7 +2593,7 @@ public final class AxiomProbes {
                 String digest = classPathDigest;
                 if (digest != null) {
                     Path list = Path.of(out + CLASSPATH_SUFFIX + digest);
-                    if (!java.nio.file.Files.exists(list)) append(list, CLASS_PATH);
+                    if (!java.nio.file.Files.exists(list)) append(list, jvmStart);
                 }
                 append(out, sb.toString());
             } catch (IOException e) {
