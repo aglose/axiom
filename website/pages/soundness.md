@@ -1,16 +1,20 @@
 ---
-title: Soundness Proof
+title: Selection Model & Limits
 ---
 
-# Soundness Proof
+# Selection Model & Limits
 
-Speed without reliability breaks trust on `main`. Axiom is designed around a single non-negotiable invariant:
+Axiom makes the same selection from the same recorded inputs. A record can be incomplete. If a dependency was never observed, a change to it can leave a failing test out of the selection.
 
-> **Zero False Negatives:** Every test that would fail when running the full suite on a PR **must** be included in Axiom's selected set (`ActualFailures ∩ AxiomSkipped = ∅`).
+- **File access.** Recording covers specific calls. Reads through `Scanner(File)` and `RandomAccessFile`, directory listings, `Files.walk` and `File.exists()` can escape tracking.
+- **Reflection and generated code.** An interface annotation read through a dynamic proxy may change without a recorded dependency changing.
+- **Test discovery.** Check every expected task and test against independent Gradle results. Unrecorded tests can be missing from both selection and verification. Keep unsupported engines and custom tasks on full runs.
 
-## 1. 50-Mutation Real-World Ground-Truth Audit (`v@VERSION@`)
+See [rollout guidance](#4-honest-limitations--recommended-rollout) for additional boundaries. The audits below describe the changes and suites tested.
 
-To verify deterministic reliability beyond unit tests, we injected **50 real business-logic bytecode mutations** round-robin across **all 9 HomeSafe modules** (`atlas`, `car3d`, `charging`, `fake-frigate`, `finance`, `fitness`, `packages`, `shared`, `weather`).
+## 1. HomeSafe mutation audit (`v0.1.1`)
+
+The [original audit](https://github.com/aglose/axiom/blob/main/docs/BENCHMARKS.md) applied 50 individual bytecode mutations across nine modules.
 
 Mutations covered forward conditional branch inversions (`BRANCH_FLIP`), arithmetic operator flips (`ARITH_FLIP`), numeric & string constant mutations (`CONST_INT`/`CONST_STR`), and `<clinit>` static initializers. For **every single mutation**, we mounted the mutated bytecode ahead of `classes.jar` and executed **both** `axiom select` and the **entire 3,679-test suite** (zero shortcuts):
 
@@ -23,9 +27,9 @@ Mutations covered forward conditional branch inversions (`BRANCH_FLIP`), arithme
 | **Failures caught by Axiom (Recall)** | **499 / 499 (`100.00%`)** |
 | **False Negatives (`ActualFailures ∩ AxiomSkipped`)** | **0** |
 | **Avg suite skipped (all / killing mutations)** | **99.0% / 98.8%** |
-| **Sealed witness rate (`v@VERSION@`)** | **99.7%** (`3,667` sealed, `12` `[UNSEALED]`) |
+| **Sealed witness rate (`v0.1.1`)** | **99.7%** (`3,667` sealed, `12` `[UNSEALED]`) |
 
-### Selected Real-Bug Precision Results (out of 3,679 Tests)
+### Examples from the mutation audit (out of 3,679 Tests)
 
 | Module | Mutated Method | Mutation | Actual Failed | Axiom Selected | Suite Skipped | Missed |
 |---|---|---|---|---|---|---|
@@ -65,9 +69,9 @@ What it does not show:
 
 ---
 
-## 3. 12-Class Automated Adversarial Soundness Suite
+## 3. Automated regression tests
 
-Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java) in CI covering 12 classic test-selection failure modes:
+CI runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java) in CI covering 12 classic test-selection failure modes:
 
 1. **Private method body mutation** → selects only callers of that exact `M:` atom.
 2. **Compile-time `const val` inlining** → catches mutated caller bytecode `LDC` and `SFIELDS`.
@@ -79,7 +83,7 @@ Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom
 8. **Dynamic reflection** → `Class.forName(name)` records `H:<class>` for the named class; `ServiceLoader.load` records the service's registration files (`RES:`) and registered repository classes (`SVC:`), and stays `[UNSEALED]`, never skipped, when a registration file was generated.
 9. **Cached `<clinit>` across tests in the same JVM** → `GETSTATIC` records `H:<owner>` (which folds `<clinit>`), so a second test in the same worker JVM still re-runs when `<clinit>` changes. What the initializer *called* is recorded against the class too, see below.
 10. **Newly added or renamed `@Test` methods** → automatically discovered via `TDECL:` (`NEW_TEST`).
-11. **Classpath resources and file reads** → recorded as `RES:<name>` / `FILE:<repo path>` and re-hashed from source at `select`; a lookup that cannot be tracked (outside the repository, build output only, not found) and `System.getenv` taint `[UNSEALED]`, never skipped.
+11. **Supported classpath resources and file reads** → recorded as `RES:<name>` / `FILE:<repo path>` and re-hashed from source at `select`; a lookup that cannot be tracked (outside the repository, build output only, not found) and `System.getenv` taint `[UNSEALED]`, never skipped.
 12. **Binary/JSON asset edits (`assets/`, `res/raw/`)** → invalidates `ENV:robolectric` without touching pure JVM tests.
 
 ### Values computed once and read by later tests
@@ -91,7 +95,7 @@ Every commit runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom
 - **`by lazy`** → a later reader gets what the initializer ran, per lazy instance.
 - **Memoized statics** → a reader inherits the witness of the test (or fixture) that wrote the field.
 - **Not knowable** → overlapping tests, a finish without a start, and an initializer still running when a test ended leave the affected tests `[UNSEALED]`.
-- **Held anywhere else** (a map a singleton holds, a library's cache, a system property, a field set through reflection) → by default (`-Daxiom.isolation=class`) a new test JVM starts every few test classes while witnesses are recorded (4, or `-Daxiom.classesPerJvm`), and every witness holds everything that ran before it in that JVM. A value can only come from code that ran there, so it is in the witness whichever way it is held.
+- **Held anywhere else** (a map a singleton holds, a library's cache, a system property, a field set through reflection) → by default (`-Daxiom.isolation=class`) a new test JVM starts every few test classes while witnesses are recorded (4, or `-Daxiom.classesPerJvm`), and every witness holds everything that ran before it in that JVM. This can also cause extra tests to run.
 
 `axiom audit` measures this on your own repository: it runs a sample of tests each alone in a fresh JVM and reports code a test ran that its recorded witness lacks (see the [CLI reference](cli-reference.md)). On HomeSafe, of 120 sampled tests it reports 118 for witnesses recorded by v0.3.5, 3 for witnesses recorded in a shared JVM (`-Daxiom.isolation=jvm`; generated `kotlinx.serialization` code whose result the library caches) and 0 with one JVM per test class.
 
@@ -101,12 +105,12 @@ Before switching any internal repository from Shadow Mode to Enforcement Mode, k
 
 - **Stage-1 custom binary Gradle convention plugins:** Static `build.gradle.kts` scanning cannot see hidden `implementation(project(...))` dependencies injected exclusively inside compiled binary convention plugins. Verify with `axiom composites` or export Gradle's resolved project graph for Stage-1 if your repo uses heavy binary plugins.
 - **Paths a test takes only on some schedules:** a witness holds what one run executed. The lambdas and classes a method creates are added whatever ran, but what they call, and a branch taken only when a poll loop is not satisfied at once, are in it only if that run took them. Snapshot a directory that holds the witnesses of several captures (or of `axiom audit`'s `witness/` folder) to union them.
-- **State outside the test JVM:** a file another test class wrote under `java.io.tmpdir` (reads there are not recorded), a database or server outside the JVM, a device. That covers state inside the JVM only.
+- **State outside the test JVM:** a file another test class wrote under `java.io.tmpdir` (reads there are not recorded), a database or server outside the JVM, a device.
 - **With `-Daxiom.isolation=jvm`:** state that outlives a test and is not a static field or a `kotlin.Lazy` (an entry added to a map or pool held by a singleton, a value cached inside a library Axiom does not instrument, state read through reflection) is not followed. Run `axiom audit` before relying on that mode.
 - **Library code is tracked by jar, not by method:** when the capture has a manifest, downloaded jars get no method probes. A changed jar selects every test of the tasks that have it on their classpath, as before. `axiom snapshot` needs the same `--manifest`; without it these tests stay unsealed.
 - **Source positions are not code:** line numbers, Kotlin's `SourceDebugExtension` and `DebugMetadata`, and the Compose compiler's `FunctionKeyMeta`, source information and trace names are left out of the hashes, because every line added above them changes them. A test that asserts on a line number in a stack trace, or on Compose's own tooling data, is not selected when only those move.
 - **Tests that run in parallel inside one JVM** (`junit.jupiter.execution.parallel.enabled`) cannot be told apart and are never skipped.
 - **Flaky or order-dependent tests in the target repo:** Axiom's selection is deterministic, but tests with unguarded mutable global state can behave differently in isolation than in full-suite order.
 
-!!! tip "Zero-Risk Production Rollout"
-    Run Axiom in **Shadow Mode** (`axiom verify`) alongside your existing CI for 1–2 weeks. Assert **`0` soundness violations across 100+ real PRs** before enabling skipping on PRs, and keep `axiom merge-check` / nightly full-suite sweeps as your defense-in-depth safety net.
+!!! tip "Check selection in your own builds"
+    Run the full suite in CI and compare its outcomes with Axiom’s selection. Use `axiom verify` to flag missed failures in recorded results and reconcile the inventory with Gradle’s reports. Keep independent nightly or post-merge full runs even after enabling PR selection.
