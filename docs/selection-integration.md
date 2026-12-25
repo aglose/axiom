@@ -48,7 +48,7 @@ python3 scripts/shard-tests.py join "${common[@]}" --selected selected --results
 
 | Roadmap items | Evidence | Remaining boundary |
 | --- | --- | --- |
-| 01–05, 15 | Gradle 8.14.2 TestKit builds, independent counts, nested and parameterized tests, dynamic cases, variant and composite task scope, filters, XML, HTML, listeners and JaCoCo. Real failing TestNG, Spock and Kotest fixtures refused export. | Check the actual Android variants and task graph before enabling a suite. |
+| 01–05, 15 | Gradle 8.14.2 TestKit builds, independent counts, nested and parameterized tests, dynamic cases, variant and composite task scope, filters, XML, HTML, listeners and JaCoCo. Real failing TestNG, Spock and Kotest fixtures were left out of the export with a warning and ran in full under the filter. | Check the actual Android variants and task graph before enabling a suite. |
 | 06–10 | Failed instrumentation before and during tests, proxy annotation changes, external library proxy, directory and file changes, shared temporary input, old and truncated stores, deleted tests and wrong delta parents. | The recorder sees instrumented operations. Unobserved native and external effects still need independent tests. |
 | 11–14, 18, 20 | Package and pin checks, two PR bases, artifact swaps and stale metadata, action fallback, exact parent misses, concurrent seeds, interrupted publication, corrupt cache recovery and a static site build. | Unsigned attestations require protected workflow provenance. A local file alone cannot establish trust. |
 | 16–17, 32, 37 | Direct and daemon XML, CI parser, worker failure and isolation, JDK 17 and 21, JDK 25 AOT load and damage. | Older JDK rejection used a release-file fixture. Warm worker measurements are local. |

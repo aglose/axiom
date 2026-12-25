@@ -33,7 +33,7 @@ dependencies {
     // Fixture-only: real JaCoCo offline instrumentation for off-classpath vs runtime coverage regression tests
     testImplementation("org.jacoco:org.jacoco.core:0.8.14")
     testImplementation("org.jacoco:org.jacoco.agent:0.8.14:runtime")
-    // The init scripts under gradle/ run in nested builds of generated projects (ExportInitScriptTest)
+    // The init scripts under gradle/ run in nested builds of generated projects (ExportInitScriptTest, FilterInitScriptTest)
     testImplementation(gradleTestKit())
 }
 
@@ -102,7 +102,7 @@ val lanes: List<List<String>> = listOf(
     listOf("dev.axiom.hash.NarrowingSoundnessOracleTest"),
     listOf("dev.axiom.runner.RunTimelineTest", "dev.axiom.runner.V034RunnerRegressionTest"),
     listOf("dev.axiom.agent.JacocoAgentOrderTest"),
-    listOf("dev.axiom.ExportInitScriptTest"),
+    listOf("dev.axiom.ExportInitScriptTest", "dev.axiom.FilterInitScriptTest"),
     listOf(
         "dev.axiom.hash.ProactiveSelectivityRegressionTest", "dev.axiom.hash.KotlinRemovalTest",
         "dev.axiom.runner.MockitoMisuseTest",

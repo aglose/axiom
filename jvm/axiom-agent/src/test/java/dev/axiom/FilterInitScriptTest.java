@@ -1,0 +1,327 @@
+package dev.axiom;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.TreeSet;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.gradle.testkit.runner.BuildResult;
+import org.gradle.testkit.runner.GradleRunner;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * What {@code axiom-filter.init.gradle.kts} runs in a real (nested) Gradle build, and which of the
+ * same modules {@code axiom-export.init.gradle.kts} exports. All tests share one project.
+ */
+class FilterInitScriptTest {
+
+    /** Names a JUnit Platform engine Axiom does not know. Its only test fails with -Pseed. */
+    private static final String ENGINE = """
+            package fixture;
+            import org.junit.platform.engine.*;
+            import org.junit.platform.engine.support.descriptor.*;
+            public class RowEngine implements TestEngine {
+                public String getId() { return "rows"; }
+                public TestDescriptor discover(EngineDiscoveryRequest request, UniqueId id) {
+                    var root = new EngineDescriptor(id, "rows");
+                    root.addChild(new AbstractTestDescriptor(id.append("row", "one"), "one", ClassSource.from(RowEngine.class)) {
+                        public Type getType() { return Type.TEST; }
+                    });
+                    return root;
+                }
+                public void execute(ExecutionRequest request) {
+                    var listener = request.getEngineExecutionListener();
+                    var root = request.getRootTestDescriptor();
+                    listener.executionStarted(root);
+                    for (var row : root.getChildren()) {
+                        listener.executionStarted(row);
+                        listener.executionFinished(row, Boolean.getBoolean("seed")
+                                ? TestExecutionResult.failed(new AssertionError("seeded-row-failure"))
+                                : TestExecutionResult.successful());
+                    }
+                    listener.executionFinished(root, TestExecutionResult.successful());
+                }
+            }
+            """;
+
+    @TempDir static Path tmp;
+    private static Path project;
+
+    @Test
+    void aSelectedNestedTestRunsAndItsFailureFailsTheBuild() throws Exception {
+        // JUnit 4 runs a static nested class on its own. Jupiter reaches @Nested classes through the
+        // outer class, also when the build excludes their class files.
+        BuildResult four = filtered("-Pseed", ":rates:test", ":rates\tfixture.PriceListTest$RowsTest#row").buildAndFail();
+        assertTrue(four.getOutput().contains("RowsTest > row FAILED"), four.getOutput());
+        assertEquals(List.of("fixture.PriceListTest$RowsTest#row"), ran("rates"));
+
+        BuildResult five = filtered("-Pseed", ":rates:test", ":rates:test\tfixture.RateTableTest$Discounts$Seasonal#winter")
+                .buildAndFail();
+        assertTrue(five.getOutput().contains("winter() FAILED"), five.getOutput());
+        assertEquals(List.of("fixture.RateTableTest$Discounts$Seasonal#winter"), ran("rates"));
+
+        // A unique id names the outer class, and must reach the nested ones too
+        filtered("-Pseed", ":rates:test",
+                ":rates\t[engine:junit-jupiter]/[class:fixture.RateTableTest]/[nested-class:Discounts]/[test-factory:x()]")
+                .buildAndFail();
+        assertTrue(ran("rates").contains("fixture.RateTableTest$Discounts$Seasonal#winter"), ran("rates").toString());
+    }
+
+    @Test
+    void exactlyTheSelectedTestsRunAndTestsTheBuildLeavesOutOnlyWarn() throws Exception {
+        String[] lines = {
+            ":rates\tfixture.PriceListTest#total",
+            ":rates\tfixture.RateTableTest#total",
+            ":rates\tfixture.RateTableTest#inherited",
+            ":rates\tfixture.RowsParameterizedTest#adds[1]",
+            ":rates\tfixture.RateTableTest#slow", // excludeTags
+            ":rates\tfixture.RateTableTest#excluded", // excludeTestsMatching
+            ":rates\tfixture.IgnoredTest#ignored", // class-level @Ignore
+            ":rates\tfixture.AssumedTest#assumed", // assumption in @BeforeClass
+        };
+        // :empty calls useJUnitPlatform() without an engine or a test
+        BuildResult r = filtered("-Dorg.gradle.unsafe.isolated-projects=true", ":rates:test :empty:test", lines).build();
+        assertEquals(List.of("fixture.PriceListTest#total", "fixture.RateTableTest#inherited", "fixture.RateTableTest#total",
+                "fixture.RowsParameterizedTest#adds[0]", "fixture.RowsParameterizedTest#adds[1]"), ran("rates"));
+        String warning = r.getOutput().lines().filter(l -> l.contains("Gradle did not report")).findFirst().orElseThrow();
+        for (String quiet : List.of("RateTableTest.slow", "RateTableTest.excluded")) {
+            assertTrue(warning.contains(quiet), warning);
+        }
+        assertFalse(warning.contains("total") || warning.contains("inherited") || warning.contains("adds"), warning);
+
+        BuildResult strict = filtered("-Dorg.gradle.unsafe.isolated-projects=true", "-Daxiom.filter.strict=true :rates:test :empty:test", lines)
+                .buildAndFail();
+        assertTrue(strict.getOutput().contains("Gradle did not report"), strict.getOutput());
+        assertTrue(strict.getOutput().contains("Reusing configuration cache"), strict.getOutput());
+    }
+
+    @Test
+    void ownersThatDidNotRunWarnAndAMissingClassFails() throws Exception {
+        String rate = ":rates\tfixture.PriceListTest#total";
+        BuildResult split = filtered("", ":rates:test", rate, ":custom\tfixture.RowEngine#one").build();
+        assertTrue(split.getOutput().contains("ran no Test task in this build: [:custom]"), split.getOutput());
+        BuildResult complete = filtered("-Daxiom.filter.requireAll=true", ":rates:test", rate, ":custom\tfixture.RowEngine#one")
+                .buildAndFail();
+        assertTrue(complete.getOutput().contains("ran no Test task in this build: [:custom]"), complete.getOutput());
+
+        BuildResult task = filtered("", ":rates:test", rate, ":rates:test\tfixture.GoneTest#total").buildAndFail();
+        assertTrue(task.getOutput().contains("Cannot filter :rates:test: it has no test classes [fixture.GoneTest]"),
+                task.getOutput());
+
+        // A line that names the project goes to each of its Test tasks: one of them must have the class
+        String extra = ":rates\tfixture.ExtraTest#extra";
+        filtered("", ":rates:test :rates:extraTest", rate, extra).build();
+        assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
+        assertEquals(List.of("fixture.ExtraTest#extra"), ran("rates", "extraTest"));
+        BuildResult nowhere = filtered("", ":rates:test", rate, ":rates\tfixture.GoneTest#total").buildAndFail();
+        assertTrue(nowhere.getOutput().contains("are in no Test task that ran: [:rates fixture.GoneTest]"), nowhere.getOutput());
+
+        // A plain list goes to every Test task of the build
+        BuildResult plain = filtered("", ":rates:test", "fixture.PriceListTest#total", "other.GoneTest#total").build();
+        assertTrue(plain.getOutput().contains("are in no Test task that ran: [other.GoneTest]"), plain.getOutput());
+        assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
+    }
+
+    @Test
+    void anUnsupportedEngineRunsInFullAndIsNotExported() throws Exception {
+        // Nothing can select its tests, so a selection without them must not skip them either
+        BuildResult r = filtered("-Pseed", "--continue :custom:test :empty:test", ":rates\tfixture.PriceListTest#total")
+                .buildAndFail();
+        assertTrue(r.getOutput().contains("There were failing tests"), r.getOutput());
+        assertEquals(1, ran("custom").size());
+        assertTrue(r.getOutput().contains(":custom:test uses the test engines [fixture.RowEngine]"), r.getOutput());
+
+        Path manifest = tmp.resolve("classpaths.tsv");
+        BuildResult all = export(manifest, "axiomExportClasspath").build();
+        assertTrue(all.getOutput().contains("WARNING: :custom:test uses the test engines [fixture.RowEngine]"), all.getOutput());
+        // Jupiter with Vintage, and a module without tests, are exported as before
+        assertEquals(List.of(":empty test", ":rates extraTest", ":rates test"), rows(manifest));
+
+        BuildResult named = export(manifest, "axiomExportClasspath", "-Daxiom.export.tasks=:custom:test,:rates:test").buildAndFail();
+        assertTrue(named.getOutput().contains("Axiom cannot select the tests of :custom:test"), named.getOutput());
+        BuildResult only = export(manifest, ":custom:axiomExportClasspath", "-Daxiom.export.tasks=test").buildAndFail();
+        assertTrue(only.getOutput().contains("supports none of the tasks in -Daxiom.export.tasks: [:custom:test]"), only.getOutput());
+
+        // The words of a Gradle command, as CI passes them
+        BuildResult words = export(manifest, "axiomExportClasspath",
+                "-Daxiom.export.tasks=:rates:test check --continue -x :empty:test").build();
+        assertTrue(words.getOutput().contains("[check] did not match an enabled Gradle Test task"), words.getOutput());
+        assertEquals(List.of(":rates test"), rows(manifest));
+        BuildResult none = export(manifest, "axiomExportClasspath", "-Daxiom.export.tasks=check").buildAndFail();
+        assertTrue(none.getOutput().contains("names no enabled Gradle Test task: [check]"), none.getOutput());
+    }
+
+    // ---- fixture ---------------------------------------------------------------------------
+
+    /** Runs the tasks (space separated, options allowed) with a selection file of these lines. */
+    private static GradleRunner filtered(String option, String tasks, String... lines) throws Exception {
+        Path selection = Files.writeString(tmp.resolve("selected.tsv"), String.join("\n", lines) + "\n");
+        for (String module : List.of("rates", "custom")) deleteTree(project.resolve(module + "/build/test-results"));
+        List<String> args = new ArrayList<>(List.of("-I", script("filter"), "-Daxiom.selected.file=" + selection));
+        if (!option.isEmpty()) args.add(option);
+        args.addAll(List.of(tasks.split(" ")));
+        return gradle(args);
+    }
+
+    private static GradleRunner export(Path manifest, String... args) throws Exception {
+        Files.deleteIfExists(manifest);
+        List<String> all = new ArrayList<>(List.of("-I", script("export"), "-Daxiom.manifest=" + manifest));
+        all.addAll(List.of(args));
+        return gradle(all);
+    }
+
+    private static GradleRunner gradle(List<String> args) {
+        GradleRunner runner = GradleRunner.create().withProjectDir(project.toFile()).withArguments(args).forwardOutput();
+        String home = System.getProperty("axiom.test.gradleHome"); // to try another Gradle by hand
+        return home == null ? runner : runner.withGradleInstallation(new File(home));
+    }
+
+    private static String script(String name) {
+        return Path.of(System.getProperty("axiom.test.initScripts", "../../gradle"))
+                .resolve("axiom-" + name + ".init.gradle.kts").toAbsolutePath().normalize().toString();
+    }
+
+    private static List<String> ran(String module) throws Exception {
+        return ran(module, "test");
+    }
+
+    /** {@code class#name} of each test case in the XML reports that was not skipped, sorted. */
+    private static List<String> ran(String module, String task) throws Exception {
+        Pattern testCase = Pattern.compile("<testcase name=\"([^\"]*)\" classname=\"([^\"]*)\"[^>]*>(\\s*<skipped)?");
+        TreeSet<String> ids = new TreeSet<>();
+        Path dir = project.resolve(module + "/build/test-results/" + task);
+        try (Stream<Path> files = Files.list(dir)) {
+            for (Path f : files.filter(f -> f.toString().endsWith(".xml")).toList()) {
+                var m = testCase.matcher(Files.readString(f));
+                while (m.find()) if (m.group(3) == null) ids.add(m.group(2) + "#" + m.group(1).replace("()", ""));
+            }
+        }
+        return List.copyOf(ids);
+    }
+
+    private static List<String> rows(Path manifest) throws Exception {
+        return Files.readAllLines(manifest).stream().map(l -> l.split("\t")).map(c -> c[0] + " " + c[1]).sorted().toList();
+    }
+
+    private static void deleteTree(Path dir) throws Exception {
+        if (!Files.exists(dir)) return;
+        try (Stream<Path> files = Files.walk(dir)) {
+            for (Path f : files.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(f);
+        }
+    }
+
+    private static void write(String file, String text) throws Exception {
+        Path path = project.resolve(file);
+        Files.createDirectories(path.getParent());
+        Files.writeString(path, text);
+    }
+
+    @BeforeAll
+    static void createProject() throws Exception {
+        project = tmp.resolve("project");
+        // The JUnit jars of this test's own class path: the nested builds need no repository
+        String classPath = System.getProperty("java.class.path") + File.pathSeparator
+                + System.getProperty("axiom.test.vintageEngine", "");
+        String jars = Stream.of(classPath.split(File.pathSeparator)).map(File::new)
+                .filter(f -> f.getName().matches("(junit|opentest4j|apiguardian|hamcrest).*\\.jar"))
+                .map(f -> "'" + f.getAbsolutePath() + "'").distinct().collect(Collectors.joining(", "));
+        assertTrue(jars.contains("junit-vintage-engine"), "needs the JUnit jars (the Gradle test task passes them)");
+        write("settings.gradle", "include 'rates', 'custom', 'empty'\n");
+        String build = """
+                plugins { id 'java' }
+                dependencies { testImplementation files(%s) }
+                def seeded = providers.gradleProperty('seed').present
+                tasks.withType(Test).configureEach { systemProperty 'seed', seeded }
+                """.formatted(jars);
+        write("rates/build.gradle", build + """
+                sourceSets { extra { java.srcDir 'src/extra/java' } }
+                dependencies { extraImplementation files(configurations.testRuntimeClasspath) }
+                test {
+                    useJUnitPlatform { excludeTags 'slow' }
+                    exclude '**/RateTableTest$*'
+                    filter { excludeTestsMatching '*.RateTableTest.excluded' }
+                }
+                tasks.register('extraTest', Test) {
+                    useJUnitPlatform()
+                    testClassesDirs = sourceSets.extra.output.classesDirs
+                    classpath = sourceSets.extra.runtimeClasspath
+                }
+                """);
+        write("rates/src/extra/java/fixture/ExtraTest.java", """
+                package fixture;
+                public class ExtraTest { @org.junit.Test public void extra() {} }
+                """);
+        write("rates/src/test/java/fixture/PriceListTest.java", """
+                package fixture;
+                import org.junit.Test;
+                public class PriceListTest {
+                    @Test public void total() {}
+                    @Test public void other() {}
+                    public static class RowsTest {
+                        @Test public void row() {
+                            if (Boolean.getBoolean("seed")) throw new AssertionError("seeded-nested-failure");
+                        }
+                    }
+                }
+                """);
+        write("rates/src/test/java/fixture/RowsParameterizedTest.java", """
+                package fixture;
+                import org.junit.runners.Parameterized;
+                @org.junit.runner.RunWith(Parameterized.class)
+                public class RowsParameterizedTest {
+                    @Parameterized.Parameters public static Object[] rows() { return new Object[] {1, 2}; }
+                    @Parameterized.Parameter public int row;
+                    @org.junit.Test public void adds() {}
+                    @org.junit.Test public void other() {}
+                }
+                """);
+        write("rates/src/test/java/fixture/IgnoredTest.java", """
+                package fixture;
+                @org.junit.Ignore public class IgnoredTest { @org.junit.Test public void ignored() {} }
+                """);
+        write("rates/src/test/java/fixture/AssumedTest.java", """
+                package fixture;
+                public class AssumedTest {
+                    @org.junit.BeforeClass public static void assume() { org.junit.Assume.assumeTrue(false); }
+                    @org.junit.Test public void assumed() {}
+                }
+                """);
+        write("rates/src/test/java/fixture/RateTableBase.java", """
+                package fixture;
+                abstract class RateTableBase { @org.junit.jupiter.api.Test void inherited() {} }
+                """);
+        write("rates/src/test/java/fixture/RateTableTest.java", """
+                package fixture;
+                import org.junit.jupiter.api.*;
+                class RateTableTest extends RateTableBase {
+                    @Test void total() {}
+                    @Test void other() {}
+                    @Test void excluded() {}
+                    @Test @Tag("slow") void slow() {}
+                    @Nested class Discounts {
+                        @Test void rounds() {}
+                        @Nested class Seasonal {
+                            @Test void winter() {
+                                if (Boolean.getBoolean("seed")) throw new AssertionError("seeded-nested-failure");
+                            }
+                        }
+                    }
+                }
+                """);
+        write("custom/build.gradle", build + "test { useJUnitPlatform() }\n");
+        write("custom/src/test/java/fixture/RowEngine.java", ENGINE);
+        write("custom/src/test/resources/META-INF/services/org.junit.platform.engine.TestEngine", "fixture.RowEngine\n");
+        write("empty/build.gradle", "plugins { id 'java' }\ntest { useJUnitPlatform() }\n");
+        write("empty/src/main/java/fixture/PriceList.java", "package fixture;\nclass PriceList {}\n");
+    }
+}

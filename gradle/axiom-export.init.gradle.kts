@@ -62,34 +62,62 @@
 // `-Daxiom.export.allowUnresolved=true` leaves such a task out with a warning instead; `axiom select
 // --manifest` and `axiom run` still fail when a test they need is in it.
 
-// These init scripts are distributed independently. Check service descriptors without loading
-// project code into Gradle. A new engine may have no baseline witnesses or JUnit annotations.
+// These init scripts are distributed independently, so both hold this class. It reads service
+// descriptors without loading project code into Gradle.
 class AxiomEngineCheck {
-    fun requireSupported(task: String, framework: String, classpath: Iterable<File>) {
-        fun unsupported(reason: String): Nothing = throw GradleException(
-            "[axiom] $task: $reason. Run this task in Gradle without Axiom selection."
-        )
-        if (framework == "junit4") return
-        if (framework != "platform") unsupported("unsupported test framework $framework")
-        val service = "META-INF/services/org.junit.platform.engine.TestEngine"
-        val engines = mutableSetOf<String>()
-        for (entry in classpath) {
-            val providers = when {
-                entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines()
-                entry.isFile && entry.extension.equals("jar", ignoreCase = true) ->
-                    java.util.zip.ZipFile(entry).use { zip ->
-                        zip.getEntry(service)?.let { zip.getInputStream(it).bufferedReader().readLines() }
-                    }
-                else -> null
-            }
-            providers?.map { it.substringBefore('#').trim() }?.filter { it.isNotEmpty() }?.let { engines.addAll(it) }
-        }
-        val supported = setOf("org.junit.jupiter.engine.JupiterTestEngine", "org.junit.vintage.engine.VintageTestEngine",
-            "com.tngtech.archunit.junit.internal.ArchUnitTestEngine")
-        if (engines.size != 1 || !supported.containsAll(engines)) {
-            unsupported("unsupported, mixed or unknown JUnit Platform engines $engines")
-        }
+    val noEngine = "has no JUnit Platform engine on its test runtime classpath"
+    private val supported = setOf("org.junit.jupiter.engine.JupiterTestEngine", "org.junit.vintage.engine.VintageTestEngine",
+        "com.tngtech.archunit.junit.internal.ArchUnitTestEngine", "com.tngtech.archunit.junit.ArchUnitTestEngine")
+    private val suiteEngine = "org.junit.platform.suite.engine.SuiteTestEngine"
+    private val service = "META-INF/services/org.junit.platform.engine.TestEngine"
+    // Most modules share most of their jars: open each jar once per build
+    private val jarEngines = java.util.concurrent.ConcurrentHashMap<File, List<String>>()
+
+    fun framework(test: org.gradle.api.tasks.testing.Test): String = when (val options = test.options) {
+        is org.gradle.api.tasks.testing.junit.JUnitOptions -> "junit4"
+        is org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions ->
+            // Other engines on the class path do not run when the build names the engines it wants
+            if (options.includeEngines.isNotEmpty() &&
+                setOf("junit-jupiter", "junit-vintage", "archunit").containsAll(options.includeEngines)) "junit"
+            else "platform"
+        is org.gradle.api.tasks.testing.testng.TestNGOptions -> "TestNG"
+        else -> options.javaClass.name
     }
+
+    /** Why Axiom cannot select this task's tests, or null when it can or there are none. */
+    fun unsupported(framework: String, classpath: Iterable<File>, testClasses: Iterable<File>): String? {
+        if (framework == "junit4" || framework == "junit") return null
+        val engines = if (framework == "platform") classpath.flatMapTo(java.util.TreeSet()) { enginesOf(it) } else emptySet()
+        val others = engines - supported
+        if (engines.isNotEmpty() && others.isEmpty()) return null
+        // Convention plugins configure modules that have no tests
+        if (classFiles(testClasses).none()) return null
+        if (framework != "platform") return "uses the test framework $framework"
+        if (engines.isEmpty()) return noEngine
+        if (others != setOf(suiteEngine)) return "uses the test engines ${others - suiteEngine}"
+        // A suite chooses and configures its tests itself. The engine alone, without a suite, does nothing.
+        val suites = classFiles(testClasses).any {
+            String(it.readBytes(), Charsets.ISO_8859_1).contains("org/junit/platform/suite/api/")
+        }
+        return if (suites) "has JUnit Platform @Suite classes" else null
+    }
+
+    private fun classFiles(roots: Iterable<File>): Sequence<File> =
+        roots.asSequence().flatMap { it.walkTopDown() }.filter { it.isFile && it.name.endsWith(".class") }
+
+    private fun enginesOf(entry: File): List<String> = when {
+        entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines().orEmpty()
+        entry.isFile && entry.extension.equals("jar", ignoreCase = true) -> jarEngines.computeIfAbsent(entry) {
+            try {
+                java.util.zip.ZipFile(it).use { zip ->
+                    zip.getEntry(service)?.let { e -> zip.getInputStream(e).bufferedReader().readLines() }.orEmpty()
+                }
+            } catch (_: java.util.zip.ZipException) {
+                emptyList() // The JVM ignores such a class path entry too
+            }
+        }
+        else -> emptyList()
+    }.map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
 }
 
 // A short name may be present in only one of many projects. Check requests once all the
@@ -99,16 +127,51 @@ abstract class AxiomExportScope : org.gradle.api.services.BuildService<AxiomExpo
         val requested: org.gradle.api.provider.SetProperty<String>
     }
 
+    val engines = AxiomEngineCheck()
     private val matched = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    fun observe(paths: List<String>) {
+    private val exported = java.util.concurrent.atomic.AtomicBoolean()
+    private val leftOut = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val variants = java.util.concurrent.ConcurrentSkipListSet<String>()
+    private val variantProjects = java.util.concurrent.atomic.AtomicInteger()
+
+    fun observe(paths: List<String>, coveredVariants: List<String>) {
         for (path in paths) {
             matched.add(path)
             matched.add(path.substringAfterLast(':'))
         }
+        if (coveredVariants.isNotEmpty()) {
+            variants.addAll(coveredVariants)
+            variantProjects.incrementAndGet()
+        }
     }
+
+    fun exported() = exported.set(true)
+
+    /** A task named by its path was asked for; a bare name matches tasks in every project. */
+    fun isRequestedByPath(path: String) = path in parameters.requested.get()
+
+    fun leftOut(path: String) = leftOut.add(path)
+
     override fun close() {
-        val missing = parameters.requested.get() - matched
-        check(missing.isEmpty()) { "[axiom] No enabled Gradle Test task exported for $missing" }
+        val logger = org.gradle.api.logging.Logging.getLogger("axiom")
+        if (variants.isNotEmpty()) {
+            logger.lifecycle("[axiom] Not exporting ${variants.joinToString()} in ${variantProjects.get()} project(s), because"
+                + " the debug unit tests cover the same tests. Name tasks in -Daxiom.export.tasks to export them.")
+        }
+        val requested = parameters.requested.get()
+        if (requested.isEmpty()) return
+        val missing = requested - matched
+        check(missing.size < requested.size) {
+            "[axiom] -Daxiom.export.tasks names no enabled Gradle Test task: $missing. Name Test tasks such as" +
+                " 'test' or ':app:testDebugUnitTest', not a task that only depends on them."
+        }
+        check(exported.get() || leftOut.isEmpty()) {
+            "[axiom] Axiom supports none of the tasks in -Daxiom.export.tasks: ${leftOut.sorted()}. Run them in Gradle."
+        }
+        if (missing.isNotEmpty()) {
+            logger.warn("[axiom] WARNING: -Daxiom.export.tasks: $missing did not match an enabled Gradle Test task, so tests"
+                + " that only run through them are not in the manifest. Name their Test tasks to add them.")
+        }
     }
 }
 
@@ -123,6 +186,10 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
 
     @get:org.gradle.api.tasks.Input
     abstract val frameworks: org.gradle.api.provider.ListProperty<String>
+
+    /** Android unit-test tasks left out because the debug variant runs the same tests. */
+    @get:org.gradle.api.tasks.Input
+    abstract val coveredVariants: org.gradle.api.provider.ListProperty<String>
 
     /** Columns 1-3 of each row, tab-separated. */
     @get:org.gradle.api.tasks.Input
@@ -157,7 +224,8 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
     @org.gradle.api.tasks.TaskAction
     fun writeRows() {
         val paths = taskPaths.get()
-        scope.get().observe(paths)
+        val scope = scope.get()
+        scope.observe(paths, coveredVariants.get())
         val frameworks = frameworks.get()
         val heads = heads.get()
         val tails = tails.get()
@@ -171,6 +239,7 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
         val out = ArrayList<String>()
         val envOut = ArrayList<String>()
         val unresolved = ArrayList<String>()
+        val refused = ArrayList<String>()
         for (i in paths.indices) {
             val cpFiles = try {
                 classpaths[i].files.map { it.absolutePath }
@@ -183,11 +252,21 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                 System.err.println("[axiom] axiomExportClasspath: ${paths[i]} has an empty classpath; it has no row")
                 continue
             }
-            AxiomEngineCheck().requireSupported(paths[i], frameworks[i], cpFiles.map { File(it) })
             val dirs = try {
                 testClassesDirs[i].files.map { it.absolutePath }
             } catch (e: Throwable) {
                 unresolved.add("${paths[i]}: test classes directories: ${e.javaClass.name}: ${e.message}")
+                continue
+            }
+            val reason = scope.engines.unsupported(frameworks[i], cpFiles.map { File(it) }, dirs.map { File(it) })
+            if (reason != null) {
+                scope.leftOut(paths[i])
+                if (scope.isRequestedByPath(paths[i])) {
+                    refused.add("${paths[i]} $reason")
+                } else {
+                    logger.warn("[axiom] WARNING: ${paths[i]} $reason, which Axiom does not support. Axiom does not select its"
+                        + " tests and the manifest leaves them out: run this task in Gradle for every change.")
+                }
                 continue
             }
             val launch = StringBuilder(launches[i])
@@ -222,7 +301,12 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                 envOut.add(envLines[i])
             }
         }
+        if (refused.isNotEmpty()) {
+            throw org.gradle.api.GradleException("[axiom] Axiom cannot select the tests of ${refused.joinToString("; ")}."
+                + " Remove these tasks from -Daxiom.export.tasks and run them in Gradle without Axiom selection.")
+        }
         if (out.isNotEmpty()) {
+            scope.exported()
             val outFile = java.io.File(outFilePath.get())
             outFile.parentFile?.mkdirs()
             synchronized(System.out) {
@@ -279,13 +363,38 @@ gradle.lifecycle.beforeProject {
     val modDir = project.projectDir.absolutePath
     // A Test task may have any name. Accept a comma/space separated list of task names or
     // absolute build-tree task paths to avoid resolving unrelated Android/KMP variants.
-    val requested = (System.getProperty("axiom.export.tasks") ?: System.getenv("AXIOM_EXPORT_TASKS")).orEmpty()
-        .split(Regex("[,\\s]+")).filter { it.isNotBlank() }.map {
-            if (':' in it && !it.startsWith(':')) ":$it" else it
-        }.toSet()
+    // CI passes the words of its Gradle command here: ignore options, and the value of those that take one.
+    val words = (System.getProperty("axiom.export.tasks") ?: System.getenv("AXIOM_EXPORT_TASKS")).orEmpty()
+        .split(Regex("[,\\s]+")).filter { it.isNotBlank() }
+    val withValue = setOf("-x", "--exclude-task", "--tests", "--max-workers", "-p", "--project-dir", "-I", "--init-script")
+    val requested = words.filterIndexed { i, it -> !it.startsWith('-') && words.getOrNull(i - 1) !in withValue }.map {
+        if (':' in it && !it.startsWith(':')) ":$it" else it
+    }.toSet()
     val prefix = modPath.removeSuffix(":")
+    // Android has the same unit tests once per build type. Unless asked, take the debug ones, as long
+    // as the same flavor has them. A name can split into flavor and build type in several ways:
+    // leave a task out only when debug covers every reading of its name.
+    val android by lazy { project.plugins.hasPlugin("com.android.base") }
+    val buildTypes by lazy {
+        val types = try {
+            val extension = project.extensions.findByName("android")
+            (extension?.javaClass?.getMethod("getBuildTypes")?.invoke(extension) as? NamedDomainObjectCollection<*>)?.names
+        } catch (_: ReflectiveOperationException) {
+            null
+        }
+        (types ?: setOf("release")).map { it.replaceFirstChar(Char::uppercaseChar) }.filter { it != "Debug" }
+    }
+    val coveredByDebug = { name: String ->
+        if (requested.isNotEmpty() || !android || !name.startsWith("test") || !name.endsWith("UnitTest") ||
+            name.endsWith("DebugUnitTest")) false
+        else {
+            val variant = name.removePrefix("test").removeSuffix("UnitTest")
+            val flavors = buildTypes.filter { variant.endsWith(it) }.map { variant.removeSuffix(it) }
+            flavors.isNotEmpty() && flavors.all { "test${it}DebugUnitTest" in project.tasks.names }
+        }
+    }
     val inScope = { t: org.gradle.api.tasks.testing.Test ->
-        t.enabled && (requested.isEmpty() || t.name in requested || "$prefix:${t.name}" in requested)
+        t.enabled && !coveredByDebug(t.name) && (requested.isEmpty() || t.name in requested || "$prefix:${t.name}" in requested)
     }
     val exportScope = project.gradle.sharedServices.registerIfAbsent("axiomExportScope", AxiomExportScope::class.java) {
         // Each included build owns its own service. Validate absolute requests only in
@@ -335,13 +444,8 @@ gradle.lifecycle.beforeProject {
         val matched by lazy { allTests.filter(inScope) }
         usesService(exportScope)
         scope.set(exportScope)
-        frameworks.set(project.provider {
-            matched.map { t -> when (val options = t.options) {
-                is org.gradle.api.tasks.testing.junit.JUnitOptions -> "junit4"
-                is org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions -> "platform"
-                else -> options.javaClass.name
-            } }
-        })
+        frameworks.set(project.provider { matched.map { AxiomEngineCheck().framework(it) } })
+        coveredVariants.set(project.provider { allTests.filter { it.enabled && coveredByDebug(it.name) }.map { it.name } })
         // A lookup that fails for another reason than a getter this Gradle does not have is reported:
         // a row without it runs the tests differently from Gradle
         val warn = { t: org.gradle.api.tasks.testing.Test, what: String, e: Throwable ->

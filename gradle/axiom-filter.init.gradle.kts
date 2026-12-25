@@ -24,74 +24,110 @@
 //   2. Plain test ID list (from `axiom select --out selected.txt`):
 //        com.example.FooTest#myMethod
 //      Applies method-level `includeTestsMatching` to every Test task.
-// Mixed scoped and plain lines run unfiltered. Selected tasks require a matching Gradle
-// result for every pattern. A selection is only a partial run, including its coverage.
+// Mixed scoped and plain lines run unfiltered, and so does a task whose test engine Axiom does not
+// support: no selection covers its tests. A selection is only a partial run, including its coverage.
+//
+// A scoped class that no Test task here has fails the build: the selection is stale or misrouted.
+// Two other mismatches only warn, because they can be intended:
+//   -Daxiom.filter.strict=true      fail when Gradle did not report a selected test
+//   -Daxiom.filter.requireAll=true  fail when an owner of the selection ran no Test task here
 
-// These init scripts are distributed independently. Check service descriptors without loading
-// project code into Gradle. A new engine may have no baseline witnesses or JUnit annotations.
+// These init scripts are distributed independently, so both hold this class. It reads service
+// descriptors without loading project code into Gradle.
 class AxiomEngineCheck {
-    fun requireSupported(task: String, framework: String, classpath: Iterable<File>) {
-        fun unsupported(reason: String): Nothing = throw GradleException(
-            "[axiom] $task: $reason. Run this task in Gradle without Axiom selection."
-        )
-        if (framework == "junit4") return
-        if (framework != "platform") unsupported("unsupported test framework $framework")
-        val service = "META-INF/services/org.junit.platform.engine.TestEngine"
-        val engines = mutableSetOf<String>()
-        for (entry in classpath) {
-            val providers = when {
-                entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines()
-                entry.isFile && entry.extension.equals("jar", ignoreCase = true) ->
-                    java.util.zip.ZipFile(entry).use { zip ->
-                        zip.getEntry(service)?.let { zip.getInputStream(it).bufferedReader().readLines() }
-                    }
-                else -> null
-            }
-            providers?.map { it.substringBefore('#').trim() }?.filter { it.isNotEmpty() }?.let { engines.addAll(it) }
-        }
-        val supported = setOf("org.junit.jupiter.engine.JupiterTestEngine", "org.junit.vintage.engine.VintageTestEngine",
-            "com.tngtech.archunit.junit.internal.ArchUnitTestEngine")
-        if (engines.size != 1 || !supported.containsAll(engines)) {
-            unsupported("unsupported, mixed or unknown JUnit Platform engines $engines")
-        }
+    val noEngine = "has no JUnit Platform engine on its test runtime classpath"
+    private val supported = setOf("org.junit.jupiter.engine.JupiterTestEngine", "org.junit.vintage.engine.VintageTestEngine",
+        "com.tngtech.archunit.junit.internal.ArchUnitTestEngine", "com.tngtech.archunit.junit.ArchUnitTestEngine")
+    private val suiteEngine = "org.junit.platform.suite.engine.SuiteTestEngine"
+    private val service = "META-INF/services/org.junit.platform.engine.TestEngine"
+    // Most modules share most of their jars: open each jar once per build
+    private val jarEngines = java.util.concurrent.ConcurrentHashMap<File, List<String>>()
+
+    fun framework(test: org.gradle.api.tasks.testing.Test): String = when (val options = test.options) {
+        is org.gradle.api.tasks.testing.junit.JUnitOptions -> "junit4"
+        is org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions ->
+            // Other engines on the class path do not run when the build names the engines it wants
+            if (options.includeEngines.isNotEmpty() &&
+                setOf("junit-jupiter", "junit-vintage", "archunit").containsAll(options.includeEngines)) "junit"
+            else "platform"
+        is org.gradle.api.tasks.testing.testng.TestNGOptions -> "TestNG"
+        else -> options.javaClass.name
     }
+
+    /** Why Axiom cannot select this task's tests, or null when it can or there are none. */
+    fun unsupported(framework: String, classpath: Iterable<File>, testClasses: Iterable<File>): String? {
+        if (framework == "junit4" || framework == "junit") return null
+        val engines = if (framework == "platform") classpath.flatMapTo(java.util.TreeSet()) { enginesOf(it) } else emptySet()
+        val others = engines - supported
+        if (engines.isNotEmpty() && others.isEmpty()) return null
+        // Convention plugins configure modules that have no tests
+        if (classFiles(testClasses).none()) return null
+        if (framework != "platform") return "uses the test framework $framework"
+        if (engines.isEmpty()) return noEngine
+        if (others != setOf(suiteEngine)) return "uses the test engines ${others - suiteEngine}"
+        // A suite chooses and configures its tests itself. The engine alone, without a suite, does nothing.
+        val suites = classFiles(testClasses).any {
+            String(it.readBytes(), Charsets.ISO_8859_1).contains("org/junit/platform/suite/api/")
+        }
+        return if (suites) "has JUnit Platform @Suite classes" else null
+    }
+
+    private fun classFiles(roots: Iterable<File>): Sequence<File> =
+        roots.asSequence().flatMap { it.walkTopDown() }.filter { it.isFile && it.name.endsWith(".class") }
+
+    private fun enginesOf(entry: File): List<String> = when {
+        entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines().orEmpty()
+        entry.isFile && entry.extension.equals("jar", ignoreCase = true) -> jarEngines.computeIfAbsent(entry) {
+            try {
+                java.util.zip.ZipFile(it).use { zip ->
+                    zip.getEntry(service)?.let { e -> zip.getInputStream(e).bufferedReader().readLines() }.orEmpty()
+                }
+            } catch (_: java.util.zip.ZipException) {
+                emptyList() // The JVM ignores such a class path entry too
+            }
+        }
+        else -> emptyList()
+    }.map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
 }
 
-// Compare the IDs Gradle actually reported with each requested method or class. Gradle's
-// failOnNoMatchingTests alone only detects the case where *all* patterns missed.
-class AxiomRequestedResults(private val task: String, patterns: List<String>) :
+// Compare what Gradle reported with what was asked. A requested test can be missing for a good
+// reason (a tag, an exclude, @Ignore, an assumption, an empty @TestFactory), so this only warns.
+class AxiomRequestedResults(private val task: org.gradle.api.Task, patterns: List<String>, private val strict: Boolean) :
     org.gradle.api.tasks.testing.TestListener {
-    private val missing = patterns.toMutableSet()
+    private val missing = patterns.filterNot { it.endsWith("$*") }.toMutableSet()
 
     override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
     override fun beforeTest(test: org.gradle.api.tasks.testing.TestDescriptor) {}
 
     @Synchronized
     override fun afterTest(test: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
-        // JUnit reports disabled methods as SKIPPED. A class request also covers @Nested.
         val cls = test.className ?: return
         missing.remove(cls)
-        missing.remove(cls.substringBefore('$'))
-        val name = "$cls.${test.name}"
-        missing.remove(name)
-        val bare = name.substringBefore('(').substringBefore('[')
+        val bare = "$cls.${test.name}".substringBefore('(').substringBefore('[')
         missing.remove(bare)
         missing.remove("$bare*")
+        // A request for a whole class includes its nested classes
+        for (i in cls.indices) if (cls[i] == '$') missing.remove(cls.substring(0, i))
     }
 
     @Synchronized
     override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
-        if (suite.parent != null) return
-        check(missing.isEmpty()) { "[axiom] $task: Gradle did not report requested tests ${missing.take(10)}" }
+        if (suite.parent != null || missing.isEmpty()) return
+        val message = "[axiom] ${task.path}: Gradle did not report ${missing.size} selected test(s): " +
+            "${missing.sorted().take(10)}. They may be disabled or excluded by the build. Check any that should have run."
+        // Do not hide the test failures behind this
+        check(!strict || result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) { message }
+        task.logger.warn(message)
     }
 }
 
 /**
  * What one Test task has to do, read from the selection file when the task is about to execute.
- * The first element is the mode, the rest are the patterns for `includeTestsMatching`, sorted:
+ * The first element is the mode, the rest are the requests, sorted. A request is three columns: the
+ * kind of owner its line names (task, project or any), the class, the `includeTestsMatching` pattern.
  *   ["none"]            no selection file, or nothing in it: the task runs unchanged
  *   ["skip"]            module-scoped file without a line for this task: the task is skipped
- *   ["filter", p1, ...] run only the tests that match
+ *   ["filter", r1, ...] run only the tests that match
  */
 abstract class AxiomSelectionSource :
     org.gradle.api.provider.ValueSource<List<String>, AxiomSelectionSource.Params> {
@@ -112,7 +148,7 @@ abstract class AxiomSelectionSource :
         val projectPath = parameters.projectPath.get()
         val taskPath = parameters.taskPath.get()
 
-        val selectedIds: List<String> = if (isModuleScoped) {
+        val selectedIds: List<Pair<String, String>> = if (isModuleScoped) {
             if (rawLines.any { it.indexOf('\t') <= 0 }) return listOf("none")
             rawLines.mapNotNull { line ->
                 val tab = line.indexOf('\t')
@@ -120,21 +156,28 @@ abstract class AxiomSelectionSource :
                     null
                 } else {
                     val owner = line.substring(0, tab)
-                    if (owner == projectPath || owner == taskPath) line.substring(tab + 1) else null
+                    when (owner) {
+                        taskPath -> "task" to line.substring(tab + 1)
+                        projectPath -> "project" to line.substring(tab + 1)
+                        else -> null
+                    }
                 }
             }
         } else {
-            rawLines
+            rawLines.map { "any" to it }
         }
 
-        val patterns = java.util.TreeSet<String>()
-        for (id in selectedIds) {
+        val requests = java.util.TreeSet<String>()
+        // Gradle's pattern for a class does not run its @Nested classes
+        fun addClass(owner: String, cls: String) {
+            requests.add("$owner\t$cls\t$cls")
+            requests.add("$owner\t$cls\t$cls$*")
+        }
+        for ((owner, id) in selectedIds) {
             if (id.startsWith("[engine:")) {
                 // Extract class name from JUnit Platform unique ID ([runner:...] or [class:...])
-                val m = Regex("\\[(?:runner|class):([^\\]]+)\\]").find(id)
-                if (m != null) {
-                    patterns.add(m.groupValues[1])
-                } else return listOf("none")
+                val cls = Regex("\\[(?:runner|class):([^\\]]+)\\]").find(id)?.groupValues?.get(1) ?: return listOf("none")
+                addClass(owner, cls)
             } else {
                 val hash = id.indexOf('#')
                 if (hash > 0 && hash < id.length - 1) {
@@ -146,26 +189,26 @@ abstract class AxiomSelectionSource :
                     // Gradle as a package separator and the test would silently not match.
                     val cut = mtd.indexOfFirst { it == '[' || it == '(' }
                     val cleanMtd = if (cut > 0) mtd.substring(0, cut) + "*" else mtd
-                    // Nested classes may not be discoverable on their own. Run the outer class.
-                    if ('$' in cls) patterns.add(cls.substringBefore('$'))
-                    else patterns.add("$cls.$cleanMtd")
+                    // Keep Outer$Inner: a pattern for Outer alone does not run its nested classes
+                    requests.add("$owner\t$cls\t$cls.$cleanMtd")
                 } else {
-                    if (id.isBlank()) return listOf("none")
-                    patterns.add(id.substringBefore('$'))
+                    val cls = id.removeSuffix("#")
+                    if (cls.isBlank()) return listOf("none")
+                    addClass(owner, cls)
                 }
             }
         }
 
         return when {
-            patterns.isNotEmpty() -> listOf("filter") + patterns
+            requests.isNotEmpty() -> listOf("filter") + requests
             rawLines.isEmpty() || isModuleScoped -> listOf("skip")
             else -> listOf("none")
         }
     }
 }
 
-// A task-scoped selection whose owner vanished must not turn into a successful all-skipped run.
-// Check the union across projects in this build without configuring any sibling project.
+// What only the whole build can tell: which owners of the selection had a Test task, and whether
+// a class that one task does not have is in another. No sibling project is configured for it.
 abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilterScope.Params>, AutoCloseable {
     interface Params : org.gradle.api.services.BuildServiceParameters {
         val file: org.gradle.api.provider.Property<String>
@@ -173,14 +216,42 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
         val included: org.gradle.api.provider.ListProperty<String>
     }
 
+    val engines = AxiomEngineCheck()
     private val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val found = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val absent = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val unfiltered = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var strict = false
+    @Volatile private var requireAll = false
 
-    fun observe(project: String, task: String) {
+    fun observe(project: String, task: String, strict: Boolean, requireAll: Boolean) {
         seen.add(project)
         seen.add(task)
+        this.strict = strict
+        this.requireAll = requireAll
     }
 
+    /** [project] is empty for a plain list, which names no owner. */
+    fun requested(project: String, cls: String, present: Boolean) {
+        (if (present) found else absent).add("$project\t$cls")
+    }
+
+    fun runUnfiltered(task: String) = unfiltered.add(task)
+    fun isUnfiltered(task: String) = task in unfiltered
+
     override fun close() {
+        val logger = org.gradle.api.logging.Logging.getLogger("axiom")
+        val (plain, scoped) = (absent - found).sorted().partition { it.startsWith("\t") }
+        val nowhere = "are in no Test task that ran:"
+        val advice = "Compile the tests, run 'axiom select' again and run every Test task it names."
+        check(scoped.isEmpty()) {
+            "[axiom] Selected test classes $nowhere ${scoped.take(10).map { it.replace('\t', ' ') }}. $advice"
+        }
+        if (plain.isNotEmpty()) {
+            val message = "[axiom] Selected test classes $nowhere ${plain.take(10).map { it.trim() }}. $advice"
+            check(!strict) { message }
+            logger.warn(message)
+        }
         val file = File(parameters.file.get())
         if (!file.isFile) return
         val prefix = parameters.buildPath.get()
@@ -192,7 +263,11 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
             if ((owner == prefix || owner.startsWith("$prefix:")) && owner !in seen &&
                 included.none { owner == it || owner.startsWith("$it:") }) missing.add(owner)
         }
-        check(missing.isEmpty()) { "[axiom] No Gradle Test task ran for requested selection owners $missing" }
+        if (missing.isEmpty()) return
+        val message = "[axiom] The selection has tests for ${missing.size} project(s) or task(s) that ran no Test task in this" +
+            " build: ${missing.sorted().take(10)}. Run their tests in another job, or add their Test tasks to this build."
+        check(!requireAll) { message }
+        logger.warn(message)
     }
 }
 
@@ -201,29 +276,58 @@ class AxiomHasSelectedTests(
     private val scope: org.gradle.api.provider.Provider<AxiomFilterScope>,
     private val projectPath: String,
     private val taskPath: String,
-    private val selection: org.gradle.api.provider.Provider<List<String>>
+    private val selection: org.gradle.api.provider.Provider<List<String>>,
+    private val strict: org.gradle.api.provider.Provider<String>,
+    private val requireAll: org.gradle.api.provider.Provider<String>
 ) : org.gradle.api.specs.Spec<org.gradle.api.Task> {
     override fun isSatisfiedBy(task: org.gradle.api.Task): Boolean {
-        scope.get().observe(projectPath, taskPath)
-        val mode = selection.get().first()
+        val scope = scope.get()
+        scope.observe(projectPath, taskPath, strict.orNull == "true", requireAll.orNull == "true")
+        val selected = selection.get()
+        val mode = selected.first()
         if (mode == "none") return true
         val test = task as org.gradle.api.tasks.testing.Test
-        val framework = when (val options = test.options) {
-            is org.gradle.api.tasks.testing.junit.JUnitOptions -> "junit4"
-            is org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions -> "platform"
-            else -> options.javaClass.name
+        val reason = scope.engines.unsupported(scope.engines.framework(test), test.classpath, test.testClassesDirs)
+        if (reason != null && !(mode == "skip" && reason == scope.engines.noEngine)) {
+            // The exporter leaves such a task out, so no selection can ask for its tests
+            task.logger.warn("[axiom] ${task.path} $reason, which Axiom does not support. Running all of its tests.")
+            scope.runUnfiltered(taskPath)
+            return true
         }
-        try {
-            AxiomEngineCheck().requireSupported(task.path, framework, test.classpath)
-            check(mode != "filter" || !test.candidateClassFiles.isEmpty) {
-                "[axiom] ${task.path}: selected tests but no candidate test classes"
-            }
-        } catch (e: Exception) {
+        if (mode == "skip") return false
+        val classes = AxiomTestClasses(test)
+        val stale = java.util.TreeSet<String>()
+        for (request in selected.drop(1)) {
+            val (owner, cls) = request.split('\t')
+            val present = classes.has(cls)
+            if (owner != "task") scope.requested(if (owner == "any") "" else projectPath, cls, present)
+            else if (!present) stale.add(cls)
+        }
+        if (stale.isNotEmpty()) {
+            val message = "[axiom] Cannot filter ${task.path}: it has no test classes ${stale.take(10)}." +
+                " The selection belongs to another build or task: run 'axiom select' again."
             // Gradle otherwise hides the onlyIf cause unless --stacktrace was passed.
-            task.logger.error("[axiom] Cannot filter ${task.path}: ${e.message}")
-            throw e
+            task.logger.error(message)
+            throw GradleException(message)
         }
-        return mode != "skip"
+        return true
+    }
+}
+
+/** The classes a Test task can run. The build may exclude some of them; those are still its own. */
+class AxiomTestClasses(private val test: org.gradle.api.tasks.testing.Test) {
+    private val dirs = test.testClassesDirs.files
+    private val others by lazy { // class files that are not under a plain directory, such as a zipTree
+        val paths = HashSet<String>()
+        test.testClassesDirs.asFileTree.visit { if (!isDirectory) paths.add(path) }
+        paths
+    }
+
+    fun has(cls: String): Boolean {
+        // JUnit reaches a @Nested class through its outer class
+        val names = listOf(cls) + cls.indices.filter { it > 0 && cls[it] == '$' }.map { cls.substring(0, it) }
+        val paths = names.map { it.replace('.', '/') + ".class" }
+        return paths.any { path -> dirs.any { File(it, path).isFile } } || paths.any { it in others }
     }
 }
 
@@ -238,16 +342,23 @@ class AxiomNotForcedToRerun(
 
 /** Runs before the tests of a Test task: narrows its filter to the selected tests. */
 class AxiomApplySelection(
+    private val scope: org.gradle.api.provider.Provider<AxiomFilterScope>,
+    private val taskPath: String,
+    private val strict: org.gradle.api.provider.Provider<String>,
     private val selection: org.gradle.api.provider.Provider<List<String>>
 ) : org.gradle.api.Action<org.gradle.api.Task> {
     override fun execute(task: org.gradle.api.Task) {
         val selected = selection.get()
-        if (selected.first() != "filter") return
-        val filter = (task as org.gradle.api.tasks.testing.Test).filter
-        filter.isFailOnNoMatchingTests = true
-        val patterns = selected.drop(1)
+        if (selected.first() != "filter" || scope.get().isUnfiltered(taskPath)) return
+        val test = task as org.gradle.api.tasks.testing.Test
+        val filter = test.filter
+        filter.isFailOnNoMatchingTests = false
+        val classes = AxiomTestClasses(test)
+        val requests = selected.drop(1).map { it.split('\t') }
+        val patterns = requests.map { it[2] }
         task.logger.lifecycle("[axiom] ${task.path}: partial run, coverage applies only to executed tests")
-        task.addTestListener(AxiomRequestedResults(task.path, patterns))
+        task.addTestListener(AxiomRequestedResults(
+            task, requests.filter { classes.has(it[1]) }.map { it[2] }, strict.orNull == "true"))
         for (pattern in patterns) {
             filter.includeTestsMatching(pattern)
         }
@@ -271,6 +382,8 @@ gradle.lifecycle.beforeProject {
     }
     // Not read while configuring, so switching it on or off keeps the configuration cache.
     val forceRerun = providerFactory.systemProperty("axiom.force.rerun")
+    val strict = providerFactory.systemProperty("axiom.filter.strict")
+    val requireAll = providerFactory.systemProperty("axiom.filter.requireAll")
 
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
         val taskPath = projectPath.removeSuffix(":") + ":" + name
@@ -285,8 +398,8 @@ gradle.lifecycle.beforeProject {
         inputs.property("axiom.selection", selection)
         usesService(buildScope)
         onlyIf("the axiom selection has tests for this task",
-            AxiomHasSelectedTests(buildScope, projectPath, taskPath, selection))
+            AxiomHasSelectedTests(buildScope, projectPath, taskPath, selection, strict, requireAll))
         outputs.upToDateWhen(AxiomNotForcedToRerun(selection, forceRerun))
-        doFirst("axiomApplySelection", AxiomApplySelection(selection))
+        doFirst("axiomApplySelection", AxiomApplySelection(buildScope, taskPath, strict, selection))
     }
 }
