@@ -54,7 +54,12 @@ final class CaptureInventory {
 
     /** @param key what Gradle would call the test; @param classes candidates, best first */
     private record Witness(String id, boolean passed, String key, List<String> classes, boolean uniqueId,
-            boolean supportedEngine) {}
+            boolean supportedEngine) {
+        /** The one witness of a TestNG class, a Spock spec or a Kotest spec. */
+        boolean isWholeClass() {
+            return !uniqueId && id.indexOf('#') < 0;
+        }
+    }
 
     /**
      * What the witnesses alone do not show.
@@ -247,7 +252,7 @@ final class CaptureInventory {
     private static Witness witness(String id, boolean passed) {
         if (!id.startsWith("[engine:")) {
             int hash = id.indexOf('#');
-            return new Witness(id, passed, id, hash > 0 ? List.of(id.substring(0, hash)) : List.of(), false, true);
+            return new Witness(id, passed, id, List.of(hash < 0 ? id : id.substring(0, hash)), false, true);
         }
         var classes = new ArrayList<String>();
         String member = null;
@@ -289,8 +294,10 @@ final class CaptureInventory {
             if (bracket > 0) bracketed.add(r.cls + "#" + r.name.substring(0, bracket));
         }
 
+        matchWholeClasses(out);
         List<Witness> open = new ArrayList<>();
         for (Witness w : witnesses) {
+            if (w.isWholeClass()) continue;
             if (!w.supportedEngine) out.unsealed.put(w.id, "UNSUPPORTED_TEST_ENGINE");
             if (!take(exact, shortened, w.key, w.passed ? State.PASSED : State.FAILED)) open.add(w);
         }
@@ -316,6 +323,25 @@ final class CaptureInventory {
         if (parallel && !left.isEmpty()) left = concurrentInvocations(left, out);
         if (!left.isEmpty() || !unmatched.isEmpty()) matchClasses(left, unmatched, classesSeen, out);
         return out;
+    }
+
+    /**
+     * Gives every result of a class with a witness of its own to that witness, whatever Gradle calls the
+     * test. The classes of a TestNG factory can have a witness and no result of their own.
+     */
+    private void matchWholeClasses(Reconciliation out) {
+        var ids = new HashSet<String>();
+        for (Witness w : witnesses) if (w.isWholeClass()) ids.add(w.id);
+        if (ids.isEmpty()) return;
+        for (Result r : results) {
+            String cls = r.cls;
+            while (!ids.contains(cls) && cls.lastIndexOf('$') > 0) cls = cls.substring(0, cls.lastIndexOf('$'));
+            if (!ids.contains(cls)) continue;
+            r.used = true;
+            if (r.state == State.FAILED) out.failedTests.add(cls);
+            // What it would do when it does run is not in the witness
+            else if (r.state == State.SKIPPED) out.unsealed.putIfAbsent(cls, "SKIPPED_TESTS");
+        }
     }
 
     private static boolean take(Map<Key, ArrayDeque<Result>> exact, Map<Key, ArrayDeque<Result>> shortened,
@@ -351,7 +377,7 @@ final class CaptureInventory {
         return missing;
     }
 
-    /** Names differ between the engine and Gradle (ArchUnit, Spock, Kotest): compare the counts per class. */
+    /** Names differ between the engine and Gradle (ArchUnit, or captures of older versions with Spock and Kotest): compare the counts per class. */
     private void matchClasses(List<Result> left, List<Witness> unmatched, Set<String> classesSeen, Reconciliation out)
             throws IOException {
         Map<String, List<Result>> resultsOf = new TreeMap<>();
@@ -393,7 +419,7 @@ final class CaptureInventory {
         throw new IOException("Gradle ran " + missing.size() + " test(s) in task " + task + " of " + directory
                 + " that Axiom did not record: " + sample(missing.stream().map(Result::id).toList())
                 + ". This capture cannot be used, because Axiom could then skip them without evidence. Run the capture"
-                + " again. If it fails again, the tests probably use a framework that Axiom cannot record (such as TestNG):"
+                + " again. If it fails again, the tests probably use a framework that Axiom cannot record (such as Cucumber):"
                 + " leave this task out of the capture command and run it with plain Gradle.");
     }
 

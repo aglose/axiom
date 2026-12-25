@@ -14,7 +14,8 @@ final class WorkerPreflight {
         String framework = row.launch().testFramework();
         if (framework != null && framework.contains("TestNG")) {
             // Its test methods would run without their @BeforeMethod
-            return bad(row, "it uses TestNG, which axiom run does not support");
+            return bad(row, "it uses TestNG, which axiom run does not support")
+                    + " -I \"$(axiom path filter-init)\" -Daxiom.selected.file=<selection from axiom select --gradle-filter-out>";
         }
         if (row.launch().incompleteFields().contains("environment")) {
             return bad(row, "axiom export could not read the task's environment variables");

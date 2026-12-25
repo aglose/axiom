@@ -64,7 +64,7 @@ public final class AxiomRunner {
     private static final int CHUNKS_PER_WORKER = 8;
     private static final long MIN_CHUNK_US = 250_000L;
     /** A comma, when it is followed by the start of another test id. */
-    private static final Pattern TEST_ID_SEPARATOR = Pattern.compile(",(?=\\s*(?:[\\w$.]+#|\\[engine:))");
+    private static final Pattern TEST_ID_SEPARATOR = Pattern.compile(",(?=\\s*(?:[\\w$.]+#|\\[engine:|(?:[\\w$]+\\.)+\\p{Lu}[\\w$]*(?:,|$)))");
     private static final String DEFAULT_WORKER_HEAP = "2g";
     /** Smallest heap the automatic sizing will give a worker before it starts fewer workers instead. */
     private static final String MIN_AUTO_WORKER_HEAP = "1g";
@@ -118,6 +118,7 @@ public final class AxiomRunner {
      *     only runs more than Gradle does, never less
      * @param otherTaskExcludes every other {@code Test} task of the project, by name, with its
      *     exclude patterns. A class this task leaves out may still run in one of them
+     * @param byClass the {@code classEngine} and {@code testngOption} lines, see {@link #enginesByClass}
      */
     public record Launch(
             Path workingDir,
@@ -143,7 +144,8 @@ public final class AxiomRunner {
             List<String> includeGroups,
             List<String> excludeGroups,
             String envOverridesHash,
-            String javaRelease) {
+            String javaRelease,
+            List<String> byClass) {
         public static final Launch NONE = new Launch(null, null, List.of(), List.of(), 0L, null);
 
         /** A launch without include or exclude patterns. */
@@ -187,7 +189,7 @@ public final class AxiomRunner {
             this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
                     testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
                     filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
-                    includeGroups, excludeGroups, null, null);
+                    includeGroups, excludeGroups, null, null, List.of());
         }
 
         public Launch(
@@ -201,7 +203,24 @@ public final class AxiomRunner {
             this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
                     testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
                     filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
-                    includeGroups, excludeGroups, envOverridesHash, null);
+                    includeGroups, excludeGroups, envOverridesHash, null, List.of());
+        }
+
+        /**
+         * The engines of this task that Axiom selects by class and not by test: {@code spock}, {@code kotest}
+         * and {@code testng}. The id of such a test is the name of its class, without a {@code #}.
+         */
+        public Set<String> enginesByClass() {
+            if (byClass.isEmpty()) return Set.of();
+            Set<String> out = new java.util.TreeSet<>();
+            for (String line : byClass) {
+                String engine = line.startsWith("classEngine=") ? line.substring("classEngine=".length()) : null;
+                if (engine != null && (includeEngines.isEmpty() || includeEngines.contains(engine) || "testng".equals(engine))
+                        && !excludeEngines.contains(engine)) {
+                    out.add(engine);
+                }
+            }
+            return out;
         }
 
         /** This launch with other JVM arguments. */
@@ -209,7 +228,7 @@ public final class AxiomRunner {
             return new Launch(workingDir, javaExecutable, args, testClassesDirs, forkEvery, tmpDir, excludes,
                     otherTaskExcludes, testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines,
                     incompleteFields, filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories,
-                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease);
+                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease, byClass);
         }
 
         /**
@@ -295,6 +314,7 @@ public final class AxiomRunner {
             List<String> excludeGroups = new ArrayList<>();
             String envOverridesHash = null;
             String javaRelease = null;
+            List<String> byClass = new ArrayList<>();
             for (String line : text.split("\n")) {
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
@@ -351,6 +371,7 @@ public final class AxiomRunner {
                             if (!value.isBlank()) excludeGroups.add(value);
                         }
                         case "envOverridesHash" -> envOverridesHash = value.isBlank() ? null : value;
+                        case "classEngine", "testngOption" -> byClass.add(line);
                         case "javaRelease" -> javaRelease = value.isBlank() ? null : value;
                         case "incomplete" -> {
                             if (!value.isBlank()) incompleteFields.add(value);
@@ -382,7 +403,8 @@ public final class AxiomRunner {
                     List.copyOf(includeEngines), List.copyOf(excludeEngines), List.copyOf(incompleteFields),
                     List.copyOf(filterIncludes), List.copyOf(filterExcludes), filterFailOnNoMatching,
                     List.copyOf(includeCategories), List.copyOf(excludeCategories),
-                    List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash, javaRelease);
+                    List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash, javaRelease,
+                    List.copyOf(byClass));
         }
 
         /** The manifest column for this launch (what the export script writes). */
@@ -412,6 +434,7 @@ public final class AxiomRunner {
             if (envOverridesHash != null && !envOverridesHash.isBlank()) {
                 sb.append("envOverridesHash=").append(envOverridesHash).append('\n');
             }
+            for (String line : byClass) sb.append(line).append('\n');
             for (String f : incompleteFields) sb.append("incomplete=").append(f).append('\n');
             for (String a : jvmArgs) sb.append("jvmArg=").append(a).append('\n');
             for (String p : excludes) sb.append("exclude=").append(p).append('\n');
@@ -515,7 +538,7 @@ public final class AxiomRunner {
         }
 
         public String id() {
-            return uniqueId != null ? uniqueId : (className + "#" + methodName);
+            return new TestExecution.Requested(className, methodName, uniqueId).id();
         }
     }
 
@@ -610,7 +633,7 @@ public final class AxiomRunner {
 
     /**
      * Splits a comma-separated {@code --tests} value. A comma only separates ids where a new id
-     * starts ({@code fqcn#} or {@code [engine:}), so commas inside a test name are kept. Whitespace
+     * starts ({@code fqcn#}, {@code [engine:} or the name of a class on its own), so commas inside a test name are kept. Whitespace
      * after a separating comma is dropped; whitespace before it stays with the name, so a name that
      * ends in a space is best passed through {@code --tests @file}.
      */
