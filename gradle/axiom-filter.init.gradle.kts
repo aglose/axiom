@@ -38,6 +38,9 @@ class AxiomEngineCheck {
     val noEngine = "has no JUnit Platform engine on its test runtime classpath"
     private val supported = setOf("org.junit.jupiter.engine.JupiterTestEngine", "org.junit.vintage.engine.VintageTestEngine",
         "com.tngtech.archunit.junit.internal.ArchUnitTestEngine", "com.tngtech.archunit.junit.ArchUnitTestEngine")
+    // Their tests are selected by class: names of features and cases are generated or move between edits
+    private val byClass = mapOf("org.spockframework.runtime.SpockEngine" to "spock",
+        "io.kotest.runner.junit.platform.KotestJunitPlatformTestEngine" to "kotest")
     private val suiteEngine = "org.junit.platform.suite.engine.SuiteTestEngine"
     private val service = "META-INF/services/org.junit.platform.engine.TestEngine"
     // Most modules share most of their jars: open each jar once per build
@@ -45,20 +48,31 @@ class AxiomEngineCheck {
 
     fun framework(test: org.gradle.api.tasks.testing.Test): String = when (val options = test.options) {
         is org.gradle.api.tasks.testing.junit.JUnitOptions -> "junit4"
-        is org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions ->
+        is org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions -> {
             // Other engines on the class path do not run when the build names the engines it wants
-            if (options.includeEngines.isNotEmpty() &&
-                setOf("junit-jupiter", "junit-vintage", "archunit").containsAll(options.includeEngines)) "junit"
-            else "platform"
-        is org.gradle.api.tasks.testing.testng.TestNGOptions -> "TestNG"
+            val others = options.includeEngines - setOf("junit-jupiter", "junit-vintage", "archunit")
+            if (options.includeEngines.isEmpty() || !byClass.values.containsAll(others)) "platform"
+            else (listOf("junit") + others.sorted()).joinToString("+")
+        }
+        is org.gradle.api.tasks.testing.testng.TestNGOptions ->
+            if (options.suiteXmlFiles.isEmpty() && options.suiteXmlBuilder == null) "TestNG" else "TestNG with suite files"
         else -> options.javaClass.name
+    }
+
+    /** The engines of this task whose tests Axiom selects by class: spock, kotest, testng. */
+    fun classEngines(framework: String, classpath: Iterable<File>): List<String> = when {
+        framework == "TestNG" -> listOf("testng")
+        framework == "platform" -> classpath.flatMap { enginesOf(it) }.mapNotNull { byClass[it] }.distinct().sorted()
+        framework.startsWith("junit+") -> framework.split('+').drop(1)
+        else -> emptyList()
     }
 
     /** Why Axiom cannot select this task's tests, or null when it can or there are none. */
     fun unsupported(framework: String, classpath: Iterable<File>, testClasses: Iterable<File>): String? {
-        if (framework == "junit4" || framework == "junit") return null
+        if (framework == "junit4" || framework.substringBefore('+') == "junit") return null
+        if (framework == "TestNG") return coupledTestNg(classpath, testClasses)
         val engines = if (framework == "platform") classpath.flatMapTo(java.util.TreeSet()) { enginesOf(it) } else emptySet()
-        val others = engines - supported
+        val others = engines - supported - byClass.keys
         if (engines.isNotEmpty() && others.isEmpty()) return null
         // Convention plugins configure modules that have no tests
         if (classFiles(testClasses).none()) return null
@@ -70,6 +84,95 @@ class AxiomEngineCheck {
             String(it.readBytes(), Charsets.ISO_8859_1).contains("org/junit/platform/suite/api/")
         }
         return if (suites) "has JUnit Platform @Suite classes" else null
+    }
+
+    private class ClassFile(val name: String, val parents: List<String>, val runs: Boolean, val strings: Set<String>,
+        /** It only has constructors with parameters. */
+        val needsArguments: Boolean)
+
+    /**
+     * TestNG runs the suite, test and group methods, listeners and group dependencies of one class for the
+     * others too. A run without that class would leave them out, and a test could pass or fail for that reason.
+     * What every test class inherits from the same base class is always there.
+     */
+    private fun coupledTestNg(classpath: Iterable<File>, testClasses: Iterable<File>): String? {
+        val classes = classFiles(testClasses).map { it.inputStream().use(::read) }.associateByTo(HashMap()) { it.name }
+        val testNames = classes.keys.toSet()
+        java.net.URLClassLoader(classpath.map { it.toURI().toURL() }.toTypedArray(), null).use { loader ->
+            fun hierarchy(name: String, into: MutableMap<String, ClassFile>) {
+                if (name.startsWith("java/") || name in into) return
+                val known = classes.getOrPut(name) {
+                    loader.getResourceAsStream("$name.class")?.use(::read) ?: ClassFile(name, emptyList(), false, emptySet(), false)
+                }
+                into[name] = known
+                known.parents.forEach { hierarchy(it, into) }
+            }
+            val annotation = "Lorg/testng/annotations/"
+            val shared = listOf("BeforeSuite", "AfterSuite", "BeforeTest", "AfterTest", "BeforeGroups", "AfterGroups", "Listeners")
+                .map { "$annotation$it;" } + "dependsOnGroups"
+            val runnable = testNames.filter { classes.getValue(it).runs }.map { name ->
+                sortedMapOf<String, ClassFile>().also { hierarchy(name, it) }
+            }.filter { types -> types.values.any { type -> type.strings.any { it.startsWith(annotation) } } }
+            if (runnable.size < 2) return null
+            for (types in runnable) {
+                val made = types.values.firstOrNull { it.name in testNames && it.runs && it.needsArguments
+                    && types.values.none { type -> "${annotation}Factory;" in type.strings } } ?: continue
+                return "has the TestNG class ${made.name.replace('/', '.')}, which only a factory in another class can create"
+            }
+            for (types in runnable) for (type in types.values) {
+                val others = runnable.filter { type.name !in it }
+                if (others.isEmpty()) continue
+                val what = shared.firstOrNull { it in type.strings } ?: if ("dependsOnMethods" !in type.strings) null
+                    else type.strings.firstOrNull { it.contains('.') && it.substringBeforeLast('.').replace('.', '/').let { owner ->
+                        owner in testNames && owner !in types
+                    } }
+                if (what != null) return "has ${what.removePrefix(annotation).removeSuffix(";")} in the TestNG class" +
+                    " ${type.name.replace('/', '.')}, on which its other test classes can depend"
+            }
+        }
+        return null
+    }
+
+    /** Name, supertypes, constants and constructors of a class file. */
+    private fun read(input: java.io.InputStream): ClassFile {
+        val data = java.io.DataInputStream(input.buffered())
+        data.skipBytes(8)
+        val count = data.readUnsignedShort()
+        val strings = HashMap<Int, String>()
+        val types = HashMap<Int, Int>()
+        var i = 1
+        while (i < count) {
+            when (val tag = data.readUnsignedByte()) {
+                1 -> strings[i] = data.readUTF()
+                7 -> types[i] = data.readUnsignedShort()
+                8, 16, 19, 20 -> data.skipBytes(2)
+                15 -> data.skipBytes(3)
+                3, 4, 9, 10, 11, 12, 17, 18 -> data.skipBytes(4)
+                5, 6 -> { data.skipBytes(8); i++ }
+                else -> error("[axiom] Cannot read a test class: unknown constant $tag")
+            }
+            i++
+        }
+        val access = data.readUnsignedShort()
+        val typeName = { index: Int -> strings[types[index]] }
+        val name = typeName(data.readUnsignedShort())!!
+        val parents = listOfNotNull(typeName(data.readUnsignedShort())) +
+            List(data.readUnsignedShort()) { typeName(data.readUnsignedShort())!! }
+        val constructors = ArrayList<String?>()
+        repeat(2) { // fields, then methods
+            repeat(data.readUnsignedShort()) {
+                data.skipBytes(2)
+                val member = strings[data.readUnsignedShort()]
+                val type = strings[data.readUnsignedShort()]
+                if (member == "<init>") constructors.add(type)
+                repeat(data.readUnsignedShort()) {
+                    data.skipBytes(2)
+                    data.skipNBytes(data.readInt().toLong())
+                }
+            }
+        }
+        return ClassFile(name, parents, access and 0x0600 == 0, strings.values.toSet(), // not abstract, no interface
+            constructors.isNotEmpty() && "()V" !in constructors)
     }
 
     private fun classFiles(roots: Iterable<File>): Sequence<File> =
@@ -287,7 +390,8 @@ class AxiomHasSelectedTests(
         val mode = selected.first()
         if (mode == "none") return true
         val test = task as org.gradle.api.tasks.testing.Test
-        val reason = scope.engines.unsupported(scope.engines.framework(test), test.classpath, test.testClassesDirs)
+        val framework = scope.engines.framework(test)
+        val reason = scope.engines.unsupported(framework, test.classpath, test.testClassesDirs)
         if (reason != null && !(mode == "skip" && reason == scope.engines.noEngine)) {
             // The exporter leaves such a task out, so no selection can ask for its tests
             task.logger.warn("[axiom] ${task.path} $reason, which Axiom does not support. Running all of its tests.")
@@ -295,6 +399,13 @@ class AxiomHasSelectedTests(
             return true
         }
         if (mode == "skip") return false
+        // Every line of a plain list applies to every task. It cannot say that a new spec is missing from it
+        if (selected.drop(1).any { it.startsWith("any\t") } && scope.engines.classEngines(framework, test.classpath).isNotEmpty()) {
+            task.logger.warn("[axiom] ${task.path} has TestNG, Spock or Kotest tests, which need a selection made with" +
+                " 'axiom select --manifest ... --gradle-filter-out ...'. Running all of its tests.")
+            scope.runUnfiltered(taskPath)
+            return true
+        }
         val classes = AxiomTestClasses(test)
         val stale = java.util.TreeSet<String>()
         for (request in selected.drop(1)) {

@@ -844,6 +844,8 @@ public final class AxiomMain {
             profile.sampleHeap();
         }
 
+        checkClassSelection(golden, indexedGolden, manifestRows);
+
         // Phase 4 & 5: Task environment digests and task membership discovery (TMEM:)
         boolean goldenHasTasks = TaskEnvironments.hasTaskAtoms(goldenAtoms);
         TaskEnvironments.Computed curTaskEnv = null;
@@ -1132,11 +1134,35 @@ public final class AxiomMain {
         return count;
     }
 
+    /**
+     * New TestNG classes and Spock and Kotest specs are only known from the test tasks in a manifest, on both
+     * sides. Without one they would be skipped, and nothing else tells.
+     */
+    private static void checkClassSelection(GoldenStore golden, AxiomBinaryStore.IndexedStore indexedGolden,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows) throws IOException {
+        java.util.stream.Stream<String> ids = indexedGolden != null
+                ? java.util.Arrays.stream(indexedGolden.testIds) : golden.tests.keySet().stream();
+        boolean recorded = ids.anyMatch(id -> id.indexOf('#') < 0 && !id.startsWith("["));
+        boolean current = manifestRows != null
+                && manifestRows.values().stream().anyMatch(row -> !row.launch().enginesByClass().isEmpty());
+        if (!recorded && !current) return;
+        if (manifestRows == null || manifestRows.isEmpty()) {
+            throw new IOException("The baseline has TestNG classes, Spock specs or Kotest specs, and new ones cannot be found"
+                    + " without the test tasks of the build. Pass --manifest.");
+        }
+        Map<String, String> atoms = indexedGolden != null ? indexedGolden.hashedAtomMap() : golden.atoms;
+        if (!TaskEnvironments.hasTaskAtoms(atoms)) {
+            throw new IOException("The manifest has tasks with TestNG, Spock or Kotest tests, but the baseline was made without"
+                    + " a manifest and cannot tell which of their classes are new. Capture again and run"
+                    + " 'axiom snapshot --manifest'.");
+        }
+    }
+
     private static boolean isClassOrOuterHierarchyChanged(String testId, Set<String> changedLookup) {
         if (changedLookup.isEmpty()) return false;
         int hash = testId.indexOf('#');
-        if (hash <= 0) return false;
-        String cls = testId.substring(0, hash);
+        if (hash == 0) return false;
+        String cls = hash < 0 ? testId : testId.substring(0, hash);
         while (true) {
             if (changedLookup.contains("H:" + cls.replace('.', '/'))) return true;
             int dollar = cls.lastIndexOf('$');
@@ -1214,6 +1240,8 @@ public final class AxiomMain {
                     Set<String> effectiveTests = new TreeSet<>(directTests);
                     effectiveTests.addAll(info.directMethodDigests().keySet());
                     effectiveTests.addAll(info.inheritedMethodDigests().keySet());
+                    // One id for a TestNG class, a Spock spec or a Kotest spec
+                    if (info.selectedByClass()) effectiveTests.add(className);
                     if (effectiveTests.isEmpty()) return List.<Map.Entry<String, String>>of();
 
                     // Enclosing outer class H: and composed meta-annotation chain (covers @Tag/@Disabled/
@@ -1248,7 +1276,10 @@ public final class AxiomMain {
                                 + "|INH:" + (inh == null ? "" : inh)
                                 + "|" + classCtxStr;
                         String discoveryHash = AxiomCanonicalHasher.sha256Hex16(payload.getBytes(StandardCharsets.UTF_8));
-                        boolean isEnvCond = classOrOuterEnvCond || info.envConditionalTests().contains(tid);
+                        // Whether anything in it runs is not visible in the class file: without a witness it
+                        // is selected, unless the build or the class says that it does not run
+                        boolean isEnvCond = classOrOuterEnvCond || info.envConditionalTests().contains(tid)
+                                || tid.equals(className) && info.mayRunAsClass();
                         rowsOut.add(Map.entry(
                                 TaskEnvironments.membershipAtomKey(work.taskAtomKey(), tid),
                                 isEnvCond ? ("COND:" + discoveryHash) : discoveryHash));
@@ -1415,8 +1446,9 @@ public final class AxiomMain {
                 Map<String, String> testMethods,
                 Set<String> envConditionalMethods,
                 String headerDigest,
-                boolean envConditional) {
-            static final ParentSummary EMPTY = new ParentSummary(List.of(), Map.of(), Set.of(), "", false);
+                boolean envConditional,
+                Set<String> enginesByClass) {
+            static final ParentSummary EMPTY = new ParentSummary(List.of(), Map.of(), Set.of(), "", false, Set.of());
         }
 
         record ClassMembershipInfo(
@@ -1425,9 +1457,11 @@ public final class AxiomMain {
                 Set<String> envConditionalTests,
                 String selfMetaDigest,
                 String superChainDigest,
-                boolean classEnvConditional) {
+                boolean classEnvConditional,
+                boolean selectedByClass,
+                boolean mayRunAsClass) {
             static final ClassMembershipInfo EMPTY =
-                    new ClassMembershipInfo(Map.of(), Map.of(), Set.of(), "", "", false);
+                    new ClassMembershipInfo(Map.of(), Map.of(), Set.of(), "", "", false, false, false);
         }
 
         record ChainSummary(String chainDigest, boolean envConditional) {
@@ -1441,6 +1475,36 @@ public final class AxiomMain {
                 "Lorg/junit/jupiter/api/condition/DisabledIfEnvironmentVariables;",
                 "Lorg/junit/jupiter/api/condition/EnabledIf;",
                 "Lorg/junit/jupiter/api/condition/DisabledIf;");
+
+        private static final Set<String> OFF = Set.of(
+                "Lspock/lang/Ignore;", "Lio/kotest/core/annotation/Ignored;", "Lio/kotest/core/annotation/Disabled;");
+
+        /** What makes a class one of an engine that is selected by class: spock, kotest, testng. */
+        private static Set<String> enginesByClass(String internalName, RawClassMeta raw) {
+            Set<String> out = new TreeSet<>();
+            if (internalName.startsWith("io/kotest/core/spec/")) out.add("kotest");
+            boolean testNg = raw.classAnnDescs.stream().anyMatch(d -> d.startsWith("Lorg/testng/annotations/"));
+            for (RawMethod m : raw.methods) {
+                for (String d : m.annDescs) {
+                    testNg |= d.startsWith("Lorg/testng/annotations/");
+                    if ("Lorg/spockframework/runtime/model/FeatureMetadata;".equals(d)) out.add("spock");
+                }
+            }
+            if (testNg) out.add("testng");
+            return out;
+        }
+
+        /** Whether the task's own filter excludes the class: {@code filter { excludeTestsMatching("*SlowSpec") }}. */
+        private static boolean isFilteredOut(String className, AxiomRunner.Launch launch) {
+            String simple = className.substring(className.lastIndexOf('.') + 1);
+            for (String pattern : launch.filterExcludes()) {
+                if (pattern.isEmpty()) continue;
+                String regex = java.util.regex.Pattern.quote(pattern).replace("*", "\\E.*\\Q");
+                // Gradle compares a pattern that starts with a capital with the simple name
+                if (className.matches(regex) || Character.isUpperCase(pattern.charAt(0)) && simple.matches(regex)) return true;
+            }
+            return false;
+        }
 
         private record PreparedRowClasspath(Path[] paths, boolean[] isDir, boolean[] isJar) {}
 
@@ -1543,6 +1607,7 @@ public final class AxiomMain {
             boolean hasSuper = self.superName != null && !"java/lang/Object".equals(self.superName);
             Map<String, String> inherited = null;
             TreeMap<String, String> parentHeaders = null;
+            Set<String> engines = new HashSet<>();
             if (hasSuper || !self.interfaces.isEmpty()) {
                 Set<String> visited = new HashSet<>();
                 java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
@@ -1555,6 +1620,7 @@ public final class AxiomMain {
                     String parentInternal = queue.poll();
                     ParentSummary summary = resolveClassSummary(parentInternal, row);
                     if (summary.envConditional) classEnvCond = true;
+                    engines.addAll(summary.enginesByClass);
                     if (!summary.headerDigest.isEmpty()) {
                         if (parentHeaders == null) parentHeaders = new TreeMap<>();
                         parentHeaders.put(parentInternal, summary.headerDigest);
@@ -1576,6 +1642,12 @@ public final class AxiomMain {
                     }
                 }
             }
+            Set<String> asked = row == null ? Set.of() : row.launch().enginesByClass();
+            boolean selectedByClass = false;
+            if (!asked.isEmpty()) {
+                engines.addAll(enginesByClass(className.replace('.', '/'), self));
+                selectedByClass = !Collections.disjoint(engines, asked);
+            }
             String superChainDigest = "";
             if (parentHeaders != null && !parentHeaders.isEmpty()) {
                 StringBuilder sb = new StringBuilder();
@@ -1590,7 +1662,10 @@ public final class AxiomMain {
                     envCondTests != null ? envCondTests : Set.of(),
                     selfMetaDigest,
                     superChainDigest,
-                    classEnvCond);
+                    classEnvCond,
+                    selectedByClass,
+                    selectedByClass && Collections.disjoint(self.classAnnDescs, OFF)
+                            && !isFilteredOut(className, row.launch()));
         }
 
         /**
@@ -1682,7 +1757,8 @@ public final class AxiomMain {
             String hdr = raw.access + "|" + raw.superName + "|" + String.join(",", raw.interfaces)
                     + "|" + String.join(";", classAnns);
             String headerDigest = AxiomCanonicalHasher.sha256Hex16(hdr.getBytes(StandardCharsets.UTF_8));
-            ParentSummary summary = new ParentSummary(parents, testMethods, envCondMethods, headerDigest, classEnvCond);
+            ParentSummary summary = new ParentSummary(parents, testMethods, envCondMethods, headerDigest, classEnvCond,
+                    row == null || row.launch().byClass().isEmpty() ? Set.of() : enginesByClass(internalName, raw));
             byRowAndInternal.put(rowCacheKey, summary);
             return summary;
         }
@@ -2356,7 +2432,7 @@ public final class AxiomMain {
             boolean whole = false;
             for (AxiomRunner.ClassLocation loc : locs) {
                 rowHasImpactedTest.merge(loc.moduleId(), !floorOnly, Boolean::logicalOr);
-                if (spec.uniqueId() == null && !namesAMethod(index, loc.moduleId(), spec, methodNames)) {
+                if (spec.uniqueId() == null && !spec.methodName().isEmpty() && !namesAMethod(index, loc.moduleId(), spec, methodNames)) {
                     whole = true;
                     lines.add(AxiomRunner.gradlePathOfKey(loc.moduleId()) + "\t" + spec.className());
                 } else {

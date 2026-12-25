@@ -16,7 +16,7 @@ A problem with one test task fails only that task's tests, and the failure says 
 - **Java version.** A task runs on the `java` its Gradle task uses. Workers need Java 17, so a task with an older toolchain, or with a `java` that is not on this machine, runs on the JDK that runs Axiom. A line on stderr says so. A JDK whose version cannot be read is used as it is.
 - **JVM arguments.** Flags that the worker's JVM does not know are ignored. Debug and native agents in the build's arguments, also those in an `@file`, are left out. Agents that you pass with `--worker-jvm-args` or `JAVA_TOOL_OPTIONS` are used. If the JVM refuses to start, the failure quotes its message.
 - **Environment.** A task with its own environment variables needs the `<manifest>.env` file from the same export. If it is missing, export again.
-- **TestNG.** TestNG tasks are refused. Run them with the Gradle command in the message, for example `gradle :prices:test`.
+- **TestNG.** TestNG tasks are refused. Run them with the Gradle command and filter script in the message. Other tasks still run.
 
 These checks cover exported launch data. They cannot reproduce arbitrary Gradle plugin hooks.
 

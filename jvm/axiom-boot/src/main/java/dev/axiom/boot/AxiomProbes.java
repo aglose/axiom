@@ -1756,6 +1756,153 @@ public final class AxiomProbes {
         return Files.isSymbolicLink(p);
     }
 
+    // ---- Calls made by Groovy ----------------------------------------------------------------
+
+    private static final ClassValue<Integer> OWN_GROOVY_CONSTANT = new ClassValue<Integer>() {
+        @Override
+        protected Integer computeValue(Class<?> type) {
+            // Without a code source or from a JDK loader it is no class of the repository
+            boolean jdk = type.isArray() || type.isPrimitive() || type.getClassLoader() == null
+                    || type.getClassLoader() == ClassLoader.getPlatformClassLoader();
+            return jdk ? -1 : registerAtom("H:" + type.getName().replace('.', '/'));
+        }
+    };
+
+    /** A class named in Groovy code: its constants and static methods are found by name when the code runs. */
+    public static void recordGroovyClass(Class<?> type) {
+        int id = OWN_GROOVY_CONSTANT.get(type);
+        if (id < 0) return;
+        hit(id);
+        // A value an earlier test left in a static field is only seen where the bytecode reads the field
+        if (!cumulative) recordTaint("GROOVY_STATIC_STATE");
+    }
+
+    /**
+     * A call Groovy is about to look up by name.
+     *
+     * @param name a {@code String}, or the call site that knows it
+     * @param spread the call is made on each element of {@code receiver}
+     */
+    public static void recordGroovyCall(Object receiver, Object name, Object first, boolean spread, String site) {
+        if (receiver == null) return;
+        // Names made at run time and Spock's conditions hand all arguments over in an array
+        if (first instanceof Object[]) first = ((Object[]) first).length == 0 ? null : ((Object[]) first)[0];
+        if (spread && receiver instanceof Iterable && !(receiver instanceof Path)) {
+            for (Object each : (Iterable<?>) receiver) recordGroovyCall(each, name, first, false, site);
+            return;
+        }
+        if (receiver instanceof java.io.File || receiver instanceof Path) {
+            groovyFileCall(receiver, groovyName(name), site);
+        } else if (receiver instanceof Class) {
+            groovyStaticCall((Class<?>) receiver, groovyName(name), first, site);
+        } else if (receiver instanceof ClassLoader) {
+            String called = groovyName(name);
+            if (called.isEmpty() || called.contains("esource")) groovyResource(receiver, called, first, site);
+            else if (called.endsWith("Class")) recordClassLoaderLookup(receiver, first instanceof String ? (String) first : null, site);
+        } else if (receiver instanceof java.lang.reflect.Method) {
+            if (!"invoke".equals(groovyName(name))) return;
+            checkReflectiveMethod((java.lang.reflect.Method) receiver, first, site);
+        } else if (receiver instanceof java.util.zip.ZipFile || receiver instanceof java.util.zip.ZipInputStream) {
+            recordTaint("ARCHIVE_ENUMERATION:" + site);
+        } else {
+            // `file.with { text }`: the closure hands the call to its delegate
+            Class<?> parent = receiver.getClass().getSuperclass();
+            if (parent == null || !"groovy.lang.Closure".equals(parent.getName())) return;
+            try {
+                Object delegate = parent.getMethod("getDelegate").invoke(receiver);
+                if (delegate != receiver) recordGroovyCall(delegate, name, first, false, site);
+            } catch (ReflectiveOperationException e) {
+                recordTaint("GROOVY_CALL:" + site);
+            }
+        }
+    }
+
+    private static String groovyName(Object name) {
+        if (name == null || name instanceof String) return name == null ? "" : (String) name;
+        try {
+            return String.valueOf(name.getClass().getMethod("getName").invoke(name));
+        } catch (ReflectiveOperationException e) {
+            return ""; // then it can be any
+        }
+    }
+
+    private static void groovyFileCall(Object file, String name, String site) {
+        switch (name) {
+            // Says nothing about the file, or only writes it
+            case "name": case "getName": case "path": case "getPath": case "parent": case "getParent": case "parentFile":
+            case "getParentFile": case "absolutePath": case "getAbsolutePath": case "absoluteFile": case "getAbsoluteFile":
+            case "toAbsolutePath": case "canonicalPath": case "getCanonicalPath": case "canonicalFile":
+            case "getCanonicalFile": case "fileName": case "getFileName": case "root": case "getRoot": case "fileSystem":
+            case "getFileSystem": case "nameCount": case "getNameCount": case "toPath": case "toFile": case "toURI":
+            case "toUri": case "toString": case "resolve": case "resolveSibling": case "relativize": case "normalize":
+            case "startsWith": case "endsWith": case "equals": case "hashCode": case "compareTo": case "class":
+            case "getClass": case "isAbsolute": case "absolute": case "with": case "tap": case "mkdir": case "mkdirs":
+            case "delete": case "deleteDir": case "deleteOnExit": case "write": case "setText": case "setBytes":
+            case "leftShift": case "append": case "withWriter": case "withPrintWriter": case "withOutputStream":
+            case "newWriter": case "newPrintWriter": case "newOutputStream":
+                return;
+            case "exists": case "isFile": case "isDirectory": case "directory": case "file": case "isHidden": case "hidden":
+            case "canRead": case "canWrite":
+                recordFileType(file, true, site);
+                return;
+            case "length": case "size": case "lastModified":
+                recordFileStat(file, true, site);
+                return;
+            case "canExecute":
+                recordFileMode(file, true, site);
+                return;
+            default:
+                if (new java.io.File(file.toString()).isDirectory()) recordListing(file, "TREE", true, site);
+                else recordFileRead(file, site);
+        }
+    }
+
+    private static void groovyStaticCall(Class<?> type, String name, Object first, String site) {
+        boolean any = name.isEmpty();
+        if (any || name.startsWith("getResource")) groovyResource(type, name, first, site);
+        switch (type.getName()) {
+            case "java.lang.System":
+                if (any || "getenv".equals(name) || "env".equals(name)) recordTaint("ENV_VAR_LOOKUP:" + site);
+                return;
+            case "java.lang.Class":
+                if (any || "forName".equals(name)) recordClassLookup(first instanceof String ? (String) first : null, site);
+                return;
+            case "java.lang.ClassLoader":
+                if (any || name.startsWith("getSystemResource")) recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+                return;
+            case "java.util.ServiceLoader":
+                recordTaint("REFLECTION_SERVICE_LOADER:" + site);
+                return;
+            case "java.nio.file.Files":
+                if (first instanceof Path) groovyFileCall(first, name, site);
+                else if (any) recordTaint("FILESYSTEM_READ:" + site);
+                return;
+            case "java.nio.file.FileSystems":
+                if (any || name.startsWith("new")) recordTaint("ARCHIVE_ENUMERATION:" + site);
+                return;
+            case "java.nio.channels.FileChannel": case "java.nio.channels.AsynchronousFileChannel":
+                recordTaint("FILESYSTEM_READ:" + site);
+                return;
+            case "java.util.Scanner":
+                if (!(first instanceof java.io.File) && !(first instanceof Path)) return;
+                recordFileRead(first, site);
+                return;
+            case "java.io.FileInputStream": case "java.io.FileReader": case "java.io.RandomAccessFile":
+            case "java.util.zip.ZipFile": case "java.util.jar.JarFile":
+                recordFileRead(first, site);
+                return;
+            default:
+        }
+    }
+
+    private static void groovyResource(Object receiver, String name, Object first, String site) {
+        if (first instanceof String) {
+            recordResourceLookup(receiver, (String) first, name.isEmpty() || name.contains("esources"), site);
+        } else if (!name.isEmpty()) {
+            recordTaint("CLASSPATH_RESOURCE_LOOKUP:" + site);
+        }
+    }
+
     // ---- Dynamic proxies ---------------------------------------------------------------------
 
     /**
@@ -1796,6 +1943,14 @@ public final class AxiomProbes {
         } catch (Throwable t) {
             recordTaint("DYNAMIC_PROXY:" + site);
         }
+    }
+
+    /**
+     * The witness of a whole test class also depends on the cases that did not run and that no engine reported
+     * (disabled, or left out by a tag or group): on their declarations, here and in the classes above.
+     */
+    public static void recordTestClass(Class<?> type) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) recordProxy(new Class<?>[] {c}, "test class");
     }
 
     /** {@code ServiceLoader.load(service)}: providers come from the thread's context class loader. */
@@ -1986,6 +2141,11 @@ public final class AxiomProbes {
     }
 
     public static List<String> endTest(String testId, boolean passed, long durationUs) {
+        return endTest(testId, passed, durationUs, null);
+    }
+
+    /** @param ownTaint a reason that unseals this test but no later test of the JVM, or null */
+    public static List<String> endTest(String testId, boolean passed, long durationUs, String ownTaint) {
         Result result;
         List<String> staticWrites;
         String resolvedId;
@@ -2034,6 +2194,7 @@ public final class AxiomProbes {
         taints.addAll(FAILED_TRANSFORMS);
         if (Boolean.getBoolean("axiom.alwaysRun")) taints.add("EXTERNAL_STATE");
         if (nothingOwn && result.atoms.length > 0) taints.add("NOTHING_RECORDED");
+        if (ownTaint != null) taints.add(ownTaint);
         writeWitnessRecord(resolvedId, passed, durationUs, taints, staticWrites,
                 Arrays.asList(result.lookups), atoms);
         return atoms;

@@ -30,10 +30,19 @@ public final class TestExecution {
 
     private TestExecution() {}
 
-    /** One requested test: {@code fqcn#method}, or a JUnit Platform unique id with its class. */
+    private static final Pattern CLASS_NAME = Pattern.compile("[\\p{L}_$][\\w$\\p{L}]*(?:\\.[\\p{L}_$][\\w$\\p{L}]*)*");
+
+    /**
+     * One requested test: {@code fqcn#method}, a JUnit Platform unique id with its class, or the name of a
+     * TestNG class, a Spock spec or a Kotest spec, whose tests are selected together.
+     */
     public record Requested(String className, String methodName, String uniqueId) {
         public String id() {
-            return uniqueId != null ? uniqueId : (className + "#" + methodName);
+            return uniqueId != null ? uniqueId : methodName.isEmpty() ? className : className + "#" + methodName;
+        }
+
+        boolean isWholeClass() {
+            return uniqueId == null && methodName.isEmpty();
         }
     }
 
@@ -104,7 +113,7 @@ public final class TestExecution {
         }
     }
 
-    /** Parses either {@code fqcn#method} or a JUnit Platform unique id ({@code [engine:...]}); null if neither. */
+    /** Parses {@code fqcn#method}, a JUnit Platform unique id ({@code [engine:...]}) or a class name; null if none of them. */
     public static Requested parse(String rawId) {
         if (rawId == null || rawId.isBlank()) return null;
         if (rawId.startsWith("[engine:")) {
@@ -113,6 +122,7 @@ public final class TestExecution {
             return new Requested(m.group(1), "", rawId);
         }
         int hash = rawId.indexOf('#');
+        if (hash < 0) return CLASS_NAME.matcher(rawId).matches() ? new Requested(rawId, "", null) : null;
         if (hash <= 0 || hash >= rawId.length() - 1) return null;
         return new Requested(rawId.substring(0, hash), rawId.substring(hash + 1), null);
     }
@@ -134,6 +144,7 @@ public final class TestExecution {
             Class<?> testClass = cl.loadClass(className);
             boolean hasUniqueIds = specs.stream().anyMatch(s -> s.uniqueId() != null);
             boolean isArchUnit = isArchUnitClass(testClass, specs);
+            boolean isWholeClass = specs.stream().anyMatch(Requested::isWholeClass);
             // A class with @RunWith is a JUnit 4 class whatever its members look like: an ArchUnit
             // class of archunit-junit4 has only @ArchTest fields, a JUnit 3 class only testX methods
             boolean runWith = hasRunWith(testClass);
@@ -144,12 +155,15 @@ public final class TestExecution {
             // A class with JUnit 4 tests (even with @RunWith) may have Jupiter tests too (a class
             // half migrated, or one that extends a JUnit 4 base class): those run on the JUnit
             // Platform, as Gradle runs them. Pure JUnit 4 / @RunWith classes return null here.
-            int[] engines = hasJunitPlatform && hasJunit4 && !hasUniqueIds && !isArchUnit
+            int[] engines = hasJunitPlatform && hasJunit4 && !hasUniqueIds && !isArchUnit && !isWholeClass
                     ? engines(testClass, specs) : null;
             if (engines != null) {
                 splitBetweenEngines(cl, testClass, specs, engines, tally);
-            } else if (hasJunitPlatform && (hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
+            } else if (hasJunitPlatform && (isWholeClass || hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
                 viaJUnitPlatform(cl, testClass, specs, isArchUnit, tally);
+            } else if (isWholeClass) {
+                throw new IllegalStateException("only the JUnit Platform can run a whole class, and its launcher"
+                        + " (junit-platform-launcher) is not on the test runtime classpath");
             } else if (hasJunit4) {
                 if (Platform.isVintageExcluded()) {
                     for (int i = 0; i < specs.size(); i++) tally.outcomes[i] = new Outcome(SKIPPED, 0);
@@ -512,7 +526,7 @@ public final class TestExecution {
                 uniqueIds.add(staticUniqueId(spec.uniqueId()));
                 continue;
             }
-            if (isArchUnit) continue;
+            if (isArchUnit || spec.isWholeClass()) continue;
             // Recorded ids carry the method name only (MethodSource.getMethodName()), so select
             // the reflected Method: a by-name selector only finds methods without parameters.
             List<Method> named = methodsNamed(testClass, spec.methodName());
@@ -521,7 +535,7 @@ public final class TestExecution {
             else methods.addAll(named);
         }
         // ArchUnit @ArchTest fields are discovered at the class level by ArchUnitTestEngine
-        boolean wholeClass = isArchUnit || anyOf(gone);
+        boolean wholeClass = isArchUnit || anyOf(gone) || specs.stream().anyMatch(Requested::isWholeClass);
         List<Object> baseSelectors = wholeClass ? p.classAnd(testClass, uniqueIds) : p.selectors(testClass, uniqueIds, methods);
 
         Object request = p.request(baseSelectors);
@@ -615,7 +629,8 @@ public final class TestExecution {
             for (int i = 0; i < n; i++) {
                 if (!gone[i]) continue;
                 tally.outcomes[i] = standIn;
-                if (!isArchUnit) goneNames.add(specs.get(i).uniqueId() != null ? specs.get(i).uniqueId() : specs.get(i).methodName());
+                if (!isArchUnit) goneNames.add(specs.get(i).uniqueId() != null || specs.get(i).isWholeClass()
+                        ? specs.get(i).id() : specs.get(i).methodName());
             }
             if (!goneNames.isEmpty() && standIn != null && CLASS.equals(standIn.kind())) {
                 tally.notes.add(goneNote(testClass.getName(), goneNames, (int) found));
@@ -1008,7 +1023,7 @@ public final class TestExecution {
                 sourceClass = (String) methodSourceClassName.invoke(source);
                 sourceName = (String) methodSourceMethodName.invoke(source);
             } else if (source != null) {
-                // ArchUnit's FieldSource; any other source names no member
+                // ArchUnit's FieldSource, or the ClassSource of a container, which names no member
                 sourceName = memberName(source, "getFieldName");
                 sourceClass = memberName(source, "getClassName");
             }
@@ -1165,6 +1180,14 @@ public final class TestExecution {
             if (spec.uniqueId() != null) {
                 String id = staticUniqueId(spec.uniqueId());
                 if (nodes.containsKey(id)) out.add(id);
+                return out;
+            }
+            if (spec.isWholeClass()) {
+                for (Node node : nodes.values()) {
+                    if (node.sourceClass != null && node.sourceName == null && node.sourceClass.equals(testClass.getName())) {
+                        out.add(node.uid);
+                    }
+                }
                 return out;
             }
             String name = spec.methodName();

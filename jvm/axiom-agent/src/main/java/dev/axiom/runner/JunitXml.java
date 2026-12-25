@@ -120,7 +120,7 @@ final class JunitXml {
     }
 
     private static String name(TestSpec spec) {
-        return spec.uniqueId() == null ? spec.methodName() : spec.uniqueId();
+        return spec.uniqueId() != null || spec.methodName().isEmpty() ? spec.id() : spec.methodName();
     }
 
     synchronized void error(String key, List<TestSpec> specs, String reason) {

@@ -654,6 +654,7 @@ public final class TaskEnvironments {
             if (launch.envOverridesHash() != null) {
                 updateBoth(md, launchMd, "envOverridesHash", launch.envOverridesHash());
             }
+            for (String line : sortedCopy(launch.byClass())) updateBoth(md, launchMd, "byClass", line);
             for (String inc : sortedCopy(launch.incompleteFields())) updateBoth(md, launchMd, "incomplete", inc);
 
             // Test classes directories (ordered)

@@ -373,6 +373,21 @@ class CaptureInventoryTest {
         assertEquals(new CaptureInventory.Reconciliation(), reconcile(List.of("+p.A#t", "+p.Inner#x"), "SUCCESS p.A#t"));
     }
 
+    @Test void theWitnessOfAClassStandsForAllItsResults() throws Exception {
+        // Names of rows, cases and generated tests do not matter; a factory's class can have none
+        assertEquals(new CaptureInventory.Reconciliation(), reconcile(List.of("+p.RateSpec", "+p.NgFactory"),
+                "SUCCESS p.RateSpec#rate of 1", "SUCCESS p.RateSpec#rate of 2", "SUCCESS p.RateSpec$Rows#a"));
+        var failed = reconcile(List.of("+p.RateSpec", "+p.FeeSpec"), "SUCCESS p.RateSpec#a", "FAILURE p.RateSpec#b", "SUCCESS p.FeeSpec#a");
+        assertEquals(java.util.Set.of("p.RateSpec"), failed.failedTests());
+        assertEquals(java.util.Set.of("p.RateSpec"), reconcile(List.of("+p.RateSpec"), "SUCCESS p.RateSpec#a", "SKIPPED p.RateSpec#b")
+                .unsealed().keySet());
+        // A class without a witness is still an error, and so is one with a similar name
+        for (String other : List.of("p.FeeSpec", "p.RateSpecs")) {
+            var error = assertThrows(IOException.class, () -> reconcile(List.of("+p.RateSpec"), "SUCCESS p.RateSpec#a", "SUCCESS " + other + "#a"));
+            assertTrue(error.getMessage().contains(other + "#a"), error.getMessage());
+        }
+    }
+
     @Test void testsOfOtherEnginesStayAlwaysRunButNeverPassUnseen() throws Exception {
         String kotest = "+[engine:kotest]/[spec:p.RateSpec]/[test:%s]";
         var specs = reconcile(List.of(kotest.formatted("a"), kotest.formatted("b")), "SUCCESS p.RateSpec#a", "SUCCESS p.RateSpec#b");
@@ -452,14 +467,14 @@ class CaptureInventoryTest {
         fixture();
         Path ids = Files.writeString(root.resolve("ids"), "");
         Files.writeString(root.resolve("build.gradle"), """
-                test { useTestNG() }
+                test { useTestNG { suites 'rates.xml' } }
                 """, java.nio.file.StandardOpenOption.APPEND);
         String[] args = {"-I", script("filter"), "-Daxiom.selected.file=" + ids, "test"};
-        assertTrue(gradle(args).build().getOutput().contains("test framework TestNG, which Axiom does not support. Running all"));
+        assertTrue(gradle(args).build().getOutput().contains("test framework TestNG with suite files, which Axiom does not support. Running all"));
         Files.writeString(root.resolve("build.gradle"), "test { useJUnitPlatform() }\n",
                 java.nio.file.StandardOpenOption.APPEND);
         Path services = Files.createDirectories(root.resolve("src/test/resources/META-INF/services"));
-        for (String engine : List.of("org.spockframework.runtime.SpockEngine", "io.kotest.runner.junit.platform.KotestJunitPlatformTestEngine")) {
+        for (String engine : List.of("net.jqwik.engine.JqwikTestEngine", "io.cucumber.junit.platform.engine.CucumberTestEngine")) {
             Files.writeString(services.resolve("org.junit.platform.engine.TestEngine"), engine);
             assertTrue(gradle(args).buildAndFail().getOutput().contains(engine));
         }
