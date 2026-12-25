@@ -31,6 +31,7 @@ reason_text() {
     corrupt-parent) echo "The baseline files are damaged." ;;
     selection-*) echo "axiom select could not use the baseline (exit ${1#selection-})." ;;
     missing-batch) echo "merge-check needs attestations, trusted-batch, main-commit and suite. They replace main-drift: write trusted-batch with 'axiom merge-batch'." ;;
+    unverified-results) echo "The signed results of the pull requests could not be verified. The step before this one says why." ;;
     rejected-batch) echo "axiom merge-check refused the batch." ;;
     merge-rerun) echo "Tests must run on the merge. Set compile-tasks to run only those." ;;
     *) echo "$1" ;;
@@ -94,7 +95,7 @@ full_suite() {
   reason=$(reason_text "$1")
   if [[ "$1" != forced ]]; then
     # There, nothing is wrong with the baseline
-    [[ "$1" == merge-rerun ]] || quarantine "$1" "$IN_GOLDEN"
+    [[ "$1" == merge-rerun || "$1" == unverified-results ]] || quarantine "$1" "$IN_GOLDEN"
     echo "::warning::Running the full suite. $reason"
   fi
   echo "full-suite=true" >> "$GITHUB_OUTPUT"

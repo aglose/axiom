@@ -46,6 +46,15 @@ inputs:
   trusted-batch:
     description: 'merge-check: batch file that axiom merge-batch wrote under RUNNER_TEMP in a step that runs no pull request code'
     default: ''
+  signer-workflow:
+    description: 'merge-check: workflow that signs the attestations, as owner/repo/.github/workflows/file.yml, optionally with @refs/heads/branch. Every file must then carry its signature for the commit in heads, or the full suite runs. Replaces trusted-batch, which is ignored'
+    default: ''
+  heads:
+    description: 'merge-check with signer-workflow: head commit of every pull request in the merge group, from the queue, in the order of attestations'
+    default: ''
+  base-stores:
+    description: 'merge-check with signer-workflow: baselines of pull requests that started from an older main'
+    default: ''
   main-drift:
     description: 'No longer used: merge-check reads the changes on main from trusted-batch'
     deprecationMessage: 'main-drift is ignored. Write trusted-batch with "axiom merge-batch", which compares the baselines itself, and set main-commit and suite. Until then merge-check runs the full suite.'
@@ -388,6 +397,44 @@ runs:
         path: ${{ steps.prepare.outputs.path }}
         key: ${{ steps.prepare.outputs.key }}
 
+    # A step of its own: the next one runs code of the pull requests, which must not get the token
+    - name: Verify signed pull request results
+      id: signed
+      if: inputs.mode == 'merge-check' && inputs.signer-workflow != '' && inputs.full-suite != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        IN_SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
+        IN_ATTESTATIONS: ${{ inputs.attestations }}
+        IN_HEADS: ${{ inputs.heads }}
+        IN_BASE_STORES: ${{ inputs.base-stores }}
+        IN_GOLDEN: ${{ inputs.golden }}
+        IN_MAIN_COMMIT: ${{ inputs.main-commit }}
+        IN_REPO_ID: ${{ inputs.repo-id || github.repository }}
+        IN_SUITE: ${{ inputs.suite }}
+      run: |
+        set -euo pipefail
+        set -f
+        # shellcheck disable=SC2206 # commas, spaces and newlines all separate
+        files=(${IN_ATTESTATIONS//,/ }) heads=(${IN_HEADS//,/ }) stores=(${IN_BASE_STORES//,/ })
+        pairs=()
+        for ((i = 0; i < ${#files[@]} || i < ${#heads[@]}; i++)); do
+          pairs+=("${files[i]:-(no attestation)}" "${heads[i]:-(no head commit)}")
+        done
+        join() { local IFS=,; echo "$*"; }
+        batch=$(mktemp -d "$RUNNER_TEMP/axiom-batch.XXXXXXXX")/batch.tsv
+        # From here on only the list that was verified counts
+        if bash "$GITHUB_ACTION_PATH/scripts/verify-results.sh" "$IN_REPO_ID" "$IN_SIGNER_WORKFLOW" \
+             ${pairs[@]+"${pairs[@]}"} &&
+           axiom merge-batch --golden "$IN_GOLDEN" --main-commit "$IN_MAIN_COMMIT" --attestations "$(join "${files[@]}")" \
+             --heads "$(join "${heads[@]}")" ${stores[@]+--base-stores "$(join "${stores[@]}")"} \
+             --repo-id "$IN_REPO_ID" --suite "$IN_SUITE" --out "$batch"; then
+          echo "batch=$batch" >> "$GITHUB_OUTPUT"
+          echo "attestations=$(join "${files[@]}")" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::No result of the pull requests is reused: the lines above say which one was refused, and why."
+        fi
+
     - name: Execute Axiom mode
       if: steps.legacy.outputs.use != 'true' && steps.prepare.outputs.key == ''
       id: run
@@ -406,6 +453,9 @@ runs:
         IN_OUT: ${{ inputs.out }}
         IN_ATTESTATIONS: ${{ inputs.attestations }}
         IN_TRUSTED_BATCH: ${{ inputs.trusted-batch }}
+        IN_SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
+        SIGNED_BATCH: ${{ steps.signed.outputs.batch }}
+        SIGNED_ATTESTATIONS: ${{ steps.signed.outputs.attestations }}
         IN_MAIN_COMMIT: ${{ inputs.main-commit }}
         IN_REPO_ID: ${{ inputs.repo-id || github.repository }}
         IN_SUITE: ${{ inputs.suite }}
@@ -558,6 +608,11 @@ runs:
             ;;
           pr | merge-check)
             if [[ "$IN_MODE" == merge-check ]]; then
+              if [[ -n "${IN_SIGNER_WORKFLOW:-}" ]]; then
+                # Never fall back to an unsigned batch
+                IN_TRUSTED_BATCH=${SIGNED_BATCH:-} IN_ATTESTATIONS=${SIGNED_ATTESTATIONS:-}
+                [[ -s "$IN_TRUSTED_BATCH" ]] || full_suite unverified-results
+              fi
               [[ -s "$IN_TRUSTED_BATCH" && -n "$IN_MAIN_COMMIT" && -n "$IN_SUITE" &&
                  -n "$IN_ATTESTATIONS" && -n "$IN_REPO_ID" ]] || full_suite missing-batch
               MERGE_CHECK=(axiom merge-check --golden "$IN_GOLDEN" --attestations "$IN_ATTESTATIONS"
