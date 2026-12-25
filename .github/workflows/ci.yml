@@ -21,11 +21,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - run: python3 scripts/check-distribution.py
       - run: bash scripts/test-action.sh
-      - run: |
+      # A release builds and deploys the site from its tag (docs.yml)
+      - if: github.event_name == 'pull_request'
+        run: |
           python3 -m venv work/site-venv
           work/site-venv/bin/pip install -r website/requirements.txt
           python3 scripts/docs-site.py

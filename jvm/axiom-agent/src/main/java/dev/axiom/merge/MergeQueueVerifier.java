@@ -1,6 +1,7 @@
 package dev.axiom.merge;
 
 import dev.axiom.cli.AxiomMain;
+import dev.axiom.hash.DynamicAtoms;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -47,16 +48,32 @@ public final class MergeQueueVerifier {
 
     private MergeQueueVerifier() {}
 
+    /**
+     * What a test ran on the PR, relative to its witness in the PR's base store.
+     *
+     * @param baseWitness {@link #witnessDigest} of the test in the base store, {@code "-"} if it has none there
+     * @param extraAtoms atoms the test reached on the PR that the base witness lacks
+     */
+    public record Evidence(String baseWitness, Set<String> extraAtoms) {}
+
+    /** Digest of a deleted atom, and of one that is not in the compiled classes. */
+    public static final String NO_HASH = "-";
+
+    /**
+     * @param evidence for each passed test what it ran; null in tests that build a record by hand
+     * @param deltaHashes the PR's digest of each changed atom of the compiled classes
+     */
     public record PrAttestation(
             String prId,
             String baseCommit,
             Set<String> deltaAtoms,
             Set<String> passedTests,
             Set<String> addedOrModifiedTests,
-            String headCommit, String repoId, String suite, String baseDigest) {
+            String headCommit, String repoId, String suite, String baseDigest,
+            Map<String, Evidence> evidence, Map<String, String> deltaHashes) {
         public PrAttestation(String prId, String baseCommit, Set<String> deltaAtoms,
                 Set<String> passedTests, Set<String> addedOrModifiedTests) {
-            this(prId, baseCommit, deltaAtoms, passedTests, addedOrModifiedTests, "unbound", "unbound", "unbound", "unbound");
+            this(prId, baseCommit, deltaAtoms, passedTests, addedOrModifiedTests, "unbound", "unbound", "unbound", "unbound", null, Map.of());
         }
     }
 
@@ -77,14 +94,40 @@ public final class MergeQueueVerifier {
             w.write("PR\t" + att.prId() + "\t" + att.baseCommit() + "\t" + att.headCommit()
                     + "\t" + att.repoId() + "\t" + att.suite() + "\t" + att.baseDigest() + "\n");
             for (String a : new TreeSet<>(att.deltaAtoms())) {
-                w.write("D\t" + a + "\n");
+                w.write("D\t" + escape(a) + "\t" + att.deltaHashes().getOrDefault(a, NO_HASH) + "\n");
             }
             for (String t : new TreeSet<>(att.passedTests())) {
-                w.write("P\t" + t + "\n");
+                Evidence e = att.evidence() == null ? null : att.evidence().get(t);
+                // Without evidence nobody can tell what the test ran: "?" matches no witness
+                w.write("P\t" + escape(t) + "\t" + (e == null ? "?" : e.baseWitness()) + "\n");
+                if (e == null) continue;
+                for (String a : new TreeSet<>(e.extraAtoms())) w.write("X\t" + escape(t) + "\t" + escape(a) + "\n");
             }
             for (String t : new TreeSet<>(att.addedOrModifiedTests())) {
-                w.write("N\t" + t + "\n");
+                w.write("N\t" + escape(t) + "\n");
             }
+        }
+    }
+
+    /** Ids and atoms can hold a display name, so also a tab or a line break. */
+    static String escape(String s) {
+        return s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D");
+    }
+
+    static String unescape(String s) {
+        return s.indexOf('%') < 0 ? s
+                : s.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%");
+    }
+
+    /** Identifies the atoms of a test in a golden store, {@code "-"} if the store does not have it. */
+    public static String witnessDigest(AxiomMain.WitnessRecord record) {
+        if (record == null) return NO_HASH;
+        try {
+            var hash = java.security.MessageDigest.getInstance("SHA-256");
+            for (String atom : new TreeSet<>(record.atoms())) hash.update((escape(atom) + "\n").getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(hash.digest(), 0, 16);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
         }
     }
 
@@ -92,7 +135,9 @@ public final class MergeQueueVerifier {
         String[] pr;
         Set<String> delta = new TreeSet<>();
         Set<String> passed = new TreeSet<>();
-        Set<String> added = new TreeSet<>();
+        Set<String> modified = new TreeSet<>();
+        Map<String, Evidence> evidence = new TreeMap<>();
+        Map<String, String> deltaHashes = new HashMap<>();
         try (InputStream raw = new BufferedInputStream(Files.newInputStream(file))) {
             raw.mark(2);
             int b0 = raw.read();
@@ -107,19 +152,29 @@ public final class MergeQueueVerifier {
                         || pr[3].isBlank() || pr[4].isBlank() || pr[5].isBlank() || pr[6].isBlank()) throw new IOException("Malformed PR identity");
                 for (String line; (line = br.readLine()) != null;) {
                     String[] p = line.split("\t", -1);
-                    Set<String> target = switch (p[0]) {
-                        case "D" -> delta;
-                        case "P" -> passed;
-                        case "N" -> added;
+                    int fields = switch (p[0]) {
+                        case "D", "P", "X" -> 3;
+                        case "N" -> 2;
                         default -> throw new IOException("Unknown attestation row");
                     };
-                    if (p.length != 2 || p[1].isBlank() || !target.add(p[1])) {
+                    if (p.length != fields || p[1].isBlank() || p[fields - 1].isBlank()) {
                         throw new IOException("Malformed attestation row");
                     }
+                    String key = unescape(p[1]);
+                    boolean added = switch (p[0]) {
+                        case "D" -> {
+                            if (!p[2].equals(NO_HASH)) deltaHashes.put(key, p[2]);
+                            yield delta.add(key);
+                        }
+                        case "P" -> passed.add(key) && evidence.put(key, new Evidence(p[2], new TreeSet<>())) == null;
+                        case "N" -> modified.add(key);
+                        default -> evidence.containsKey(key) && evidence.get(key).extraAtoms().add(unescape(p[2]));
+                    };
+                    if (!added) throw new IOException("Malformed attestation row");
                 }
             }
         }
-        return new PrAttestation(pr[1], pr[2], delta, passed, added, pr[3], pr[4], pr[5], pr[6]);
+        return new PrAttestation(pr[1], pr[2], delta, passed, modified, pr[3], pr[4], pr[5], pr[6], evidence, deltaHashes);
     }
 
     /**
@@ -172,6 +227,17 @@ public final class MergeQueueVerifier {
             if (!rec.passed() || !rec.sealed() || rec.atoms().isEmpty()) {
                 mustRun.add(rec.testId());
                 reasons.put(rec.testId(), new ArrayList<>(List.of("INCOMPLETE_BASELINE_WITNESS")));
+            }
+        }
+        // A file or resource is an atom only once some test looks it up. A PR from before that cannot
+        // have reported an edit to it.
+        for (var rec : golden.tests().values()) {
+            for (PrAttestation pr : batch) {
+                Set<String> drift = mainDriftByBase.getOrDefault(pr.baseCommit(), Set.of());
+                if (!drift.isEmpty() && rec.atoms().stream().anyMatch(a -> DynamicAtoms.isDynamic(a) && drift.contains(a))) {
+                    mustRun.add(rec.testId());
+                    reasons.computeIfAbsent(rec.testId(), k -> new ArrayList<>()).add("LOOKUP_NEWER_THAN_PR:" + pr.prId());
+                }
             }
         }
         Set<String> seen = new HashSet<>();
@@ -234,8 +300,14 @@ public final class MergeQueueVerifier {
                     }
                 }
             }
-            boolean hasUncoveredNewBehavior =
-                    (goldenRec == null) || pr.addedOrModifiedTests().contains(testId) || taskEnvChangedForTest;
+            // The extra atoms say what the PR's run reached beyond the base witness. They complete the
+            // golden witness only if main still has that same witness.
+            Evidence evidence = pr.evidence() == null ? null : pr.evidence().get(testId);
+            boolean unknownWitness = pr.evidence() != null
+                    && (evidence == null || !evidence.baseWitness().equals(witnessDigest(goldenRec)));
+            boolean hasUncoveredNewBehavior = goldenRec == null || pr.addedOrModifiedTests().contains(testId)
+                    || taskEnvChangedForTest || unknownWitness;
+            Set<String> extraAtoms = evidence == null ? Set.of() : evidence.extraAtoms();
 
             // Case C: Check if main drifted (B_i -> M) on ANY atom in this test's witness!
             Set<String> drift = mainDriftByBase.get(pr.baseCommit());
@@ -252,6 +324,9 @@ public final class MergeQueueVerifier {
                 for (String a : goldenRec.atoms()) {
                     if (drift.contains(a)) driftHits.add(a);
                 }
+                for (String a : extraAtoms) {
+                    if (drift.contains(a)) driftHits.add(a);
+                }
                 if (!driftHits.isEmpty()) {
                     mustRun.add(testId);
                     reasons.computeIfAbsent(testId, k -> new ArrayList<>())
@@ -266,6 +341,20 @@ public final class MergeQueueVerifier {
                 mustRun.add(testId);
                 reasons.computeIfAbsent(testId, k -> new ArrayList<>())
                         .add("NEW_TEST_IN_MULTI_PR_BATCH:" + solePrId);
+                continue;
+            }
+
+            // Case E: The PR made the test reach code that another PR changes
+            String hit = null;
+            for (PrAttestation other : batch) {
+                if (other == pr) continue;
+                for (String a : extraAtoms) {
+                    if (other.deltaAtoms().contains(a)) hit = other.prId() + ":" + a;
+                }
+            }
+            if (hit != null) {
+                mustRun.add(testId);
+                reasons.computeIfAbsent(testId, k -> new ArrayList<>()).add("CROSS_PR_OVERLAP:" + solePrId + "+" + hit);
                 continue;
             }
 

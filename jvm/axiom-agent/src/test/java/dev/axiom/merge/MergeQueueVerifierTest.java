@@ -74,6 +74,9 @@ class MergeQueueVerifierTest {
         var orig = new MergeQueueVerifier.PrAttestation("PR-101", "abc123", Set.of("M:a#b()V"), Set.of("T#1"), Set.of("T#new"));
         MergeQueueVerifier.writeAttestation(file, orig);
         var loaded = MergeQueueVerifier.readAttestation(file);
-        assertEquals(orig, loaded);
+        // A record that does not say what its test ran must not pass for one that found nothing new
+        var evidence = Map.of("T#1", new MergeQueueVerifier.Evidence("?", Set.of()));
+        assertEquals(new MergeQueueVerifier.PrAttestation(orig.prId(), orig.baseCommit(), orig.deltaAtoms(), orig.passedTests(),
+                orig.addedOrModifiedTests(), "unbound", "unbound", "unbound", "unbound", evidence, Map.of()), loaded);
     }
 }

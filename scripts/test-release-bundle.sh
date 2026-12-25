@@ -176,20 +176,18 @@ is "but no formula" "$(formula origin)" 9.9.8
 version() {
   mkdir -p crates/axiom-cli/src scripts website/pages .github/workflows
   if [[ ! -f action.yml ]]; then
-    cp "$source_root"/scripts/{check-distribution.py,release-bundle.sh,promote-action.sh,inventory.init.gradle.kts,promotion-inventory.py,promotion-state.py,action-fallback.sh} scripts/
-    cp "$source_root"/{action.yml,README.md} .
-    cp "$source_root"/.github/workflows/promote.yml .github/workflows/
-    git add . && git commit -qm "Reviewed action"
+    cp "$source_root"/scripts/{check-distribution.py,release-bundle.sh} scripts/
+    cp "$source_root"/README.md .
   fi
   echo "version = \"$1\"" > crates/axiom-cli/Cargo.toml
   grep '^description =' "$source_root/crates/axiom-cli/Cargo.toml" >> crates/axiom-cli/Cargo.toml
   grep -q '  desc ' Formula/axiom.rb || grep '  desc ' "$source_root/Formula/axiom.rb" >> Formula/axiom.rb
-  sed -E "s/^    default: 'v[0-9][^']*'$/    default: 'v$1'/" "$source_root/action.yml" > action.yml
+  sed -E "s/^( +ACTION_RELEASE: )v.*$/\\1v$1/" "$source_root/action.yml" > action.yml
+  sed -E "s/(aglose\/axiom@|^ +version: |^ +EXPECTED: )v[0-9].*$/\\1v$1/" "$source_root/.github/workflows/promote.yml" > .github/workflows/promote.yml
   echo "const VERSION: &str = \"$1\";" > crates/axiom-cli/src/main.rs
   grep 'axiom {VERSION} —' "$source_root/crates/axiom-cli/src/main.rs" >> crates/axiom-cli/src/main.rs
   echo "VERSION = \"$1\"" > scripts/docs-site.py
-  python3 scripts/check-distribution.py --pin "$(git rev-parse HEAD)"
-  printf '# Changelog\n\n## v%s\n\n%s\n\n---\n\n## v1.0.0\n\nOld.\n' "$1" "${2:-See [it](guide.md#new) and [that](how-it-works.md).}" > website/pages/changelog.md
+  printf '\n# Changelog\n\n## v%s\n\n%s\n\n---\n\n## v1.0.0\n\nOld.\n' "$1" "${2:-See [it](guide.md#new) and [that](how-it-works.md).}" > website/pages/changelog.md
   git add . && git commit -qm "Release $1" && git push -q origin HEAD:main
 }
 autotag() { "$release" autotag 2> "$tmp/out"; }
@@ -199,12 +197,12 @@ reset 9.9.8
 version 9.9.8; git tag -a v9.9.8 -m old; git push -q origin v9.9.8
 commit docs/guide.md; git push -q origin HEAD:main
 is "no new version, no tag" "$(autotag)" ""
-git show v9.9.8:.github/workflows/promote.yml > "$tmp/tagged"
-grep -Eq 'aglose/axiom@[0-9a-f]{40}$' "$tmp/tagged"
-grep -q 'version: v9.9.8$' "$tmp/tagged"
-echo '# unrelated change' >> scripts/promote-action.sh
-fails "drift after pin" python3 scripts/check-distribution.py --release
-git show HEAD:scripts/promote-action.sh > scripts/promote-action.sh
+python3 scripts/check-distribution.py
+for old in 'uses: aglose\/axiom@' ' version: ' 'EXPECTED: '; do
+  sed "s/\($old\)v9.9.8$/\1v9.9.7/" .github/workflows/promote.yml > half && mv half .github/workflows/promote.yml
+  fails "a promotion with another release in '$old'" python3 scripts/check-distribution.py
+  git checkout -q .github/workflows/promote.yml
+done
 echo 'Measured on v@VERSION@' > website/pages/benchmarks.md
 fails "moving benchmark label" python3 scripts/check-distribution.py
 echo '100% sound' > website/pages/benchmarks.md
@@ -279,4 +277,26 @@ fails "a commit that is not on main" autotag
 is "none of these left a tag" "$(git ls-remote --tags "file://$tmp/origin.git" | grep -c '\^{}')" 1
 mv "$tmp/origin.git" "$tmp/gone.git"
 fails "an unreachable origin is not 'no tag yet'" autotag
+
+# Two ways to release: the bump in a pull request of its own after the feature, and the bump on the feature's
+# branch. main only takes squash merges, so no commit of a branch is an ancestor of the tag.
+for how in separate together; do
+  reset 9.9.8
+  version 9.9.8; git tag -a v9.9.8 -m old; git push -q origin v9.9.8
+  squash() { git checkout -q -B main origin/main; git merge -q --squash work > /dev/null; git commit -qm "$1"; git push -q origin main; }
+  git checkout -q -b work; commit crates/main.rs; echo '# new action code' >> action.yml; git commit -qam feature
+  if [[ "$how" == separate ]]; then
+    squash "The feature"
+    is "$how: merging the feature releases nothing" "$(autotag)" ""
+    is "$how: promotion on main stays with the last release" "$(grep -c 'aglose/axiom@v9.9.8$' .github/workflows/promote.yml)" 1
+    git checkout -q -B work main
+  fi
+  "$release" bump minor > "$tmp/out"
+  sed -e 's/TODO headline/Prices/' -e 's/^- TODO: one bullet.*/- **Faster.**/' website/pages/changelog.md > log && mv log website/pages/changelog.md
+  git commit -qam "Release v9.10.0"
+  squash "v9.10.0"
+  is "$how: merging the bump tags it" "$(autotag)" v9.10.0
+  is "$how: promotion at the tag uses that release" "$(git show v9.10.0:.github/workflows/promote.yml | grep -c 'v9\.10\.0$')" 3
+  is "$how: so does its action" "$(git show v9.10.0:action.yml | grep -c 'ACTION_RELEASE: v9\.10\.0$')" 1
+done
 echo "release bundle: all checks passed"

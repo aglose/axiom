@@ -38,11 +38,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.2'
-      - uses: aglose/axiom@9fabec057e5c0232d4523cf4ec4987594d0d4d96
+      # This workflow, the action and the CLI are one release: they share the format of the cached baseline.
+      # scripts/release.sh bump sets all three.
+      - uses: aglose/axiom@v0.11.0
         with:
           version: v0.11.0
-          # A unique namespace forces a cold capture even on the initial
-          # reviewed action, which predates the full-suite input.
+          # A unique namespace forces a cold capture
           mode: ${{ matrix.suite.mode }}
           baseline-name: ${{ (inputs.full-suite || vars.AXIOM_FULL_SUITE == 'true') && format('{0}-recovery-{1}-{2}', matrix.suite.name, github.run_id, github.run_attempt) || matrix.suite.name }}
           repo: ${{ matrix.suite.repo || '.' }}
