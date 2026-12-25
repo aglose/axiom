@@ -2,13 +2,13 @@ package dev.axiom.runner;
 
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.URI;
 import java.net.URLDecoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -99,14 +99,17 @@ public final class AxiomDaemon {
         long t0 = System.nanoTime();
         String url = "http://127.0.0.1:" + port + "/run?reload=" + reload
                 + "&tests=" + java.net.URLEncoder.encode(testsArg, StandardCharsets.UTF_8);
-        HttpClient client = HttpClient.newHttpClient();
-        HttpResponse<String> resp = client.send(
-                HttpRequest.newBuilder(URI.create(url)).GET().build(),
-                HttpResponse.BodyHandlers.ofString());
+        // java.net.http.HttpClient sets up TLS even for this: it took far longer than the daemon's answer
+        HttpURLConnection http = (HttpURLConnection) URI.create(url).toURL().openConnection(Proxy.NO_PROXY);
+        int status = http.getResponseCode();
+        String body;
+        try (InputStream in = status < 400 ? http.getInputStream() : http.getErrorStream()) {
+            body = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
         long ms = (System.nanoTime() - t0) / 1_000_000L;
-        System.out.print(resp.body());
-        System.out.printf("[axiom-client] Round-trip: %d ms (HTTP %d)%n", ms, resp.statusCode());
-        return resp.statusCode() == 200 ? 0 : 1;
+        System.out.print(body);
+        System.out.printf("[axiom-client] Round-trip: %d ms (HTTP %d)%n", ms, status);
+        return status == 200 ? 0 : 1;
     }
 
     private static Map<String, String> parseQuery(String raw) {
