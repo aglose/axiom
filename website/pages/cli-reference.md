@@ -65,7 +65,7 @@ axiom select \
   [--verbose]
 ```
 
-The development selector supports `--reasons-out costs.tsv` to group selected IDs by task and reason. `--durations-out history.tsv` exports IDs and historical microseconds for trusted CI sharding. `--native-index` on both snapshot and select enables a narrow fast path for unchanged, class-only trees without a manifest or target filter. See the [integration notes](https://github.com/aglose/axiom/blob/main/docs/selection-integration.md) for the limits.
+The development selector supports `--reasons-out costs.tsv` to group selected IDs by task, reason and lane. `--durations-out history.tsv` exports IDs and historical microseconds for trusted CI sharding. See the [integration notes](https://github.com/aglose/axiom/blob/main/docs/selection-integration.md) for the limits.
 
 ### `axiom verify`
 Compares selection with recorded `.jsonl` outcomes. Exit **2** indicates a recorded failure outside the selected set. Missing expected results can produce exit **1**. Check Gradle’s reports independently for tests absent from both inputs.

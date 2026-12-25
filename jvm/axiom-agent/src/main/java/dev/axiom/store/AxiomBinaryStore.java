@@ -44,6 +44,17 @@ public final class AxiomBinaryStore {
 
     private AxiomBinaryStore() {}
 
+    private static void requireMagic(int magic, int expected, Path file) throws IOException {
+        if (magic == expected) return;
+        // AXB1, AXD1 and AXD2
+        if (magic == 0x41584231 || magic == 0x41584431 || magic == 0x41584432) {
+            throw new IOException(file + " was made by Axiom v0.11.0 or older, which recorded less. Run a full"
+                    + " capture and `axiom snapshot` with this version, and change the cache key if CI restores this file.");
+        }
+        throw new IOException(file + (expected == MAGIC_STORE ? " is not an .axb baseline" : " is not an .axd delta")
+                + " this version can read. Check the path, or run a full capture and `axiom snapshot` with this version.");
+    }
+
     /** Fast in-memory queryable binary store backed by dense integer IDs &amp; BitSets. */
     public static final class IndexedStore {
         public final String[] atomKeys;
@@ -325,7 +336,7 @@ public final class AxiomBinaryStore {
     public static Map<String, String> readAtomHashes(Path file) throws IOException {
         try (InputStream gzip = new GZIPInputStream(Files.newInputStream(file), 65536)) {
             StoreInput in = new StoreInput(gzip);
-            if (in.readInt() != MAGIC_STORE) throw new IOException("Invalid AXB magic header in " + file);
+            requireMagic(in.readInt(), MAGIC_STORE, file);
             int atoms = in.readInt();
             if (atoms < 0) throw new IOException("Invalid AXB atom count");
             Map<String, String> hashes = new HashMap<>();
@@ -381,9 +392,7 @@ public final class AxiomBinaryStore {
         try (InputStream gzip = new GZIPInputStream(Files.newInputStream(inFile), 65536)) {
             StoreInput dis = new StoreInput(gzip);
             int magic = dis.readInt();
-            if (magic != MAGIC_STORE) {
-                throw new IOException("Invalid AXB magic header: 0x" + Integer.toHexString(magic));
-            }
+            requireMagic(magic, MAGIC_STORE, inFile);
             int atomCount = dis.readInt();
             for (int i = 0; i < atomCount; i++) {
                 dis.skipUTF();
@@ -405,9 +414,7 @@ public final class AxiomBinaryStore {
         try (InputStream gzip = new GZIPInputStream(Files.newInputStream(inFile), 65536)) {
             StoreInput dis = new StoreInput(gzip);
             int magic = dis.readInt();
-            if (magic != MAGIC_STORE) {
-                throw new IOException("Invalid AXB magic header: 0x" + Integer.toHexString(magic));
-            }
+            requireMagic(magic, MAGIC_STORE, inFile);
             int atomCount = dis.readInt();
             String[] atomKeys = new String[atomCount];
             String[] atomHashes = new String[atomCount];
@@ -587,9 +594,7 @@ public final class AxiomBinaryStore {
         try (DataInputStream dis = new DataInputStream(
                 new BufferedInputStream(new GZIPInputStream(Files.newInputStream(inFile), 65536)))) {
             int magic = dis.readInt();
-            if (magic != MAGIC_DELTA) {
-                throw new IOException("Invalid AXD magic: 0x" + Integer.toHexString(magic));
-            }
+            requireMagic(magic, MAGIC_DELTA, inFile);
             String commitSha = dis.readUTF();
             String parentSha = dis.readUTF();
             String fingerprint = dis.readUTF();

@@ -71,7 +71,7 @@ class MergeQueueVerifierTest {
     @Test
     void attestationRoundTripsCleanly(@TempDir Path temp) throws Exception {
         Path file = temp.resolve("pr101.axp");
-        var orig = new MergeQueueVerifier.PrAttestation("PR-101", "abc123", Set.of("M:a#b()V"), Set.of("T#1"), Set.of("T#new"));
+        var orig = new MergeQueueVerifier.PrAttestation("PR-101", "abc123", Set.of("M:a#b()V"), Set.of("T#1", "T#p[a\tb\n50%]"), Set.of("T#new"));
         MergeQueueVerifier.writeAttestation(file, orig);
         var loaded = MergeQueueVerifier.readAttestation(file);
         assertEquals(orig, loaded);

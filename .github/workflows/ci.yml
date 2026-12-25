@@ -65,10 +65,8 @@ jobs:
           echo "Unrelocated dependency classes: $UNRELOCATED"
           test "$UNRELOCATED" -eq 0
           wait "$cargo"
-      - name: Check native selection fallback and distributed reconciliation
-        run: |
-          bash scripts/test-native-selection.sh
-          python3 scripts/test-shard-tests.py
+      - name: Check distributed reconciliation
+        run: python3 scripts/test-shard-tests.py
       - name: Keep the jars for a release
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v4

@@ -12,9 +12,7 @@ This development build changes the baseline formats. Use the CLI, both JARs and 
 
 ## Cost and startup options
 
-- `select --reasons-out costs.tsv` counts every selected ID once. Multiple task bindings appear together. The report orders groups by summed historical microseconds. New IDs can have zero history. Parallel Jupiter and cumulative capture describe the context of a rerun. Neither proves that a dependency was unnecessary. The file includes Gradle task names, but omits test IDs, lookup paths and JAR locations.
-- `JAVA_TOOL_OPTIONS=-Daxiom.classCache=/trusted/local/path` enables per-class analysis reuse. Every invocation rechecks file contents, task order and discovery. Invalid entries are recomputed. Keep the directory private and outside the checkout. It can be deleted when idle to reclaim disk space. Its checksums detect corruption and provide no producer authentication.
-- For a compiled tree containing **only ordinary class files**, pass `--native-index` to both `snapshot` and `select`, keep the text AXG outside that tree and omit manifest and target options. Rust uses the JVM's raw file hashes only for unchanged input. Different content or membership, symlinks, unsupported atoms, packed stores, build stamps, manifests and other unsupported flags delegate to the JVM. Keep build-status checks on CI.
+- `select --reasons-out costs.tsv` counts every selected ID once. Multiple task bindings appear together. The report orders groups by summed historical microseconds. New IDs can have zero history. The reason is what the change did to the test (`code-change`, `file-or-resource-change`, `jar-change`, `task-change`, `discovery`). `previous-failure`, `unsealed` and `empty-witness` mark tests that run without any change. The `lane` column is `heavy` for ArchUnit classes. The file includes Gradle task names, but omits test IDs, lookup paths and JAR locations.
 - See [worker options](runner-workers.md) for XML, JDK preflight, single-use prewarming and JDK 25 AOT training. Keep prewarming, AOT, adaptive capture and persistent compiler reuse opt-in while measuring the intended workload.
 
 ## Distributing a selection
@@ -56,7 +54,7 @@ python3 scripts/shard-tests.py join "${common[@]}" --selected selected --results
 | 16–17, 32, 37 | Direct and daemon XML, CI parser, worker failure and isolation, JDK 17 and 21, JDK 25 AOT load and damage. | Older JDK rejection used a release-file fixture. Warm worker measurements are local. |
 | 19, 30 | Report totals and private-path checks, two local shards with four real IDs, missing and swapped shards, local cost fallback. | No hosted multi-machine timing yet. |
 | 33–36, 39 | One, four and history-directed classes per JVM, changed module versus full manifests and execution, encrypted configuration transfer between clean homes, Kotlin inline, ABI, KSP and toolchain edits, incremental and fresh inventory comparison. | Hosted upload and restore still need the two-job Gradle reuse workflow. Validate in the consumer before rollout. |
-| 38, 40–41 | Same-size edits with restored timestamps, corrupt entries, deletions, task classpath comparisons, Rust/JVM ID and reason parity, status and manifest errors, indexed query profile. | The native path is limited to unchanged compiled trees. No BitSet optimization was warranted. |
+| 38, 40–41 | Task classpath comparisons, status and manifest errors, indexed query profile. | The class cache and the native selection path were measured and removed. No BitSet optimization was warranted. |
 
 ## Performance observations
 
@@ -71,7 +69,5 @@ These smoke checks ran on macOS arm64 under variable load. The four-module sampl
 | All tests | 1.56 | 1.55 | 533.7 | 533.9 |
 
 The sample showed no overall speedup. An earlier three-run check under heavier load had capture medians of 3.16 s before and 5.69 s after, which motivated the paired comparison. Both versions selected zero tests on the unchanged fixture. With a fixed four-class edit, adaptive isolation and one class per JVM selected one test, while four classes per JVM selected all four. All caught the seeded failure.
-
-The optional class cache on the 43-class fixture gave 0.195 s versus 0.205 s without it, with peak RSS medians of 94.4 and 105.5 MB across four runs including the first fill. On 13 unchanged class files, the native command finished below the timer’s 0.01 s resolution versus 0.13 s for JVM selection, with peak RSS of 1.9 and 64.1 MB across five runs. Neither experiment establishes a general latency improvement.
 
 For 100,000 atoms, 10,000 tests and one million postings, querying six changed atoms returned the same 58 IDs as a linear scan. Median query time was 0.304 ms against 292.5 ms loading the store over five runs. The BitSet implementation is unchanged. No matched Develocity PTS benchmark was performed.

@@ -385,7 +385,6 @@ public final class AxiomCanonicalHasher {
         final String targetFilter;
         final boolean withStats;
         final boolean needEnclosures;
-        final ClassCache cache = ClassCache.configured();
         final ConcurrentLinkedQueue<AtomList> classFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> xmlResourceFiles = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<Path> manifestFiles = new ConcurrentLinkedQueue<>();
@@ -410,7 +409,7 @@ public final class AxiomCanonicalHasher {
             boolean walkedAsDirectory = false;
             if (!attrs.isDirectory()) {
                 if (visitFile(root, true)) {
-                    classFiles.add(hashClassFile(root, needEnclosures, cache));
+                    classFiles.add(hashClassFile(root, needEnclosures));
                 }
             } else if (!isSkippedDir(root)) {
                 new DirTask(root, false).invoke();
@@ -487,7 +486,7 @@ public final class AxiomCanonicalHasher {
             @Override
             protected void compute() {
                 for (Path file : files) {
-                    classFiles.add(hashClassFile(file, needEnclosures, cache));
+                    classFiles.add(hashClassFile(file, needEnclosures));
                 }
             }
         }
@@ -620,95 +619,18 @@ public final class AxiomCanonicalHasher {
         }
     }
 
-    /**
-     * Only the local ASM analysis is reusable. Discovery, classpath attribution, duplicate handling,
-     * resources and ordering are recomputed every run. Cache location must be trusted, like Gradle's.
-     * Bump the directory version whenever the canonicalization or enclosure algorithm changes.
-     */
-    private record ClassCache(Path root) {
-        static ClassCache configured() {
-            String path = System.getProperty("axiom.classCache");
-            if (path == null || path.isBlank()) return null;
-            try {
-                return new ClassCache(Files.createDirectories(Path.of(path).resolve("classes-v1")));
-            } catch (IOException | RuntimeException ignored) {
-                return null;
-            }
-        }
-
-        AtomList read(Path file, String key, int length) {
-            try {
-                Path entry = root.resolve(key);
-                if (!Files.isRegularFile(entry) || Files.size(entry) > 16 * 1024 * 1024) return null;
-                byte[] data = Files.readAllBytes(entry);
-                int size = data.length - Long.BYTES;
-                if (size <= 0) return null;
-                var crc = new java.util.zip.CRC32C();
-                crc.update(data, 0, size);
-                if (crc.getValue() != java.nio.ByteBuffer.wrap(data, size, Long.BYTES).getLong()) return null;
-                var in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(data, 0, size));
-                if (!key.equals(in.readUTF()) || length != in.readInt()) return null;
-                AtomList result = new AtomList(file);
-                result.rawByteHash = key;
-                result.rawByteLength = length;
-                result.jacocoInstrumented = in.readBoolean();
-                int n = in.readInt();
-                if (n <= 0) return null;
-                for (int i = 0; i < n; i++) result.accept(in.readUTF(), in.readUTF());
-                while (in.available() > 0) result.created(in.readUTF(), in.readUTF());
-                return result;
-            } catch (IOException | RuntimeException ignored) {
-                return null;
-            }
-        }
-
-        void write(AtomList atoms) {
-            try {
-                var buffer = new java.io.ByteArrayOutputStream();
-                var crc = new java.util.zip.CRC32C();
-                var out = new java.io.DataOutputStream(new java.util.zip.CheckedOutputStream(buffer, crc));
-                out.writeUTF(atoms.rawByteHash);
-                out.writeInt(atoms.rawByteLength);
-                out.writeBoolean(atoms.jacocoInstrumented);
-                out.writeInt(atoms.size);
-                for (int i = 0; i < atoms.size; i++) {
-                    out.writeUTF(atoms.entries[i].key);
-                    out.writeUTF(atoms.entries[i].hash);
-                }
-                for (int i = 0; i < atoms.enclosedSize; i++) out.writeUTF(atoms.enclosed[i]);
-                out.writeLong(crc.getValue());
-                Path temp = Files.createTempFile(root, "class-", ".tmp");
-                try {
-                    Files.write(temp, buffer.toByteArray());
-                    Files.move(temp, root.resolve(atoms.rawByteHash), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                } finally {
-                    Files.deleteIfExists(temp);
-                }
-            } catch (IOException | RuntimeException ignored) {
-                // Read-only and full caches must not change the hash.
-            }
-        }
-    }
-
     private static final char[] KINDS = {'F', 'H', 'M'}; // F:, H:, M: and what sorts after them (TDECL:)
 
     /** Never fails: a file that cannot be read or parsed yields the atoms found before the failure. */
-    private static AtomList hashClassFile(Path file, boolean needEnclosures, ClassCache cache) {
+    private static AtomList hashClassFile(Path file, boolean needEnclosures) {
         AtomList atoms = new AtomList(file);
         try {
             byte[] raw = Files.readAllBytes(file);
             atoms.rawByteLength = raw.length;
             atoms.rawByteHash = SCRATCH.get().hash(raw);
-            AtomList hit = cache != null ? cache.read(file, atoms.rawByteHash, raw.length) : null;
-            if (hit != null) {
-                atoms = hit;
-            } else {
-                boolean[] jacoco = new boolean[1];
-                hashClass(raw, atoms, (needEnclosures || cache != null) ? atoms::created : null, jacoco);
-                atoms.jacocoInstrumented = jacoco[0];
-                if (cache != null) cache.write(atoms);
-            }
+            boolean[] jacoco = new boolean[1];
+            hashClass(raw, atoms, needEnclosures ? atoms::created : null, jacoco);
+            atoms.jacocoInstrumented = jacoco[0];
         } catch (Throwable ignored) {
         }
         // Sorted here, while the atoms are in this thread's cache. Stable: atoms of one class with

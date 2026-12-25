@@ -6,7 +6,6 @@ use std::process::{self, Command};
 use std::time::Instant;
 
 mod phase;
-mod native;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
 const VERSION: &str = "0.11.0";
@@ -52,13 +51,6 @@ fn main() {
         "select" => {
             // `--repo <dir>` or `--repo=<dir>`, both of which the JVM select reads
             if flag_value(&args, "--repo").is_some() || args.iter().any(|a| a.starts_with("--repo=")) {
-                if let Some(result) = native::select(&args[2..]) {
-                    if let Err(err) = result {
-                        eprintln!("Cannot write selection: {err}");
-                        process::exit(1);
-                    }
-                    return;
-                }
                 delegate_to_jvm(&args[1..]);
             } else if let Some(flag) = jvm_only_select_flag(&args) {
                 // The native comparison of two .axg files has no build status, manifest or
@@ -84,9 +76,9 @@ fn main() {
 
 /// A flag that only the JVM `select --repo ...` understands, if `args` has one.
 fn jvm_only_select_flag(args: &[String]) -> Option<&'static str> {
-    const JVM_ONLY: [&str; 12] = [
+    const JVM_ONLY: [&str; 11] = [
         "--build-status", "--manifest", "--heavy-out", "--out", "--gradle-filter-out", "--gradle-tasks-out", "--target",
-        "--profile", "--profile-out", "--durations-out", "--reasons-out", "--native-index",
+        "--profile", "--profile-out", "--durations-out", "--reasons-out",
     ];
     JVM_ONLY.iter().copied().find(|flag| {
         args.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")))
@@ -464,7 +456,7 @@ fn parse_settings(sf: &Path, label: &str, composites: &mut BTreeSet<String>, mod
 }
 
 fn is_task_metadata_atom(key: &str) -> bool {
-    key.starts_with("TENV_TASK|") || key.starts_with("TENV_ENTRY|") || key.starts_with("DIAG|") || key.starts_with("NATIVE|")
+    key.starts_with("TENV_TASK|") || key.starts_with("TENV_ENTRY|")
 }
 
 fn select_tests<'a>(
@@ -590,6 +582,13 @@ fn run_select(golden_path: &Path, current_atoms_path: &Path) {
 
 struct TestRec { passed: bool, sealed: bool, atoms: Vec<String> }
 
+/// Inverse of the JVM's `AxiomMain.encodeField`: a parameterized test name can hold a tab or a line end.
+fn decode_field(field: &str) -> String {
+    if !field.contains('%') { return field.to_string(); }
+    // `%25` last: every other `%` starts an escape
+    field.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
+}
+
 fn parse_axg(path: &Path) -> (BTreeMap<String, String>, BTreeMap<String, TestRec>) {
     let text = fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("[axiom-rs] Failed reading {}: {e}", path.display());
@@ -601,23 +600,23 @@ fn parse_axg(path: &Path) -> (BTreeMap<String, String>, BTreeMap<String, TestRec
         if line.is_empty() || line.starts_with('#') { continue; }
         let parts: Vec<&str> = line.split('\t').collect();
         if parts[0] == "A" && parts.len() == 3 && !parts[1].is_empty() && !parts[2].is_empty() {
-            atoms.insert(parts[1].to_string(), parts[2].to_string());
+            atoms.insert(decode_field(parts[1]), parts[2].to_string());
         } else if parts[0] == "T" && parts.len() == 6 && !parts[1].is_empty()
             && matches!(parts[2], "0" | "1") && matches!(parts[3], "0" | "1")
             && parts[4].parse::<i64>().is_ok() {
-            // Atoms can hold a comma (a Kotlin test named `a, b`): `%` and `,` are percent-encoded
+            // Atoms can hold a comma (a Kotlin test named `a, b`), which is percent-encoded too
             let list = if parts[5].is_empty() {
                 Vec::new()
             } else {
-                parts[5].split(',').map(|s| if s.contains('%') { s.replace("%2C", ",").replace("%25", "%") } else { s.to_string() }).collect()
+                parts[5].split(',').map(|s| decode_field(&s.replace("%2C", ","))).collect()
             };
-            tests.insert(parts[1].to_string(), TestRec { passed: parts[2] == "1", sealed: parts[3] == "1", atoms: list });
+            tests.insert(decode_field(parts[1]), TestRec { passed: parts[2] == "1", sealed: parts[3] == "1", atoms: list });
         }
     }
     let header = format!("#AXIOM-GOLDEN-V3 {} {}", atoms.len(), tests.len());
     if !text.ends_with('\n') || text.lines().next() != Some(header.as_str())
         || text.lines().count() != atoms.len() + tests.len() + 1 {
-        eprintln!("Stale or incomplete AXG baseline. Recapture with the current agent.");
+        eprintln!("[axiom-rs] {} was written by another Axiom version or is incomplete. Run a full capture and `axiom snapshot` with this version.", path.display());
         process::exit(1);
     }
     (atoms, tests)
@@ -648,7 +647,6 @@ fn print_usage() {
     println!("  axiom path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|agent-jar>");
     println!("  axiom composites  --repo <dir>");
     println!("  axiom hash-class  --file <Foo.class>");
-    println!("  axiom select      --repo <compiled-tree> --golden <golden.axg> --native-index");
     println!("  axiom select      --golden <golden.axg> --current <current.axg>");
     println!("  axiom select      --repo <dir> --golden <golden.axb> [--manifest <tsv>] [--build-status <file>] [--out <file>] [--heavy-out <file>]");
     println!("  axiom run         --manifest <tsv> [--tests ALL|@file|ids] [--build-status <file>] [--lane all|fast|heavy]");
@@ -676,11 +674,12 @@ mod tests {
     #[test]
     fn golden_atoms_with_a_comma_are_decoded() {
         let path = std::env::temp_dir().join(format!("axiom-comma-{}.axg", std::process::id()));
-        std::fs::write(&path, "#AXIOM-GOLDEN-V3 1 1\nA\tM:demo/T#a, b()V\th\nT\tdemo.T#a, b\t1\t1\t5\tM:demo/T#a%2C b()V,H:demo/T,M:x#100%25()V\n").unwrap();
+        std::fs::write(&path, "#AXIOM-GOLDEN-V3 1 2\nA\tM:demo/T#a, b()V\th\nT\tdemo.T#a, b\t1\t1\t5\tM:demo/T#a%2C b()V,H:demo/T,M:x#100%25()V\nT\tdemo.T#c[1%0A2%093%0D4%2509]\t1\t1\t5\tH:demo/T\n").unwrap();
         let (atoms, tests) = parse_axg(&path);
         std::fs::remove_file(&path).ok();
         assert!(atoms.contains_key("M:demo/T#a, b()V"));
         assert_eq!(vec!["M:demo/T#a, b()V", "H:demo/T", "M:x#100%()V"], tests["demo.T#a, b"].atoms);
+        assert!(tests.contains_key("demo.T#c[1\n2\t3\r4%09]"));
     }
 
     #[test]
