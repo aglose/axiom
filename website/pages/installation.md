@@ -43,8 +43,9 @@ brew upgrade aglose/tap/axiomatic
 === "macOS (Apple Silicon)"
 
     ```bash
+    version=v@VERSION@
     mkdir -p ~/.local/axiomatic ~/.local/bin && \
-    curl -fsSL https://github.com/aglose/axiomatic/releases/download/v@VERSION@/axiom-v@VERSION@-aarch64-apple-darwin.tar.gz \
+    curl -fsSL "https://github.com/aglose/axiomatic/releases/download/${version}/axiom-${version}-aarch64-apple-darwin.tar.gz" \
       | tar -xz -C ~/.local/axiomatic && \
     ln -sf ~/.local/axiomatic/bin/axiomatic ~/.local/bin/axiomatic
     ```
@@ -52,8 +53,9 @@ brew upgrade aglose/tap/axiomatic
 === "Linux (x86_64)"
 
     ```bash
+    version=v@VERSION@
     mkdir -p ~/.local/axiomatic ~/.local/bin && \
-    curl -fsSL https://github.com/aglose/axiomatic/releases/download/v@VERSION@/axiom-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz \
+    curl -fsSL "https://github.com/aglose/axiomatic/releases/download/${version}/axiom-${version}-x86_64-unknown-linux-gnu.tar.gz" \
       | tar -xz -C ~/.local/axiomatic && \
     ln -sf ~/.local/axiomatic/bin/axiomatic ~/.local/bin/axiomatic
     ```

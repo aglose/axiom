@@ -4,6 +4,16 @@ title: Changelog
 
 # Changelog
 
+## v0.14.0
+
+### Axiom is now Axiomatic
+
+- **Update GitHub Actions to the new repository.** Use `aglose/axiomatic@v0.14.0` and `aglose/axiomatic/.github/workflows/promote.yml@v0.14.0` together. This release also fixes the nested Action reference that still pointed to the old repository in v0.13.0.
+- **Install the new command with `brew install aglose/tap/axiomatic`.** The release bundles include both `axiomatic` and `axiom`. Each Homebrew formula links only its own command, so existing scripts can keep using the `axiom` formula. Gradle properties, environment variables and v0.13.0 baselines still work.
+- **Explore the updated documentation.** The homepage compares full and selected test runs across six Android pull requests and links to the interactive roadmap.
+
+---
+
 ## v0.13.0
 
 ### Rerun tests for untraced inputs and keep failures visible
