@@ -7,7 +7,7 @@ release="$PWD/scripts/release.sh"
 source_root=$PWD
 tmp=$(mktemp -d)
 trap '[[ $? == 0 || ! -s "$tmp/out" ]] || { echo "--- output of the last command:"; cat "$tmp/out"; }; rm -rf "$tmp"' EXIT
-export RUNNER_TEMP="$tmp/runner" GITHUB_REPOSITORY=aglose/axiom GH_TOKEN=stub STUB="$tmp/stub" GH_LOG="$tmp/gh.log"
+export RUNNER_TEMP="$tmp/runner" GITHUB_REPOSITORY=aglose/axiomatic GH_TOKEN=stub STUB="$tmp/stub" GH_LOG="$tmp/gh.log"
 export TMPDIR="$tmp" GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$RUNNER_TEMP" "$STUB" "$tmp/bin"
 git config --global user.email ci@example.com
@@ -187,12 +187,12 @@ version() {
   if [[ ! -f action.yml ]]; then
     cp "$source_root"/scripts/{check-distribution.py,release-bundle.sh} scripts/
   fi
-  sed -E "s/(uses: aglose\/axiom[^@ ]*@)v.*$/\\1v$1/" "$source_root/README.md" > README.md
+  sed -E "s/(uses: aglose\/axiomatic[^@ ]*@)v.*$/\\1v$1/" "$source_root/README.md" > README.md
   echo "version = \"$1\"" > crates/axiom-cli/Cargo.toml
   grep '^description =' "$source_root/crates/axiom-cli/Cargo.toml" >> crates/axiom-cli/Cargo.toml
   grep -q '  desc ' Formula/axiom.rb || grep '  desc ' "$source_root/Formula/axiom.rb" >> Formula/axiom.rb
   sed -E "s/^( +ACTION_RELEASE: )v.*$/\\1v$1/" "$source_root/action.yml" > action.yml
-  sed -E "s/(aglose\/axiom@|^ +version: |^ +EXPECTED: )v[0-9].*$/\\1v$1/" "$source_root/.github/workflows/promote.yml" > .github/workflows/promote.yml
+  sed -E "s/(aglose\/axiomatic@|^ +version: |^ +EXPECTED: )v[0-9].*$/\\1v$1/" "$source_root/.github/workflows/promote.yml" > .github/workflows/promote.yml
   echo "const VERSION: &str = \"$1\";" > crates/axiom-cli/src/main.rs
   grep 'CARGO_PKG_DESCRIPTION' "$source_root/crates/axiom-cli/src/main.rs" >> crates/axiom-cli/src/main.rs
   echo "VERSION = \"$1\"" > scripts/docs-site.py
@@ -207,7 +207,11 @@ version 9.9.8; git tag -a v9.9.8 -m old; git push -q origin v9.9.8
 commit docs/guide.md; git push -q origin HEAD:main
 is "no new version, no tag" "$(autotag)" ""
 python3 scripts/check-distribution.py
-for old in 'uses: aglose\/axiom@' ' version: ' 'EXPECTED: '; do
+sed 's|uses: aglose/axiomatic@|uses: aglose/axiom@|' action.yml > old-action
+mv old-action action.yml
+fails "an action still calling the previous repository" python3 scripts/check-distribution.py
+git show HEAD:action.yml > action.yml
+for old in 'uses: aglose\/axiomatic@' ' version: ' 'EXPECTED: '; do
   sed "s/\($old\)v9.9.8$/\1v9.9.7/" .github/workflows/promote.yml > half && mv half .github/workflows/promote.yml
   fails "a promotion with another release in '$old'" python3 scripts/check-distribution.py
   git checkout -q .github/workflows/promote.yml
@@ -300,7 +304,7 @@ for how in separate together; do
   if [[ "$how" == separate ]]; then
     squash "The feature"
     is "$how: merging the feature releases nothing" "$(autotag)" ""
-    is "$how: promotion on main stays with the last release" "$(grep -c 'aglose/axiom@v9.9.8$' .github/workflows/promote.yml)" 1
+    is "$how: promotion on main stays with the last release" "$(grep -c 'aglose/axiomatic@v9.9.8$' .github/workflows/promote.yml)" 1
     git checkout -q -B work main
   fi
   "$release" bump minor > "$tmp/out"

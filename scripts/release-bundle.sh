@@ -79,7 +79,7 @@ write_formula() {
   cat >"$WORK/$name.rb" <<RUBY
 class $class < Formula
   desc "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
-  homepage "https://github.com/aglose/axiom"
+  homepage "https://github.com/aglose/axiomatic"
   license "Apache-2.0"
   version "$VERSION"
 

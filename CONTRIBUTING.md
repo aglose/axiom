@@ -84,7 +84,7 @@ axiomatic audit --manifest .axiom/base/classpaths.tsv --golden golden.axb --test
 nothing to do with it. Commit it as the base, record a baseline, make one change, then run steps 1 and 2. The missed
 test must fail under plain Gradle, and the unrelated one must pass and stay unselected. Use neutral names.
 
-**5. Report or fix it.** Open a [missed failure](https://github.com/aglose/axiom/issues/new?template=missed-failure.yml) issue with that project. A fix
+**5. Report or fix it.** Open a [missed failure](https://github.com/aglose/axiomatic/issues/new?template=missed-failure.yml) issue with that project. A fix
 starts with the project as a test in `jvm/axiom-agent/src/test` that fails. If the cause cannot be recorded, the test
 has to count as unsealed, so that it runs every time.
 

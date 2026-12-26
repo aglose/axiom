@@ -19,7 +19,7 @@ See [rollout guidance](#4-honest-limitations--recommended-rollout) for additiona
 
 ## 1. HomeSafe mutation audit (`v0.1.1`)
 
-The [original audit](https://github.com/aglose/axiom/blob/main/docs/BENCHMARKS.md) applied 50 individual bytecode mutations across nine modules.
+The [original audit](https://github.com/aglose/axiomatic/blob/main/docs/BENCHMARKS.md) applied 50 individual bytecode mutations across nine modules.
 
 Mutations covered forward conditional branch inversions (`BRANCH_FLIP`), arithmetic operator flips (`ARITH_FLIP`), numeric & string constant mutations (`CONST_INT`/`CONST_STR`), and `<clinit>` static initializers. For **every single mutation**, we mounted the mutated bytecode ahead of `classes.jar` and executed **both** `axiom select` and the **entire 3,679-test suite** (zero shortcuts):
 
@@ -70,7 +70,7 @@ What it does not show:
 
 - **Changes were tested together.** A test that one change should have selected may have been selected because of another. The two rounds of logic flips are the weakest evidence: most tests were selected there.
 - **Not covered:** library upgrades, and the project's Konsist suite, which was not recorded.
-- **Version:** it ran on [#47](https://github.com/aglose/axiom/pull/47), before two later changes to JVM options ([#52](https://github.com/aglose/axiom/pull/52), [#53](https://github.com/aglose/axiom/pull/53)).
+- **Version:** it ran on [#47](https://github.com/aglose/axiomatic/pull/47), before two later changes to JVM options ([#52](https://github.com/aglose/axiomatic/pull/52), [#53](https://github.com/aglose/axiomatic/pull/53)).
 
 ### Isolated changes and real commits in two libraries (v0.12.0)
 
@@ -81,13 +81,13 @@ This audit makes one change at a time, or replays real commits, then runs every 
 | 39 isolated changes, 29 of which broke tests | 39 | 732 | **1 before a fix, 0 after it** |
 | 20 consecutive real commits | 20 | 0 | 0 |
 
-The missed test led to the rule about packages that are never recorded, at the top of this page. In the first run, 595 of the 701 json-path tests always ran. Axiom now tracks resources that a test looks for and does not find, which leaves 75. The 25 isolated json-path changes were repeated with that: the same 518 new failures, and none missed. The evidence is still limited: a source change to mockito-core itself now selects everything, and none of the real commits broke a test. No Android project was run. **The 39 isolated changes were repeated with v0.12.1: the same 732 new failures, and none missed.** The commits were not. The numbers for each project, the reports and the script to repeat it are in [docs/EVIDENCE.md](https://github.com/aglose/axiom/blob/main/docs/EVIDENCE.md).
+The missed test led to the rule about packages that are never recorded, at the top of this page. In the first run, 595 of the 701 json-path tests always ran. Axiom now tracks resources that a test looks for and does not find, which leaves 75. The 25 isolated json-path changes were repeated with that: the same 518 new failures, and none missed. The evidence is still limited: a source change to mockito-core itself now selects everything, and none of the real commits broke a test. No Android project was run. **The 39 isolated changes were repeated with v0.12.1: the same 732 new failures, and none missed.** The commits were not. The numbers for each project, the reports and the script to repeat it are in [docs/EVIDENCE.md](https://github.com/aglose/axiomatic/blob/main/docs/EVIDENCE.md).
 
 ---
 
 ## 3. Automated regression tests
 
-CI runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java), covering 12 classic test-selection failure modes:
+CI runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiomatic/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/AxiomSoundnessSuiteTest.java), covering 12 classic test-selection failure modes:
 
 1. **Private method body mutation** → selects only callers of that exact `M:` atom.
 2. **Compile-time `const val` inlining** → catches mutated caller bytecode `LDC` and `SFIELDS`.
@@ -104,7 +104,7 @@ CI runs [AxiomSoundnessSuiteTest.java](https://github.com/aglose/axiom/blob/main
 
 ### Values computed once and read by later tests
 
-[CachedStateWitnessTest.java](https://github.com/aglose/axiom/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/CachedStateWitnessTest.java) covers what a JVM shared by many tests hides. It comes from an adopter's fault-injection study: doubling the return value of one formula failed eight tests, and five of them were not selected. They read a table of values that a static initializer had built through a reference to the formula before those tests ran, so their witnesses named the table class but not the formula.
+[CachedStateWitnessTest.java](https://github.com/aglose/axiomatic/blob/main/jvm/axiom-agent/src/test/java/dev/axiom/CachedStateWitnessTest.java) covers what a JVM shared by many tests hides. It comes from an adopter's fault-injection study: doubling the return value of one formula failed eight tests, and five of them were not selected. They read a table of values that a static initializer had built through a reference to the formula before those tests ran, so their witnesses named the table class but not the formula.
 
 - **Static initializers** → every test that uses a class gets what its `<clinit>` ran, in either order of the test classes and also when the class was initialized outside any test.
 - **Code outside the test window** → test-instance constructors and field initializers, `@BeforeAll` and test discovery are recorded for the tests they prepare. They used to be dropped.

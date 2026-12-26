@@ -1,7 +1,7 @@
 # Axiomatic
 
-[![ci](https://github.com/aglose/axiom/actions/workflows/ci.yml/badge.svg)](https://github.com/aglose/axiom/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/aglose/axiom)](https://github.com/aglose/axiom/releases)
+[![ci](https://github.com/aglose/axiomatic/actions/workflows/ci.yml/badge.svg)](https://github.com/aglose/axiomatic/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/aglose/axiomatic)](https://github.com/aglose/axiomatic/releases)
 [![license](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
 **Which tests should you rerun after a change?**
@@ -26,7 +26,7 @@ Axiomatic (formerly Axiom) selects JVM tests for Kotlin, Java, and Android Gradl
 
 ## Quick start
 
-**Upgrading from Axiom?** Existing scripts can keep using `axiom`. Keep `-Daxiom.*`, `AXIOM_*`, `.axiom/`, and `aglose/axiom` workflow references unchanged. The rename alone does not require a new baseline.
+**Upgrading from Axiom?** Existing scripts can keep using `axiom`. Keep `-Daxiom.*`, `AXIOM_*`, and `.axiom/` unchanged. **Update GitHub Actions** to `aglose/axiomatic` in both direct calls and reusable workflow paths. GitHub does not redirect Action calls. [See the migration steps](website/pages/ci-and-merge-queue.md#repository-rename). The rename alone does not require a new baseline.
 
 Releases through v0.13.0 use `brew install aglose/tap/axiom` and the `axiom` command. For the renamed release, install via Homebrew on macOS Apple Silicon or Linux x86_64.
 
@@ -38,7 +38,7 @@ Or install the release tarball directly:
 
 ```bash
 mkdir -p ~/.local/axiomatic ~/.local/bin && \
-curl -fsSL https://github.com/aglose/axiom/releases/download/v0.13.0/axiom-v0.13.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiomatic && \
+curl -fsSL https://github.com/aglose/axiomatic/releases/download/v0.13.0/axiom-v0.13.0-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/axiomatic && \
 ln -sf ~/.local/axiomatic/bin/axiom ~/.local/bin/axiomatic
 ```
 
@@ -91,7 +91,7 @@ Use the CLI, the agent and the init scripts of one release. Upgrades can need a 
 
 ### Refresh the baseline after merges
 
-Use the same release tag for the reusable workflow and every `aglose/axiom` step: they share the format of the cached baseline.
+Use the same release tag for the reusable workflow and every `aglose/axiomatic` step: they share the format of the cached baseline.
 
 This workflow refreshes the baseline on each push to the default branch. **Test inventory discovery is automatic.** Leave `inventory-command` unset unless you have a custom runner or a filtered suite.
 
@@ -106,7 +106,7 @@ permissions:
   contents: read
 jobs:
   promote:
-    uses: aglose/axiom/.github/workflows/promote.yml@v0.13.0
+    uses: aglose/axiomatic/.github/workflows/promote.yml@v0.13.0
     with:
       suites: |
         [
@@ -136,12 +136,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
-      - uses: aglose/axiom@v0.13.0
+      - uses: aglose/axiomatic@v0.13.0
         with:
           mode: restore-baseline
           baseline-name: host
           baseline-revision: ${{ github.event.pull_request.base.sha }}
-      - uses: aglose/axiom@v0.13.0
+      - uses: aglose/axiomatic@v0.13.0
         with:
           mode: pr
           target: android
@@ -206,7 +206,7 @@ See also the [roadmap status](docs/ROADMAP.md) and [how to contribute](CONTRIBUT
 Requires JDK 21+ and Rust 1.80+ (for the native CLI):
 
 ```bash
-git clone https://github.com/aglose/axiom axiomatic && cd axiomatic
+git clone https://github.com/aglose/axiomatic && cd axiomatic
 gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar :jvm:axiom-maven:jar
 cargo test --manifest-path crates/axiom-cli/Cargo.toml
 cargo build --release --manifest-path crates/axiom-cli/Cargo.toml

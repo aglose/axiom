@@ -8,7 +8,7 @@ body:
         This repository is public. Please do not paste private code, logs or names. Rename classes to something neutral,
         such as `RateTable` and `RateTableTest`, and replace paths and hosts.
         To stop it now, set `AXIOM_FULL_SUITE` to `true`. The
-        [triage steps](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped) produce
+        [triage steps](https://github.com/aglose/axiomatic/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped) produce
         everything asked for below. Leave out what you do not have.
   - type: input
     id: axiom

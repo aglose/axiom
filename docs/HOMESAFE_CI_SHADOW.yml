@@ -30,7 +30,7 @@ jobs:
       - name: Fetch Axiom agent & CLI
         uses: actions/checkout@v4
         with:
-          repository: aglose/axiom
+          repository: aglose/axiomatic
           ref: ${{ env.AXIOM_REF }}
           path: .axiom-src
 

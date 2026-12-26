@@ -5,7 +5,8 @@ agent, selector and runner, `jvm/axiom-maven` the experimental Maven extension, 
 `gradle/` the init scripts users apply with `-I`.
 
 Use `axiomatic` in new examples. Keep `axiom` working for existing scripts and Actions. Both commands ship
-in the same archive. The GitHub repository, `dev.axiom` packages, Gradle properties and `.axiom/` data stay put.
+in the same archive. Use `aglose/axiomatic` for GitHub Actions and release URLs.
+Keep `dev.axiom` packages, Gradle properties and `.axiom/` data compatible.
 
 ## What matters here
 

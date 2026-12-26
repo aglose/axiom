@@ -21,13 +21,19 @@ def one(path, pattern):
 # The reusable workflow, the nested action and the CLI must read each other's baselines, so a tag names one
 # release in all of them. A tag, not a commit: a commit cannot contain its own id, and squash merges drop others.
 version = "v" + one(cargo, r'^version = "([^"]+)"$')
-for path, pattern in ((workflow, r"uses: aglose/axiom@(\S+)$"), (workflow, r"^ +version: (\S+)$"),
+for path, pattern in ((workflow, r"uses: aglose/axiomatic@(\S+)$"), (workflow, r"^ +version: (\S+)$"),
                       (workflow, r"^ +EXPECTED: (\S+)$"), (action, r"^ +ACTION_RELEASE: (\S+)$")):
     actual = one(path, pattern)
     require(actual == version,
             f"{path} names {actual}, but Cargo.toml has {version}. Run scripts/release.sh bump to set every version.")
 
-for pin in re.findall(r"uses: aglose/axiom(?:/\S+)?@(\S+)", Path("README.md").read_text()):
+# GitHub redirects web links after a rename, but not uses: calls.
+for path in (action, workflow, Path("README.md"), Path("website/pages/ci-and-merge-queue.md")):
+    if path.is_file():
+        require(not re.search(r"uses:\s+aglose/axiom[@/]", path.read_text()),
+                f"{path}: use aglose/axiomatic for Actions and reusable workflows")
+
+for pin in re.findall(r"uses: aglose/axiomatic(?:/\S+)?@(\S+)", Path("README.md").read_text()):
     require(pin == version, f"README.md pins {pin}, but Cargo.toml has {version}. The examples must use one release.")
 
 description = one(cargo, r'^description = "([^"]+)"$')

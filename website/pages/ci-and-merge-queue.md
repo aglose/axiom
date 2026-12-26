@@ -6,6 +6,15 @@ title: CI & Merge Queue
 
 Start with shadow verification alongside your existing tests. Enable PR selection only for suites whose inventory and outcomes you can check independently. Merge queue checks are optional.
 
+## Repository rename
+
+[GitHub redirects Git remotes and web links but not Action calls](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository). Update both kinds of `uses:` entries in your workflows.
+
+- For the composite Action, use `aglose/axiomatic@<tag>`.
+- For baseline promotion, use `aglose/axiomatic/.github/workflows/promote.yml@<tag>`.
+
+Choose the same release published under the new name for both. Older tags can still call the old repository internally, including the v0.13.0 promotion workflow. Until you can upgrade, run the full suite if your pinned workflow cannot resolve its dependencies. The local `axiom` command and `.axiom/` data directory still work.
+
 ## Compatibility and rollout
 
 | Area | Exercised scope | Limit |
@@ -17,7 +26,7 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 | Native CLI | Linux x86-64 and macOS arm64 release builds | The composite installer supports these runner architectures. |
 | Android | JVM host tests and APKSim promotion protocol fixtures | The CI fixture stubs device listing and capture. It cannot verify an actual device or your APK pair. |
 
-**Use one release everywhere.** The reusable workflow, the action and the CLI of a release share the format of the cached baseline, so move every `aglose/axiom` reference to the same tag. Leave the `version` input out, or set it to that tag. The action replaces a `version` of an earlier minor release by its own and warns. After an upgrade the first promotion records a new baseline. Until then pull requests run the full suite.
+**Use one release everywhere.** The reusable workflow, the action and the CLI of a release share the format of the cached baseline, so move every `aglose/axiomatic` reference to the same tag. Leave the `version` input out, or set it to that tag. The action replaces a `version` of an earlier minor release by its own and warns. After an upgrade the first promotion records a new baseline. Until then pull requests run the full suite.
 
 **Upgrading to v0.13.0.** Move all workflow and action references together. Remove a pinned older `version`. Axiomatic refuses older captures, text and packed baselines and deltas because they lack the new input evidence. Record the full suite again with the current shadow and export scripts. Repacking an older recording cannot add that evidence. Use a current manifest for every selection.
 
@@ -31,14 +40,14 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 - A workflow that still calls `promote.yml` of v0.11.0 or older keeps running v0.11.0, with a warning. Its baselines do not work with newer pull request jobs.
 - The export script now takes [every enabled test task](cli-reference.md#axiom-exportinitgradlekts), not only those with well-known names. If you run it yourself, use `-Daxiom.export.tasks` to choose the suite.
 
-## Turnkey GitHub Action (`aglose/axiom`)
+## Turnkey GitHub Action (`aglose/axiomatic`)
 
-Skip boilerplate setup with Axiomatic's composite GitHub Action ([`action.yml`](https://github.com/aglose/axiom/blob/main/action.yml)):
+Skip boilerplate setup with Axiomatic's composite GitHub Action ([`action.yml`](https://github.com/aglose/axiomatic/blob/main/action.yml)):
 
 ```yaml
 - name: Install Axiomatic
   id: axiom
-  uses: aglose/axiom@v@VERSION@
+  uses: aglose/axiomatic@v@VERSION@
   with:
     mode: install
 
@@ -50,7 +59,7 @@ Skip boilerplate setup with Axiomatic's composite GitHub Action ([`action.yml`](
 
 - name: Compare recorded failures with the selection
   if: success() || failure()
-  uses: aglose/axiom@v@VERSION@
+  uses: aglose/axiomatic@v@VERSION@
   with:
     mode: shadow
     golden: .axiom/golden.axb
@@ -73,7 +82,7 @@ permissions:
   contents: read
 jobs:
   refresh:
-    uses: aglose/axiom/.github/workflows/promote.yml@v@VERSION@
+    uses: aglose/axiomatic/.github/workflows/promote.yml@v@VERSION@
     with:
       suites: |
         [
@@ -87,7 +96,7 @@ jobs:
 
 The reusable workflow of a release calls the action and the CLI of that same release by tag. If you need commit SHAs only, call the action directly by SHA instead of the reusable workflow.
 
-Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@v@VERSION@` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiomatic's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
+Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiomatic@v@VERSION@` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiomatic's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
 
 The action discovers the inventory automatically. No inventory script is required.
 
@@ -100,12 +109,12 @@ The action discovers the inventory automatically. No inventory script is require
 Restore the baseline of the exact base commit before running `mode: pr`. `mode: restore-baseline` knows the cache key, so it stays right when the key changes in a new release. For the host suite above, use these steps after checkout and toolchain setup.
 
 ```yaml
-- uses: aglose/axiom@v@VERSION@
+- uses: aglose/axiomatic@v@VERSION@
   with:
     mode: restore-baseline
     baseline-name: host
     baseline-revision: ${{ github.event.pull_request.base.sha }}
-- uses: aglose/axiom@v@VERSION@
+- uses: aglose/axiomatic@v@VERSION@
   with:
     mode: pr
     target: android
@@ -128,7 +137,7 @@ On a missing, stale or corrupt parent the action quarantines the restored bundle
 
 The reusable workflow puts forced captures in a separate recovery namespace. Check the full result against the independent nightly job. To retire a bad immutable key, increment the suite name in **both** producer and consumers, seed a cold capture on the next protected push and verify the inventory before re-enabling selection. Jobs finishing out of order write separate SHA keys. Never save a replacement on failure.
 
-If a pull request merged with a failing test that Axiomatic had skipped, follow the [triage steps](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped).
+If a pull request merged with a failing test that Axiomatic had skipped, follow the [triage steps](https://github.com/aglose/axiomatic/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped).
 
 ## Keep Gradle's configuration cache between jobs
 
@@ -156,7 +165,7 @@ For a trusted change, restore the entry before `mode: pr`. Keep both the key and
       build-logic/.gradle
     key: gradle-cc-${{ runner.os }}-${{ github.sha }}
     restore-keys: gradle-cc-${{ runner.os }}-
-- uses: aglose/axiom@v@VERSION@
+- uses: aglose/axiomatic@v@VERSION@
   env:
     GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
   with:
@@ -170,7 +179,7 @@ For a trusted change, restore the entry before `mode: pr`. Keep both the key and
     gradle-args: --configuration-cache
 ```
 
-Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. The [two-worker exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) stores a fresh configuration, restores it on another hosted worker at the same absolute workspace and Gradle home paths, requires a reported cache hit and changes build logic to require a miss. The job summaries include transfer times. Its key is public and only suitable for the generated fixture. Use a private encryption key for actual builds.
+Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. The [two-worker exercise](https://github.com/aglose/axiomatic/blob/main/.github/workflows/gradle-reuse.yml) stores a fresh configuration, restores it on another hosted worker at the same absolute workspace and Gradle home paths, requires a reported cache hit and changes build logic to require a miss. The job summaries include transfer times. Its key is public and only suitable for the generated fixture. Use a private encryption key for actual builds.
 
 ## Phase 1. Shadow verification (`axiomatic verify`)
 
@@ -200,7 +209,7 @@ Verification reports a recorded unselected failure with exit code 2. Missing exp
 
 ### Decide with a scorecard
 
-One green comparison proves little. [`scripts/shadow-scorecard.py`](https://github.com/aglose/axiom/blob/main/scripts/shadow-scorecard.py) adds up the shadow runs of many pull requests and prints per suite: new failures, missed failures, missing results, fallbacks, tests that passed on a retry, and the median and p95 time. It says whether the suite is ready to skip tests: 100 pull requests compared, no missed failure without an explanation, no missing result, **at least one real failure**, and a lower median time without a worse p95.
+One green comparison proves little. [`scripts/shadow-scorecard.py`](https://github.com/aglose/axiomatic/blob/main/scripts/shadow-scorecard.py) adds up the shadow runs of many pull requests and prints per suite: new failures, missed failures, missing results, fallbacks, tests that passed on a retry, and the median and p95 time. It says whether the suite is ready to skip tests: 100 pull requests compared, no missed failure without an explanation, no missing result, **at least one real failure**, and a lower median time without a worse p95.
 
 Keep two files of every shadow run as an artifact named `axiom-shadow-<suite>-<PR number>`:
 
@@ -264,7 +273,7 @@ What to read from it:
 - **How early a failure is known.** The first failures are printed when they are final (`FAIL at 12.3 s`), and `firstFailureMs` is in `--metrics-out`.
 - **What a capture costs over the test job you already run.** Measure both with the same tasks and the same cache state. The shadow init script already makes every `Test` task run again, so `--rerun-tasks` is not needed and makes Gradle recompile everything as well.
 
-Compare like with like: same runner size, same Gradle build cache and daemon state, same test inventory, and the median of several runs. [`scripts/bench/phases.sh`](https://github.com/aglose/axiom/blob/main/scripts/bench/phases.sh) does all of the above on a generated project. [`capture-matrix.sh`](https://github.com/aglose/axiom/blob/main/scripts/bench/capture-matrix.sh) compares the recording modes: time, CPU, memory and how many tests each selects for the same edit.
+Compare like with like: same runner size, same Gradle build cache and daemon state, same test inventory, and the median of several runs. [`scripts/bench/phases.sh`](https://github.com/aglose/axiomatic/blob/main/scripts/bench/phases.sh) does all of the above on a generated project. [`capture-matrix.sh`](https://github.com/aglose/axiomatic/blob/main/scripts/bench/capture-matrix.sh) compares the recording modes: time, CPU, memory and how many tests each selects for the same edit.
 
 ## Phase 2. PR selection
 
@@ -294,7 +303,7 @@ Stop if Gradle fails: old class files can make a changed module look unchanged. 
 
 ### Split a selection over several machines
 
-A large selection can run as a CI matrix. [`scripts/shard-tests.py`](https://github.com/aglose/axiom/blob/main/scripts/shard-tests.py) plans it from recorded times, runs one part, and checks at the end that every part is there. It is not in the release bundle, so copy it into your repository. The results are not signed: use it only in a workflow whose artifacts you trust, with a fresh result directory for each attempt.
+A large selection can run as a CI matrix. [`scripts/shard-tests.py`](https://github.com/aglose/axiomatic/blob/main/scripts/shard-tests.py) plans it from recorded times, runs one part, and checks at the end that every part is there. It is not in the release bundle, so copy it into your repository. The results are not signed: use it only in a workflow whose artifacts you trust, with a fresh result directory for each attempt.
 
 **Plan**, in one job, after a successful compile and export as above:
 
@@ -326,7 +335,7 @@ python3 shard-tests.py join "${common[@]}" --selected selected --results results
 - Every selected test must run and pass. A skipped test, a missing or swapped part, or a part of another plan fails the job. Run suites that skip tests on purpose without sharding.
 - Test ids and times are private CI data. Upload results only after a success.
 - The results are no recording. They cannot refresh a baseline.
-- Axiomatic's CI has a [plan, run and join exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) with two jobs. The time it saves on a real suite has not been measured.
+- Axiomatic's CI has a [plan, run and join exercise](https://github.com/aglose/axiomatic/blob/main/.github/workflows/gradle-reuse.yml) with two jobs. The time it saves on a real suite has not been measured.
 
 <a id="phase-3-merge-queue-checks-axiom-merge-check"></a>
 
@@ -379,7 +388,7 @@ jobs:
       - id: base
         run: echo "sha=$(git merge-base origin/main HEAD)" >> "$GITHUB_OUTPUT"
       - id: baseline
-        uses: aglose/axiom@v@VERSION@
+        uses: aglose/axiomatic@v@VERSION@
         with:
           mode: restore-baseline
           baseline-name: host
@@ -470,12 +479,12 @@ jobs:
             echo "heads=$heads"
             echo "stores=$stores"
           } >> "$GITHUB_OUTPUT"
-      - uses: aglose/axiom@v@VERSION@
+      - uses: aglose/axiomatic@v@VERSION@
         with:
           mode: restore-baseline
           baseline-name: host
           baseline-revision: ${{ steps.group.outputs.main }}
-      - uses: aglose/axiom@v@VERSION@
+      - uses: aglose/axiomatic@v@VERSION@
         with:
           mode: merge-check
           signer-workflow: ${{ github.repository }}/.github/workflows/axiom-results.yml
@@ -495,4 +504,4 @@ jobs:
 
 **What a signature does not prove.** It names the workflow file and the commit. It does not show that the pull request's own code behaved during that run, and somebody who can push a branch can also change the workflow on it. Require a review for `.github/workflows`. If you keep both jobs in a reusable workflow on `main`, set `signer-workflow` to that file followed by `@refs/heads/main`: a version from any other branch is then refused.
 
-Axiomatic's own CI [signs and verifies a file with GitHub's service](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) and checks that altered files and other commits are refused. The scripts of both examples were run on a small Gradle project with a stand-in for GitHub's queue, not yet in a live merge queue. Keep an unfiltered job required until you have seen yours reuse results and refuse them.
+Axiomatic's own CI [signs and verifies a file with GitHub's service](https://github.com/aglose/axiomatic/blob/main/.github/workflows/gradle-reuse.yml) and checks that altered files and other commits are refused. The scripts of both examples were run on a small Gradle project with a stand-in for GitHub's queue, not yet in a live merge queue. Keep an unfiltered job required until you have seen yours reuse results and refuse them.

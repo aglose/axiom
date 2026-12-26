@@ -64,7 +64,7 @@ Replace the stub's TODO lines in `website/pages/changelog.md`:
 - one bullet per change, with a **bold lead**, saying what changed, what it fixes and any measured numbers.
 
 Match the existing entries. Do not invent numbers. Base it on the
-commits or PR description (`git log --first-parent vLAST..HEAD`, `gh api repos/aglose/axiom/pulls/N --jq .body`), reading code only where a
+commits or PR description (`git log --first-parent vLAST..HEAD`, `gh api repos/aglose/axiomatic/pulls/N --jq .body`), reading code only where a
 commit message is unclear. This section also becomes the GitHub release notes.
 
 ## 4. Check, PR, merge

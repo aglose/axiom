@@ -21,7 +21,7 @@ axiomatic replay --repo . --commits 50
 [Selection model & limits](soundness.md){ .md-button }
 [Benchmarks](benchmarks.md){ .md-button }
 
-<p class="hero-release">Release <a href="https://github.com/aglose/axiom/releases/tag/v@VERSION@">v@VERSION@</a> · <a href="changelog/">Changelog</a> · <a href="https://github.com/aglose/axiom">GitHub</a></p>
+<p class="hero-release">Release <a href="https://github.com/aglose/axiomatic/releases/tag/v@VERSION@">v@VERSION@</a> · <a href="changelog/">Changelog</a> · <a href="https://github.com/aglose/axiomatic">GitHub</a></p>
 
 </div>
 </div>

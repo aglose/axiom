@@ -163,7 +163,7 @@ if SUITE=host MODE=restore-baseline REPO=. RUNNER_OS=Linux BASELINE_REVISION=mai
 # Only promote.yml of v0.11.0 and older calls main without a version
 for caller in main: v9.9.8: main:v9.9.8; do
   : > output
-  AXIOM_VERSION=${caller#*:} ACTION_REF=${caller%%:*} ACTION_REPOSITORY=aglose/axiom bash legacy
+  AXIOM_VERSION=${caller#*:} ACTION_REF=${caller%%:*} ACTION_REPOSITORY=aglose/axiomatic bash legacy
   if [[ "$caller" == main: ]]; then has use=true; else [[ ! -s output ]]; fi
 done
 mkdir bundle

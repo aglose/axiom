@@ -56,7 +56,7 @@ Selected real-bug precision examples (out of `3,679` tests):
 
 ## 4. Where a Job's Time and Memory Go (Generated Project, Linux Container)
 
-Every step of an Axiom job, each one run under [`axiom phase`](../website/pages/cli-reference.md): wall time, memory by kind of process, and the timeline of every `axiom run`. The project is generated, so anyone can run the same measurement: `scripts/bench/phases.sh <work-dir>` ([source](https://github.com/aglose/axiom/tree/main/scripts/bench)).
+Every step of an Axiom job, each one run under [`axiom phase`](../website/pages/cli-reference.md): wall time, memory by kind of process, and the timeline of every `axiom run`. The project is generated, so anyone can run the same measurement: `scripts/bench/phases.sh <work-dir>` ([source](https://github.com/aglose/axiomatic/tree/main/scripts/bench)).
 
 - **Project:** `gen-fixture.py`, 24 modules and an `arch` module, 230 JUnit 4 test classes, 1,859 tests. One ArchUnit class imports the JDK and every module and is given 20 s of extra CPU work (`HEAVY_SECONDS=20`) to stand in for the ArchUnit class of a large code base. Three classes keep 300 to 600 MB alive.
 - **Machine:** Linux aarch64 container (Docker on an Apple Silicon host), 4 CPUs, 6 GiB memory limit (cgroup v2), nothing else running in it.

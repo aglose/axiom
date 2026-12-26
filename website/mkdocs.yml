@@ -7,8 +7,8 @@
 site_name: Axiomatic
 site_url: https://axiom-ci.web.app/
 site_description: "Axiomatic (formerly Axiom) provides deterministic test selection and execution for Kotlin, Java, and Android Gradle monorepos."
-repo_name: aglose/axiom
-repo_url: https://github.com/aglose/axiom
+repo_name: aglose/axiomatic
+repo_url: https://github.com/aglose/axiomatic
 docs_dir: docs
 site_dir: out
 
@@ -60,7 +60,7 @@ extra_css:
 extra:
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/aglose/axiom
+      link: https://github.com/aglose/axiomatic
 
 markdown_extensions:
   - footnotes
@@ -106,4 +106,4 @@ nav:
   - 'Reference':
       - 'CLI & Init Scripts': cli-reference.md
       - 'Changelog': changelog.md
-      - 'Releases ↗': https://github.com/aglose/axiom/releases
+      - 'Releases ↗': https://github.com/aglose/axiomatic/releases

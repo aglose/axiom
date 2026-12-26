@@ -14,9 +14,9 @@ Axiomatic ships as a single self-contained bundle containing:
 
 ## Moving from Axiom
 
-Existing scripts and pinned GitHub workflows can keep using `axiom`. Releases through v0.13.0 ship only that name. The new Homebrew formula links only `axiomatic`, so it can coexist with a different tool named `axiom`.
+Existing shell scripts can keep using `axiom`. [Update GitHub workflow references](ci-and-merge-queue.md#repository-rename) separately. Releases through v0.13.0 ship only that name. The new Homebrew formula links only `axiomatic`, so it can coexist with a different tool named `axiom`.
 
-To switch, install the new formula and replace the executable name in your scripts. For example, use `-Daxiom.home="$(axiomatic path home)"`. Keep `-Daxiom.*`, `AXIOM_*`, Gradle task names, `.axiom/`, and `aglose/axiom` Action references unchanged. If you set `AXIOM_HOME`, unset it before switching or point it at the new bundle so the CLI and JARs come from the same release.
+To switch, install the new formula and replace the executable name in your scripts. For example, use `-Daxiom.home="$(axiomatic path home)"`. Keep `-Daxiom.*`, `AXIOM_*`, Gradle task names, and `.axiom/` unchanged. If you set `AXIOM_HOME`, unset it before switching or point it at the new bundle so the CLI and JARs come from the same release.
 
 The rename alone does not require a fresh baseline. Follow the [changelog](changelog.md) for version-specific upgrade steps.
 
@@ -44,7 +44,7 @@ brew upgrade aglose/tap/axiomatic
 
     ```bash
     mkdir -p ~/.local/axiomatic ~/.local/bin && \
-    curl -fsSL https://github.com/aglose/axiom/releases/download/v@VERSION@/axiom-v@VERSION@-aarch64-apple-darwin.tar.gz \
+    curl -fsSL https://github.com/aglose/axiomatic/releases/download/v@VERSION@/axiom-v@VERSION@-aarch64-apple-darwin.tar.gz \
       | tar -xz -C ~/.local/axiomatic && \
     ln -sf ~/.local/axiomatic/bin/axiomatic ~/.local/bin/axiomatic
     ```
@@ -53,7 +53,7 @@ brew upgrade aglose/tap/axiomatic
 
     ```bash
     mkdir -p ~/.local/axiomatic ~/.local/bin && \
-    curl -fsSL https://github.com/aglose/axiom/releases/download/v@VERSION@/axiom-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz \
+    curl -fsSL https://github.com/aglose/axiomatic/releases/download/v@VERSION@/axiom-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz \
       | tar -xz -C ~/.local/axiomatic && \
     ln -sf ~/.local/axiomatic/bin/axiomatic ~/.local/bin/axiomatic
     ```
@@ -73,7 +73,7 @@ axiomatic path agent-jar
 Requires JDK 21+ and Rust 1.80+:
 
 ```bash
-git clone https://github.com/aglose/axiom axiomatic && cd axiomatic
+git clone https://github.com/aglose/axiomatic && cd axiomatic
 gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar :jvm:axiom-maven:jar
 cargo test --manifest-path crates/axiom-cli/Cargo.toml
 cargo build --release --manifest-path crates/axiom-cli/Cargo.toml
