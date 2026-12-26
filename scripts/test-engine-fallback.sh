@@ -387,16 +387,24 @@ restore
 
 break_table FeeTable
 break_table PriceList
-sed 's/3/4/' "$lib/Limits.java" > "$tmp/Limits.java" && mv "$tmp/Limits.java" "$lib/"
 rm price.txt
 check "setup, inherited and generated tests, and what Groovy looks up" \
-  "EnvSpec FeeKo FeeNgTest FeeSpec FileSpec FoundSpec LimitSpec MadeNg PriceKo PriceNgFactory PriceSpec "
+  "EnvSpec FeeKo FeeNgTest FeeSpec FileSpec FoundSpec MadeNg PriceKo PriceNgFactory PriceSpec "
 # A list without task names cannot say that a new spec is missing from it
 rm -rf suite*/build/test-results
 if gradle --continue "${filter[@]}" "-Daxiom.selected.file=$tmp/unchanged.ids" $tasks >"$tmp/filter.log" 2>&1; then
   fail "$tmp/filter.log" "A plain list must run these tasks in full"
 fi
 reported failures "${byClass[@]}" | sort | diff "$tmp/full.failures" - || fail "$tmp/filter.log" "A plain list skipped a failure"
+restore
+
+# Only Spock recorded a reader of Limits. The class is also on the TestNG and Kotest
+# classpaths, so both tasks must run in full when it changes. Keep this edit separate
+# so the fallback cannot hide a missed setup or factory dependency above.
+sed 's/3/4/' "$lib/Limits.java" > "$tmp/Limits.java" && mv "$tmp/Limits.java" "$lib/"
+check "a static field traced by only one task" \
+  "EnvSpec FeeKo FeeNgTest LimitSpec MadeNg PriceKo PriceNgFactory RateKo RateNgTest "
+[[ $(wc -l < "$tmp/filter.failures" | tr -d ' ') == 1 ]] || fail "$tmp/filter.failures" "Expected one failure"
 restore
 
 sed 's/{ static/{ static int multiply(Integer x, Integer y) { 0 }; static/' "$spock/PriceExtension.groovy" > "$tmp/Extension" &&
