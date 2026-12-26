@@ -60,6 +60,84 @@ Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](http
 
 Supported modes include `install`, `restore-baseline`, `pr`, `shadow`, `select`, `update-golden`, `promote`, `apksim-promote` and `merge-check`.
 
+## Optional headless APKSim checks
+
+Use this extra job to run full Android instrumentation suites on pull requests. Leave the existing device checks and baseline promotion in place. The job is off until you set the repository variable `AXIOM_APKSIM_CHECK` to `true`. Remove the variable to turn it off. The runner neither filters by Axiom selection nor records dependencies for `apksim-promote`.
+
+Copy [`scripts/android/`](https://github.com/aglose/axiomatic/tree/main/scripts/android) and [`scripts/promotion-inventory.py`](https://github.com/aglose/axiomatic/blob/main/scripts/promotion-inventory.py) from the same reviewed Axiom commit into your app, preserving their paths. These scripts are separate from the release bundle. Use Python 3.9+, your Android toolchain and a pinned APKSim build containing `apksim` and `scripts/instrument.py`. In the examples, `./ci/setup-apksim` stands for your existing setup step that installs that build into the directory supplied as its argument.
+
+### One machine
+
+Save this plan as `ci/apksim/app.json`. Adapt the Gradle tasks and APK paths to the app. Use the tasks that actually package the files. The optional `class_shards` setting keeps methods of a class together and runs up to two groups on this machine.
+
+```json
+{
+  "app": {
+    "app": [":app:packageDebug", "app/build/outputs/apk/debug/app-debug.apk"],
+    "test": [":app:packageDebugAndroidTest", "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"],
+    "class_shards": 2
+  }
+}
+```
+
+Add this job under `jobs` in the app's pull request workflow. The single matrix entry uses one runner. For serial execution, omit `class_shards` and set `slots` to `1`. To keep APKSim's existing fixed shards, use `"shards": 2` in place of `"class_shards": 2`. Never set both.
+
+```yaml
+apksim:
+  if: vars.AXIOM_APKSIM_CHECK == 'true'
+  runs-on: macos-15
+  timeout-minutes: 30
+  permissions:
+    contents: read
+  strategy:
+    fail-fast: false
+    matrix:
+      include:
+        - { plan: app, slots: 2 }
+  steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-java@v4
+      with: { distribution: temurin, java-version: '21' }
+    - run: ./ci/setup-apksim "$RUNNER_TEMP/apksim"
+    - name: Run and verify the full APKSim plan
+      env:
+        PLAN: ${{ matrix.plan }}
+        SLOTS: ${{ matrix.slots }}
+      run: |
+        python3 scripts/android/pipeline.py "ci/apksim/$PLAN.json" \
+          --apksim "$RUNNER_TEMP/apksim" --jobs "$SLOTS" \
+          --out "$RUNNER_TEMP/results-$PLAN-$GITHUB_RUN_ATTEMPT" \
+          --gradle-arg=--parallel --gradle-arg=--configuration-cache
+```
+
+### Existing CI shards
+
+If jobs already own separate suites, give each job a plan containing just its full APK pairs. For example, keep the app plan above and add `ci/apksim/rates.json` for another module. Omit the `app` entry only for a self-instrumenting library.
+
+```json
+{
+  "rates": {
+    "app": [":rates:packageDebug", "rates/build/outputs/apk/debug/rates-debug.apk"],
+    "test": [":rates:packageDebugAndroidTest", "rates/build/outputs/apk/androidTest/debug/rates-debug-androidTest.apk"]
+  }
+}
+```
+
+Replace the job's `strategy` with this matrix, or reuse the run step in your existing matrix with the same `plan` and `slots` fields.
+
+```yaml
+strategy:
+  fail-fast: false
+  matrix:
+    include:
+      - { plan: app, slots: 2 }
+      - { plan: rates, slots: 1 }
+```
+
+List each suite exactly once and require every matrix job to succeed. The runner checks only the inventory of its own plan. `--jobs` limits local APKSim processes per machine. It must cover the largest shard count in that plan. Gradle workers use additional CPU and memory. If your matrix splits **one APK by test ID**, keep its existing partition and reconciliation steps. Running the same plan in each job would repeat the entire APK. To try class sharding for that APK, run the one-machine job alongside the matrix.
+
+**Rollout.** Compare the exact passed and skipped IDs with the reference job before relying on the new check. For mandatory tests, add `"required_ids": "ci/app-tests.txt"` to the suite, with one reviewed `package.Class#method` per line. A new skip of a required test fails the job. Keep the command's exit status and collect `summary.json` and `reports/*/junit.xml` from that attempt only. For repeated edits on a trusted machine, [use a private loop directory](https://github.com/aglose/axiomatic/blob/main/docs/android-pipeline.md#repeat-a-check-after-each-edit) instead of `--out`.
+
 ## Automatic promotion after merges
 
 Add this workflow to the application repository as `.github/workflows/axiom-main.yml`. Replace the task names and APKSim capture path with your project's, and remove any suite you don't run. The trigger covers every push to the default branch, including squash merges and direct pushes. Change `main` if your default branch has another name.

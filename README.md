@@ -47,6 +47,8 @@ Follow the [full setup](https://axiom-ci.web.app/quickstart/) to capture a basel
 
 Use the same release for the CLI, agent, init scripts and Actions. [Refresh the baseline after merges and restore it for each PR](https://axiom-ci.web.app/ci-and-merge-queue/#automatic-promotion-after-merges). Turn on selection one verified suite at a time. Set `full-suite: true` to roll back.
 
+For Android instrumentation tests, try the [optional headless APKSim recipes for one machine or existing CI shards](website/pages/ci-and-merge-queue.md#optional-headless-apksim-checks). Each job checks its full suites. Class sharding is opt-in and leaves the promotion workflow unchanged.
+
 <details>
 <summary>Example GitHub Actions workflows</summary>
 

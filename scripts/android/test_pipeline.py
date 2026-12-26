@@ -406,8 +406,12 @@ tasks.register("packageApp") {
             self.assertEqual(run.returncode, int(bool(summary["errors"])), run.stderr)
             return summary
 
-        first = invoke("one")
+        # A pre-existing CI plan with spare slots still discovers before executing.
+        first = invoke("one", "--jobs", "3")
         self.assertFalse(first["errors"], (self.tmp / "one/build.log").read_text())
+        for suite in first["suites"].values():
+            self.assertFalse(suite["parallel_discovery"])
+            self.assertNotIn("class_shards", suite)
         self.assertLess(first["suites"]["rates"]["start"], first["build_seconds"])
         self.assertEqual(len(list((self.tmp / "cache").glob("*.apk"))), 1)
         plan["fails"] = {"test": primary, "priority": 3, "shards": 2}

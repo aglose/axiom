@@ -415,15 +415,15 @@ def run_pipeline(args, plan, producers):
                         waiting.remove(name)
                         free -= suite["slots"]
                         batch.append(name)
-                    # Give ready suites first choice of slots. Only spare capacity goes to
-                    # independent listings, and the slot comes back as soon as discovery ends.
+                    # Keep --out discovery sequential within each suite. In loop mode
+                    # only use slots left over after scheduling ready suites.
                     for name in batch:
                         app, test = (apks[plan[name][k]] for k in ("app", "test"))
                         folder = args.out / "reports" / name
                         folder.mkdir()
                         run = SuiteRun(args.apksim, app, test, folder, env)
                         listing = None
-                        if free and "class_shards" not in plan[name]:
+                        if args.loop and free and "class_shards" not in plan[name]:
                             listing = workers.submit(run.discover)
                             free -= 1
                         results[name]["parallel_discovery"] = listing is not None

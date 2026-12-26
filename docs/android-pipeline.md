@@ -2,6 +2,8 @@
 
 Use this experimental runner alongside the existing Android check. It starts a full headless suite as soon as Gradle finishes the tasks that own its APKs. A later build failure still fails the job.
 
+See the [optional GitHub Actions recipes for one machine and existing CI shards](../website/pages/ci-and-merge-queue.md#optional-headless-apksim-checks). The default is one simulator slot with a fresh output directory. Class sharding and loop mode are independent choices.
+
 ## Run
 
 Use Python 3.9 or newer, the Android project's Gradle wrapper, and a compatible, built APKSim installation containing `apksim` and `scripts/instrument.py`. Use the runner version that retains failures after successful isolated retries. The pipeline was exercised with Gradle 8.14.2 and 9.3.1 on macOS. Pin and verify the versions used in CI.
@@ -35,7 +37,7 @@ Supply a **new** output directory outside the build outputs. Use an isolated che
 
 - One Gradle invocation requests the plan's producer tasks. A task completion listener publishes its declared outputs for successful, up-to-date and cache-restored tasks. Each invocation uses an empty event directory, including when the configuration cache is reused. A skipped task cannot validate a leftover file.
 - The runner snapshots each APK by SHA-256 and checks the bytes again at the end. An existing snapshot is verified before use. Gradle decides whether it can restore or reuse build outputs. A snapshot hit saves another copy. It never bypasses Gradle, test discovery or execution. Clean up old snapshots under the same retention policy as private build artifacts.
-- `--jobs` caps the total APKSim slots. Each suite reserves one by default or the number of `shards` or `class_shards` it requests. Ready suites get first choice. For ordinary and fixed-shard runs, a spare slot can run discovery alongside its suite and returns to the pool when the listing finishes. Class shards need the listing first. Without a spare slot the listing runs first. This limit excludes Gradle workers. Reduce concurrency if the machine starts swapping.
+- `--jobs` caps the total APKSim slots. Each suite reserves one by default or the number of `shards` or `class_shards` it requests. With `--out`, each suite finishes discovery before testing. With `--loop`, a spare slot after scheduling ready suites can run discovery alongside an ordinary or fixed-shard suite. Class shards always need the listing first. This limit excludes Gradle workers. Reduce concurrency if the machine starts swapping.
 - Higher integer `priority` runs first among ready suites that fit. With `--history /path/to/previous/summary.json`, ties favor failed suites and then longer suites, then sort by name. History never removes work. Capacity is reassigned after each suite. A single slow shard can still delay its suite.
 - Every launch is headless with loopback networking only and standby disabled. A separate listing is checked against the complete APKSim results. Missing tests, duplicate results, empty or all-skipped runs, test failures, retained shared failures, nonzero process exits and missing producers fail the job. Other ready suites continue after a test failure.
 - Gate on the runner's exit code. Read `summary.json` for build duration, each suite's readiness, start and completion times relative to launch, APK hashes and errors. `build.log` contains Gradle output. The `reports/<suite>/` directories contain `listing.txt`, `discovery.log`, `run.log` and `junit.xml` when produced. A failed build or interrupted invocation may leave partial results.
