@@ -284,7 +284,7 @@ runs:
             echo "::error::Set baseline-revision to the full base commit, for example github.event.pull_request.base.sha"; exit 1;
           }
           {
-            echo "parent-key=axiom-v2-$RUNNER_OS-$BASELINE_MODE-$SUITE-$BASELINE_REVISION"
+            echo "parent-key=axiom-v3-$RUNNER_OS-$BASELINE_MODE-$SUITE-$BASELINE_REVISION"
             echo "path=.axiom/$BASELINE_MODE-$SUITE"
           } >> "$GITHUB_OUTPUT"
           exit 0
@@ -300,7 +300,7 @@ runs:
           }
           parent=root
         }
-        prefix="axiom-v2-$RUNNER_OS-$MODE-$SUITE"
+        prefix="axiom-v3-$RUNNER_OS-$MODE-$SUITE"
         path=".axiom/$MODE-$SUITE"
         [[ ! -e "$path" && ! -L .axiom && ! -L "$path" ]] || { echo "::error::Use a clean checkout for $path"; exit 1; }
         {
@@ -324,7 +324,7 @@ runs:
       shell: bash
       env:
         AXIOM_VERSION: ${{ inputs.version }}
-        ACTION_RELEASE: v0.12.1
+        ACTION_RELEASE: v0.13.0
       run: |
         set -euo pipefail
         VER="${AXIOM_VERSION:-$ACTION_RELEASE}"

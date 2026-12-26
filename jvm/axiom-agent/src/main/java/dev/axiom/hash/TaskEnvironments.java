@@ -113,8 +113,16 @@ public final class TaskEnvironments {
             String[] classNames,
             String[] classRawHashes) {}
 
-    private static final ConcurrentHashMap<String, CachedModJar> MOD_JAR_CACHE = new ConcurrentHashMap<>();
-    private static volatile Path loadedModJarCachePath = null;
+    private static ModuleJarCache moduleJars;
+
+    private static synchronized ModuleJarCache moduleJarCache() {
+        Path dir = cacheDir();
+        Path path = dir == null ? null : dir.resolve("modjar-digests-v" + FINGERPRINT_VERSION);
+        if (moduleJars == null || !java.util.Objects.equals(moduleJars.directory, path)) {
+            moduleJars = new ModuleJarCache(path);
+        }
+        return moduleJars;
+    }
 
     /** Per-thread reusable SHA-256 and I/O buffers to avoid per-entry allocations and provider lookups. */
     private static final class DigestScratch {
@@ -504,12 +512,8 @@ public final class TaskEnvironments {
             return new Computed(Map.of(), Map.of(), Map.of(), Map.of());
         }
         boolean cacheEnabled = !isCacheDisabled();
-        if (cacheEnabled) {
-            ensureZipCacheLoaded();
-            if (!retainInventories) {
-                ensureModJarCacheLoaded();
-            }
-        }
+        if (cacheEnabled) ensureZipCacheLoaded();
+        ModuleJarCache jarCache = cacheEnabled && !retainInventories ? moduleJarCache() : null;
 
         ManifestContext ctx = sharedContext != null
                 ? sharedContext : prepareManifestContext(repoRoot, manifestRows);
@@ -569,7 +573,6 @@ public final class TaskEnvironments {
 
         // Hash all unique jobs in parallel.
         AtomicBoolean zipCacheDirty = new AtomicBoolean(false);
-        AtomicBoolean modJarCacheDirty = new AtomicBoolean(false);
         uniqueJobs.parallelStream().forEach(job -> {
             if (job.kind() == EntryKind.REPO_UNIT_TEST_CONFIG) {
                 UnitTestConfigPair d = hashUnitTestConfigPair(
@@ -578,7 +581,7 @@ public final class TaskEnvironments {
                 jobDigests.put(job, d.taskConfigDigest());
             } else if (job.kind() == EntryKind.REPO_MOD_JAR) {
                 TaskEnvironmentAnalysis.EntryBreakdown b = hashModuleJarSupplementsDetailed(
-                        job.realEntryPath(), trackedLoose, retainInventories, modJarCacheDirty, cacheEnabled, profile);
+                        job.realEntryPath(), trackedLoose, retainInventories, jarCache, cacheEnabled, profile);
                 jobBreakdowns.put(job, b);
                 jobDigests.put(job, b.fullDigest());
             } else if (job.kind() == EntryKind.REPO_CLASSES_DIR) {
@@ -600,9 +603,7 @@ public final class TaskEnvironments {
         if (cacheEnabled && zipCacheDirty.get()) {
             persistZipCache();
         }
-        if (cacheEnabled && modJarCacheDirty.get()) {
-            persistModJarCache();
-        }
+        if (jarCache != null) jarCache.persist();
 
         // Pass 2: assemble each task's canonical length-prefixed fingerprint deterministically.
         Map<String, String> taskAtoms = new TreeMap<>();
@@ -670,6 +671,9 @@ public final class TaskEnvironments {
             for (String cat : sortedCopy(launch.excludeCategories())) updateBoth(md, launchMd, "excludeCategory", cat);
             for (String grp : sortedCopy(launch.includeGroups())) updateBoth(md, launchMd, "includeGroup", grp);
             for (String grp : sortedCopy(launch.excludeGroups())) updateBoth(md, launchMd, "excludeGroup", grp);
+            if (launch.declaredInputs() != null) {
+                updateBoth(md, launchMd, "declaredInputs", launch.declaredInputs());
+            }
             if (launch.envOverridesHash() != null) {
                 updateBoth(md, launchMd, "envOverridesHash", launch.envOverridesHash());
             }
@@ -985,7 +989,7 @@ public final class TaskEnvironments {
             Path jarFile,
             Map<String, Set<String>> looseClassByteHashes,
             boolean retainInventory,
-            AtomicBoolean modJarCacheDirty,
+            ModuleJarCache jarCache,
             boolean cacheEnabled,
             SelectionProfile profile) {
         RawFileDigest rawFile = null;
@@ -996,8 +1000,8 @@ public final class TaskEnvironments {
                     profile.taskModuleJars.incrementAndGet();
                     profile.taskModuleJarBytes.addAndGet(rawFile.bytes());
                 }
-                if (cacheEnabled && rawFile.isZip()) {
-                    CachedModJar hit = MOD_JAR_CACHE.get(rawFile.sha256());
+                if (jarCache != null && rawFile.isZip()) {
+                    CachedModJar hit = jarCache.bucket(rawFile.sha256()).get(rawFile.sha256());
                     if (hit != null && allClassesMatchUniqueLoose(hit, looseClassByteHashes)) {
                         if (profile != null) profile.taskModJarCacheHits.incrementAndGet();
                         return new TaskEnvironmentAnalysis.EntryBreakdown(
@@ -1026,7 +1030,7 @@ public final class TaskEnvironments {
             TreeMap<String, Integer> inventory = retainInventory ? new TreeMap<>() : null;
             Map<String, String> removalEvidence = new HashMap<>();
             List<String> flatNames = retainInventory ? null : new ArrayList<>(Math.min(entries.size(), 1024));
-            List<String> cachedClassHashes = (!retainInventory && cacheEnabled && rawFile != null && rawFile.isZip())
+            List<String> cachedClassHashes = (jarCache != null && rawFile != null && rawFile.isZip())
                     ? new ArrayList<>(Math.min(entries.size(), 1024)) : null;
             boolean allVerified = true;
             boolean hasDuplicateClasses = false;
@@ -1096,14 +1100,13 @@ public final class TaskEnvironments {
             String resourcesDigest = scratch.finishHex16(resourcesMd);
             String cbytesDigest = scratch.finishHex16(cbytesMd);
             String invDigest = inventory != null ? hashInventory(inventory) : hashInventoryFromFlatNames(flatNames);
-            if (!retainInventory && cacheEnabled && rawFile != null && rawFile.isZip()
+            if (jarCache != null && rawFile != null && rawFile.isZip()
                     && allVerified && !hasDuplicateClasses && cachedClassHashes != null
                     && cachedClassHashes.size() == flatNames.size()) {
-                MOD_JAR_CACHE.put(rawFile.sha256(), new CachedModJar(
+                jarCache.bucket(rawFile.sha256()).put(rawFile.sha256(), new CachedModJar(
                         fullDigest, manifestDigest, resourcesDigest, invDigest,
                         flatNames.toArray(new String[0]),
                         cachedClassHashes.toArray(new String[0])));
-                modJarCacheDirty.set(true);
             }
             return new TaskEnvironmentAnalysis.EntryBreakdown(
                     fullDigest,
@@ -1591,8 +1594,11 @@ public final class TaskEnvironments {
      * directory, but a class loader finds the files in it, so at least the link has to count.
      */
     private static List<Path> filesBelow(Path dir) throws IOException {
-        try (Stream<Path> walk = Files.walk(dir)) {
-            return walk.filter(p -> Files.isRegularFile(p) || Files.isSymbolicLink(p)).sorted().toList();
+        // Files.find already reads attributes without following links. Reuse
+        // them rather than issuing another stat per entry in every classes directory.
+        try (Stream<Path> walk = Files.find(dir, Integer.MAX_VALUE,
+                (path, attrs) -> attrs.isRegularFile() || attrs.isSymbolicLink())) {
+            return walk.sorted().toList();
         }
     }
 
@@ -1642,11 +1648,6 @@ public final class TaskEnvironments {
         return dir == null ? null : dir.resolve("zip-digests-v" + FINGERPRINT_VERSION + ".tsv");
     }
 
-    private static Path modJarCacheFile() {
-        Path dir = cacheDir();
-        return dir == null ? null : dir.resolve("modjar-digests-v" + FINGERPRINT_VERSION + ".bin");
-    }
-
     private static void ensureZipCacheLoaded() {
         Path file = zipCacheFile();
         if (file == null || file.equals(loadedZipCachePath)) return;
@@ -1694,69 +1695,100 @@ public final class TaskEnvironments {
         }
     }
 
-    private static void ensureModJarCacheLoaded() {
-        Path file = modJarCacheFile();
-        if (file == null || file.equals(loadedModJarCachePath)) return;
-        synchronized (MOD_JAR_CACHE) {
-            if (file.equals(loadedModJarCachePath)) return;
-            loadedModJarCachePath = file;
-            if (!Files.isRegularFile(file)) return;
-            try (DataInputStream dis = new DataInputStream(
-                    new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file), 65536)))) {
-                if (dis.readInt() != MOD_JAR_CACHE_MAGIC) return;
-                if (dis.readInt() != MOD_JAR_CACHE_VERSION) return;
+    // Select often needs only a few of the JARs seen in previous builds. Load and
+    // rewrite just their buckets, retaining the same aggregate entry and class limits.
+    private static final class ModuleJarCache {
+        private final Path directory;
+        private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>();
+
+        ModuleJarCache(Path directory) {
+            this.directory = directory;
+        }
+
+        Bucket bucket(String rawSha) {
+            return buckets.computeIfAbsent(rawSha.substring(0, 1),
+                    prefix -> new Bucket(directory == null ? null : directory.resolve(prefix + ".bin")));
+        }
+
+        void persist() {
+            buckets.values().forEach(Bucket::persist);
+        }
+    }
+
+    private static final class Bucket {
+        private static final int ENTRY_LIMIT = MAX_MOD_JAR_CACHE_ENTRIES / 16;
+        private static final int CLASS_LIMIT = MAX_MOD_JAR_CACHE_CLASSES / 16;
+        private final Path file;
+        private final java.util.LinkedHashMap<String, CachedModJar> entries = new java.util.LinkedHashMap<>();
+        private int classes;
+        private boolean dirty;
+
+        Bucket(Path file) {
+            this.file = file;
+            if (file == null || !Files.isRegularFile(file)) return;
+            // Read through EOF before publishing any entries. The GZIP trailer checks
+            // the whole file, including the very last entry.
+            try (InputStream raw = Files.newInputStream(file);
+                    DataInputStream dis = new DataInputStream(
+                            new BufferedInputStream(new GZIPInputStream(raw, 65536)))) {
+                if (dis.readInt() != MOD_JAR_CACHE_MAGIC || dis.readInt() != MOD_JAR_CACHE_VERSION) return;
                 int count = dis.readInt();
-                if (count < 0 || count > MAX_MOD_JAR_CACHE_ENTRIES) return;
-                int totalClasses = 0;
+                if (count < 0 || count > ENTRY_LIMIT) return;
                 for (int i = 0; i < count; i++) {
                     String rawSha = dis.readUTF();
                     String full = dis.readUTF();
                     String mf = dis.readUTF();
                     String res = dis.readUTF();
                     String inv = dis.readUTF();
-                    int classCount = dis.readInt();
-                    if (classCount < 0 || totalClasses + classCount > MAX_MOD_JAR_CACHE_CLASSES) return;
-                    totalClasses += classCount;
-                    String[] names = new String[classCount];
-                    String[] hashes = new String[classCount];
-                    for (int c = 0; c < classCount; c++) {
+                    int n = dis.readInt();
+                    if (n < 0 || n > CLASS_LIMIT - classes || rawSha.length() != 64) {
+                        throw new IOException("Invalid JAR cache entry");
+                    }
+                    String[] names = new String[n];
+                    String[] hashes = new String[n];
+                    for (int c = 0; c < n; c++) {
                         names[c] = dis.readUTF();
                         hashes[c] = dis.readUTF();
                     }
-                    if (rawSha.length() == 64) {
-                        MOD_JAR_CACHE.putIfAbsent(rawSha, new CachedModJar(full, mf, res, inv, names, hashes));
-                    }
+                    classes += n;
+                    entries.put(rawSha, new CachedModJar(full, mf, res, inv, names, hashes));
                 }
+                if (dis.read() != -1 || entries.size() != count) throw new IOException("Invalid JAR cache");
             } catch (IOException | RuntimeException ignored) {
-                // Corrupt or truncated cache: ignore and recompute cleanly
+                entries.clear();
+                classes = 0;
             }
         }
-    }
 
-    private static void persistModJarCache() {
-        Path file = modJarCacheFile();
-        if (file == null || MOD_JAR_CACHE.isEmpty()) return;
-        synchronized (MOD_JAR_CACHE) {
+        synchronized CachedModJar get(String rawSha) {
+            return entries.get(rawSha);
+        }
+
+        synchronized void put(String rawSha, CachedModJar jar) {
+            int n = jar.classNames().length;
+            if (n > CLASS_LIMIT || entries.containsKey(rawSha)) return;
+            var oldest = entries.values().iterator();
+            while (entries.size() >= ENTRY_LIMIT || classes + n > CLASS_LIMIT) {
+                classes -= oldest.next().classNames().length;
+                oldest.remove();
+            }
+            entries.put(rawSha, jar);
+            classes += n;
+            dirty = true;
+        }
+
+        synchronized void persist() {
+            if (file == null || !dirty) return;
+            Path tmp = null;
             try {
-                if (file.getParent() != null) Files.createDirectories(file.getParent());
-                Path tmp = file.resolveSibling(file.getFileName() + ".tmp." + ProcessHandle.current().pid());
-                List<Map.Entry<String, CachedModJar>> toWrite = new ArrayList<>();
-                int totalClasses = 0;
-                for (Map.Entry<String, CachedModJar> e : MOD_JAR_CACHE.entrySet()) {
-                    int n = e.getValue().classNames().length;
-                    if (toWrite.size() >= MAX_MOD_JAR_CACHE_ENTRIES
-                            || totalClasses + n > MAX_MOD_JAR_CACHE_CLASSES) {
-                        break;
-                    }
-                    toWrite.add(e);
-                    totalClasses += n;
-                }
+                Files.createDirectories(file.getParent());
+                tmp = Files.createTempFile(file.getParent(), file.getFileName().toString(), ".tmp");
                 try (DataOutputStream dos = new DataOutputStream(
                         new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(tmp), 65536)))) {
                     dos.writeInt(MOD_JAR_CACHE_MAGIC);
                     dos.writeInt(MOD_JAR_CACHE_VERSION);
-                    dos.writeInt(toWrite.size());
-                    for (Map.Entry<String, CachedModJar> e : toWrite) {
+                    dos.writeInt(entries.size());
+                    for (Map.Entry<String, CachedModJar> e : entries.entrySet()) {
                         CachedModJar v = e.getValue();
                         dos.writeUTF(e.getKey());
                         dos.writeUTF(v.allVerifiedFullDigest());
@@ -1777,8 +1809,12 @@ public final class TaskEnvironments {
                 } catch (IOException atomicUnsupported) {
                     Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
                 }
+                dirty = false;
             } catch (IOException ignored) {
                 // Read-only home/cache dir: stay in-memory only
+                if (tmp != null) {
+                    try { Files.deleteIfExists(tmp); } catch (IOException ignoredCleanup) {}
+                }
             }
         }
     }

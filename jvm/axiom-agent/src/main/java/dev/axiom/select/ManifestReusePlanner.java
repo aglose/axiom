@@ -371,6 +371,8 @@ public final class ManifestReusePlanner {
             Pattern sepPat = Pattern.compile(Pattern.quote(File.pathSeparator));
             for (RawManifestRow raw : modRows) {
                 AxiomRunner.Launch launch = raw.launch();
+                // Only Gradle can re-evaluate custom input providers and file trees.
+                if (launch.declaredInputs() != null) errs.add("refresh-declared-inputs:" + raw.taskName());
                 if (!launch.incompleteFields().isEmpty()) {
                     errs.add("incomplete-launch-fields:" + String.join(",", launch.incompleteFields()));
                 }

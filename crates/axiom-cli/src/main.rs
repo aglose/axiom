@@ -8,7 +8,7 @@ use std::time::Instant;
 mod phase;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
-const VERSION: &str = "0.12.1";
+const VERSION: &str = "0.13.0";
 
 /// Init scripts `axiom path <name>` can locate, with the file each one names.
 const INIT_SCRIPTS: [(&str, &str); 5] = [
@@ -677,7 +677,7 @@ fn parse_axg(path: &Path) -> (BTreeMap<String, String>, BTreeMap<String, TestRec
             tests.insert(decode_field(parts[1]), TestRec { passed: parts[2] == "1", sealed: parts[3] == "1", atoms: list });
         }
     }
-    let header = format!("#AXIOM-GOLDEN-V3 {} {}", atoms.len(), tests.len());
+    let header = format!("#AXIOM-GOLDEN-V4 {} {}", atoms.len(), tests.len());
     if !text.ends_with('\n') || text.lines().next() != Some(header.as_str())
         || text.lines().count() != atoms.len() + tests.len() + 1 {
         eprintln!("[axiom-rs] {} was written by another Axiom version or is incomplete. Run a full capture and `axiom snapshot` with this version.", path.display());
@@ -738,7 +738,7 @@ mod tests {
     #[test]
     fn golden_atoms_with_a_comma_are_decoded() {
         let path = std::env::temp_dir().join(format!("axiom-comma-{}.axg", std::process::id()));
-        std::fs::write(&path, "#AXIOM-GOLDEN-V3 1 2\nA\tM:demo/T#a, b()V\th\nT\tdemo.T#a, b\t1\t1\t5\tM:demo/T#a%2C b()V,H:demo/T,M:x#100%25()V\nT\tdemo.T#c[1%0A2%093%0D4%2509]\t1\t1\t5\tH:demo/T\n").unwrap();
+        std::fs::write(&path, "#AXIOM-GOLDEN-V4 1 2\nA\tM:demo/T#a, b()V\th\nT\tdemo.T#a, b\t1\t1\t5\tM:demo/T#a%2C b()V,H:demo/T,M:x#100%25()V\nT\tdemo.T#c[1%0A2%093%0D4%2509]\t1\t1\t5\tH:demo/T\n").unwrap();
         let (atoms, tests) = parse_axg(&path);
         std::fs::remove_file(&path).ok();
         assert!(atoms.contains_key("M:demo/T#a, b()V"));

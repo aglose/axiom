@@ -54,6 +54,28 @@ class AxiomCanonicalHasherTest {
         assertNotEquals(h1.get("H:com/example/SubRepo"), h2.get("H:com/example/SubRepo"));
     }
 
+    @Test
+    void constantPoolStringsThatOverflowTheInstructionLengthStillChangeTheHash() {
+        for (String prefix : java.util.List.of("x".repeat(65_534), "中".repeat(21_844))) {
+            assertNotEquals(constantHash(prefix + "a"), constantHash(prefix + "b"));
+        }
+    }
+
+    private static String constantHash(String value) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "Rates", null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "table", "()Ljava/lang/String;", null, null);
+        mv.visitCode();
+        mv.visitLdcInsn(value);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        Map<String, String> atoms = new HashMap<>();
+        AxiomCanonicalHasher.hashClassBytes(cw.toByteArray(), atoms);
+        return atoms.get("M:Rates#table()Ljava/lang/String;");
+    }
+
     private static byte[] generateSampleClass(String name, int returnVal, int lineNum, boolean addExtraOverride) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);

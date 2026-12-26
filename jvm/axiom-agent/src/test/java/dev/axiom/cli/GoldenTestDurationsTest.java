@@ -43,7 +43,7 @@ class GoldenTestDurationsTest {
     @Test
     void textStoreGivesTheIdsAndDurationsOfAFullLoad(@TempDir Path temp) throws Exception {
         String atoms = "M:com/app/A#foo()V,H:com/app/A,R:compose:title";
-        String text = "#AXIOM-GOLDEN-V3 2 9\n"
+        String text = "#AXIOM-GOLDEN-V4 2 9\n"
                 + "A\tM:com/app/A#foo()V\t1111111111111111\n"
                 + "A\tT\tnot-a-test-although-its-key-is-T\n"
                 + "T\tcom.app.ATest#plain\t1\t1\t1234\t" + atoms + "\n"
@@ -84,7 +84,7 @@ class GoldenTestDurationsTest {
     @Test
     void textStoreWithLinesLongerThanAnyBufferGivesTheSame(@TempDir Path temp) throws Exception {
         Random random = new Random(34L);
-        StringBuilder text = new StringBuilder("#AXIOM-GOLDEN-V3 2000 300\n");
+        StringBuilder text = new StringBuilder("#AXIOM-GOLDEN-V4 2000 300\n");
         for (int a = 0; a < 2_000; a++) {
             text.append("A\tM:com/app/C").append(a).append("#m()V\t").append(Long.toHexString(random.nextLong())).append('\n');
         }
@@ -163,7 +163,7 @@ class GoldenTestDurationsTest {
     @Test
     void whatAFullLoadRejectsIsRejected(@TempDir Path temp) throws Exception {
         Path badDuration = temp.resolve("bad-duration.axg");
-        Files.writeString(badDuration, "#AXIOM-GOLDEN-V3 0 1\nT\tcom.app.ATest#t\t1\t1\tsoon\tM:a#b()V\n", StandardCharsets.UTF_8);
+        Files.writeString(badDuration, "#AXIOM-GOLDEN-V4 0 1\nT\tcom.app.ATest#t\t1\t1\tsoon\tM:a#b()V\n", StandardCharsets.UTF_8);
         assertThrows(NumberFormatException.class, () -> AxiomMain.readGolden(badDuration));
         assertThrows(NumberFormatException.class, () -> AxiomMain.readTestDurations(badDuration));
 

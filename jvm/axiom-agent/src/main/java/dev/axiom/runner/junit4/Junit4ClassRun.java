@@ -62,6 +62,15 @@ public final class Junit4ClassRun {
      */
     public static String[][] runDetailed(Class<?> testClass, String[] methodNames) {
         List<String> notes = new ArrayList<>();
+        if (methodNames.length == 1 && methodNames[0].isEmpty()) {
+            // A custom runner may generate all its children at run time.
+            org.junit.runner.Result result = new org.junit.runner.JUnitCore().run(testClass);
+            int count = result.getRunCount();
+            String error = result.wasSuccessful() ? null : result.getFailures().toString();
+            if (count == 0 && result.getIgnoreCount() == 0 && error == null) error = "JUnit 4 ran no tests";
+            String status = error != null ? "failed" : count == 0 ? "skipped" : "passed";
+            return new String[][] { {error}, {}, {outcome(status, count)} };
+        }
         String[] outcomes = new String[methodNames.length];
         String[] results = run(testClass, methodNames, notes, outcomes);
         return new String[][] {results, notes.toArray(new String[0]), outcomes};

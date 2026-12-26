@@ -95,6 +95,7 @@ cat > shop/src/main/java/demo/PriceList.java <<'JAVA'
 package demo;
 public class PriceList {
   public int total(int n) { return n * new RateTable().price(); }
+  public int pairPrice() { return total(2); }
   public String name() { return "list"; }
   public String greeting() throws java.io.IOException {
     try (var in = PriceList.class.getResourceAsStream("greeting.txt")) { return new String(in.readAllBytes()).trim(); }
@@ -123,7 +124,7 @@ cat > shop/src/test/java/demo/ShopIT.java <<'JAVA'
 package demo;
 import org.junit.jupiter.api.*;
 class ShopIT {
-  @Test void sells() { Assertions.assertEquals(20, new PriceList().total(2)); }
+  @Test void sells() { Assertions.assertEquals(20, new PriceList().pairPrice()); }
   @Test void opens() { }
 }
 JAVA
@@ -197,9 +198,17 @@ is "every selected test runs in its phase" "$(ran)" \
   "failsafe:shop/ShopIT#sells surefire:rates/RateTableTest#price surefire:shop/PriceListTest#total surefire:shop/PriceListTest\$Inner#deep"
 undo
 
-# An integration test that fails: nothing runs in the test phase, and Failsafe's verify goal fails the build
+# Surefire sees ShopIT on its classpath but recorded no reader. Editing ShopIT
+# selects all shop unit tests, while Failsafe can narrow the edit to sells.
 edit shop/src/test/java/demo/ShopIT.java "assertEquals(20" "assertEquals(21"
-is "a changed integration test selects itself" "$(select_tests)" "$it demo.ShopIT#sells;"
+shop_units="$unit demo.GreetingTest#greets;$unit demo.PriceListTest#name;$unit demo.PriceListTest#other;$unit demo.PriceListTest#total;$unit demo.PriceListTest\$Inner#deep;"
+is "an integration test edit also selects its untraced unit task" "$(select_tests)" "$it demo.ShopIT#sells;$shop_units"
+undo
+
+# Both phases read PriceList, but only the integration test calls pairPrice.
+# Nothing runs in the test phase, and Failsafe's verify goal fails the build.
+edit shop/src/main/java/demo/PriceList.java "return total(2);" "return total(3);"
+is "an integration-only dependency selects the integration test" "$(select_tests)" "$it demo.ShopIT#sells;"
 fails "a failed integration test fails the build" filtered
 is "only the integration test ran" "$(ran)" "failsafe:shop/ShopIT#sells"
 undo

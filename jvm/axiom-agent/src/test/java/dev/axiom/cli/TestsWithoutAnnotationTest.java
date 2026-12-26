@@ -43,10 +43,22 @@ class TestsWithoutAnnotationTest {
         Path witnesses = Files.createDirectories(temp.resolve("witness"));
         Files.writeString(witnesses.resolve("app.jsonl"),
                 "{\"test\":\"prices.RateTest#rate\",\"task_dir\":\"" + repo.resolve("app") + "\",\"task_name\":\"test\",\"passed\":true,"
-                        + "\"capture_v\":4,\"cumulative\":true,\"rec_v\":2,\"duration_us\":1,\"sealed\":true,\"taints\":[],"
+                        + "\"capture_v\":5,\"cumulative\":true,\"rec_v\":2,\"duration_us\":1,\"sealed\":true,\"taints\":[],"
                         + "\"static_writes\":[],\"lookups\":[],\"atoms\":[\"H:prices/RateTest\",\"M:prices/RateTest#rate()V\"]}\n");
         golden = temp.resolve("golden.axg");
         AxiomMain.runSnapshot(repo, witnesses, golden, null, null, true, manifest);
+    }
+
+    @Test void aCustomRunnerWithNoDeclaredTestsRunsAsAClass() throws Exception {
+        compile(classes, "Fees", """
+                package prices;
+                @org.junit.runner.RunWith(org.junit.runners.Suite.class)
+                @org.junit.runners.Suite.SuiteClasses(RateTest.class)
+                public class Fees {}
+                """);
+        assertEquals(Set.of("prices.Fees"), selectedNew());
+        AxiomMain.runSnapshot(repo, temp.resolve("witness"), golden, null, null, true, manifest);
+        assertEquals(Set.of("prices.Fees"), selectedNew());
     }
 
     @Test void newJUnit3TestsAreSelected() throws Exception {
@@ -111,10 +123,11 @@ class TestsWithoutAnnotationTest {
     }
 
     @Test void aClassThatKotestStartsToApplyToEverySpecSelectsEveryTest() throws Exception {
-        compile(classes, "Discount", "package prices; public class Discount { int percent; }");
         assertEquals(Set.of(), selected());
         compile(classes, "Discount", "package prices; @io.kotest.core.annotation.AutoScan public class Discount {}");
-        assertEquals(Set.of("prices.RateTest#rate"), selected());
+        var result = AxiomMain.computeSelection(repo, golden, null, AxiomRunner.readManifest(manifest));
+        assertEquals(Set.of("prices.RateTest#rate"), result.toRun());
+        assertTrue(result.reasons().get("prices.RateTest#rate").stream().anyMatch(r -> r.startsWith("NEVER_RECORDED:")));
         compile(classes, "Discount", "package prices; public class Discount extends io.kotest.core.config.AbstractProjectConfig {}");
         assertEquals(Set.of("prices.RateTest#rate"), selected());
         compile(classes, "Discount", "package prices; @io.kotest.core.annotation.AutoScan"

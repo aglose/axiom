@@ -42,7 +42,7 @@ class ApksimCliTest {
         AxiomMain.runSnapshot(root, Files.createDirectory(root.resolve("witness")), golden, "android");
         String store = Files.readString(golden);
         int count = AxiomMain.readGolden(golden).atoms().size();
-        Files.writeString(golden, store.replaceFirst("V3 " + count + " 0", "V3 " + (count + 1) + " 0"));
+        Files.writeString(golden, store.replaceFirst("V4 " + count + " 0", "V4 " + (count + 1) + " 0"));
         Files.writeString(golden, "A\tH:app/Home\told\n", java.nio.file.StandardOpenOption.APPEND);
         deps = Files.writeString(root.resolve("deps.json"), RECORDING);
         inventory = Files.writeString(root.resolve("ids"), SUITE);

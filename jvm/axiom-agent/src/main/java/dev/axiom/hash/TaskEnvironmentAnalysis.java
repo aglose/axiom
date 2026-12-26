@@ -545,6 +545,52 @@ public final class TaskEnvironmentAnalysis {
         return new EntrySnapshot(invDigest, inv, evidence);
     }
 
+    /**
+     * Find tasks whose classpath can supply a changed class. An unchanged class inventory
+     * is available in the baseline even for a cached JAR. An unreadable inventory cannot
+     * rule out a class, so include that task as well.
+     */
+    public static Map<String, Set<String>> tasksContaining(
+            Map<String, String> baseline, TaskEnvironments.Computed current, Set<String> classes,
+            Map<String, List<String>> loosePaths, Path repo, Set<String> changes) {
+        Map<String, Set<String>> byTask = new TreeMap<>();
+        if (classes.isEmpty()) return byTask;
+        MetadataIndex index = new MetadataIndex(baseline);
+        Map<String, Set<String>> cache = new HashMap<>();
+        current.taskSnapshots().forEach((task, snapshot) -> {
+            if (changes.contains(task)) return;
+            for (TaskEntryRef entry : snapshot.entries()) {
+                if (entry.kind() != TaskEnvironments.EntryKind.REPO_CLASSES_DIR
+                        && entry.kind() != TaskEnvironments.EntryKind.REPO_MOD_JAR) continue;
+                Set<String> hits = cache.computeIfAbsent(entry.identity(), path -> {
+                    // The current inventory may include verified compiler-generated additions.
+                    // We want the original membership of the surviving class.
+                    DecodeResult<EntrySnapshot> decoded = index.decodeEntry(path, null);
+                    if (decoded.state() != DecodeState.OK) return classes;
+                    Set<String> found = new TreeSet<>();
+                    for (String cls : classes) {
+                        if (!decoded.value().classInventory().containsKey(cls)) continue;
+                        // A private constant-only Kotlin facade has no executable code. Demand
+                        // the existing bytecode check on both sides, with one unique output.
+                        List<String> paths = loosePaths.getOrDefault(cls, List.of());
+                        if (PRIVATE_FACADE.equals(decoded.value().removalEvidence().get(cls)) && paths.size() == 1) {
+                            try {
+                                byte[] bytes = Files.readAllBytes(repo.resolve(paths.get(0)));
+                                if (PRIVATE_FACADE.equals(generatedClassEvidence(cls, bytes))) continue;
+                            } catch (IOException ignored) {
+                                // Without the bytes, keep the conservative task fallback.
+                            }
+                        }
+                        found.add(cls);
+                    }
+                    return found;
+                });
+                if (!hits.isEmpty()) byTask.computeIfAbsent(task, k -> new TreeSet<>()).addAll(hits);
+            }
+        });
+        return byTask;
+    }
+
     // ---- Analysis & Strict Tier-1 Narrowing -------------------------------------------------
 
     /**

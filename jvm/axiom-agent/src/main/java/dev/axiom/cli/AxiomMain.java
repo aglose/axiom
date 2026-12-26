@@ -601,6 +601,7 @@ public final class AxiomMain {
             TaskEnvironments.Computed taskEnv = TaskEnvironments.computeDetailed(
                     repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(), true, manifestCtx, null);
             atoms.putAll(taskEnv.atoms());
+            addClassInputs(atoms, stats);
             fingerprintedTasks = taskEnv.rowKeyToAtom().size();
             witnessSet = attachTaskEnvironments(witnessSet, taskEnv, manifestRows, atoms, manifestCtx, carried);
             if (promotion != null) checkFreshTasks(witnesses.keySet(), witnessSet, atoms, promotion.previous());
@@ -620,7 +621,7 @@ public final class AxiomMain {
             Files.createDirectories(outFile.getParent());
         }
         try (BufferedWriter w = Files.newBufferedWriter(outFile, StandardCharsets.UTF_8)) {
-            w.write("#AXIOM-GOLDEN-V3 " + atoms.size() + " " + witnesses.size() + "\n");
+            w.write("#AXIOM-GOLDEN-V4 " + atoms.size() + " " + witnesses.size() + "\n");
             for (Map.Entry<String, String> e : atoms.entrySet()) {
                 w.write("A\t" + encodeField(e.getKey()) + "\t" + e.getValue() + "\n");
             }
@@ -873,6 +874,7 @@ public final class AxiomMain {
                         repo, manifestRows, stats.looseClassByteHashes(), stats.looseFileByteHashes(),
                         false, manifestCtx, profile);
                 currentAtoms.putAll(curTaskEnv.atoms());
+                if (goldenAtoms.containsKey(CLASS_INPUT_VERSION)) addClassInputs(currentAtoms, stats);
                 if (profile != null) {
                     profile.taskEnvironmentsMs = SelectionProfile.nanosToMs(System.nanoTime() - tEnv0);
                     profile.sampleHeap();
@@ -1061,6 +1063,11 @@ public final class AxiomMain {
             }
         }
 
+        if (curTaskEnv != null && goldenAtoms.containsKey(CLASS_INPUT_VERSION)) {
+            selectUntracedInputs(goldenAtoms, currentAtoms, changedLookup, curTaskEnv, stats, repo, taskAnalysis,
+                    golden, indexedGolden, toRun, reasons);
+        }
+
         // Soundness: no witness names a class that the recorder leaves alone, so any test may depend on it.
         String neverRecorded = changedLookup.stream()
                 .filter(dev.axiom.agent.AxiomClassTransformer::isNeverRecorded).min(String::compareTo).orElse(null);
@@ -1163,6 +1170,79 @@ public final class AxiomMain {
             out.add(test.substring(0, test.indexOf('#')));
         }
         return out;
+    }
+
+    private static final String CLASS_INPUT_VERSION = "INPUT_FORMAT:class-bytes";
+    private static final String CLASS_INPUT = "CLASS_BYTES:";
+
+    private static void addClassInputs(Map<String, String> atoms, AxiomCanonicalHasher.HashStats stats) {
+        atoms.put(CLASS_INPUT_VERSION, "1");
+        stats.looseClassByteHashes().forEach((name, hashes) -> atoms.put(CLASS_INPUT + name,
+                hashes.size() == 1 ? hashes.iterator().next() : String.join(",", new TreeSet<>(hashes))));
+    }
+
+    // A byte edit with no corresponding witness must not disappear in canonicalization.
+    // Names added or removed from a classpath already change its task inventory.
+    private static void selectUntracedInputs(
+            Map<String, String> baseline, Map<String, String> current, Set<String> changed,
+            TaskEnvironments.Computed tasks, AxiomCanonicalHasher.HashStats stats, Path repo,
+            TaskEnvironmentAnalysis.AnalysisResult analysis, GoldenStore golden, AxiomBinaryStore.IndexedStore indexed,
+            Set<String> toRun, Map<String, List<String>> reasons) {
+        Set<String> edited = new TreeSet<>();
+        for (String key : changed) {
+            if (key.startsWith(CLASS_INPUT) && baseline.containsKey(key) && current.containsKey(key)) {
+                edited.add(key.substring(CLASS_INPUT.length()));
+            }
+        }
+        if (edited.isEmpty()) return;
+        Map<String, Set<String>> readers = new HashMap<>();
+        // A method edit in a class with recorded readers still uses method-level selection.
+        // Reader evidence must belong to the same task, including for duplicate class names.
+        if (indexed != null) {
+            for (String cls : edited) {
+                int header = indexed.findAtomId("H:" + cls);
+                if (header < 0) continue;
+                for (int t : indexed.invertedIndex[header]) {
+                    readers.computeIfAbsent(cls, k -> new HashSet<>()).add(indexed.testIds[t]);
+                }
+            }
+        } else {
+            for (WitnessRecord record : golden.tests.values()) {
+                for (String atom : record.atoms) {
+                    if (atom.startsWith("H:") && edited.contains(atom.substring(2))) {
+                        readers.computeIfAbsent(atom.substring(2), k -> new HashSet<>()).add(record.testId);
+                    }
+                }
+            }
+        }
+        // Narrowing one generated class must not exempt an unrelated edit in the same task.
+        Map<String, Set<String>> affected = TaskEnvironmentAnalysis.tasksContaining(
+                baseline, tasks, edited, stats.looseClassPaths(), repo, changed);
+        affected.forEach((task, classes) -> {
+            Set<String> members = new HashSet<>();
+            if (indexed != null) {
+                int id = indexed.findAtomId(task);
+                if (id >= 0) for (int t : indexed.invertedIndex[id]) members.add(indexed.testIds[t]);
+            } else {
+                for (WitnessRecord record : golden.tests.values()) {
+                    if (record.atoms.contains(task)) members.add(record.testId);
+                }
+            }
+            for (String cls : classes) {
+                if (!Collections.disjoint(members, readers.getOrDefault(cls, Set.of()))) continue;
+                // Only the owner of a verified enclosed Kotlin class has already been
+                // checked as part of the generated-class inventory change.
+                if (analysis.narrowedTasks().contains(task) && analysis.taskChanges().get(task).changes().stream()
+                        .flatMap(entry -> java.util.stream.Stream.concat(
+                                entry.addedClasses().stream(), entry.removedClasses().stream()))
+                        .anyMatch(name -> name.startsWith(cls + "$"))) continue;
+                for (String test : members) {
+                    toRun.add(test);
+                    reasons.computeIfAbsent(test, k -> new ArrayList<>()).add("UNTRACED_CLASS:" + cls);
+                }
+                break;
+            }
+        });
     }
 
     private static int countTaskMetadataAtoms(Map<String, String> atoms) {
@@ -1542,9 +1622,10 @@ public final class AxiomMain {
                 Set<String> enginesByClass,
                 Map<String, String> byRunner,
                 boolean hasRunner,
+                boolean customRunner,
                 NestedClasses.Type type) {
             static final ParentSummary EMPTY =
-                    new ParentSummary(List.of(), Map.of(), Set.of(), "", false, Set.of(), Map.of(), false, null);
+                    new ParentSummary(List.of(), Map.of(), Set.of(), "", false, Set.of(), Map.of(), false, false, null);
         }
 
         record ClassMembershipInfo(
@@ -1609,6 +1690,18 @@ public final class AxiomMain {
                 out.put(junit3 ? m.name : m.feature, junit3 ? hash : SPOCK + hash);
             }
             return out == null ? Map.of() : out;
+        }
+
+        // JUnit4 and its default runner use @Test. Other runners can invent tests without
+        // a corresponding method, including a suite that only lists other classes.
+        private static boolean customRunner(RawClassMeta raw) {
+            for (String annotation : raw.classAnnPayloads) {
+                if (annotation.startsWith("CANN:Lorg/junit/runner/RunWith;")) {
+                    return !annotation.endsWith("V(value=Lorg/junit/runners/JUnit4;)")
+                            && !annotation.endsWith("V(value=Lorg/junit/runners/BlockJUnit4ClassRunner;)");
+                }
+            }
+            return false;
         }
 
         private static boolean hasRunner(RawClassMeta raw) {
@@ -1732,6 +1825,7 @@ public final class AxiomMain {
             Map<String, String> byRunner = new TreeMap<>(testsByRunner(self));
             Set<String> ownByRunner = Set.copyOf(byRunner.keySet());
             boolean hasRunner = hasRunner(self);
+            boolean customRunner = customRunner(self);
             boolean isTestCase = false;
             if (hasSuper || !self.interfaces.isEmpty()) {
                 Set<String> visited = new HashSet<>();
@@ -1748,6 +1842,7 @@ public final class AxiomMain {
                     engines.addAll(summary.enginesByClass);
                     summary.byRunner.forEach(byRunner::putIfAbsent);
                     hasRunner |= summary.hasRunner;
+                    customRunner |= summary.customRunner;
                     isTestCase |= "junit/framework/TestCase".equals(parentInternal);
                     if (!summary.headerDigest.isEmpty()) {
                         if (parentHeaders == null) parentHeaders = new TreeMap<>();
@@ -1783,10 +1878,11 @@ public final class AxiomMain {
                 }
             }
             Set<String> asked = row == null ? Set.of() : row.launch().enginesByClass();
-            boolean selectedByClass = false;
+            boolean selectedByClass = (customRunner && directMethodDigests == null && inherited == null)
+                    || self.classAnnDescs.contains("Lorg/junit/platform/suite/api/Suite;");
             if (!asked.isEmpty()) {
                 engines.addAll(enginesByClass(className.replace('.', '/'), self));
-                selectedByClass = !Collections.disjoint(engines, asked);
+                selectedByClass |= !Collections.disjoint(engines, asked);
             }
             String superChainDigest = "";
             if (parentHeaders != null && !parentHeaders.isEmpty()) {
@@ -1974,7 +2070,7 @@ public final class AxiomMain {
             String headerDigest = AxiomCanonicalHasher.sha256Hex16(hdr.getBytes(StandardCharsets.UTF_8));
             ParentSummary summary = new ParentSummary(parents, testMethods, envCondMethods, headerDigest, classEnvCond,
                     row == null || row.launch().byClass().isEmpty() ? Set.of() : enginesByClass(internalName, raw),
-                    testsByRunner(raw), hasRunner(raw), raw.type);
+                    testsByRunner(raw), hasRunner(raw), customRunner(raw), raw.type);
             byRowAndInternal.put(rowCacheKey, summary);
             return summary;
         }
@@ -1992,7 +2088,7 @@ public final class AxiomMain {
                     || internalName.startsWith("javax/")
                     || "kotlin/Metadata".equals(internalName)
                     || internalName.startsWith("org/jetbrains/annotations/")
-                    || internalName.startsWith("org/junit/jupiter/api/Test")
+                    || isTestAnnotation(annDesc)
                     || internalName.startsWith("org/junit/jupiter/api/Tag")
                     || internalName.startsWith("org/junit/jupiter/api/Disabled")
                     || internalName.startsWith("org/junit/jupiter/api/condition/")
@@ -2467,7 +2563,7 @@ public final class AxiomMain {
         System.out.printf("  Changed atoms : %d%n", res.changedAtoms.size());
         System.out.printf("  Total tests   : %d%n", res.totalTests);
         System.out.printf("  RUN           : %d%n", res.toRun.size());
-        System.out.printf("  SKIP (proven) : %d (%.1f%% skipped)%n", res.toSkip.size(), skipPct);
+        System.out.printf("  SKIP          : %d (%.1f%% skipped)%n", res.toSkip.size(), skipPct);
 
         printTaskChangeDiagnostics(res, verbose);
 
@@ -3750,7 +3846,7 @@ public final class AxiomMain {
         Map<String, WitnessRecord> tests = new TreeMap<>();
         try (BufferedReader r = Files.newBufferedReader(goldenFile, StandardCharsets.UTF_8)) {
             String header = r.readLine();
-            if (header == null || !header.startsWith("#AXIOM-GOLDEN-V3 ")) {
+            if (header == null || !header.startsWith("#AXIOM-GOLDEN-V4 ")) {
                 throw new IOException((header != null && header.startsWith("#AXIOM-GOLDEN-V")
                         ? goldenFile + " was made by another version of Axiom" : goldenFile + " is not an .axg baseline")
                         + ". Run a full capture and `axiom snapshot` with this version, and change the cache key if CI"
@@ -3771,7 +3867,7 @@ public final class AxiomMain {
                 }
                 throw new IOException("Malformed or duplicate record on line " + number + " of " + goldenFile + ". " + RESNAPSHOT);
             }
-            if (!header.equals("#AXIOM-GOLDEN-V3 " + atoms.size() + " " + tests.size())) {
+            if (!header.equals("#AXIOM-GOLDEN-V4 " + atoms.size() + " " + tests.size())) {
                 throw new IOException(goldenFile + " is incomplete. " + RESNAPSHOT);
             }
         }
@@ -3956,7 +4052,7 @@ public final class AxiomMain {
                     raw.archUnitAbsent = false;
                     continue;
                 }
-                if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 4)) {
+                if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 5)) {
                     throw new IOException(f + " was recorded by another version of Axiom. Run the capture again with this version.");
                 }
                 inventory.record(obj, requireCurrent);

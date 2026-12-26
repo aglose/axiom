@@ -103,6 +103,42 @@ class ExportInitScriptTest {
             }
             """;
 
+    @Test
+    void declaredInputsAreReadAgainWhenTheConfigurationCacheIsReused(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, false);
+        Path data = Files.createDirectories(project.resolve("plain/data")).resolve("rates.csv");
+        Path build = project.resolve("plain/build.gradle");
+        Files.writeString(build, "\ntest { inputs.dir('data'); inputs.property('region', providers.gradleProperty('region')) }\n",
+                java.nio.file.StandardOpenOption.APPEND);
+        Path manifest = temp.resolve("inputs.tsv");
+        Files.writeString(data, "first");
+        export(project, manifest, "--configuration-cache", "-Pregion=north").build();
+        var before = launch(rows(manifest).get(":plain|test"), "declaredInputs");
+        assertEquals(1, before.size());
+        Files.writeString(data, "other");
+        BuildResult again = export(project, manifest, "--configuration-cache", "-Pregion=north").build();
+        assertTrue(again.getOutput().contains("Reusing configuration cache"), again.getOutput());
+        var changed = launch(rows(manifest).get(":plain|test"), "declaredInputs");
+        assertFalse(before.equals(changed));
+        export(project, manifest, "--configuration-cache", "-Pregion=south").build();
+        assertFalse(changed.equals(launch(rows(manifest).get(":plain|test"), "declaredInputs")));
+        assertFalse(Files.readString(manifest).contains("south"));
+    }
+
+    @Test
+    void unsupportedInputValuesCannotFreezeInTheConfigurationCache(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, false);
+        Files.writeString(project.resolve("plain/build.gradle"),
+                "\ntest { inputs.property('customRules', [region: 'west']) }\n",
+                java.nio.file.StandardOpenOption.APPEND);
+        Path manifest = temp.resolve("inputs.tsv");
+        export(project, manifest, "--configuration-cache").build();
+        var before = launch(rows(manifest).get(":plain|test"), "declaredInputs");
+        BuildResult again = export(project, manifest, "--configuration-cache").build();
+        assertTrue(again.getOutput().contains("Reusing configuration cache"), again.getOutput());
+        assertFalse(before.equals(launch(rows(manifest).get(":plain|test"), "declaredInputs")));
+    }
+
     private static Path initScript;
 
     @BeforeAll

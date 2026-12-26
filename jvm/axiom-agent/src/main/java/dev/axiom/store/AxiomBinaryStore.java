@@ -39,16 +39,17 @@ import java.util.zip.GZIPOutputStream;
  */
 public final class AxiomBinaryStore {
 
-    private static final int MAGIC_STORE = 0x41584232; // "AXB2"
-    private static final int MAGIC_DELTA = 0x41584433; // "AXD3" (dictionary + delta-varint encoded)
+    private static final int MAGIC_STORE = 0x41584233; // "AXB3"
+    private static final int MAGIC_DELTA = 0x41584434; // "AXD4" (dictionary + delta-varint encoded)
 
     private AxiomBinaryStore() {}
 
     private static void requireMagic(int magic, int expected, Path file) throws IOException {
         if (magic == expected) return;
-        // AXB1, AXD1 and AXD2
-        if (magic == 0x41584231 || magic == 0x41584431 || magic == 0x41584432) {
-            throw new IOException(file + " was made by Axiom v0.11.0 or older, which recorded less. Run a full"
+        // AXB1–2 and AXD1–3
+        if (magic == 0x41584231 || magic == 0x41584232 || magic == 0x41584431
+                || magic == 0x41584432 || magic == 0x41584433) {
+            throw new IOException(file + " was made by Axiom v0.12.x or older, which recorded less. Run a full"
                     + " capture and `axiom snapshot` with this version, and change the cache key if CI restores this file.");
         }
         throw new IOException(file + (expected == MAGIC_STORE ? " is not an .axb baseline" : " is not an .axd delta")

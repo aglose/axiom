@@ -4,6 +4,23 @@ title: Changelog
 
 # Changelog
 
+## v0.13.0
+
+### Rerun tests for untraced inputs and keep failures visible
+
+- **Record a new baseline before enabling selection.** This release rejects older captures, baselines and deltas. Use the same release for the CLI, action, promotion and Gradle scripts. The action uses the new `axiom-v3` cache prefix. The first promotion runs the full suite.
+- **Rerun a task when a changed class has no recorded reader.** Manifest-backed capture now fingerprints class bytes. Classes with recorded readers retain method-level selection.
+- **Check extra Gradle inputs.** A changed declared file or scalar reruns the affected task. A custom property Axiom cannot fingerprint triggers a rerun on each export.
+- **Cover more indirect reads.** Tests using supported XML, image, native library and subprocess calls or direct JUnit CSV file sources run again because those calls can hide file reads.
+- **Discover more tests.** Selection recognizes Jupiter templates and composed annotations and requests whole suites or custom JUnit 4 runner classes when individual methods cannot be identified.
+- **Keep the original failure.** A passing isolated retry can no longer erase a shared-run failure in the result or JUnit XML.
+- **Hash long class constants completely.** An extended length preserves modified UTF-8 payloads at the class-file limit.
+- **Read only the needed parts of the module JAR cache.** For a populated-cache miss on a generated 32-module fixture, median task environment processing fell from 249.5 to 111 ms across 14 local pairs. Small-cache command timing was inconclusive.
+- **Start full APKSim suites as APKs become ready.** The experimental source script in `scripts/android/` overlaps Gradle production and headless testing. It verifies the inventory and reuses APK bytes. It does not skip suites or change the action defaults.
+- **Compare private builds locally.** The optional source tool in `scripts/bench/private_comparison.py` summarizes paired Gradle, PTS and Axiom measurements using anonymous numbers. No PTS measurement is included in this release.
+
+---
+
 ## v0.12.1
 
 ### Changes that only reflection sees now select their tests

@@ -16,7 +16,7 @@ class VerifyCliTest {
     private int verify(Path actual, String... more) throws Exception {
         Path golden = repo.resolve("golden.axg");
         // Two sealed tests with unchanged dependencies and one unsealed test that must run.
-        Files.writeString(golden, "#AXIOM-GOLDEN-V3 0 3\nT\tdemo.T#a\t1\t1\t10\tH:demo/A\n"
+        Files.writeString(golden, "#AXIOM-GOLDEN-V4 0 3\nT\tdemo.T#a\t1\t1\t10\tH:demo/A\n"
                 + "T\tdemo.T#b\t1\t1\t10\tH:demo/B\n"
                 + "T\tdemo.T#c\t1\t0\t10\tH:demo/C\n");
         var args = new java.util.ArrayList<>(List.of("verify", "--repo", repo.toString(),

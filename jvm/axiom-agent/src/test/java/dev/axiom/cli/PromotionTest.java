@@ -21,7 +21,7 @@ class PromotionTest {
         Path witnesses = Files.createDirectory(root.resolve("fresh"));
         AxiomMain.runSnapshot(root, witnesses, base, null);
         int count = AxiomMain.readGolden(base).atoms().size() + 2;
-        Files.writeString(base, Files.readString(base).replaceFirst("V3 [0-9]+ 0", "V3 " + count + " 3"));
+        Files.writeString(base, Files.readString(base).replaceFirst("V4 [0-9]+ 0", "V4 " + count + " 3"));
         Files.writeString(base, """
                 A\tFILE:config.txt\tabsent
                 A\tH:removed/Class\told
@@ -39,8 +39,8 @@ class PromotionTest {
         assertThrows(IOException.class, () -> AxiomMain.runCli(args));
         Files.writeString(revision, "head\n");
         String records = """
-                {"capture_v":4,"test":"A#changed","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
-                {"capture_v":4,"test":"D#new","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
+                {"capture_v":5,"test":"A#changed","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
+                {"capture_v":5,"test":"D#new","passed":true,"sealed":true,"atoms":["H:dev/axiom/cli/Promotion"]}
                 """;
         Path file = Files.writeString(witnesses.resolve("results.jsonl"), records.lines().findFirst().orElseThrow());
         assertThrows(IOException.class, () -> AxiomMain.runCli(args));

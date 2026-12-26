@@ -67,7 +67,7 @@ permissions:
   contents: read
 jobs:
   promote:
-    uses: aglose/axiom/.github/workflows/promote.yml@v0.12.1
+    uses: aglose/axiom/.github/workflows/promote.yml@v0.13.0
     with:
       suites: |
         [
@@ -97,12 +97,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
-      - uses: aglose/axiom@v0.12.1
+      - uses: aglose/axiom@v0.13.0
         with:
           mode: restore-baseline
           baseline-name: host
           baseline-revision: ${{ github.event.pull_request.base.sha }}
-      - uses: aglose/axiom@v0.12.1
+      - uses: aglose/axiom@v0.13.0
         with:
           mode: pr
           target: android

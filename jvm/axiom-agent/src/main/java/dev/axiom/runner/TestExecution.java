@@ -188,6 +188,9 @@ public final class TestExecution {
                     ? engines(testClass, specs) : null;
             if (engines != null) {
                 splitBetweenEngines(cl, testClass, specs, engines, tally);
+            } else if (isWholeClass && runWith && hasJunit4 && specs.size() == 1
+                    && !Platform.isVintageExcluded() && !Platform.hasTaskTagOrEngineFilters()) {
+                viaJUnit4(cl, testClass, specs, tally);
             } else if (hasJunitPlatform && (isWholeClass || hasUniqueIds || (isArchUnit && !runWith) || !hasJunit4)) {
                 viaJUnitPlatform(cl, testClass, specs, isArchUnit, tally);
             } else if (isWholeClass) {

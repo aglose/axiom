@@ -1214,13 +1214,13 @@ public final class AxiomCanonicalHasher {
         }
 
         /**
-         * {@code DataOutputStream.writeUTF(s)}. Returns false, having written nothing, where that
-         * throws (more than 65535 encoded bytes), which the callers have always ignored.
+         * Keep writeUTF framing for short values. An instruction prefix plus a legal constant
+         * can exceed the class file limit even though each component fits.
          */
-        boolean writeUTF(String s) {
+        void writeUTF(String s) {
             int mark = beginUTF();
             append(s);
-            return endUTF(mark);
+            endUTF(mark);
         }
 
         /** Starts a string that is written in pieces: {@code beginUTF}, {@code append}..., {@code endUTF}. */
@@ -1276,15 +1276,22 @@ public final class AxiomCanonicalHasher {
             } while (v > 0);
         }
 
-        boolean endUTF(int mark) {
+        void endUTF(int mark) {
             int utfLength = len - mark - 2;
             if (utfLength > MAX_UTF_LENGTH) {
-                len = mark;
-                return false;
+                // A literal zero is impossible at the start of modified UTF-8 (NUL is c0 80).
+                // Escape with ff ff 00, then the full byte length and the original payload.
+                ensure(5);
+                System.arraycopy(buf, mark + 2, buf, mark + 7, utfLength);
+                buf[mark] = buf[mark + 1] = (byte) 0xff;
+                buf[mark + 2] = 0;
+                len = mark + 3;
+                writeInt(utfLength);
+                len += utfLength;
+                return;
             }
             buf[mark] = (byte) (utfLength >>> 8);
             buf[mark + 1] = (byte) utfLength;
-            return true;
         }
 
         /** Hex of the first 128 bits of the SHA-256 of what was written since {@link #reset}. */
@@ -1410,14 +1417,14 @@ public final class AxiomCanonicalHasher {
                 // Methods are visited one after the other, each to its visitEnd: one buffer serves them all
                 out.reset();
                 out.writeInt(access);
-                if (out.writeUTF(name)
-                        && out.writeUTF(descriptor)
-                        && out.writeUTF(signature == null ? "" : signature)
-                        && exceptions != null) {
+                out.writeUTF(name);
+                out.writeUTF(descriptor);
+                out.writeUTF(signature == null ? "" : signature);
+                if (exceptions != null) {
                     String[] sortedEx = exceptions.clone();
                     Arrays.sort(sortedEx);
                     for (String ex : sortedEx) {
-                        if (!out.writeUTF(ex)) break;
+                        out.writeUTF(ex);
                     }
                 }
 
@@ -1779,7 +1786,11 @@ public final class AxiomCanonicalHasher {
                 out.append(n);
                 out.append("=");
                 out.append(text);
-                if (out.endUTF(mark)) return;
+                if (out.len - mark - 2 <= Scratch.MAX_UTF_LENGTH) {
+                    out.endUTF(mark);
+                    return;
+                }
+                out.len = mark;
                 // Longer than writeUTF takes: a constant can be, and so can Kotlin's metadata
                 out.writeUTF("AV:" + n);
                 for (int at = 0; at < text.length(); at += 20_000) {
@@ -1835,6 +1846,7 @@ public final class AxiomCanonicalHasher {
                 || "Lorg/junit/jupiter/params/ParameterizedTest;".equals(desc)
                 || "Lorg/junit/jupiter/api/RepeatedTest;".equals(desc)
                 || "Lorg/junit/jupiter/api/TestFactory;".equals(desc)
+                || "Lorg/junit/jupiter/api/TestTemplate;".equals(desc)
                 || "Lkotlin/test/Test;".equals(desc);
     }
 

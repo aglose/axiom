@@ -123,7 +123,7 @@ class ManifestReusePlannerTest {
     @Test
     void aFileThatTheBuildMayCopyUnderAnotherNameIsAChange() throws Exception {
         WorkspaceFixture fx = createWorkspace();
-        Path golden = Files.writeString(tmp.resolve("golden.axg"), "#AXIOM-GOLDEN-V3 2 1\nA\tH:demo/Other\t1\n"
+        Path golden = Files.writeString(tmp.resolve("golden.axg"), "#AXIOM-GOLDEN-V4 2 1\nA\tH:demo/Other\t1\n"
                 + "A\tRES:prices/today.json\t1\nT\tdemo.OtherTest#k\t1\t1\t1\tH:demo/Other,RES:prices/today.json\n");
         Path tasks = tmp.resolve("tasks.txt");
         for (String file : List.of("config/rates.json", "docs/rates.json", "server/rates.json", "scripts/rates.py",

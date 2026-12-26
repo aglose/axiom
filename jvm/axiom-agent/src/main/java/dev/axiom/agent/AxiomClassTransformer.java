@@ -271,6 +271,25 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         return false;
     }
 
+    // Inputs of a child process or native library are outside the JVM recorder. Parsers
+    // can also open secondary files (entities, schemas, stylesheets) inside the JDK.
+    private static boolean opaqueInput(String owner, String name) {
+        return switch (owner) {
+            case "java/lang/ProcessBuilder" -> name.equals("start") || name.equals("startPipeline");
+            case "java/lang/Runtime" -> name.equals("exec") || name.equals("load") || name.equals("loadLibrary");
+            case "java/lang/System" -> name.equals("load") || name.equals("loadLibrary");
+            case "javax/imageio/ImageIO" -> name.equals("read") || name.equals("createImageInputStream");
+            case "javax/xml/parsers/DocumentBuilder", "javax/xml/parsers/SAXParser", "org/xml/sax/XMLReader" ->
+                    name.equals("parse");
+            case "javax/xml/validation/SchemaFactory" -> name.equals("newSchema");
+            case "javax/xml/transform/TransformerFactory" -> name.equals("newTransformer") || name.equals("newTemplates");
+            case "javax/xml/transform/Transformer" -> name.equals("transform");
+            case "javax/xml/xpath/XPath", "javax/xml/xpath/XPathExpression" ->
+                    name.equals("evaluate") || name.equals("evaluateExpression");
+            default -> false;
+        };
+    }
+
     /** Over-approximates the call sites for which {@code visitMethodInsn} below emits a lookup or taint probe. */
     private static boolean callNeedsProbe(
             String owner, String name, String desc, boolean onInterface, ClassLoader loader, String self,
@@ -300,7 +319,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             }
             default -> { }
         }
-        if (isDirectArchiveLookupCall(owner, name) || isFileReadCall(owner, name)) return true;
+        if (opaqueInput(owner, name) || isDirectArchiveLookupCall(owner, name) || isFileReadCall(owner, name)) return true;
         if (archiveMethodArity(name, desc) >= 0 && !isCommonNonArchiveInterface(owner, name)
                 && (onInterface || isArchiveType(owner, loader, self, superName))) {
             return true;
@@ -424,9 +443,20 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                 boolean isStaticInit = isClinit || "__staticInitializer__".equals(name);
 
                 return new MethodVisitor(Opcodes.ASM9, mv) {
+                    private boolean csvSource;
+
+                    @Override
+                    public org.objectweb.asm.AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                        // Jupiter opens CSV files before entering the test, inside framework code.
+                        if (desc.equals("Lorg/junit/jupiter/params/provider/CsvFileSource;")
+                                || desc.equals("Lorg/junit/jupiter/params/provider/CsvFileSources;")) csvSource = true;
+                        return super.visitAnnotation(desc, visible);
+                    }
+
                     @Override
                     public void visitCode() {
                         super.visitCode();
+                        if (csvSource) taint("OPAQUE_INPUT:CsvFileSource:" + className + "#" + name);
                         if (readsResourceFile) {
                             mv.visitLdcInsn("R:compose-file:");
                             mv.visitVarInsn(Opcodes.ALOAD, (access & Opcodes.ACC_STATIC) != 0 ? 0 : 1);
@@ -512,6 +542,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             return;
                         }
                         String site = className + "#" + name;
+                        if (opaqueInput(owner, mName)) taint("OPAQUE_INPUT:" + owner + "#" + mName + ":" + site);
                         // Kotlin's tree walks ask of every entry if it is a directory, which the listing holds
                         FileCall file = !recordsInputs || kotlinFileHelper && className.contains("TreeWalk")
                                 && "isDirectory".equals(mName) ? null : FileCall.of(owner, mName, mDesc);
@@ -1249,6 +1280,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         String owner = h.getOwner();
         String mName = h.getName();
         String mDesc = h.getDesc();
+        if (opaqueInput(owner, mName)) return true;
         if ("java/lang/Class".equals(owner)
                 && ("forName".equals(mName) || "getResource".equals(mName) || "getResourceAsStream".equals(mName))) {
             return true;

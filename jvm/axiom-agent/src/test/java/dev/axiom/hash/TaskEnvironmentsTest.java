@@ -48,7 +48,7 @@ class TaskEnvironmentsTest {
                 row(":other", "test", repo.resolve("other"), List.of(other), List.of(other))));
         Path witnesses = Files.createDirectory(tmp.resolve("witness"));
         String free = """
-                {"capture_v":4,"test":"com.ex.FlavorTest#t1","task_dir":"%s","task_name":"testFree","passed":true,"sealed":true,"atoms":["H:com/ex/FlavorTest"]}
+                {"capture_v":5,"test":"com.ex.FlavorTest#t1","task_dir":"%s","task_name":"testFree","passed":true,"sealed":true,"atoms":["H:com/ex/FlavorTest"]}
                 """.formatted(repo.resolve("app"));
         String both = free + free.replace("testFree", "testPaid");
         Path file = Files.writeString(witnesses.resolve("all.jsonl"),
@@ -1438,6 +1438,53 @@ class TaskEnvironmentsTest {
         AxiomMain.SelectionResult sel = AxiomMain.computeSelection(repo, golden, "android", AxiomRunner.readManifest(m2));
         assertTrue(sel.toRun().contains("com.ex.OuterTest$Inner#nestedTest"),
                 "Nested test discovered via allowed outer class must be selected even with exclude '**/*$*.class': " + sel.toRun());
+    }
+
+    @Test
+    void anUntracedClassEditRunsOnlyTasksThatCanLoadIt(@TempDir Path tmp) throws Exception {
+        Path repo = tmp.resolve("repo");
+        String dir = "app/build/classes/java/main";
+        Path main = writeClass(repo, dir, "com/ex/RateTable", "before");
+        Path app = writeClass(repo, "app/build/classes/java/test", "com/ex/PriceTest", "price");
+        Path other = writeClass(repo, "other/build/classes/java/test", "com/ex/OtherTest", "other");
+        Path manifest = tmp.resolve("m.tsv");
+        writeManifest(manifest, List.of(
+                row(":app", "test", repo.resolve("app"), List.of(app, main), List.of(app)),
+                row(":other", "test", repo.resolve("other"), List.of(other), List.of(other))));
+        Path witnesses = Files.createDirectory(tmp.resolve("witness"));
+        String price = "com.ex.PriceTest#price";
+        Files.writeString(witnesses.resolve("all.jsonl"), witness(price, List.of("H:com/ex/PriceTest"))
+                + witness("com.ex.OtherTest#other", List.of("H:com/ex/OtherTest")));
+        Path golden = tmp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, witnesses, golden, "android", null, true, manifest);
+        var rows = AxiomRunner.readManifest(manifest);
+        assertTrue(AxiomMain.computeSelection(repo, golden, "android", rows).toRun().isEmpty());
+        Path packed = tmp.resolve("golden.axb");
+        AxiomBinaryStore.writeBinary(packed, AxiomMain.readGolden(golden));
+        writeClass(repo, dir, "com/ex/RateTable", "after");
+        for (Path baseline : List.of(golden, packed)) {
+            var result = AxiomMain.computeSelection(repo, baseline, "android", rows);
+            assertEquals(Set.of(price), result.toRun(), result.reasons().toString());
+            assertTrue(result.reasons().get(price).contains("UNTRACED_CLASS:com/ex/RateTable"));
+        }
+    }
+
+    @Test
+    void newTemplatesAndTheirComposedAnnotationsAreSelected(@TempDir Path tmp) throws Exception {
+        Path repo = tmp.resolve("repo");
+        String dir = "app/build/classes/java/test";
+        Path classes = writeAnnotationClass(repo, dir, "com/ex/Rows", "Lorg/junit/jupiter/api/TestTemplate;", null);
+        Path manifest = tmp.resolve("m.tsv");
+        AxiomRunner.Launch launch = new AxiomRunner.Launch(repo.resolve("app"), null, List.of(),
+                List.of(classes), 0L, null);
+        writeManifest(manifest, List.of(row(":app", "test", repo.resolve("app"), List.of(classes), Map.of(), "1g", launch)));
+        Path golden = tmp.resolve("golden.axg");
+        AxiomMain.runSnapshot(repo, Files.createDirectories(tmp.resolve("witness")), golden, "android", null, true, manifest);
+        writeCustomAnnotatedTestClass(repo, dir, "com/ex/RateTable",
+                "direct", List.of("Lorg/junit/jupiter/api/TestTemplate;"), "composed", List.of("Lcom/ex/Rows;"));
+        var selected = AxiomMain.computeSelection(repo, golden, "android", AxiomRunner.readManifest(manifest));
+        assertTrue(selected.toRun().containsAll(List.of("com.ex.RateTable#direct", "com.ex.RateTable#composed")),
+                selected.toRun().toString());
     }
 
     @Test
