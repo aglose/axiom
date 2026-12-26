@@ -63,7 +63,7 @@ class WorkerArgFileTest {
         List<String> plain = normalWorkerArgs(temp, List.of("@plain.args"), Map.of());
         assertTrue(plain.contains("-Dprice.list=summer"), plain.toString());
         assertTrue(plain.contains("-XX:TieredStopAtLevel=1") && plain.contains("-XX:+UseSerialGC"),
-                "a file without such flags leaves the choice to Axiom: " + plain);
+                "a file without such flags leaves the choice to Axiomatic: " + plain);
         List<String> compiler = normalWorkerArgs(temp, List.of("@compiler.args"), Map.of());
         assertTrue(compiler.contains("-XX:TieredStopAtLevel=4") && !compiler.contains("-XX:TieredStopAtLevel=1"),
                 compiler.toString());

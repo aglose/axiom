@@ -153,7 +153,7 @@ record TestRun(String module, String name, Path testClasses, List<String> includ
                 superclasses.add(superclass(bytes));
             }
         } catch (IOException | RuntimeException e) {
-            return "has test classes that Axiom cannot read (" + e + ")";
+            return "has test classes that Axiomatic cannot read (" + e + ")";
         }
         withNested.retainAll(superclasses);
         return withNested.isEmpty() ? null : "has test classes that inherit the @Nested classes of " + withNested;

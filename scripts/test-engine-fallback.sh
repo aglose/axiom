@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Real test engines against the init scripts and the shadow JAR (build it first):
 #  - TestNG, Spock and Kotest: a selective run must fail in the same tests as a full one, and run no other class
-#  - engines Axiom does not support, and TestNG classes that depend on each other: the export must leave the
+#  - engines Axiomatic does not support, and TestNG classes that depend on each other: the export must leave the
 #    task out and say so, and a filtered build must run all of it
 set -euo pipefail
 root=$PWD
@@ -305,7 +305,7 @@ for module in sys.argv[2:]:
 PY
 }
 
-echo "== Engines and couplings Axiom does not support"
+echo "== Engines and couplings Axiomatic does not support"
 gradle "${export_init[@]}" axiomExportClasspath >"$tmp/export.log" 2>&1 || fail "$tmp/export.log" "Unsupported engines broke the export"
 [[ $(cut -f1 "$tmp/manifest.tsv" | sort | tr '\n' ' ') == ':arch :lib :suiteKotest :suiteNg :suiteSpock ' ]] ||
   fail "$tmp/export.log" "The manifest holds the wrong tasks: $(cut -f1 "$tmp/manifest.tsv")"
@@ -320,7 +320,7 @@ for suite in "${full[@]}"; do
   grep "WARNING: :$suite:test .*run this task in Gradle" "$tmp/export.log" || fail "$tmp/export.log" "No warning for $suite"
   failed "$suite" || fail "$tmp/filter.log" "The filter skipped $suite"
   if gradle "${export_init[@]}" "-Daxiom.export.tasks=:$suite:test" ":$suite:axiomExportClasspath" >"$tmp/guard.log" 2>&1 ||
-      ! grep -q "Axiom cannot select the tests of :$suite:test" "$tmp/guard.log"; then
+      ! grep -q "Axiomatic cannot select the tests of :$suite:test" "$tmp/guard.log"; then
     fail "$tmp/guard.log" "An export that names :$suite:test must fail"
   fi
   echo "Verified the warning, the full run and the refusal for $suite"

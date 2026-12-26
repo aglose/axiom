@@ -4,7 +4,7 @@ title: Hermetic DSL
 
 # Opt-In Hermetic DSL (`axiom-dsl`)
 
-Axiom works on **existing Kotlin, Java, JUnit 4, JUnit 5, and Robolectric tests with zero code changes**. For new unit tests where you want deterministic clocks and zero-ByteBuddy interface fakes without mocking-framework startup overhead, `jvm/axiom-dsl` provides a lightweight opt-in DSL (`axiom-dsl` JAR).
+Axiomatic works on **existing Kotlin, Java, JUnit 4, JUnit 5, and Robolectric tests with zero code changes**. For new unit tests where you want deterministic clocks and zero-ByteBuddy interface fakes without mocking-framework startup overhead, `jvm/axiom-dsl` provides a lightweight opt-in DSL (`axiom-dsl` JAR).
 
 ## `@UnitProof` & `AxiomClock`
 

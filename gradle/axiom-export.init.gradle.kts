@@ -283,7 +283,7 @@ abstract class AxiomExportScope : org.gradle.api.services.BuildService<AxiomExpo
                 " 'test' or ':app:testDebugUnitTest', not a task that only depends on them."
         }
         check(exported.get() || leftOut.isEmpty()) {
-            "[axiom] Axiom supports none of the tasks in -Daxiom.export.tasks: ${leftOut.sorted()}. Run them in Gradle."
+            "[axiom] Axiomatic supports none of the tasks in -Daxiom.export.tasks: ${leftOut.sorted()}. Run them in Gradle."
         }
         if (missing.isNotEmpty()) {
             logger.warn("[axiom] WARNING: -Daxiom.export.tasks: $missing did not match an enabled Gradle Test task, so tests"
@@ -456,7 +456,7 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                 if (scope.isRequestedByPath(paths[i])) {
                     refused.add("${paths[i]} $reason")
                 } else {
-                    logger.warn("[axiom] WARNING: ${paths[i]} $reason, which Axiom does not support. Axiom does not select its"
+                    logger.warn("[axiom] WARNING: ${paths[i]} $reason, which Axiomatic does not support. Axiomatic does not select its"
                         + " tests and the manifest leaves them out: run this task in Gradle for every change.")
                 }
                 continue
@@ -516,8 +516,8 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
             }
         }
         if (refused.isNotEmpty()) {
-            throw org.gradle.api.GradleException("[axiom] Axiom cannot select the tests of ${refused.joinToString("; ")}."
-                + " Remove these tasks from -Daxiom.export.tasks and run them in Gradle without Axiom selection.")
+            throw org.gradle.api.GradleException("[axiom] Axiomatic cannot select the tests of ${refused.joinToString("; ")}."
+                + " Remove these tasks from -Daxiom.export.tasks and run them in Gradle without Axiomatic selection.")
         }
         if (out.isNotEmpty()) {
             scope.exported()
@@ -560,8 +560,8 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                     + " task(s); without a row axiom cannot run their tests:$what\nThe error comes from the named"
                     + " task's classpath or test classes directories, after everything they depend on was built: check the"
                     + " build script or plugin that configures them (and that axiomPrepareTests was not excluded with -x)."
-                    + " To leave these tasks out instead, pass -Daxiom.export.allowUnresolved=true (axiom select --manifest"
-                    + " and axiom run then fail if a test they need is in one).")
+                    + " To leave these tasks out instead, pass -Daxiom.export.allowUnresolved=true (axiomatic select --manifest"
+                    + " and axiomatic run then fail if a test they need is in one).")
             }
         }
     }

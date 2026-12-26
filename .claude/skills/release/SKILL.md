@@ -1,9 +1,9 @@
 ---
 name: release
-description: Cut an Axiom release end to end - version bump, changelog, local CI-equivalent build and tarball check, PR merge, annotated tag, release.yml tarballs, Formula/axiom.rb, the aglose/homebrew-tap formula, release notes and the docs site. Use when the owner says "release", "cut a release", "ship X.Y.Z", "publish the release" or "update the tap".
+description: Cut an Axiomatic release end to end - version bump, changelog, local CI-equivalent build and tarball check, PR merge, annotated tag, release.yml tarballs, both Homebrew formulas and the aglose/homebrew-tap updates, release notes and the docs site. Use when the owner says "release", "cut a release", "ship X.Y.Z", "publish the release" or "update the tap".
 ---
 
-# Axiom release
+# Axiomatic release
 
 All git, gh, brew and build plumbing is in `scripts/release.sh`. Run its commands rather than composing your own,
 and read only their output. It is short by design: long logs go to `$TMPDIR/axiom-release/*.log`, and only a
@@ -64,7 +64,7 @@ Replace the stub's TODO lines in `website/pages/changelog.md`:
 - one bullet per change, with a **bold lead**, saying what changed, what it fixes and any measured numbers.
 
 Match the existing entries. Do not invent numbers. Base it on the
-commits or PR description (`git log --first-parent vLAST..HEAD`, `gh api repos/aglose/axiom/pulls/N --jq .body`), reading code only where a
+commits or PR description (`git log --first-parent vLAST..HEAD`, `gh api repos/aglose/axiomatic/pulls/N --jq .body`), reading code only where a
 commit message is unclear. This section also becomes the GitHub release notes.
 
 ## 4. Check, PR, merge
@@ -93,10 +93,10 @@ check it:
    the macOS job was cancelled because no runner was free, re-run the failed jobs of that CI run: the tag follows.
 2. `wait`: watches `release.yml`. It compiles nothing: it packages the jars and the macOS arm64 and Linux musl
    binaries that the commit's CI run on main built, tested and kept (`scripts/release-bundle.sh`), and commits
-   `Formula/axiom.rb` to main and, with the `HOMEBREW_TAP_TOKEN` secret, to `aglose/homebrew-tap`.
+   `Formula/axiomatic.rb` and `Formula/axiom.rb` to main and, with the `HOMEBREW_TAP_TOKEN` secret, to `aglose/homebrew-tap`.
 3. `verify`: checks both tarballs' contents and sha256, runs the one for this machine (macOS arm64 or Linux
-   x86_64), and checks that the formula's URLs and hashes match.
-4. `tap`: compares the tap's formula and updates it if `release.yml` could not. Where there is a `brew`, it runs
+   x86_64), and checks that both formulas' URLs and hashes match.
+4. `tap`: compares both formulas in the tap and updates them if `release.yml` could not. Where there is a `brew`, it runs
    `brew fetch` from the tap.
 5. `notes`: publishes the changelog section, the PR list and the install line if the release has no notes.
 6. `docs`: checks that the live changelog shows vX.Y.Z. If not, it deploys from here, which needs a Firebase login
@@ -111,8 +111,8 @@ is: release the fix as the next patch version. Only the owner can remove an unpu
 A prerelease (`X.Y.Z-rc1`) gets tarballs and notes only: no formula, tap or docs. A maintenance release of an older
 line (0.3.6 after 0.4.0) needs its tag pushed from a computer (`git push origin vX.Y.Z`), and leaves the formula, tap and docs at the newer version, on purpose.
 
-If `verify` warns that main refused the formula push, open a PR with the release's `axiom.rb` as
-`Formula/axiom.rb`. `tap` already used that file.
+If `verify` warns that main refused the formula push, open a PR with both attached formulas
+under `Formula/`. `tap` already used those files.
 
 ## 6. Report
 Report:

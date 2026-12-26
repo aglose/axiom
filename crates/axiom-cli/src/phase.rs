@@ -445,8 +445,9 @@ struct Options {
 }
 
 fn usage() {
-    eprintln!("axiom phase --name <phase> [--log <file>] [--interval-ms 1000] -- <command> [args...]");
-    eprintln!("axiom phase report [--log <file>] [--format text|markdown]");
+    let command = super::command_name();
+    eprintln!("{command} phase --name <phase> [--log <file>] [--interval-ms 1000] -- <command> [args...]");
+    eprintln!("{command} phase report [--log <file>] [--format text|markdown]");
     eprintln!("  Runs the command unchanged and appends what it cost to the log (default: $AXIOM_PHASE_LOG, or {DEFAULT_LOG}):");
     eprintln!("  wall time, exit code, resident memory of the job's processes by kind, what was still held at the end,");
     eprintln!("  and the memory cgroup's usage (Linux). `report` prints the log as a table.");

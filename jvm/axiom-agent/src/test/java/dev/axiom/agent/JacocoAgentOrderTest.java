@@ -188,9 +188,9 @@ class JacocoAgentOrderTest {
 
         // All three agent orders must produce identical witness atom sets
         assertEquals(atomsByOrder.get(AgentOrder.AXIOM_ONLY), atomsByOrder.get(AgentOrder.JACOCO_THEN_AXIOM),
-                "JaCoCo then Axiom must record the same witness atoms as Axiom only");
+                "JaCoCo then Axiomatic must record the same witness atoms as Axiomatic only");
         assertEquals(atomsByOrder.get(AgentOrder.AXIOM_ONLY), atomsByOrder.get(AgentOrder.AXIOM_THEN_JACOCO),
-                "Axiom then JaCoCo must record the same witness atoms as Axiom only");
+                "Axiomatic then JaCoCo must record the same witness atoms as Axiomatic only");
     }
 
     @Test

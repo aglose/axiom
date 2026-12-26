@@ -1,6 +1,6 @@
 # Reliability roadmap status
 
-See the [interactive roadmap](https://axiom-ci.web.app/#roadmap) for upcoming Axiom pilots, proposed Greenlight checks and their performance criteria.
+See the [interactive roadmap](https://axiom-ci.web.app/#roadmap) for upcoming Axiomatic pilots, proposed Greenlight checks and their performance criteria.
 
 The reliability plan written after v0.11.0 had 41 items. This page says what became of them. The numbers are those of the plan. How each part works, and its limits, are in the [documentation](../website/pages/index.md); measurements are in [EVIDENCE.md](EVIDENCE.md).
 

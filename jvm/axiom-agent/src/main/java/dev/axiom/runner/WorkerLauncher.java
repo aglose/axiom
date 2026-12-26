@@ -104,7 +104,7 @@ final class WorkerLauncher implements AutoCloseable {
         try {
             source = Path.of(WorkerLauncher.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         } catch (URISyntaxException | RuntimeException e) {
-            throw new IOException("cannot locate Axiom's own classes: " + e, e);
+            throw new IOException("cannot locate Axiomatic's own classes: " + e, e);
         }
         int copied = 0;
         if (Files.isDirectory(source)) {

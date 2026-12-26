@@ -39,7 +39,7 @@ class ScorecardTest(unittest.TestCase):
         self.good()
         self.run_of(2, run="2")  # A second push to the same PR
         self.score(0, "PRs 3 (4 runs, 3 PRs", "new failures 1 in 1 PRs", "missed failures 0", "Pilot gate: met",
-                   "full median 100.0 s, p95 100.0 s; Axiom median 20.0 s, p95 30.0 s")
+                   "full median 100.0 s, p95 100.0 s; Axiomatic median 20.0 s, p95 30.0 s")
 
     def test_a_miss_needs_an_explanation(self):
         self.good()
@@ -52,7 +52,7 @@ class ScorecardTest(unittest.TestCase):
     def test_a_retry_that_passed_is_no_miss_and_no_failure(self):
         for pr in 1, 2, 3:
             self.run_of(pr, result="missed", newFailures=["RateTable#slow"], missedFailures=["RateTable#slow"], flaky=["RateTable#slow"])
-        self.score(1, "passed on a retry 3", "NOT met: no real failure yet, so nothing shows that Axiom would find one\n")
+        self.score(1, "passed on a retry 3", "NOT met: no real failure yet, so nothing shows that Axiomatic would find one\n")
 
     def test_missing_evidence(self):
         self.good()

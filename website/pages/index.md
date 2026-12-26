@@ -1,18 +1,18 @@
 ---
-title: Axiom
+title: Axiomatic
 template: home.html
-description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, see how Axiom validates merge queue results, and try it alongside your full suite.
+description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, see how Axiomatic validates merge queue results, and try it alongside your full suite.
 ---
 
 <section class="hero">
   <div class="wrap">
     <a class="release" href="changelog/"><span>v@VERSION@</span> What’s new <svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a>
     <h1>Run fewer tests.<br>Ship faster.</h1>
-    <p>Axiom records what each JVM test uses, then reruns the tests your change can affect. Use it with Gradle on Kotlin, Java and Android projects. <span>All for free.</span></p>
+    <p>Axiomatic records what each JVM test uses, then reruns the tests your change can affect. Use it with Gradle on Kotlin, Java and Android projects. <span>All for free.</span></p>
     <div class="actions">
       <a class="primary" href="quickstart/">Get started <svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
       <div class="install">
-        <code>brew install aglose/tap/axiom</code>
+        <code>brew install aglose/tap/axiomatic</code>
         <button id="copy" hidden aria-label="Copy install command"><svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg></button>
         <span role="status"></span>
       </div>
@@ -28,7 +28,7 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
   </div>
   <div class="figure">
     <div class="figure-top">
-      <div class="legend"><span>Full suite</span><span>Axiom</span></div>
+      <div class="legend"><span>Full suite</span><span>Axiomatic</span></div>
       <div class="switch" role="group" aria-label="Time comparison" hidden>
         <button aria-pressed="true">Whole job</button>
         <button aria-pressed="false">Select + run</button>
@@ -63,17 +63,17 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
     <div>
       <svg class="stroke" viewBox="0 0 32 32" aria-hidden="true"><path d="m16 2 12 5v8q0 10-12 15Q4 25 4 15V7zM10 16l4 4 8-9"/></svg>
       <h3>Check for missed failures</h3>
-      <p>Start in shadow mode. Compare decisions with your full Gradle job using <code>axiom verify</code>. Keep a full run on main or nightly to catch missed dependencies.</p>
+      <p>Start in shadow mode. Compare decisions with your full Gradle job using <code>axiomatic verify</code>. Keep a full run on main or nightly to catch missed dependencies.</p>
       <a class="more" href="soundness/">See selection limits</a>
     </div>
   </div>
   <details>
-    <summary>Which test frameworks work with Axiom?</summary>
-    <p>JUnit 4, JUnit 5 and Robolectric support individual test selection. Axiom selects TestNG, Spock and Kotest by class. Use the Gradle filter for TestNG, HTML reports or coverage. It runs unsupported engines such as jqwik and Cucumber in full.</p>
+    <summary>Which test frameworks work with Axiomatic?</summary>
+    <p>JUnit 4, JUnit 5 and Robolectric support individual test selection. Axiomatic selects TestNG, Spock and Kotest by class. Use the Gradle filter for TestNG, HTML reports or coverage. It runs unsupported engines such as jqwik and Cucumber in full.</p>
     <a class="more" href="ci-and-merge-queue/#compatibility-and-rollout">Check compatibility</a>
   </details>
   <details>
-    <summary>When does Axiom run extra tests?</summary>
+    <summary>When does Axiomatic run extra tests?</summary>
     <p>New tests, earlier failures and tests flagged for untracked inputs run again. Changes to shared code can select most of a suite. For a tiny suite, selection can cost more than it saves.</p>
     <p>Some inputs can escape detection entirely, including external services and state shared between processes. Run those suites in full.</p>
     <a class="more" href="soundness/#2-207-change-audit-on-element-x-android">Read the Android failure audit</a>
@@ -83,9 +83,9 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
 <section class="wrap split" id="queue">
   <div>
     <h2>Validate the merge queue.</h2>
-    <p>A passing test on one PR can fail when two changes meet. Axiom checks what the test ran against changes from every other queued PR and from main.</p>
+    <p>A passing test on one PR can fail when two changes meet. Axiomatic checks what the test ran against changes from every other queued PR and from main.</p>
     <p>Configure the GitHub Action to verify signed results and compile the merge. It runs the remaining tests, or the full suite if evidence is missing or rejected.</p>
-    <a class="more" href="ci-and-merge-queue/#phase-3-merge-queue-checks-axiom-merge-check">Set up merge checks</a>
+    <a class="more" href="ci-and-merge-queue/#phase-3-merge-queue-checks-axiomatic-merge-check">Set up merge checks</a>
   </div>
   <div class="example">
     <h3>Can we reuse this result?</h3>
@@ -104,11 +104,11 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
 </section>
 
 <section class="wrap block" id="comparison">
-  <h2>Axiom and Develocity PTS</h2>
-  <p>Both tools help you run fewer tests. Axiom is free under the <a href="https://github.com/aglose/axiom/blob/main/LICENSE">Apache 2.0 license</a>. You can use it locally and in CI without buying a license or running a selection server.</p>
+  <h2>Axiomatic and Develocity PTS</h2>
+  <p>Both tools help you run fewer tests. Axiomatic is free under the <a href="https://github.com/aglose/axiomatic/blob/main/LICENSE">Apache 2.0 license</a>. You can use it locally and in CI without buying a license or running a selection server.</p>
   <table>
     <thead>
-      <tr><th scope="col">In a Gradle build</th><th scope="col">Axiom</th><th scope="col">Develocity Predictive Test Selection</th></tr>
+      <tr><th scope="col">In a Gradle build</th><th scope="col">Axiomatic</th><th scope="col">Develocity Predictive Test Selection</th></tr>
     </thead>
     <tbody>
       <tr>
@@ -123,15 +123,15 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
       </tr>
       <tr>
         <th scope="row">Result reuse</th>
-        <td>In a <a href="#queue">merge queue</a>, Axiom can verify signed PR results and check whether another PR or main changed what a test ran.</td>
+        <td>In a <a href="#queue">merge queue</a>, Axiomatic can verify signed PR results and check whether another PR or main changed what a test ran.</td>
         <td>The <a href="https://docs.gradle.com/downloads/gradle-plugin-javadoc/4.4.3/com/gradle/develocity/agent/gradle/test/PredictiveTestSelectionMode.html">remaining tests mode</a> checks prior outcomes for the same inputs. The documented modes don’t describe signed checks across queued PRs.</td>
       </tr>
       <tr>
         <th scope="row">Before rollout</th>
-        <td>Run <code>axiom verify</code> alongside your full suite to check for missed failures on incoming changes.</td>
+        <td>Run <code>axiomatic verify</code> alongside your full suite to check for missed failures on incoming changes.</td>
         <td>Use the PTS simulator to evaluate predictions against past builds in Build Scan history.</td>
       </tr>
     </tbody>
   </table>
-  <small>Our <a href="#benchmarks">benchmarks</a> compare Axiom with full Gradle runs. We haven’t timed Axiom and Develocity PTS head to head.</small>
+  <small>Our <a href="#benchmarks">benchmarks</a> compare Axiomatic with full Gradle runs. We haven’t timed Axiomatic and Develocity PTS head to head.</small>
 </section>

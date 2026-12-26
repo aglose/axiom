@@ -9,8 +9,8 @@ body:
   - type: input
     id: axiom
     attributes:
-      label: Axiom version
-      description: The output of `axiom --version`, and the release of the GitHub Action if you use it
+      label: Axiomatic version
+      description: The output of `axiomatic --version`, and the release of the GitHub Action if you use it
     validations: {required: true}
   - type: input
     id: tools
@@ -22,7 +22,7 @@ body:
     id: steps
     attributes:
       label: What you ran, what happened and what you expected
-      description: For too many selected tests, add the output of `axiom select --reasons-out`
+      description: For too many selected tests, add the output of `axiomatic select --reasons-out`
     validations: {required: true}
   - type: textarea
     id: log

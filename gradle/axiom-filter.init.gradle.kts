@@ -353,7 +353,7 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
         val logger = org.gradle.api.logging.Logging.getLogger("axiom")
         val (plain, scoped) = (absent - found).sorted().partition { it.startsWith("\t") }
         val nowhere = "are in no Test task that ran:"
-        val advice = "Compile the tests, run 'axiom select' again and run every Test task it names."
+        val advice = "Compile the tests, run 'axiomatic select' again and run every Test task it names."
         check(scoped.isEmpty()) {
             "[axiom] Selected test classes $nowhere ${scoped.take(10).map { it.replace('\t', ' ') }}. $advice"
         }
@@ -401,7 +401,7 @@ class AxiomHasSelectedTests(
         val reason = scope.engines.unsupported(framework, test.classpath, test.testClassesDirs)
         if (reason != null && !(mode == "skip" && reason == scope.engines.noEngine)) {
             // The exporter leaves such a task out, so no selection can ask for its tests
-            task.logger.warn("[axiom] ${task.path} $reason, which Axiom does not support. Running all of its tests.")
+            task.logger.warn("[axiom] ${task.path} $reason, which Axiomatic does not support. Running all of its tests.")
             scope.runUnfiltered(taskPath)
             return true
         }
@@ -409,7 +409,7 @@ class AxiomHasSelectedTests(
         // Every line of a plain list applies to every task. It cannot say that a new spec is missing from it
         if (selected.drop(1).any { it.startsWith("any\t") } && scope.engines.classEngines(framework, test.classpath).isNotEmpty()) {
             task.logger.warn("[axiom] ${task.path} has TestNG, Spock or Kotest tests, which need a selection made with" +
-                " 'axiom select --manifest ... --gradle-filter-out ...'. Running all of its tests.")
+                " 'axiomatic select --manifest ... --gradle-filter-out ...'. Running all of its tests.")
             scope.runUnfiltered(taskPath)
             return true
         }
@@ -424,7 +424,7 @@ class AxiomHasSelectedTests(
         }
         if (stale.isNotEmpty()) {
             val message = "[axiom] Cannot filter ${task.path}: it has no test classes ${stale.take(10)}." +
-                " The selection belongs to another build or task: run 'axiom select' again."
+                " The selection belongs to another build or task: run 'axiomatic select' again."
             // Gradle otherwise hides the onlyIf cause unless --stacktrace was passed.
             task.logger.error(message)
             throw GradleException(message)

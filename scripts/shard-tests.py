@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Schedule a completed Axiom selection across a trusted CI matrix."""
+"""Schedule a completed Axiomatic selection across a trusted CI matrix."""
 import argparse
 import hashlib
 import json
@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -145,7 +146,7 @@ if __name__ == '__main__':
                 sub.add_argument('--index', type=int, required=True)
                 sub.add_argument('--manifest', type=Path, required=True)
                 sub.add_argument('--build-status', type=Path, required=True)
-                sub.add_argument('--axiom', default='axiom')
+                sub.add_argument('--axiom', default=shutil.which('axiomatic') or 'axiom')
             else:
                 sub.add_argument('--success', type=Path, required=True)
     args = parser.parse_args()

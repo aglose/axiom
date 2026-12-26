@@ -4,7 +4,7 @@
 #   scripts/release-bundle.sh find          print the ci.yml run on main that built and passed this commit, or
 #                                           nothing: then release.yml runs ci.yml for the tag first
 #   scripts/release-bundle.sh publish RUN   package that run's jars and binaries into the two tarballs, put them
-#                                           on the GitHub release, and commit Formula/axiom.rb to main
+#                                           on the GitHub release, and commit both formulas to main
 #
 # Env: TAG (vX.Y.Z), GITHUB_REPOSITORY, GH_TOKEN, RUNNER_TEMP; TAP_TOKEN also updates aglose/homebrew-tap.
 set -euo pipefail
@@ -37,6 +37,7 @@ package() {
   local dist="$WORK/dist-$1" what script
   mkdir -p "$dist/bin" "$dist/libexec" "$dist/gradle"
   install -m 755 "$WORK/ci/$2/axiom" "$dist/bin/axiom"
+  ln "$dist/bin/axiom" "$dist/bin/axiomatic"
   # upload-artifact keeps the paths below the jars' common directory (jvm/)
   find "$WORK/ci/jars" -name '*.jar' -exec cp {} "$dist/libexec/" \;
   # Every init script, axiom-build-status.init.gradle.kts included.
@@ -48,6 +49,7 @@ package() {
     # The macOS binary cannot run here: ci.yml makes the init script check on both systems.
     [ "$("$dist/bin/axiom" --version)" = "axiom $VERSION" ] \
       || { echo "::error::$TAG was built as '$("$dist/bin/axiom" --version)'"; exit 1; }
+    [ "$("$dist/bin/axiomatic" --version)" = "axiomatic $VERSION" ] || { echo "::error::Wrong axiomatic version"; exit 1; }
     for what in shadow-init export-init graph-init filter-init build-status-init maven-extension; do
       script="$(env -u AXIOM_HOME "$dist/bin/axiom" path "$what")"
       test -f "$script" || { echo "::error::axiom path $what -> $script does not exist"; exit 1; }
@@ -70,13 +72,14 @@ as_bot() {
 }
 
 write_formula() {
+  local name="$1" class="$2"
   local base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" mac_sha linux_sha
   mac_sha="$(sha256sum "$MAC" | cut -d' ' -f1)"
   linux_sha="$(sha256sum "$LINUX" | cut -d' ' -f1)"
-  cat >"$WORK/axiom.rb" <<RUBY
-class Axiom < Formula
+  cat >"$WORK/$name.rb" <<RUBY
+class $class < Formula
   desc "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
-  homepage "https://github.com/aglose/axiom"
+  homepage "https://github.com/aglose/axiomatic"
   license "Apache-2.0"
   version "$VERSION"
 
@@ -91,18 +94,19 @@ class Axiom < Formula
   end
 
   def install
-    bin.install "bin/axiom"
+    bin.install "bin/$name"
     libexec.install Dir["libexec/*.jar"]
     pkgshare.install Dir["gradle/*.init.gradle.kts"]
   end
 
   test do
-    assert_match "axiom $VERSION", shell_output("#{bin}/axiom --version")
+    assert_equal "$name $VERSION", shell_output("#{bin}/$name --version").strip
+    assert_path_exists shell_output("#{bin}/$name path shadow-init").strip
   end
 end
 RUBY
-  ruby -c "$WORK/axiom.rb"
-  cat "$WORK/axiom.rb"
+  ruby -c "$WORK/$name.rb"
+  cat "$WORK/$name.rb"
 }
 
 # Commit the formula to main, the way it used to be done by hand ("Update Formula/axiom.rb to vX.Y.Z"). If the
@@ -124,8 +128,8 @@ formula_to_main() {
       return 0
     fi
     mkdir -p "$main/Formula"
-    cp "$WORK/axiom.rb" "$main/Formula/axiom.rb"
-    git -C "$main" add Formula/axiom.rb
+    cp "$WORK/axiom.rb" "$WORK/axiomatic.rb" "$main/Formula/"
+    git -C "$main" add Formula/axiom.rb Formula/axiomatic.rb
     if git -C "$main" diff --cached --quiet; then
       echo "Formula/axiom.rb is already up to date for $TAG."
       return 0
@@ -133,8 +137,8 @@ formula_to_main() {
     git -C "$main" commit -q -m "Update Formula/axiom.rb to $TAG"
     if git -C "$main" push -q origin HEAD:refs/heads/main; then return 0; fi
   done
-  echo "::warning::Could not push Formula/axiom.rb to main (branch protection?). It is attached to release $TAG as axiom.rb; commit it by hand."
-  gh release upload "$TAG" "$WORK/axiom.rb" --clobber -R "$GITHUB_REPOSITORY"
+  echo "::warning::Could not push Formula/axiom.rb to main (branch protection?). Both formulas are attached to release $TAG. Commit them by hand."
+  gh release upload "$TAG" "$WORK/axiom.rb" "$WORK/axiomatic.rb" --clobber -R "$GITHUB_REPOSITORY"
 }
 
 formula_to_tap() {
@@ -150,9 +154,9 @@ formula_to_tap() {
     return 0
   fi
   mkdir -p "$tap/Formula"
-  cp "$WORK/axiom.rb" "$tap/Formula/axiom.rb"
+  cp "$WORK/axiom.rb" "$WORK/axiomatic.rb" "$tap/Formula/"
   as_bot "$tap"
-  git -C "$tap" add Formula/axiom.rb
+  git -C "$tap" add Formula/axiom.rb Formula/axiomatic.rb
   if git -C "$tap" diff --cached --quiet; then
     echo "aglose/homebrew-tap already has the formula for $TAG."
     return 0
@@ -195,7 +199,8 @@ publish() {
 
   # Prerelease tags (v1.2.3-rc1) stop here: Homebrew should only see final releases.
   case "$TAG" in *-*) return 0 ;; esac
-  write_formula
+  write_formula axiom Axiom
+  write_formula axiomatic Axiomatic
   formula_to_main
   [ "$NEWER_ON_MAIN" = true ] || formula_to_tap
 }

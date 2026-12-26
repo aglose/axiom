@@ -1,4 +1,4 @@
-rootProject.name = "axiom"
+rootProject.name = "axiomatic"
 
 include(":jvm:axiom-boot")
 include(":jvm:axiom-agent")

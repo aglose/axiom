@@ -6,53 +6,67 @@ title: CLI & Init Scripts
 
 ## CLI Commands
 
-### `axiom path <target>`
-Prints the resolved path inside the installed Axiom bundle (symlink-safe for Homebrew and manual installs).
+The release bundle provides both `axiomatic` and the original `axiom` command. The flags and file formats are the same. Each Homebrew formula installs only its own command.
 
-- `axiom path home` — Axiom installation root
-- `axiom path shadow-init` — path to `axiom-shadow.init.gradle.kts`
-- `axiom path export-init` — path to `axiom-export.init.gradle.kts`
-- `axiom path graph-init` — path to `axiom-graph.init.gradle.kts`
-- `axiom path filter-init` — path to `axiom-filter.init.gradle.kts` *(v0.3.0)*
-- `axiom path build-status-init` — path to `axiom-build-status.init.gradle.kts`, which records whether the compile succeeded
-- `axiom path maven-extension` — path to `axiom-maven.jar`, the [experimental Maven extension](maven.md)
-- `axiom path agent-jar` — path to shaded `axiom-agent-all.jar`
+<a id="axiom-path"></a>
 
-### `axiom composites`
+### `axiomatic path <target>`
+Prints the resolved path inside the installed Axiomatic bundle (symlink-safe for Homebrew and manual installs).
+
+- `axiomatic path home` — Axiomatic installation root
+- `axiomatic path shadow-init` — path to `axiom-shadow.init.gradle.kts`
+- `axiomatic path export-init` — path to `axiom-export.init.gradle.kts`
+- `axiomatic path graph-init` — path to `axiom-graph.init.gradle.kts`
+- `axiomatic path filter-init` — path to `axiom-filter.init.gradle.kts` *(v0.3.0)*
+- `axiomatic path build-status-init` — path to `axiom-build-status.init.gradle.kts`, which records whether the compile succeeded
+- `axiomatic path maven-extension` — path to `axiom-maven.jar`, the [experimental Maven extension](maven.md)
+- `axiomatic path agent-jar` — path to shaded `axiom-agent-all.jar`
+
+<a id="axiom-composites"></a>
+
+### `axiomatic composites`
 Parses single-root or rootless multi-composite Gradle workspaces natively in Rust (`< 1 ms`).
 
 ```bash
-axiom composites --repo <dir>
+axiomatic composites --repo <dir>
 ```
 
-### `axiom replay`
+<a id="axiom-replay"></a>
+
+### `axiomatic replay`
 Replays historical git commits (`--first-parent -m`) through the Stage-1 planner (and optional `.axb`/`.axg` golden store) to measure expected zero-compile and test-skip rates.
 
 ```bash
-axiom replay --repo <dir> [--golden <golden.axb>] [--commits 50]
+axiomatic replay --repo <dir> [--golden <golden.axb>] [--commits 50]
 ```
 
-### `axiom snapshot`
+<a id="axiom-snapshot"></a>
+
+### `axiomatic snapshot`
 Hashes all compiled `.class` files, XML resource keys, manifests, raw assets, and `@Test` declarations, and combines them with captured `.jsonl` witnesses into a `.axg` Golden Witness Store.
 
 ```bash
-axiom snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--manifest <classpaths.tsv>] [--target android|desktop] [--unsealed-out <file.tsv>]
+axiomatic snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--manifest <classpaths.tsv>] [--target android|desktop] [--unsealed-out <file.tsv>]
 ```
 
 - **One version for everything.** Use the CLI, both JARs and the init scripts of one release. A store that v0.11.0 or older wrote is refused with a message: record a new one, and change the cache key if you chose it yourself. A store of v0.12.0 is read, but selects every test until you record a new one. Witness files of v0.12.0 are refused.
 - **Complete captures only.** Snapshot compares the witnesses with the results that Gradle reported and refuses a capture that lost some. The files `*.jsonl.expected` and `*.jsonl.gradle` belong to the capture.
 - **Tasks the capture did not run.** If the manifest has such a test task, snapshot warns and its tests are always selected. If `-Daxiom.export.tasks` was set in the capture, that is an error, except for a task that the build's own `onlyIf` turned off.
-- **Failed setup or teardown.** If a class fails in `@BeforeAll`, `@BeforeClass` or their counterparts, all its tests are selected until a capture in which they pass. `axiom promote` refuses such a capture.
+- **Failed setup or teardown.** If a class fails in `@BeforeAll`, `@BeforeClass` or their counterparts, all its tests are selected until a capture in which they pass. `axiomatic promote` refuses such a capture.
 - `--allow-empty` accepts a capture without witnesses. It is meant for APKSim baselines.
 
-### `axiom pack`
+<a id="axiom-pack"></a>
+
+### `axiomatic pack`
 Compresses a `.axg` text store into a compact binary `.axb` store (dictionary + delta-varint posting lists + GZIP).
 
 ```bash
-axiom pack --golden <golden.axg> --out <golden.axb>
+axiomatic pack --golden <golden.axg> --out <golden.axb>
 ```
 
-### `axiom select`
+<a id="axiom-select"></a>
+
+### `axiomatic select`
 Computes `RUN` and `SKIP` sets from recorded dependencies against a `.axb` or `.axg` Golden Witness Store. Pass `--manifest` and `--gradle-filter-out` to emit a task-scoped TSV for `axiom-filter.init.gradle.kts`, and `--gradle-tasks-out` to get the paths of the test tasks that have selected tests, one per line, so the Gradle invocation can name exactly those tasks.
 
 With `--manifest`, every selected test must be in a test task of the manifest. A selected test whose class was deleted at HEAD is left out (with a note). One whose class still exists but whose test task is not in the manifest (not exported, or its classpath could not be resolved) fails the step with exit code **4**: nothing would run it.
@@ -60,7 +74,7 @@ With `--manifest`, every selected test must be in a test task of the manifest. A
 A change to how a test task starts its JVM selects every test of the task. That includes the options in an argument file (`jvmArgs("@test-jvm.args")`), where comments do not count, and any edit to a `-XX:VMOptionsFile` or `-XX:Flags` file.
 
 ```bash
-axiom select \
+axiomatic select \
   --repo <dir> \
   --golden <golden.axb> \
   [--target android|desktop] \
@@ -80,15 +94,17 @@ axiom select \
 | `file-or-resource-change` | A file, directory, resource or service registration that they looked up changed |
 | `jar-change`, `task-change` | A library jar, or another input of the test task, changed |
 | `discovery` | They are new, or new in this task |
-| `previous-failure`, `empty-witness`, `unsealed` | They run for every change: they failed in the baseline, nothing was recorded, or Axiom cannot track all they depend on |
+| `previous-failure`, `empty-witness`, `unsealed` | They run for every change: they failed in the baseline, nothing was recorded, or Axiomatic cannot track all they depend on |
 
 If several apply, the first one in this table counts. `lane` is `heavy` for tests that need the heavy worker, such as ArchUnit classes, and `fast` for the others.
 
-### `axiom verify`
+<a id="axiom-verify"></a>
+
+### `axiomatic verify`
 Compares selection with recorded `.jsonl` outcomes. Exit **2** indicates a recorded failure outside the selected set. Missing expected results can produce exit **1**. Check Gradle’s reports independently for tests absent from both inputs.
 
 ```bash
-axiom verify \
+axiomatic verify \
   --repo <dir> \
   --golden <golden.axb> \
   --actual-witness-dir <dir> \
@@ -99,11 +115,13 @@ axiom verify \
 
 `--report-out` writes the result as JSON: `result` (`verified`, `missed` or `incomplete`), the number of tests, selected tests and missing results, and the names of the new failures, the missed ones and those that passed on a retry (`flaky`). The file is written for every comparison, whatever the exit code. No file means that nothing was compared.
 
-### `axiom audit`
+<a id="axiom-audit"></a>
+
+### `axiomatic audit`
 Measures whether witnesses are complete. Runs a sample of tests **each alone in a fresh JVM** with the recorder attached, and compares what each ran with its recorded witness. A test that runs alone has to run everything it depends on itself; code it ran that its witness lacks is a dependency the shared-JVM recording lost, and a change to that code would not select the test. Exits with code **2** if any sampled test has one. No mutation and no failing test is needed.
 
 ```bash
-axiom audit \
+axiomatic audit \
   --manifest <classpaths.tsv> \
   --golden <golden.axb> \
   [--sample 100] [--seed 1] [--tests @ids.txt] \
@@ -116,24 +134,28 @@ axiom audit \
 - A class that was loaded but ran no code is not compared: which test loads it first depends on the order.
 - `--packages` must be what the witnesses were recorded with (`-Daxiom.packages`), if anything.
 - `--out` keeps `missing.tsv` (test id, missing atom), the isolated witnesses and the log of every isolated run. A test that passes in the recorded run and fails alone is listed in `failed-alone.txt`: it needs state another test leaves, and is not compared.
-- Each isolated run is one `axiom run` of one test: about half a second per test for plain JVM tests, `--jobs` at a time. `--sample 100000` or `--tests ALL` runs every candidate.
+- Each isolated run is one `axiomatic run` of one test: about half a second per test for plain JVM tests, `--jobs` at a time. `--sample 100000` or `--tests ALL` runs every candidate.
 - Exit code 2 if a test ran code its witness lacks; 1 if the audit compared no test, or a test asked for left no witness (a timeout, an unknown id); 0 otherwise.
 - `--out`'s `witness/` folder holds what each test ran alone. Snapshot it together with a capture (one directory that holds both) to add those runs to the store, for instance for a test whose path depends on timing.
 
-### `axiom stage1`
+<a id="axiom-stage1"></a>
+
+### `axiomatic stage1`
 Runs the out-of-band Stage-1 pre-compile planner for a unified git diff or comma-separated file list. Pass `--graph` (exported via `axiom-graph.init.gradle.kts`) to include exact dependencies injected by binary Gradle convention plugins.
 
 ```bash
-axiom stage1 --repo <dir> [--golden <golden.axb>] [--graph <module-graph.tsv>] [--diff-file <pr.diff> | --changed <csv>]
+axiomatic stage1 --repo <dir> [--golden <golden.axb>] [--graph <module-graph.tsv>] [--diff-file <pr.diff> | --changed <csv>]
 ```
 
 A changed file that belongs to no module, such as `CHANGELOG.md` or `config/rates.json`, prepares every module: any of them may copy it. So does `services/config/rates.json` if there is a module `services:rates`. See the [limits](soundness.md#4-honest-limitations--recommended-rollout).
 
-### `axiom run`
+<a id="axiom-run"></a>
+
+### `axiomatic run`
 Executes selected tests (or `ALL`) on forked worker JVMs that are started the way Gradle starts the test JVM of each `Test` task. Supports JUnit 4, Robolectric 4.x, JUnit 5, ArchUnit `@ArchTest` fields, and JUnit Platform `[engine:...]` unique IDs. Fails closed if `0` requested tests match the manifest, and exits 1 if any requested test is on no module classpath (it did not run) unless `--allow-unmatched` is passed.
 
 ```bash
-axiom run \
+axiomatic run \
   --manifest <classpaths.tsv> \
   --tests <ALL|@selected.txt|Class#method,...> \
   [--golden <golden.axb>] \
@@ -157,14 +179,14 @@ axiom run \
 ```
 
 - **Test ids are matched exactly.** Kotlin backtick names may contain commas or end in a space, so prefer `--tests @selected.txt` (one id per line, never trimmed). In a comma-separated list, a comma only separates ids where a new `Class#` or `[engine:` id starts.
-- **TestNG.** `axiom run` does not run TestNG tasks. Their tests fail with a message that has the Gradle command to use instead, and the other tasks run. Spock specs and Kotest specs run as whole classes.
+- **TestNG.** `axiomatic run` does not run TestNG tasks. Their tests fail with a message that has the Gradle command to use instead, and the other tasks run. Spock specs and Kotest specs run as whole classes.
 - **A task that cannot start.** If a worker cannot be started for one task, for example because its `<manifest>.env` file is missing, only that task's tests fail, and the failure says why.
-- **`--build-status <file>`** refuses to run (exit 3) unless the compile build succeeded, as for `axiom select`.
+- **`--build-status <file>`** refuses to run (exit 3) unless the compile build succeeded, as for `axiomatic select`.
 - **`--lane fast|heavy`** runs only the classes for normal workers, or only those that need the heavy worker. Two jobs then report the fast tests without waiting for a slow ArchUnit class. The default, `all`, runs both.
-- **`--stop-build-daemons`** first stops the Gradle daemons, Kotlin daemons and Gradle workers of this job, so that test workers can use their memory. On Linux that is every such process of the same user in the same cgroup, on macOS every one of the user, including the IDE's. It never stops a build that `axiom run` is part of. Do not use it where two CI runners share a user and a cgroup.
-- **Worker JVM settings.** Axiom workers require JDK 17 or newer. A task whose toolchain is older or missing runs on the JDK that runs Axiom, and a line on stderr says so. Each worker serves one test task of the manifest. Its process working directory is the task's working directory (the module directory), its class path is the task's test runtime classpath on the application class loader, and the task's system properties and JVM arguments (`-ea`, `--add-opens`, encoding and locale, the toolchain's `java`, `org.gradle.test.worker`) are real command-line arguments. Relative paths (`src/test/resources/…`, an ArchUnit freeze store), `ClassLoader.getSystemResource` and `java.class.path` therefore behave as under Gradle. Heap sizes are not copied (Axiom sizes the heap itself), nor are the build's debug and native agents and the JaCoCo agent; other Java agents, such as Mockito's, are. Options in an argument file (`jvmArgs("@test-jvm.args")`) are read and treated like the task's other arguments; `--worker-jvm-args` takes an `@file` too, and a relative path is resolved against the task's working directory. Flags that the worker's JVM does not know are ignored. Native and debug agents that you pass yourself, with `--worker-jvm-args` or `JAVA_TOOL_OPTIONS`, are used. A task with `forkEvery` gets a new JVM as often as Gradle gives it one. The environment is inherited from the shell that runs `axiom run`; task overrides are read from the verified `<manifest>.env` sidecar. Treat that file as sensitive.
+- **`--stop-build-daemons`** first stops the Gradle daemons, Kotlin daemons and Gradle workers of this job, so that test workers can use their memory. On Linux that is every such process of the same user in the same cgroup, on macOS every one of the user, including the IDE's. It never stops a build that `axiomatic run` is part of. Do not use it where two CI runners share a user and a cgroup.
+- **Worker JVM settings.** Axiomatic workers require JDK 17 or newer. A task whose toolchain is older or missing runs on the JDK that runs Axiomatic, and a line on stderr says so. Each worker serves one test task of the manifest. Its process working directory is the task's working directory (the module directory), its class path is the task's test runtime classpath on the application class loader, and the task's system properties and JVM arguments (`-ea`, `--add-opens`, encoding and locale, the toolchain's `java`, `org.gradle.test.worker`) are real command-line arguments. Relative paths (`src/test/resources/…`, an ArchUnit freeze store), `ClassLoader.getSystemResource` and `java.class.path` therefore behave as under Gradle. Heap sizes are not copied (Axiomatic sizes the heap itself), nor are the build's debug and native agents and the JaCoCo agent; other Java agents, such as Mockito's, are. Options in an argument file (`jvmArgs("@test-jvm.args")`) are read and treated like the task's other arguments; `--worker-jvm-args` takes an `@file` too, and a relative path is resolved against the task's working directory. Flags that the worker's JVM does not know are ignored. Native and debug agents that you pass yourself, with `--worker-jvm-args` or `JAVA_TOOL_OPTIONS`, are used. A task with `forkEvery` gets a new JVM as often as Gradle gives it one. The environment is inherited from the shell that runs `axiomatic run`; task overrides are read from the verified `<manifest>.env` sidecar. Treat that file as sensitive.
 - **Modules with several test tasks.** Every `Test` task is a row of the manifest (flavors, build types). A class that several tasks compile runs in each of them.
-- **Workers.** Axiom starts one forked worker per CPU and sizes them from the memory that is free when the run starts (on Linux it reads the cgroup limit and what other processes, such as Gradle daemons, already hold). A reserve is left alone for what Axiom does not control: 15% of the free memory, at least 2 GiB, or `--memory-reserve SIZE`. If Gradle or Kotlin daemons are alive and have not yet grown to their `-Xmx`, the reserve is raised by what they can still take (at most doubled). Each worker is budgeted its heap plus 512 MB out of the rest. When memory is short the heap gives way first, from `2g` down to `1g`, and only then the worker count. `--threads N` and `--worker-heap SIZE` are used as given; `--max-workers N` (or `AXIOM_MAX_WORKERS`) only caps what Axiom would choose. `--memory-budget SIZE` (or `AXIOM_MEMORY_BUDGET`) plans with at most that much memory for all workers together. The first line of output shows what was chosen and why. On Linux the last lines of output include the lowest free memory seen during the run (page cache is not counted as used).
+- **Workers.** Axiomatic starts one forked worker per CPU and sizes them from the memory that is free when the run starts (on Linux it reads the cgroup limit and what other processes, such as Gradle daemons, already hold). A reserve is left alone for what Axiomatic does not control: 15% of the free memory, at least 2 GiB, or `--memory-reserve SIZE`. If Gradle or Kotlin daemons are alive and have not yet grown to their `-Xmx`, the reserve is raised by what they can still take (at most doubled). Each worker is budgeted its heap plus 512 MB out of the rest. When memory is short the heap gives way first, from `2g` down to `1g`, and only then the worker count. `--threads N` and `--worker-heap SIZE` are used as given; `--max-workers N` (or `AXIOM_MAX_WORKERS`) only caps what Axiomatic would choose. `--memory-budget SIZE` (or `AXIOM_MEMORY_BUDGET`) plans with at most that much memory for all workers together. The first line of output shows what was chosen and why. On Linux the last lines of output include the lowest free memory seen during the run (page cache is not counted as used).
 - **Memory pressure during the run.** On Linux the runner samples the free memory four times a second. When it falls below half the reserve, one worker pauses at its next chunk boundary; when it falls below a quarter, one worker is stopped at once and its tests run again later. Workers come back when memory has recovered. The log says each time this happens, and it prints the free memory every 30 seconds (`--memory-log-seconds N`, `0` turns it off). A run next to a build that suddenly needs memory gets slower instead of taking the machine down.
 - **Heavy classes.** A class that needs more heap than a worker has runs alone on a worker with `--heavy-heap` (default `4g`; the module's Gradle `maxHeapSize` from the manifest if that is larger; never more than the memory budget). Classes that use ArchUnit go there from the start; any other class goes there after it has killed a normal worker on its own. No memory is set aside for this: normal workers stop at their next chunk boundary until the heavy class is done.
 - **Scheduling.** Work is cut into chunks of whole classes balanced by recorded run time (pass `--golden` so durations are known), so a slow class gets a worker to itself instead of queueing behind others. A worker keeps the task it has loaded for as long as that task has work. The wall time of a full run is bounded below by the slowest single test class.
@@ -175,8 +197,8 @@ axiom run \
 - **Every requested id is accounted for.** After the summary, one line says what became of each line of `--tests`, for example `409 requested ids: 395 passed, 4 skipped, 10 duplicate; 0 unaccounted. 12 stand for more than one test execution (parameterized, or a class run for a name that is gone)`. The outcomes are `passed`, `failed`, `skipped`, `aborted` (a failed assumption), `covered_by_class` (the name is gone and the rest of its class ran), `duplicate` (the same id is listed earlier; it runs once), `other_lane` (`--lane` leaves it to the other lane), `filtered_out` (every test task with the class excludes it, as Gradle would), `unmatched` (its class is on no module classpath), `invalid` (not an id) and `unaccounted` (handed to a test task and no outcome came back; this should never happen). An id that several test tasks run (product flavors) fails if one of them fails.
 - **`--reconcile-out <file>`** writes that account as TSV: a header line with the tab-separated columns `id`, `outcome`, `tasks`, `invocations` and `detail`, then one row per line of `--tests`, in order, so it has as many rows as the selection. `tasks` is the number of test tasks the id ran in and `invocations` the number of test executions it stood for. Tabs, newlines and backslashes in a field are written as `\t`, `\n` and `\\`. The file is deleted when the run starts.
 - **`--strict-reconcile`** exits 1 if a requested id is `unmatched`, `invalid` or `unaccounted`, even with `--allow-unmatched`, and names the first five.
-- **`--in-process`** runs the tests inside Axiom's own JVM instead, through one class loader per task. That saves the start of a JVM, but the tests see Axiom's working directory and JVM arguments, not the task's; use it for pure-JVM tests on a developer machine only. `axiom daemon` works this way for small requests.
-- **Compiler.** Workers other than heavy ones run with `-XX:TieredStopAtLevel=1`: they live for seconds, too short for the optimizing compiler to pay off. On its own, level 1 would also shrink the JVM's code cache to 48 MB, so Axiom adds the usual `-XX:ReservedCodeCacheSize=240m` with it, unless the task, `--worker-jvm-args` or the environment (`JAVA_TOOL_OPTIONS` and the like) sets that size. Axiom adds neither if one of them has a compiler flag, a `CodeHeapSize` flag or a file that only the JVM reads (`-XX:VMOptionsFile`, `-XX:Flags`); pass `--worker-jvm-args "-XX:TieredStopAtLevel=4"` for a suite with minutes of computation in one class.
+- **`--in-process`** runs the tests inside Axiomatic's own JVM instead, through one class loader per task. That saves the start of a JVM, but the tests see Axiomatic's working directory and JVM arguments, not the task's; use it for pure-JVM tests on a developer machine only. `axiomatic daemon` works this way for small requests.
+- **Compiler.** Workers other than heavy ones run with `-XX:TieredStopAtLevel=1`: they live for seconds, too short for the optimizing compiler to pay off. On its own, level 1 would also shrink the JVM's code cache to 48 MB, so Axiomatic adds the usual `-XX:ReservedCodeCacheSize=240m` with it, unless the task, `--worker-jvm-args` or the environment (`JAVA_TOOL_OPTIONS` and the like) sets that size. Axiomatic adds neither if one of them has a compiler flag, a `CodeHeapSize` flag or a file that only the JVM reads (`-XX:VMOptionsFile`, `-XX:Flags`); pass `--worker-jvm-args "-XX:TieredStopAtLevel=4"` for a suite with minutes of computation in one class.
 - **`--worker-jvm-args "…"`** appends JVM arguments (separated by spaces) to every worker, after the task's own. Write `--worker-jvm-args=--add-opens=…` when the value itself starts with `--`.
 - **`--trace`** prints one line per finished chunk (when, how long, which task) and one per worker start, to show where the time goes.
 - **Failures are printed when they happen.** A failure is final long before a run ends that still waits for a slow class, so the first 20 are printed as `[axiom-runner] FAIL at 12.3 s: …` the moment they are final. Every failure is still listed at the end.
@@ -188,7 +210,7 @@ axiom run \
 
 #### JUnit XML
 
-Give each job or lane a directory of its own, and publish `TEST-axiom-*.xml` even when the command fails. A run first deletes the Axiom reports that are in the directory.
+Give each job or lane a directory of its own, and publish `TEST-axiom-*.xml` even when the command fails. A run first deletes the Axiomatic reports that are in the directory.
 
 - One suite is one test task. A test that runs in two tasks has a case in each. Only the last attempt of a retried class counts. A parameterized test is one case, with the time of its invocations added up.
 - The time of a suite is the sum of its classes, setup and teardown included, so it can be more than the elapsed time. Each class also has a property `<class>.wallMs`.
@@ -196,20 +218,22 @@ Give each job or lane a directory of its own, and publish `TEST-axiom-*.xml` eve
 - Standard output and error are kept up to 64 KiB each per class. Treat the files like any other test log: they can hold private data.
 - `--in-process` cannot be combined with it.
 
-### `axiom phase`
+<a id="axiom-phase"></a>
+
+### `axiomatic phase`
 Runs one step of a CI job and records what it cost. The command runs unchanged (same input and output, same exit code; a command ended by a signal exits `128 + signal`), and one row is appended to a log.
 
 ```bash
-axiom phase --name <phase> [--log .axiom/phases.tsv] [--interval-ms 1000] -- <command> [args...]
-axiom phase report [--log .axiom/phases.tsv] [--format text|markdown]
+axiomatic phase --name <phase> [--log .axiom/phases.tsv] [--interval-ms 1000] -- <command> [args...]
+axiomatic phase report [--log .axiom/phases.tsv] [--format text|markdown]
 ```
 
 ```bash
-axiom phase --name capture  -- ./gradlew -I "$(axiom path shadow-init)" -Daxiom.witness.dir=.axiom/witness testDebugUnitTest
-axiom phase --name snapshot -- axiom snapshot --repo . --witness-dir .axiom/witness --out .axiom/golden.axg
-axiom phase --name pack     -- axiom pack --golden .axiom/golden.axg --out .axiom/golden.axb
-axiom phase --name replay   -- axiom run --manifest .axiom/classpaths.tsv --golden .axiom/golden.axb --tests ALL
-axiom phase report
+axiomatic phase --name capture  -- ./gradlew -I "$(axiomatic path shadow-init)" -Daxiom.witness.dir=.axiom/witness testDebugUnitTest
+axiomatic phase --name snapshot -- axiomatic snapshot --repo . --witness-dir .axiom/witness --out .axiom/golden.axg
+axiomatic phase --name pack     -- axiomatic pack --golden .axiom/golden.axg --out .axiom/golden.axb
+axiomatic phase --name replay   -- axiomatic run --manifest .axiom/classpaths.tsv --golden .axiom/golden.axb --tests ALL
+axiomatic phase report
 ```
 
 These four steps on the generated project of the [benchmarks](benchmarks.md) (1,859 tests, 4 CPUs, 6 GiB):
@@ -227,21 +251,23 @@ These four steps on the generated project of the [benchmarks](benchmarks.md) (1,
   Cgroup v2 limit: 6.0 GiB.
 ```
 
-- **Why.** The steps of a job outlive each other: the Gradle daemon that compiled still holds its heap while the test workers start. The memory cgroup's high-water mark says how much the job used, not which step used it, and it includes what Gradle did before Axiom ran.
+- **Why.** The steps of a job outlive each other: the Gradle daemon that compiled still holds its heap while the test workers start. The memory cgroup's high-water mark says how much the job used, not which step used it, and it includes what Gradle did before Axiomatic ran.
 - **Which processes count.** The command and everything it starts, plus the build's long-lived JVMs of the same user with everything they started: Gradle daemons, Kotlin compile daemons and Gradle worker processes (Gradle's test JVMs are workers), which are not children of the command that uses them. On Linux only those in the job's own cgroup count. macOS has no cgroups, so every Gradle and Kotlin daemon of the user counts there, including those of other builds.
-- **Kinds.** `Gradle daemon`, `Kotlin daemon`, `Gradle worker`, `Gradle client`, `axiom` (the JVM of an `axiom` command), `axiom worker` (a test JVM of `axiom run`), and `other`.
+- **Kinds.** `Gradle daemon`, `Kotlin daemon`, `Gradle worker`, `Gradle client`, `axiom` (the JVM of an `axiomatic` command), `axiom worker` (a test JVM of `axiomatic run`), and `other`.
 - **Peak RSS** is the largest sum of resident memory over those processes in one sample, with the kinds that held most of it. Memory that several JVMs share (the JDK's class data archive) is counted once per JVM, so the sum is an upper bound. **Held after** is what was still resident when the step had ended: what the next step starts with. That is the number `run --stop-build-daemons` gives back.
 - **Cgroup peak** (Linux) is the usage of the memory cgroup that limits the job, without page cache, sampled while the step ran. The report also names the step during which the cgroup's own high-water mark (`memory.peak`, page cache included) was last raised, and warns about a step during which processes were OOM-killed.
 - **Sampling.** Every 100 ms for the first two seconds of a step, then every `--interval-ms`. A process that lives shorter than that between two samples is missed. On Linux a sample reads `/proc`; on macOS it runs `ps`.
 - **The log** is one line per step after the header `#axiom-phases 1`: tab-separated `key=value` fields (`phase`, `start`, `wallMs`, `exit`, `samples`, `rssStart`, `rssPeak`, `rssPeakByKind`, `rssKindMax`, `rssEnd`, `rssEndByKind`, `rssTop`, and on Linux `cgroup`, `cgroupLimit`, `cgroupStart`, `cgroupPeak`, `cgroupPeakNoCache`, `cgroupEnd`, `cgroupEndNoCache`, `highWaterBefore`, `highWaterAfter`, `oomKills`). Sizes are bytes. `rssKindMax` holds the largest sum each kind reached at any moment, which can be at another moment than the overall peak. The default path is `$AXIOM_PHASE_LOG`, or `.axiom/phases.tsv`. Rows are appended: delete the file at the start of a job.
-- **Cost.** `axiom phase` is the native binary, with no JVM of its own; its own memory is not in the numbers.
+- **Cost.** `axiomatic phase` is the native binary, with no JVM of its own; its own memory is not in the numbers.
 
-### `axiom daemon` & `axiom daemon-run`
+<a id="axiom-daemon--axiom-daemon-run"></a>
+
+### `axiomatic daemon` & `axiomatic daemon-run`
 Starts a persistent localhost worker pool for sub-100 ms local edit-test loops.
 
 ```bash
-axiom daemon --manifest <classpaths.tsv> [--golden <golden.axb>] [--port 47831] [--threads 8]
-axiom daemon-run --port 47831 --tests <ALL|@selected.txt|csv> [--reload true|false]
+axiomatic daemon --manifest <classpaths.tsv> [--golden <golden.axb>] [--port 47831] [--threads 8]
+axiomatic daemon-run --port 47831 --tests <ALL|@selected.txt|csv> [--reload true|false]
 ```
 
 - `daemon --junit-xml <dir>` writes [JUnit XML](#junit-xml). Every request replaces the files of the one before, so collect them first.
@@ -249,17 +275,19 @@ axiom daemon-run --port 47831 --tests <ALL|@selected.txt|csv> [--reload true|fal
 
 `daemon-run` exits 1 when a test fails or when a requested test is on no module classpath of the daemon's manifest (it did not run).
 
-### `axiom merge-check`, `axiom delta`, `axiom apply-delta`, & `axiom attest`
+<a id="axiom-merge-check-axiom-delta-axiom-apply-delta--axiom-attest"></a>
+
+### `axiomatic merge-check`, `axiomatic delta`, `axiomatic apply-delta`, & `axiomatic attest`
 Maintain compact `.axd` commit deltas on `main`, generate `.axp` PR records and [check merge groups](ci-and-merge-queue.md). The records are unsigned. The GitHub Action can [require a signature](ci-and-merge-queue.md#signed-pull-request-results). A protected batch descriptor binds the repository, suite, store, PR revisions, records and main-branch drift for each base.
 
 ```bash
-axiom delta --base <m0.axb> --head <m1.axb> --base-sha <sha0> --head-sha <sha1> --out <m0_m1.axd>
-axiom apply-delta --base <m0.axb> --deltas <d1.axd,d2.axd> --out <mN.axb>
-axiom attest --repo <dir> --golden <base.axb> --witness-dir <pr-witness> --pr <id> --base-commit <sha> --head-commit <sha> --repo-id <owner/repo> --suite <name> --out <pr.axp>
-axiom merge-batch --golden <main.axb> --main-commit <sha> --attestations <pr1.axp,pr2.axp> --heads <sha1,sha2> [--base-stores <base.axb,...>] --repo-id <owner/repo> --suite <name> --out <batch.tsv>
-axiom merge-check --golden <golden.axb> --attestations <pr1.axp,pr2.axp> --trusted-batch <batch.tsv> --main-commit <sha> --repo-id <owner/repo> --suite <name> \
+axiomatic delta --base <m0.axb> --head <m1.axb> --base-sha <sha0> --head-sha <sha1> --out <m0_m1.axd>
+axiomatic apply-delta --base <m0.axb> --deltas <d1.axd,d2.axd> --out <mN.axb>
+axiomatic attest --repo <dir> --golden <base.axb> --witness-dir <pr-witness> --pr <id> --base-commit <sha> --head-commit <sha> --repo-id <owner/repo> --suite <name> --out <pr.axp>
+axiomatic merge-batch --golden <main.axb> --main-commit <sha> --attestations <pr1.axp,pr2.axp> --heads <sha1,sha2> [--base-stores <base.axb,...>] --repo-id <owner/repo> --suite <name> --out <batch.tsv>
+axiomatic merge-check --golden <golden.axb> --attestations <pr1.axp,pr2.axp> --trusted-batch <batch.tsv> --main-commit <sha> --repo-id <owner/repo> --suite <name> \
   [--repo <dir> [--manifest <classpaths.tsv>] [--target android|desktop] --reused-out <ids.txt>]
-axiom test-tasks --golden <golden.axb>
+axiomatic test-tasks --golden <golden.axb>
 ```
 
 - `merge-batch` writes the batch file that `merge-check` needs, from the baselines and the records. `--heads` are the head commits in the merge queue, in the order of `--attestations`.
@@ -273,11 +301,11 @@ APKSim runs an APK on a JVM, so the capture agent can record its tests as it rec
 ```bash
 python3 "$APKSIM/scripts/instrument.py" "$APP_APK" "$TEST_APK" --xml results.xml -- --jvm \
   "-javaagent:$AXIOM_HOME/libexec/axiom-agent-all.jar=boot=$AXIOM_HOME/libexec/axiom-boot.jar,out=$PWD/witness/app-{pid}.jsonl,packages=com/example,isolation=jvm,env=android"
-axiom snapshot --repo . --target android --witness-dir witness --out golden.axg
-axiom pack --golden golden.axg --out golden.axb
+axiomatic snapshot --repo . --target android --witness-dir witness --out golden.axg
+axiomatic pack --golden golden.axg --out golden.axb
 ```
 
-On a change, build the same APKs and use the ordinary `axiom select --repo . --target android --golden golden.axb --out selected.txt`.
+On a change, build the same APKs and use the ordinary `axiomatic select --repo . --target android --golden golden.axb --out selected.txt`.
 
 - `{pid}` in `out=` is replaced by the process id, which keeps shards and restarted processes apart.
 - `env=android` makes every test depend on `ENV:android`: the manifests, Android resources, assets, `jniLibs` and `META-INF/services` files in the repository, as one value. A change to any of them selects every test. A Java resource (`src/*/resources`) is tracked when code in `packages=` looks it up.
@@ -304,7 +332,7 @@ After a successful instrumented run, use `promote` for JVM tests or `apksim-prom
 Run the selected tests with the same recording agent used for the original snapshot. A plain list of passing tests lacks the dependency data needed for promotion. Include any new inventory IDs in the run. Supply a fresh manifest if the original snapshot used one. Each fresh test needs tagged results for all its applicable tasks in that mode.
 
 ```bash
-axiom promote --repo . --golden base/golden.axb --target android \
+axiomatic promote --repo . --golden base/golden.axb --target android \
   --manifest classpaths.tsv --build-status build-status.txt \
   --inventory all-jvm-ids.txt --witness-dir capture/witness \
   --results-revision capture/revision --target-revision "$(git rev-parse HEAD)" \
@@ -320,14 +348,14 @@ Use the same validated base bundle, current inventory, required smoke list (if a
 ```bash
 head=$(git rev-parse HEAD)
 git diff "$base_sha" "$head" > changes.diff
-axiom apksim-promote --repo . --target android --variant debug \
+axiomatic apksim-promote --repo . --target android --variant debug \
   --golden base/golden.axb --deps base/deps.json --baseline base/baseline.json \
   --base-revision "$base_sha" --diff-file changes.diff --build-status build-status.txt \
   --inventory all-android-ids.txt --fresh-deps capture/deps.json.gz --xml capture/xml \
   --results-revision capture/revision --target-revision "$head" --out next-android
 ```
 
-Use `golden.axb`, `deps.json` and `baseline.json` together from `next-android` and use its `revision` as the next base SHA. The merged v1 recording contains the class dictionary and test dependencies used by Axiom. It omits auxiliary APKSim fields such as source maps.
+Use `golden.axb`, `deps.json` and `baseline.json` together from `next-android` and use its `revision` as the next base SHA. The merged v1 recording contains the class dictionary and test dependencies used by Axiomatic. It omits auxiliary APKSim fields such as source maps.
 
 ### APKSim baseline, selection and verification
 
@@ -340,9 +368,9 @@ base=$(git rev-parse HEAD)
 python3 "$APKSIM/scripts/instrument.py" "$APP_APK" "$TEST_APK" --record-deps deps.json.gz
 mkdir -p .axiom
 witness=$(mktemp -d)
-axiom snapshot --repo . --target android --witness-dir "$witness" --out .axiom/base.axg
-axiom pack --golden .axiom/base.axg --out .axiom/base.axb
-axiom apksim-baseline --golden .axiom/base.axb --deps deps.json.gz \
+axiomatic snapshot --repo . --target android --witness-dir "$witness" --out .axiom/base.axg
+axiomatic pack --golden .axiom/base.axg --out .axiom/base.axb
+axiomatic apksim-baseline --golden .axiom/base.axb --deps deps.json.gz \
   --base-revision "$base" --target android --variant debug --out .axiom/baseline.json
 ```
 
@@ -354,7 +382,7 @@ At the target revision, compile the same variant and export the full current tes
 head=$(git rev-parse HEAD)
 ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
 git diff "$base" "$head" > changes.patch
-axiom apksim-select --repo . --golden .axiom/base.axb --deps deps.json.gz \
+axiomatic apksim-select --repo . --golden .axiom/base.axb --deps deps.json.gz \
   --baseline .axiom/baseline.json --base-revision "$base" --target android --variant debug \
   --inventory inventory.txt --strict-build-files --diff-file changes.patch \
   --report selection.json --target-revision "$head" --out classes.txt
@@ -379,7 +407,7 @@ Add any of these options to a selection with `--report` and `--target-revision`.
 For evaluation, leave the full-suite job unchanged and collect all its JUnit XML shards in a fresh directory. Verify the selection offline, supplying the revision from the XML job's build metadata. APKSim XML does not itself identify the Git commit.
 
 ```bash
-axiom apksim-verify --report selection.json --target-revision "$head" \
+axiomatic apksim-verify --report selection.json --target-revision "$head" \
   --xml full-suite-results/ --out verification.json --strict
 ```
 
@@ -393,14 +421,16 @@ axiom apksim-verify --report selection.json --target-revision "$head" \
 |---|---|
 | `0` | Success |
 | `1` | Test failures, requested tests that did not run, an incomplete verification, a usage error or an unusable input |
-| `2` | `axiom verify` found a failing test that was not selected, or `axiom audit` an incomplete witness |
+| `2` | `axiomatic verify` found a failing test that was not selected, or `axiomatic audit` an incomplete witness |
 | `3` | `--build-status` refused the build |
-| `4` | `axiom select --manifest` selected a test that no exported test task runs |
+| `4` | `axiomatic select --manifest` selected a test that no exported test task runs |
 
 An error is one line that starts with `[axiom] ERROR:`. Set the environment variable `AXIOM_DEBUG=true` to see the stack trace.
 
-### `axiom graph` & `axiom hash-class`
-Inspects Kotlin inline/const reverse dependency graphs (`axiom graph --repo <dir>`) or hashes a single `.class` file natively in Rust (`axiom hash-class --file <Foo.class>`).
+<a id="axiom-graph--axiom-hash-class"></a>
+
+### `axiomatic graph` & `axiomatic hash-class`
+Inspects Kotlin inline/const reverse dependency graphs (`axiomatic graph --repo <dir>`) or hashes a single `.class` file natively in Rust (`axiomatic hash-class --file <Foo.class>`).
 
 ---
 
@@ -415,22 +445,22 @@ A task with no sources or with every class excluded may have only a marker. Disa
 
 | System Property / Env Var | Default | Description |
 |---|---|---|
-| `-Daxiom.home` / `AXIOM_HOME` | *(auto-resolved by CLI)* | Path to Axiom installation root |
+| `-Daxiom.home` / `AXIOM_HOME` | *(auto-resolved by CLI)* | Path to Axiomatic installation root |
 | `-Daxiom.witness.dir` / `-Daxiom.out` / `AXIOM_OUT` | `$TMPDIR/axiom-witnesses` | Output directory for per-task `.jsonl` witnesses |
 | `-Daxiom.packages` / `AXIOM_PACKAGES` | *(all app packages)* | Optional comma-separated JVM internal package prefixes |
-| `-Daxiom.isolation` / `AXIOM_ISOLATION` | `class` | `class`: a new test JVM every few test classes while witnesses are recorded (`-Daxiom.classesPerJvm`), and every witness holds what ran before it in that JVM, so a test depends on any value an earlier one left. `jvm`: the build's own forking; witnesses follow only static fields, class initializers and `kotlin.Lazy`. Faster, fewer tests selected; check it with `axiom audit`. Where one JVM runs more than one class, witnesses keep the earlier ones. |
+| `-Daxiom.isolation` / `AXIOM_ISOLATION` | `class` | `class`: a new test JVM every few test classes while witnesses are recorded (`-Daxiom.classesPerJvm`), and every witness holds what ran before it in that JVM, so a test depends on any value an earlier one left. `jvm`: the build's own forking; witnesses follow only static fields, class initializers and `kotlin.Lazy`. Faster, fewer tests selected; check it with `axiomatic audit`. Where one JVM runs more than one class, witnesses keep the earlier ones. |
 | `-Daxiom.classesPerJvm` / `AXIOM_CLASSES_PER_JVM` | `4` | With `isolation=class`, how many test classes share a JVM during the capture, never more than the build's own `forkEvery`. `1` selects the fewest tests on a PR and makes the capture slower; the witness of a class holds the classes that ran before it in its JVM. Always 1 when JUnit runs tests in parallel. Under the JUnit Platform, Gradle counts every class file in the test classes dirs, test class or not. |
-| `-Daxiom.external` | *(unset)* | With a manifest, methods of downloaded library jars get no method probes: the task's `TASK:` atom holds the content of each jar. Pass the same manifest to `axiom snapshot --manifest`, or every test that ran library code stays unsealed. `probe` instruments the jars like the build's own code. |
+| `-Daxiom.external` | *(unset)* | With a manifest, methods of downloaded library jars get no method probes: the task's `TASK:` atom holds the content of each jar. Pass the same manifest to `axiomatic snapshot --manifest`, or every test that ran library code stays unsealed. `probe` instruments the jars like the build's own code. |
 | `-Daxiom.jvm.tuning` | `true` | With `isolation=class`, capture JVMs use the serial collector and the fast compiler only (`-XX:+UseSerialGC -XX:TieredStopAtLevel=1`, with `-XX:ReservedCodeCacheSize=240m` to keep the usual code cache). A collector, compiler or code cache flag of the build is kept, and a build with a file of JVM options (`@file`, `-XX:VMOptionsFile`, `-XX:Flags`) gets none of these. `false` leaves the JVM's defaults. |
 | `-Daxiom.debug` / `AXIOM_DEBUG` | `false` | Print transform diagnostics |
 
-**Always run the tests of a task.** Set `systemProperty("axiom.alwaysRun", "true")` on the Gradle `Test` task before the capture. All its recorded tests are then selected for every change. Use it for suites that depend on something Axiom cannot see, such as a database or a server.
+**Always run the tests of a task.** Set `systemProperty("axiom.alwaysRun", "true")` on the Gradle `Test` task before the capture. All its recorded tests are then selected for every change. Use it for suites that depend on something Axiomatic cannot see, such as a database or a server.
 
 ### `axiom-export.init.gradle.kts`
 The exporter discovers enabled tasks of type `Test`, including custom suites such as `integrationTest`, Android variants such as `testReleaseUnitTest`, and Kotlin Multiplatform JVM tasks. By default it considers every enabled `Test` in projects whose export task runs, except Android unit tests of other build types when the same flavor has a debug variant (one line names what was left out). For a narrower suite, pass the same scope when capturing the baseline and preparing changes. For example, to build two sets of test inputs without resolving other test variants, run the following from your project.
 
 ```bash
-./gradlew -I "$(axiom path export-init)" \
+./gradlew -I "$(axiomatic path export-init)" \
   -Daxiom.manifest="$PWD/classpaths.tsv" \
   -Daxiom.export.tasks=:app:testReleaseUnitTest,:lib:integrationTest \
   :app:axiomExportClasspath :lib:axiomExportClasspath
@@ -438,7 +468,7 @@ The exporter discovers enabled tasks of type `Test`, including custom suites suc
 
 A bare task name matches across projects. Absolute paths include the build name for included builds. Invoke those builds' export tasks explicitly. Gradle options in the list are ignored. A name that matches no enabled `Test` task, such as a lifecycle task, is reported in a warning, and the export fails if nothing in the list matches. The GitHub Action looks up the test tasks behind such a name and exports those.
 
-Axiom selects tests of JUnit 4, Jupiter, Vintage and ArchUnit, and whole classes of TestNG, Spock and Kotest. Engines can be mixed in one task. Selecting TestNG, Spock and Kotest classes needs `--manifest` for both `snapshot` and `select`. The filter script needs the file from `--gradle-filter-out`: with a plain list of ids it runs these tasks in full, because the list cannot say that a new spec is missing.
+Axiomatic selects tests of JUnit 4, Jupiter, Vintage and ArchUnit, and whole classes of TestNG, Spock and Kotest. Engines can be mixed in one task. Selecting TestNG, Spock and Kotest classes needs `--manifest` for both `snapshot` and `select`. The filter script needs the file from `--gradle-filter-out`: with a plain list of ids it runs these tasks in full, because the list cannot say that a new spec is missing.
 
 TestNG can run methods of one class for others. A TestNG task is left out of the manifest when it uses suite XML files, or when a class that its other test classes do not extend has suite, test or group setup methods, `@Listeners`, `dependsOnGroups`, or methods that depend on another class. The same goes for a test class that only a factory in another class can create. The warning names the class.
 
@@ -464,7 +494,7 @@ Registers `axiomExportGraph` on every project to export exact resolved `ProjectD
 | `-Daxiom.graph.file` / `AXIOM_GRAPH_FILE` | `$TMPDIR/axiom-module-graph.tsv` | Destination module dependency graph TSV |
 
 ### `axiom-filter.init.gradle.kts`
-Applies Axiom's method-level test selection natively inside Gradle `Test` tasks. When fed a task-scoped TSV (`--gradle-filter-out`; the first column is a project path or a task path), `Test` tasks without a selected test are skipped (`onlyIf`), so Gradle starts no test JVM for them.
+Applies Axiomatic's method-level test selection natively inside Gradle `Test` tasks. When fed a task-scoped TSV (`--gradle-filter-out`; the first column is a project path or a task path), `Test` tasks without a selected test are skipped (`onlyIf`), so Gradle starts no test JVM for them.
 
 The selection file is read when the tasks execute, not while the build is configured. Only its *path* is a configuration input, so a new selection written to the same path reuses the configuration cache. Two things still decide whether the cache is hit:
 

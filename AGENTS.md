@@ -1,12 +1,16 @@
-# Axiom
+# Axiomatic
 
-Axiom records what each JVM test actually ran, then runs only the tests a change can affect. `jvm/` holds the
+Axiomatic records what each JVM test actually ran, then runs only the tests a change can affect. `jvm/` holds the
 agent, selector and runner, `jvm/axiom-maven` the experimental Maven extension, `crates/axiom-cli` the native CLI,
 `gradle/` the init scripts users apply with `-I`.
 
+Use `axiomatic` in new examples. Keep `axiom` working for existing scripts and Actions. Both commands ship
+in the same archive. Use `aglose/axiomatic` for GitHub Actions and release URLs.
+Keep `dev.axiom` packages, Gradle properties and `.axiom/` data compatible.
+
 ## What matters here
 
-- Skipping a test that would have failed is the worst bug Axiom can have. Running an extra test only costs time.
+- Skipping a test that would have failed is the worst bug Axiomatic can have. Running an extra test only costs time.
   When the code cannot prove a test is unaffected, it selects the test.
 - Fast runs are the selling point, so a change that saves memory but slows a run is a regression.
 - This repository is public, and bug reports from adopters describe private code. Give fixtures, tests, comments,

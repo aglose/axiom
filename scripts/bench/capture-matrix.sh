@@ -3,14 +3,14 @@
 #
 # What does recording cost, and what does it buy? On two generated projects (gen-fixture.py), JUnit 4
 # and parallel JUnit 5, both with a slow ArchUnit class, this runs in turn, repeats times:
-#   plain      the tests without Axiom
+#   plain      the tests without Axiomatic
 #   classes4   the default: up to 4 test classes per JVM
 #   classes1   -Daxiom.classesPerJvm=1
 #   shared     -Daxiom.isolation=jvm: the build's own forking
 # (parallel JUnit 5 gets one class per JVM in any case, so classes1 is left out there). Then it changes
 # one method of one module and counts what each recording selects for it.
 #
-#   HEAVY_SECONDS=20 WORKERS=4 AXIOM=axiom AXIOM_HOME=... GRADLE=gradle
+#   HEAVY_SECONDS=20 WORKERS=4 AXIOM=axiomatic AXIOM_HOME=... GRADLE=gradle
 #
 # All builds use one warm Gradle daemon of their own, whose CPU time includes every test JVM it started.
 # Other builds on the machine disturb the times, and on macOS also the peak RSS. medians.py prints the
@@ -21,7 +21,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
 W=$(cd "$1" && pwd)
 repeats=${2:-5}
-AXIOM=${AXIOM:-axiom}
+AXIOM="${AXIOM:-$(command -v axiomatic || echo axiom)}"
 export AXIOM_HOME=${AXIOM_HOME:-$("$AXIOM" path home)}
 # shellcheck disable=SC2206 # GRADLE may be a command with arguments
 gradle=(${GRADLE:-gradle} --console=plain --max-workers "${WORKERS:-4}" "-Dorg.gradle.daemon.registry.base=$W/daemon")
@@ -34,7 +34,7 @@ cpu() {
   pid=${logs[0]##*/daemon-}
   python3 "$here/process-cpu.py" "${pid%.out.log}"
 }
-# phase <name> <command...>: a row of `axiom phase` with the CPU time that the daemon and its test JVMs used
+# phase <name> <command...>: a row of `axiomatic phase` with the CPU time that the daemon and its test JVMs used
 phase() {
   local name=$1 out="$W/logs/$1-$i.log" before after
   shift

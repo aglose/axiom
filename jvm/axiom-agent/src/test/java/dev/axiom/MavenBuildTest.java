@@ -87,7 +87,7 @@ class MavenBuildTest {
     void aFileThatMavenBuiltIsNoSourceFile() throws Exception {
         Files.writeString(repo.resolve("rates/target/generated.txt"), "1");
         Files.writeString(repo.resolve("rates/table.txt"), "1");
-        assertFalse(sealed("rates/target/generated.txt"), "it is not there yet when Axiom selects");
+        assertFalse(sealed("rates/target/generated.txt"), "it is not there yet when Axiomatic selects");
         assertTrue(sealed("rates/table.txt"));
         Files.delete(repo.resolve("rates/pom.xml"));
         assertTrue(sealed("rates/target/generated.txt"), "a source directory that is named target");

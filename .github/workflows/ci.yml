@@ -139,10 +139,12 @@ jobs:
           cp crates/axiom-cli/target/${{ matrix.target }}/release/axiom dist/bin/
           cp gradle/*.init.gradle.kts dist/gradle/
           touch dist/libexec/axiom-agent-all.jar # stands in for the jar, which marks a bundle's home
-          dist/bin/axiom --help
+          ln dist/bin/axiom dist/bin/axiomatic
+          dist/bin/axiomatic --help
+          test "$(dist/bin/axiomatic --version)" = "axiomatic $(dist/bin/axiom --version | cut -d' ' -f2)"
           # The bundle must find each of its init scripts the way an installed one does.
           for what in shadow-init export-init graph-init filter-init build-status-init; do
-            script="$(env -u AXIOM_HOME dist/bin/axiom path "$what")"
+            script="$(env -u AXIOM_HOME dist/bin/axiomatic path "$what")"
             test -f "$script" || { echo "::error::axiom path $what -> $script does not exist"; exit 1; }
             echo "axiom path $what -> $script"
           done

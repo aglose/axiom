@@ -1,5 +1,5 @@
 name: A failing test was skipped
-description: Axiom did not select a test that fails
+description: Axiomatic did not select a test that fails
 title: 'Missed failure: '
 body:
   - type: markdown
@@ -8,13 +8,13 @@ body:
         This repository is public. Please do not paste private code, logs or names. Rename classes to something neutral,
         such as `RateTable` and `RateTableTest`, and replace paths and hosts.
         To stop it now, set `AXIOM_FULL_SUITE` to `true`. The
-        [triage steps](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped) produce
+        [triage steps](https://github.com/aglose/axiomatic/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped) produce
         everything asked for below. Leave out what you do not have.
   - type: input
     id: axiom
     attributes:
-      label: Axiom version
-      description: The output of `axiom --version`, and the release of the GitHub Action if you use it
+      label: Axiomatic version
+      description: The output of `axiomatic --version`, and the release of the GitHub Action if you use it
     validations: {required: true}
   - type: input
     id: tools
@@ -36,16 +36,16 @@ body:
   - type: textarea
     id: verify
     attributes:
-      label: Output of axiom verify, and of axiom select with --verbose
+      label: Output of axiomatic verify, and of axiomatic select with --verbose
       render: text
   - type: textarea
     id: audit
     attributes:
-      label: missing.tsv of axiom audit
+      label: missing.tsv of axiomatic audit
       render: text
   - type: textarea
     id: options
     attributes:
-      label: Axiom options
+      label: Axiomatic options
       description: All `-Daxiom.*` options, and the inputs of the GitHub Action
       render: text

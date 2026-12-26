@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks Axiom's selection against complete, unfiltered Gradle runs of a pinned project.
+"""Checks Axiomatic's selection against complete, unfiltered Gradle runs of a pinned project.
 
   audit.py CONFIG.json --work DIR [--changes] [--commits] [--only ID,ID] [--arms full,axiom-run]
            [--third NAME 'COMMAND']
@@ -7,9 +7,9 @@
 --changes applies each isolated change of the config to the pinned revision. --commits replays the
 config's range of first-parent commits, each against a baseline recorded at the commit before it.
 For every step: compile, export and select, then run each arm in the same tree:
-  full          Gradle, every test, no Axiom. It is always there: the other arms are judged by it.
-  axiom-run     the selection with `axiom run`
-  axiom-gradle  the selection with Gradle and Axiom's filter script
+  full          Gradle, every test, no Axiomatic. It is always there: the other arms are judged by it.
+  axiom-run     the selection with `axiomatic run`
+  axiom-gradle  the selection with Gradle and Axiomatic's filter script
   NAME          COMMAND (a shell line, for example a Gradle call with Develocity's test selection)
 See README.md for the protocol and the output.
 """
@@ -20,7 +20,7 @@ from urllib.parse import unquote
 HERE = Path(__file__).resolve().parent
 ARGUMENTS = re.compile(r"\([^()]*\)(\[\d+\])*$")
 CLASS_RESULTS = {"classMethod", "initializationError", "executionError"}
-# Reasons of `axiom select --verbose` that hold for every change, whatever it is
+# Reasons of `axiomatic select --verbose` that hold for every change, whatever it is
 ALWAYS = re.compile(r"UNSEALED|PREVIOUSLY_FAILED|EMPTY_WITNESS")
 
 
@@ -29,7 +29,7 @@ def output(*cmd, cwd=None):
 
 
 def names(test_id):
-    """An Axiom ID as (class, method). JUnit Platform unique IDs name both in their segments."""
+    """An Axiomatic ID as (class, method). JUnit Platform unique IDs name both in their segments."""
     if not test_id.startswith("[engine:"):
         cls, _, method = test_id.partition("#")
         return cls, method
@@ -70,7 +70,7 @@ class Audit:
         self.export_excludes = [arg for task in excluded for arg in ("-x", task.rpartition(":")[0] + ":axiomExportClasspath")]
         self.export_tasks = sorted({task.rpartition(":")[0] + ":axiomExportClasspath" if ":" in task else "axiomExportClasspath"
                                     for task in self.tasks})
-        self.axiom = os.environ.get("AXIOM", "axiom")
+        self.axiom = os.environ.get("AXIOM") or shutil.which("axiomatic") or "axiom"
         self.env = {**os.environ, **config.get("env", {}), "AXIOM_AUDIT_RESULTS": str(self.results),
                     "AXIOM_AUDIT_INIT": str(HERE / "results.init.gradle.kts")}
         self.env.setdefault("AXIOM_HOME", output(self.axiom, "path", "home"))
@@ -126,10 +126,10 @@ class Audit:
     def full(self, name="full", tasks=None):
         return self.tests(name, [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), "--continue", *(tasks or self.tasks)])
 
-    # -- Axiom
+    # -- Axiomatic
 
     def baseline(self, plain=None):
-        """Records the baseline of the tree as it is, and what fails in it without Axiom."""
+        """Records the baseline of the tree as it is, and what fails in it without Axiomatic."""
         base = self.work / "baseline"
         shutil.rmtree(base, ignore_errors=True)
         base.mkdir()
@@ -157,7 +157,7 @@ class Audit:
               f"full {plain['ms'] / 1000:.0f} s, capture {ms / 1000:.0f} s{'; ' + error if error else ''}", flush=True)
 
     def select(self):
-        """What Axiom would run. Every refusal means: run everything."""
+        """What Axiomatic would run. Every refusal means: run everything."""
         manifest, status, selected = (self.work / n for n in ("classpaths.tsv", "status.txt", "selected.txt"))
         for old in (manifest, Path(f"{manifest}.env"), status, selected, self.work / "filter.tsv"):
             old.unlink(missing_ok=True)
@@ -167,7 +167,7 @@ class Audit:
                                      f"-Daxiom.buildStatus={status}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
                                      *self.export_tasks, *self.export_excludes])
         if rc:
-            return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom cannot")}
+            return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
                                         "--gradle-filter-out", str(self.work / "filter.tsv")])
@@ -229,13 +229,13 @@ class Audit:
         flaky = {k for k in new if "SUCCESS" in full["tests"][k] and len(full["tests"][k]) > 1 and "[" not in k[2]}
         missed = {k for k in new if not runs_it(k)}
         axiom = runs.get("axiom-run") or runs.get("axiom-gradle")
-        # Axiom ran it and saw no failure: as bad as not running it
+        # Axiomatic ran it and saw no failure: as bad as not running it
         passed_there = set() if axiom is None else {k for k in new - missed if axiom_passed(k, axiom["tests"])}
         doubt = (missed | passed_there) - flaky
         if doubt:
             again = failing(self.full("rerun", sorted({k[0] for k in doubt}))["tests"])
             flaky |= doubt - again
-        # `axiom run` starts its own JVMs, so a test can fail there that Gradle passes
+        # `axiomatic run` starts its own JVMs, so a test can fail there that Gradle passes
         only_axiom = set() if axiom is None else {(c, n) for _, c, n in failing(axiom["tests"])} - {
             (c, name) for _, c, n in failed | self.base["failing"] for name in (n, ARGUMENTS.sub("", n))}
         only_axiom = {k for k in only_axiom if not any(c == k[0] and n in CLASS_RESULTS for _, c, n in failed)}
@@ -251,7 +251,7 @@ class Audit:
             "unattributedFailure": bool(full["exit"] and not failed),
             "arms": {name: None if run is None else {
                 "ms": run["ms"], "exit": run["exit"], "executed": len(run["tests"]),
-                # The third command is judged like Axiom: what the full run saw fail and it did not
+                # The third command is judged like Axiomatic: what the full run saw fail and it did not
                 "missed": step_missed(new - flaky, run["tests"]),
             } for name, run in runs.items()},
         })
@@ -265,7 +265,7 @@ class Audit:
         arms = "  ".join(f"{n} {a['ms'] / 1000:.0f} s" if a else f"{n} fallback" for n, a in step.get("arms", {}).items())
         print(f"{step['id']:<28} {step['result']:<16} failed {len(step.get('newFailures', []))}, missed {len(step.get('missed', []))}, "
               f"selected {step.get('selected', '-')} ({step.get('selectedAlways', '-')} always)/{step.get('tests', '-')}, "
-              f"failed only under Axiom {len(step.get('failedOnlyUnderAxiom', []))}  {arms}", flush=True)
+              f"failed only under Axiomatic {len(step.get('failedOnlyUnderAxiom', []))}  {arms}", flush=True)
 
     # -- the two kinds of audit
 

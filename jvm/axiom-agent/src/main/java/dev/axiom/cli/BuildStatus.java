@@ -80,8 +80,8 @@ public final class BuildStatus {
                             + "\" (first line: \"" + abbreviate(line) + "\")");
                 }
                 if (!parts[1].equals(Integer.toString(VERSION))) {
-                    throw new IllegalArgumentException("it is format version " + parts[1] + "; this axiom reads version "
-                            + VERSION + " (update axiom, or its init scripts, so both are of the same release)");
+                    throw new IllegalArgumentException("it is format version " + parts[1] + "; Axiomatic reads version "
+                            + VERSION + " (use the CLI and init scripts from the same release)");
                 }
                 header = true;
                 continue;
@@ -150,7 +150,7 @@ public final class BuildStatus {
         try {
             stamp = parse(lines);
         } catch (IllegalArgumentException e) {
-            return refuse(null, List.of(), "the build status file " + source + " is not one axiom can read: " + e.getMessage() + ".");
+            return refuse(null, List.of(), "the build status file " + source + " is not one Axiomatic can read: " + e.getMessage() + ".");
         }
         List<String> blocking = stamp.failedTasks();
         String age = describeAge(stamp, nowMs);

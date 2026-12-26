@@ -287,7 +287,7 @@ footer .brand { font-size: 1.35rem; margin-right: auto }
   #comparison td:nth-child(2) { background: transparent }
   #comparison tr { border-bottom: 1px solid var(--line); padding-bottom: .7rem }
   #comparison td::before { display: block; font-weight: 750; margin-bottom: .22rem; content: "Develocity PTS" }
-  #comparison td:nth-child(2)::before { content: "Axiom"; color: var(--iris) }
+  #comparison td:nth-child(2)::before { content: "Axiomatic"; color: var(--iris) }
   footer .brand { width: 100% }
 }
 @media (max-width: 370px) {

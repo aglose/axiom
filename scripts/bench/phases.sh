@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # phases.sh <work-dir> [modules=24]
 #
-# Measures every step of an Axiom job on a generated project (gen-fixture.py), each one under
-# `axiom phase`: wall time, memory by kind of process, and what is still held when the step
+# Measures every step of an Axiomatic job on a generated project (gen-fixture.py), each one under
+# `axiomatic phase`: wall time, memory by kind of process, and what is still held when the step
 # ends.
 #   1. compile and the plain Gradle test job
 #   2. the capture (the same tests under the recorder): with the build's own forking
@@ -10,17 +10,17 @@
 #   3. a change to one method in each of the first k modules, for every k of DRIFT: compile,
 #      select, run. k=1 is a pull request against a fresh golden store; larger k is the same
 #      pull request against a store that is k-1 changes behind main
-#   4. the whole suite under `axiom run`: one job, then the fast and the heavy lane as two jobs
+#   4. the whole suite under `axiomatic run`: one job, then the fast and the heavy lane as two jobs
 #   5. the whole suite with the tests of one module broken: when is the first failure known?
 #   6. the whole suite once more for every entry of REPLAY_VARIANTS
 # and prints when the first failure was known and when each kind of worker was done.
 #
 #   HEAVY_SECONDS=30                extra CPU seconds in the ArchUnit class (default 0), when the fixture is generated
 #   DRIFT="1 4 12"                  the k of step 3
-#   AXIOM=<axiom binary>            default: axiom on PATH
-#   AXIOM_HOME=<install or checkout> where the jars and init scripts are (default: `axiom path home`)
+#   AXIOM=<CLI binary>              default: axiomatic, then axiom on PATH
+#   AXIOM_HOME=<install or checkout> where the jars and init scripts are (default: `axiomatic path home`)
 #   GRADLE=<gradle command>         default: gradle
-#   RUN_ARGS="--max-workers 4"      extra arguments for every `axiom run`
+#   RUN_ARGS="--max-workers 4"      extra arguments for every `axiomatic run`
 #   REPLAY_VARIANTS="--threads 2;--threads 4;--stop-build-daemons"
 #                                   step 6, separated by ;. --stop-build-daemons goes last: nothing
 #                                   after it has a daemon alive. Leave it out on a machine where
@@ -28,7 +28,7 @@
 #   RERUN_TASKS=1                   also time the capture with --rerun-tasks (it recompiles everything)
 #
 # Results: <work-dir>/axiom/phases-<time>.tsv and logs-<time>/ with the log of every step and the
-# run-*.metrics of every `axiom run`. medians.py prints the medians over several runs of this script.
+# run-*.metrics of every `axiomatic run`. medians.py prints the medians over several runs of this script.
 # Publish numbers only with: the machine (CPUs, memory, OS), the JDK and Gradle versions, whether
 # the Gradle build cache and daemons were warm, and the median of repeated runs.
 set -uo pipefail
@@ -41,7 +41,7 @@ mkdir -p "$1"
 W="$(cd "$1" && pwd)"
 MODULES="${2:-24}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-AXIOM="${AXIOM:-axiom}"
+AXIOM="${AXIOM:-$(command -v axiomatic || echo axiom)}"
 GRADLE="${GRADLE:-gradle}"
 export AXIOM_HOME="${AXIOM_HOME:-$("$AXIOM" path home)}"
 FX="$W/fixture"
@@ -59,7 +59,7 @@ MODULES="$(find "$FX" -maxdepth 1 -type d -name 'm[0-9]*' | wc -l | tr -d ' ')"
 # shellcheck disable=SC2206 # word splitting is the point
 RUN_EXTRA=(${RUN_ARGS:-})
 
-# phase <name> <command...>: runs it under `axiom phase`, output to a log file; never stops the script
+# phase <name> <command...>: runs it under `axiomatic phase`, output to a log file; never stops the script
 phase() {
   local name="$1"
   shift
@@ -98,7 +98,7 @@ fi
 phase snapshot "$AXIOM" snapshot --repo "$FX" --witness-dir "$WITNESS" --out "$OUT/golden.axg"
 phase pack "$AXIOM" pack --golden "$OUT/golden.axg" --out "$OUT/golden.axb"
 
-# axiom_run <name> <arguments of axiom run...>: one `axiom run` as a phase, metrics in the logs directory
+# axiom_run <name> <arguments of axiom run...>: one `axiomatic run` as a phase, metrics in the logs directory
 RUNS=()
 axiom_run() {
   local name="$1"
@@ -132,7 +132,7 @@ done
 : > "$MANIFEST"
 phase restore-compile "${GRADLE_FX[@]}" --build-cache "${EXPORT[@]}" testClasses axiomExportClasspath
 
-# 4. The whole suite under `axiom run`: one job, then the two lanes as two jobs would run them
+# 4. The whole suite under `axiomatic run`: one job, then the two lanes as two jobs would run them
 for lane in all fast heavy; do
   axiom_run "replay-$lane" --tests ALL --lane "$lane"
 done

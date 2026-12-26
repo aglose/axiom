@@ -8,7 +8,7 @@ use std::time::Instant;
 mod phase;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
-const VERSION: &str = "0.13.0";
+const VERSION: &str = "0.14.0";
 
 /// Init scripts `axiom path <name>` can locate, with the file each one names.
 const INIT_SCRIPTS: [(&str, &str); 5] = [
@@ -19,7 +19,15 @@ const INIT_SCRIPTS: [(&str, &str); 5] = [
     ("build-status-init", "axiom-build-status.init.gradle.kts"),
 ];
 
-/// Zero-dependency native Rust CLI for Axiom (`brew install aglose/tap/axiom`).
+// Use argv[0] before resolving links. Old Actions check the exact version string.
+fn command_name() -> &'static str {
+    match env::args_os().next().as_deref().and_then(|arg| Path::new(arg).file_name()) {
+        Some(name) if name == "axiom" => "axiom",
+        _ => "axiomatic",
+    }
+}
+
+/// Zero-dependency native Rust CLI for Axiomatic (`brew install aglose/tap/axiomatic`).
 ///
 /// Implements:
 /// - Pure-Rust JVM `.class` binary parser + canonical SHA-256 hierarchy/field hasher (`hash-class`)
@@ -34,7 +42,7 @@ fn main() {
     }
 
     match args[1].as_str() {
-        "--version" | "-V" => println!("axiom {VERSION}"),
+        "--version" | "-V" => println!("{} {VERSION}", command_name()),
         "path" => {
             let what = args.get(2).map(|s| s.as_str()).unwrap_or("home");
             print_installed_path(what);
@@ -130,7 +138,7 @@ fn find_axiom_home() -> Option<PathBuf> {
 
 fn print_installed_path(what: &str) {
     let home = find_axiom_home().unwrap_or_else(|| {
-        eprintln!("[axiom] Could not resolve Axiom home (set AXIOM_HOME or install via Homebrew).");
+        eprintln!("[axiom] Could not resolve Axiomatic home (set AXIOM_HOME or install via Homebrew).");
         process::exit(1);
     });
     let target = match what {
@@ -154,11 +162,14 @@ fn init_script_file(what: &str) -> Option<&'static str> {
     INIT_SCRIPTS.iter().find(|(name, _)| *name == what).map(|(_, file)| *file)
 }
 
-/// Where an init script is: `share/axiom/` in a Homebrew install (`pkgshare`), `gradle/` in a
+/// Homebrew uses share/<formula> (pkgshare). Look under gradle/ in a
 /// release tarball or a source checkout.
 fn init_script_path(home: &Path, file: &str) -> PathBuf {
-    let pkg = home.join("share/axiom").join(file);
-    if pkg.is_file() { pkg } else { home.join("gradle").join(file) }
+    for dir in ["share/axiomatic", "share/axiom"] {
+        let pkg = home.join(dir).join(file);
+        if pkg.is_file() { return pkg; }
+    }
+    home.join("gradle").join(file)
 }
 
 /// The Maven extension: in `libexec/` when installed, a build output in a source checkout.
@@ -680,7 +691,7 @@ fn parse_axg(path: &Path) -> (BTreeMap<String, String>, BTreeMap<String, TestRec
     let header = format!("#AXIOM-GOLDEN-V4 {} {}", atoms.len(), tests.len());
     if !text.ends_with('\n') || text.lines().next() != Some(header.as_str())
         || text.lines().count() != atoms.len() + tests.len() + 1 {
-        eprintln!("[axiom-rs] {} was written by another Axiom version or is incomplete. Run a full capture and `axiom snapshot` with this version.", path.display());
+        eprintln!("[axiom-rs] {} was written by another Axiomatic version or is incomplete. Run a full capture and `{} snapshot` with this version.", path.display(), command_name());
         process::exit(1);
     }
     (atoms, tests)
@@ -707,27 +718,28 @@ fn require_flag(args: &[String], key: &str) -> PathBuf {
 }
 
 fn print_usage() {
-    println!("axiom {VERSION} — Select and run JVM tests for Kotlin, Java and Android Gradle builds");
-    println!("  axiom path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|maven-extension|agent-jar>");
-    println!("  axiom composites  --repo <dir>");
-    println!("  axiom hash-class  --file <Foo.class>");
-    println!("  axiom select      --golden <golden.axg> --current <current.axg>");
-    println!("  axiom select      --repo <dir> --golden <golden.axb> [--manifest <tsv>] [--build-status <file>] [--out <file>] [--heavy-out <file>]");
-    println!("  axiom run         --manifest <tsv> [--tests ALL|@file|ids] [--build-status <file>] [--lane all|fast|heavy]");
+    let command = command_name();
+    println!("{command} {VERSION} — {}", env!("CARGO_PKG_DESCRIPTION"));
+    println!("  {command} path        <home|shadow-init|export-init|graph-init|filter-init|build-status-init|maven-extension|agent-jar>");
+    println!("  {command} composites  --repo <dir>");
+    println!("  {command} hash-class  --file <Foo.class>");
+    println!("  {command} select      --golden <golden.axg> --current <current.axg>");
+    println!("  {command} select      --repo <dir> --golden <golden.axb> [--manifest <tsv>] [--build-status <file>] [--out <file>] [--heavy-out <file>]");
+    println!("  {command} run         --manifest <tsv> [--tests ALL|@file|ids] [--build-status <file>] [--lane all|fast|heavy]");
     println!("                    [--stop-build-daemons] [--memory-budget <size>] [--allow-unmatched]");
-    println!("  axiom verify      --repo <dir> --golden <golden.axb> --actual-witness-dir <dir>");
-    println!("  axiom audit       --manifest <classpaths.tsv> --golden <golden.axb> [--sample 100] [--packages a.b] [--out <dir>]");
-    println!("  axiom phase       --name <phase> [--log <file>] -- <command> [args...]   (records wall time and memory of one CI step)");
-    println!("  axiom phase report [--log <file>] [--format text|markdown]");
-    println!("  axiom promote | apksim-promote --repo DIR --golden FILE --inventory IDS --build-status FILE --target-revision SHA --results-revision FILE --out NEW_DIR");
+    println!("  {command} verify      --repo <dir> --golden <golden.axb> --actual-witness-dir <dir>");
+    println!("  {command} audit       --manifest <classpaths.tsv> --golden <golden.axb> [--sample 100] [--packages a.b] [--out <dir>]");
+    println!("  {command} phase       --name <phase> [--log <file>] -- <command> [args...]   (records wall time and memory of one CI step)");
+    println!("  {command} phase report [--log <file>] [--format text|markdown]");
+    println!("  {command} promote | apksim-promote --repo DIR --golden FILE --inventory IDS --build-status FILE --target-revision SHA --results-revision FILE --out NEW_DIR");
     println!("      promote: --witness-dir DIR [--manifest FILE] [--target NAME]");
     println!("      apksim-promote: --baseline FILE --deps FILE --target NAME --variant NAME --base-revision SHA --diff-file FILE [--fresh-deps FILE --xml FILE_OR_DIR] [--required IDS]");
-    println!("  axiom apksim-baseline --golden FILE --deps FILE --base-revision SHA --target NAME --variant NAME --out FILE");
-    println!("  axiom apksim-select --repo DIR --golden FILE --deps FILE [--inventory IDS] [--out FILTER] [--report FILE --target-revision SHA]");
+    println!("  {command} apksim-baseline --golden FILE --deps FILE --base-revision SHA --target NAME --variant NAME --out FILE");
+    println!("  {command} apksim-select --repo DIR --golden FILE --deps FILE [--inventory IDS] [--out FILTER] [--report FILE --target-revision SHA]");
     println!("                      [--baseline FILE --base-revision SHA --target NAME --variant NAME] [--strict-build-files --diff-file FILE]");
     println!("                      [--required IDS] [--max-cases N] [--max-time-ms N] [--durations TSV]");
-    println!("  axiom apksim-verify --report FILE --xml FILE_OR_DIR --target-revision SHA [--strict|--report-only] [--compare IDS] [--wall-ms N] [--out FILE]");
-    println!("  axiom <snapshot|stage1|pack|graph|daemon|daemon-run|merge-batch|merge-check|replay|delta|apply-delta|attest> [flags]");
+    println!("  {command} apksim-verify --report FILE --xml FILE_OR_DIR --target-revision SHA [--strict|--report-only] [--compare IDS] [--wall-ms N] [--out FILE]");
+    println!("  {command} <snapshot|stage1|pack|graph|daemon|daemon-run|merge-batch|merge-check|replay|delta|apply-delta|attest> [flags]");
     println!("Exit codes: 0 ok | 1 test failures, requested tests that did not run, incomplete verification or error | 2 verify found soundness violations or audit an incomplete witness | 3 build status refused | 4 select --manifest: a selected test has no test task");
 }
 

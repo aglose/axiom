@@ -10,7 +10,7 @@ module=${2%:}
 mkdir "$3"
 out=$(cd "$3" && pwd)
 cd "$repo"
-AXIOM=${AXIOM:-axiom}
+AXIOM="${AXIOM:-$(command -v axiomatic || echo axiom)}"
 AXIOM_HOME=${AXIOM_HOME:-$("$AXIOM" path home)}
 export AXIOM_HOME
 gradle=(./gradlew --offline --no-build-cache --max-workers "${WORKERS:-4}" --console=plain)

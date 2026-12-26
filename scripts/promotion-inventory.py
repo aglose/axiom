@@ -28,7 +28,7 @@ def xml_ids(directory, jvm, executed=False):
                 continue
             method = case.attrib["name"]
             if jvm and method.endswith("()"):
-                # Gradle adds () to Jupiter method names. Axiom uses MethodSource.
+                # Gradle adds () to Jupiter method names. Axiomatic uses MethodSource.
                 method = method[:-2]
             yield test_id(case.attrib["classname"], method)
 
@@ -44,7 +44,7 @@ def recorded_ids(work):
                 if line.strip():
                     records.append(json.loads(line)["test"])
     if len(records) != expected:
-        raise ValueError(f"Gradle ran {expected} tests but Axiom recorded {len(records)}")
+        raise ValueError(f"Gradle ran {expected} tests but Axiomatic recorded {len(records)}")
     return set(records)
 
 

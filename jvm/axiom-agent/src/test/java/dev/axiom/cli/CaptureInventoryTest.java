@@ -402,7 +402,7 @@ class CaptureInventoryTest {
         assertEquals(java.util.Set.of("p.RateSpec"), spock.unrecordedClasses());
         var error = assertThrows(IOException.class, () -> reconcile(List.of("+p.A#t"), "SUCCESS p.A#t",
                 "SUCCESS p.NgTest#a", "SUCCESS p.NgTest#b", "SUCCESS p.A#u"));
-        for (String part : List.of("3 test(s) in task test of /rates", "p.NgTest#a", "p.NgTest#b", "p.A#u", "run it without Axiom")) {
+        for (String part : List.of("3 test(s) in task test of /rates", "p.NgTest#a", "p.NgTest#b", "p.A#u", "run it without Axiomatic")) {
             assertTrue(error.getMessage().contains(part), error.getMessage());
         }
     }
@@ -472,7 +472,7 @@ class CaptureInventoryTest {
                 test { useTestNG { suites 'rates.xml' } }
                 """, java.nio.file.StandardOpenOption.APPEND);
         String[] args = {"-I", script("filter"), "-Daxiom.selected.file=" + ids, "test"};
-        assertTrue(gradle(args).build().getOutput().contains("test framework TestNG with suite files, which Axiom does not support. Running all"));
+        assertTrue(gradle(args).build().getOutput().contains("test framework TestNG with suite files, which Axiomatic does not support. Running all"));
         Files.writeString(root.resolve("build.gradle"), "test { useJUnitPlatform() }\n",
                 java.nio.file.StandardOpenOption.APPEND);
         Path services = Files.createDirectories(root.resolve("src/test/resources/META-INF/services"));

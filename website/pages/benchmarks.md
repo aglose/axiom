@@ -33,7 +33,7 @@ The replay figures were measured before v0.12.0. Since then, documentation, scri
 
 ## 3. Where a Job's Time and Memory Go (Generated Project, Linux Container)
 
-Every step of an Axiom job, each one run under [`axiom phase`](cli-reference.md): wall time, memory by kind of process, and the timeline of every `axiom run`. The project is generated, so anyone can run the same measurement: `scripts/bench/phases.sh <work-dir>` ([source](https://github.com/aglose/axiom/tree/main/scripts/bench)).
+Every step of an Axiom job, each one run under [`axiom phase`](cli-reference.md): wall time, memory by kind of process, and the timeline of every `axiom run`. The project is generated, so anyone can run the same measurement: `scripts/bench/phases.sh <work-dir>` ([source](https://github.com/aglose/axiomatic/tree/main/scripts/bench)).
 
 - **Project:** `gen-fixture.py`, 24 modules and an `arch` module, 230 JUnit 4 test classes, 1,859 tests. One ArchUnit class imports the JDK and every module and is given 20 s of extra CPU work (`HEAVY_SECONDS=20`) to stand in for the ArchUnit class of a large code base. Three classes keep 300 to 600 MB alive.
 - **Machine:** Linux aarch64 container (Docker on an Apple Silicon host), 4 CPUs, 6 GiB memory limit (cgroup v2), nothing else running in it.
@@ -178,8 +178,8 @@ All runs were on the same day.
 | Version | Total | Cut | Capture | Snapshot and pack |
 |---|---:|---:|---:|---:|
 | v0.10.0 | **1,603 s** | | 1,539 s | 64 s |
-| [#47](https://github.com/aglose/axiom/pull/47), three runs | **362 to 388 s** | **76 to 77%** | 335 to 364 s | 25 to 27 s |
-| v0.11.0: also [#52](https://github.com/aglose/axiom/pull/52), [#53](https://github.com/aglose/axiom/pull/53) | **387 s** | **76%** | 360 s | 27 s |
+| [#47](https://github.com/aglose/axiomatic/pull/47), three runs | **362 to 388 s** | **76 to 77%** | 335 to 364 s | 25 to 27 s |
+| v0.11.0: also [#52](https://github.com/aglose/axiomatic/pull/52), [#53](https://github.com/aglose/axiomatic/pull/53) | **387 s** | **76%** | 360 s | 27 s |
 
 The project was compiled beforehand and the Gradle build cache was off during the capture. Nine tests fail on this machine with and without Axiom.
 
@@ -217,7 +217,7 @@ These nightlies ran on a slower day than the table above; compare them with each
 
 ## 6. Selection and recording on public projects (v0.12.0)
 
-Measured on 2026-12-25 on one shared Mac (Apple M4 Pro, 12 CPUs, 24 GiB), JDK 17, Gradle 8.14.2, while other work ran on it. The code was that of v0.12.0 before its last changes. Read the times as rough. [docs/EVIDENCE.md](https://github.com/aglose/axiom/blob/main/docs/EVIDENCE.md) has the method, the reports and the limits.
+Measured on 2026-12-25 on one shared Mac (Apple M4 Pro, 12 CPUs, 24 GiB), JDK 17, Gradle 8.14.2, while other work ran on it. The code was that of v0.12.0 before its last changes. Read the times as rough. [docs/EVIDENCE.md](https://github.com/aglose/axiomatic/blob/main/docs/EVIDENCE.md) has the method, the reports and the limits.
 
 ### Real commits: full run against selection
 

@@ -3,9 +3,9 @@
 
 Adds up the shadow runs of many pull requests and says per suite whether the pilot gate is met.
 DIR holds one folder per run, at any depth, named <suite>-<PR number> (or axiom-shadow-<suite>-<PR number>):
-  verify.json   what `mode: shadow` or `axiom verify --report-out` wrote
-  phases.tsv    optional, from `axiom phase`: the phase `full` is the unfiltered Gradle run. compile, stage1,
-                select, run*, and full-suite (a pull request job that fell back) are Axiom's
+  verify.json   what `mode: shadow` or `axiomatic verify --report-out` wrote
+  phases.tsv    optional, from `axiomatic phase`: the phase `full` is the unfiltered Gradle run. compile, stage1,
+                select, run*, and full-suite (a pull request job that fell back) are Axiomatic's
 --explained has lines of <suite> TAB <test> TAB <reason> for missed failures that were looked into.
 Exits 0 if every suite meets the gate, else 1.
 """
@@ -16,7 +16,7 @@ AXIOM_PHASE = re.compile(r"compile|stage1|select|run(-\w+)?|full-suite")
 
 
 def phases(path):
-    """Milliseconds of the unfiltered run and of Axiom's steps (None if not measured), and whether Axiom fell back."""
+    """Milliseconds of the unfiltered run and of Axiomatic's steps (None if not measured), and whether Axiomatic fell back."""
     full, axiom = [], {}
     for line in path.read_text().splitlines() if path.is_file() else []:
         row = dict(field.split("=", 1) for field in line.split("\t") if "=" in field)
@@ -24,7 +24,7 @@ def phases(path):
             full.append(int(row["wallMs"]))
         elif AXIOM_PHASE.fullmatch(row.get("phase", "")):
             axiom[row["phase"]] = axiom.get(row["phase"], 0) + int(row["wallMs"])
-    # Compiling alone is no Axiom run
+    # Compiling alone is no Axiomatic run
     ran = "select" in axiom or "full-suite" in axiom
     return sum(full) if full else None, sum(axiom.values()) if ran else None, "full-suite" in axiom
 
@@ -72,14 +72,14 @@ def score(runs, explained, wanted):
     if open_misses:
         unmet.append(f"{len(open_misses)} missed failure(s) without an explanation")
     if not real:
-        unmet.append("no real failure yet, so nothing shows that Axiom would find one")
+        unmet.append("no real failure yet, so nothing shows that Axiomatic would find one")
     if missing or incomplete:
         unmet.append("some results are missing")
     if timed:
         full, axiom = [r["full"] for r in timed], [r["axiom"] for r in timed]
         medians = statistics.median(full), statistics.median(axiom)
         lines.append(f"time of {len(timed)} runs: full median {seconds(medians[0])}, p95 {seconds(p95(full))}; "
-                     f"Axiom median {seconds(medians[1])}, p95 {seconds(p95(axiom))}")
+                     f"Axiomatic median {seconds(medians[1])}, p95 {seconds(p95(axiom))}")
         if medians[1] >= medians[0]:
             unmet.append("the median time is not lower")
         if p95(axiom) > p95(full):
@@ -114,7 +114,7 @@ def main():
         print("  Pilot gate: " + ("NOT met: " + "; ".join(unmet) if unmet else "met"))
         met = met and not unmet
     print("The gate also asks for things this data cannot show: that the PRs are consecutive, that seeded failures were "
-          "found, and that a full run still works when you turn Axiom off.")
+          "found, and that a full run still works when you turn Axiomatic off.")
     return 0 if met else 1
 
 

@@ -85,7 +85,7 @@ function plot(values) {
     bar.textContent = "";
     bar.setAttribute("role", "img");
     bar.setAttribute("aria-label", "PR " + (1 + Math.floor(i / 2)) +
-      (i % 2 ? " with Axiom, " : " full suite, ") + time + " seconds");
+      (i % 2 ? " with Axiomatic, " : " full suite, ") + time + " seconds");
   });
   chart.classList.add("ready");
 }

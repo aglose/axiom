@@ -4,9 +4,9 @@ title: How It Works
 
 # How It Works
 
-Axiom uses a **3-stage witness-based pipeline** spanning pre-compile module planning, JVM bytecode and task-environment witnessing, and forked or Gradle-filtered test execution.
+Axiomatic uses a **3-stage witness-based pipeline** spanning pre-compile module planning, JVM bytecode and task-environment witnessing, and forked or Gradle-filtered test execution.
 
-[![Axiom architecture](architecture.svg)](architecture.svg)
+[![Axiomatic architecture](architecture.svg)](architecture.svg)
 
 ## Stage 1: Out-of-Band Pre-Compile Planner
 
@@ -19,13 +19,13 @@ Before invoking Gradle, `Stage1Selector` parses `settings.gradle(.kts)` and `bui
 
 ## Stage 2: Bytecode & Environment Witness Engine
 
-Axiom injects a zero-dependency bootstrap bridge (`axiom-boot.jar`) into the JVM Bootstrap ClassLoader and attaches a shaded ASM agent (`axiom-agent-all.jar`, relocating `org.objectweb.asm` → `dev.axiom.shadow.asm` to avoid classpath clashes).
+Axiomatic injects a zero-dependency bootstrap bridge (`axiom-boot.jar`) into the JVM Bootstrap ClassLoader and attaches a shaded ASM agent (`axiom-agent-all.jar`, relocating `org.objectweb.asm` → `dev.axiom.shadow.asm` to avoid classpath clashes).
 
 ### Automatic Test Framework Hooks
 - **JUnit 4 & Robolectric 4.x:** Automatically instruments `RunNotifier` (`fireTestStarted`, `fireTestFailure`, `fireTestFinished`) and hooks `InstrumentationConfiguration$Builder.build()` to call `doNotAcquirePackage("dev.axiom.")`. Skips synthetic `$$robo$$*` trampoline entry probes while scanning moved bodies for `R$*`, `PUTSTATIC`, and taints.
 - **JUnit 5 / JUnit Platform:** Registers a `TestExecutionListener` automatically via `META-INF/services`.
 - **TestNG, Spock and Kotest:** One witness per test class or spec, whose id is the class name. It covers shared fields, setup, data rows, inherited features and nested contexts, and it passes only if all of them passed. A change that affects one case selects the whole class. TestNG hands all classes of a JVM to one run, so each of them gets what the others ran too. Tests that overlap (`parallel`, concurrent specs) and specs with a skipped case always run.
-- **Unsupported engines:** Axiom does not select the tests of other engines, such as jqwik and Cucumber, leaves their tasks out of the manifest with a warning, and the filter script runs them in full.
+- **Unsupported engines:** Axiomatic does not select the tests of other engines, such as jqwik and Cucumber, leaves their tasks out of the manifest with a warning, and the filter script runs them in full.
 - **Multi-thread / Coroutine Capture:** `AxiomProbes` uses a JVM-wide probe array, capturing method and resource hits from spawned `Dispatchers.IO`, `Dispatchers.Default`, and executor threads.
 
 ### Values Computed Once, Read by Later Tests
@@ -37,7 +37,7 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 - **`by lazy`:** call sites of `kotlin.Lazy.getValue()` are bracketed. The first read records what the initializer ran, per lazy instance; a test that reads the value later gets it.
 - **Memoized statics:** a static field written outside a static initializer (a hand-written cache, a lazily created singleton, a fixture stored by `@BeforeAll`) is state one test leaves for the next. A test that reads it without writing it first inherits the whole witness of the test that wrote it.
 - **When it cannot be known:** tests that overlap on different threads of one JVM, a finish without a start, and readers of a class whose initializer was still running when a test ended are marked `[UNSEALED]` and never skipped.
-- **Code a method creates without running it:** a lambda, a coroutine body, a local or anonymous class, a method reference. When it runs is up to whoever holds it, and that can be after the test ended. A test that ran the method depends on that code too (`axiom snapshot` adds it, transitively, from the class files' `EnclosingMethod` and `invokedynamic` method handles).
+- **Code a method creates without running it:** a lambda, a coroutine body, a local or anonymous class, a method reference. When it runs is up to whoever holds it, and that can be after the test ended. A test that ran the method depends on that code too (`axiomatic snapshot` adds it, transitively, from the class files' `EnclosingMethod` and `invokedynamic` method handles).
 - **Classes that were loaded but ran no code:** a JSON mapper or a validator reads the fields and annotations of a class by reflection. A test gets `H:<class>` of every repository class that was loaded while it ran, and of those its code names as `Type.class`. Loading a test class only to look for tests in it does not count, nor does a class nested in it, except for the tests of that class.
 - **Anything else a JVM can hold:** a map a singleton holds, a library's cache, a system property. By default (`-Daxiom.isolation=class`) the capture starts a new JVM every few test classes (4, or `-Daxiom.classesPerJvm`), and every witness also holds everything that ran earlier in that JVM: fixtures, earlier tests and earlier classes. That captures additional dependencies at the price of more tests selected; with one class per JVM fewer are, and the capture takes longer. `-Daxiom.isolation=jvm` keeps the build's forking and only what the points above follow.
 
@@ -58,7 +58,7 @@ Tests share a worker JVM, so a value computed once is read by every later test w
 
 ### Exact lookups, and taints for what cannot be tracked (`[UNSEALED]`)
 
-Some code reaches things by name at run time instead of calling them. Where Axiom can capture the name, the test gets an exact dependency and is skipped until that thing changes:
+Some code reaches things by name at run time instead of calling them. Where Axiomatic can capture the name, the test gets an exact dependency and is skipped until that thing changes:
 
 | Call in application, test or library bytecode | Recorded as | Re-evaluated at `select` |
 |---|---|---|
@@ -70,19 +70,19 @@ Some code reaches things by name at run time instead of calling them. Where Axio
 | `Files.walk` | `TREE:<repo path>` | An entry in the directory or in any directory below it is added, removed or renamed. |
 | `ServiceLoader.load(service)` / `load(service, loader)` | `RES:META-INF/services/<service>` and `SVC:<service>` | A hand-written registration file for the service changes, appears or disappears, or the set of repository classes registered for it changes in any `META-INF/services/<service>` file, source or build output (so a registration generated by an annotation processor counts). Providers from libraries are trusted like any library code; a provider's own code is covered by its `M:`/`H:` atoms once it is instantiated. |
 
-`axiom snapshot` settles each lookup against the repository. An observed lookup that Axiom flags as untrackable keeps its test `sealed=false`, and such a test is **never skipped**:
+`axiomatic snapshot` settles each lookup against the repository. An observed lookup that Axiomatic flags as untrackable keeps its test `sealed=false`, and such a test is **never skipped**:
 
 - a file outside the repository, other than `/etc/*`, `/proc/version` and `/proc/cmdline`, whose content is compared between the capture, the snapshot and the PR; or under a build output directory: `build`, or `target` beside a `pom.xml` (`FILE_OUTSIDE_REPO`, `FILE_IN_BUILD_DIR`);
-- a listing by your own code of a build output directory (`DIRECTORY_IN_BUILD_DIR`), or of a directory that Axiom does not compare, such as one with more than 10,000 entries (`DIRECTORY_NOT_TRACKED`);
+- a listing by your own code of a build output directory (`DIRECTORY_IN_BUILD_DIR`), or of a directory that Axiomatic does not compare, such as one with more than 10,000 entries (`DIRECTORY_NOT_TRACKED`);
 - `Files.find`, `Files.walkFileTree`, or opening a jar, zip or class file as a file (`ARCHIVE_ENUMERATION`), and asking whether a file in the repository is executable (`FILESYSTEM_METADATA`);
-- a class that Axiom could not add its probes to, for example because a method is too large (`TRANSFORM_FAILED`, with the name of the class). Every test that runs later in the same JVM is then unsealed;
+- a class that Axiomatic could not add its probes to, for example because a method is too large (`TRANSFORM_FAILED`, with the name of the class). Every test that runs later in the same JVM is then unsealed;
 - a classpath resource that exists only as build output, with no byte-identical source file: generated, or rewritten by resource filtering (`RESOURCE_HAS_NO_SOURCE_FILE`);
 - a service registration file that was generated when the test ran, for example by `@AutoService` (`SERVICE_FILE_GENERATED`);
-- a resource that was not found (`CLASSPATH_RESOURCE_LOOKUP`), unless the snapshot has a manifest, the lookup went through the JVM's own class loader, the test JVM had exactly the classpath that the manifest lists, and the name is a file name with a dot in it, no directory and no class. These also keep the test unsealed: a JVM option that adds places to look or that Axiom does not know (`-Xbootclasspath/a`, `--patch-module`, `--module-path`), also from an `@file` or `JAVA_TOOL_OPTIONS`; a Java agent other than Axiom's, JaCoCo's or a downloaded one without options that the task names, such as Mockito's; a `Class-Path` in a jar that leads off the classpath; and a link to a directory inside a classpath directory. Other class loaders can look anywhere, among them Robolectric's sandbox (the optional locale data that Android's own ICU looks for is tracked there);
+- a resource that was not found (`CLASSPATH_RESOURCE_LOOKUP`), unless the snapshot has a manifest, the lookup went through the JVM's own class loader, the test JVM had exactly the classpath that the manifest lists, and the name is a file name with a dot in it, no directory and no class. These also keep the test unsealed: a JVM option that adds places to look or that Axiomatic does not know (`-Xbootclasspath/a`, `--patch-module`, `--module-path`), also from an `@file` or `JAVA_TOOL_OPTIONS`; a Java agent other than Axiomatic's, JaCoCo's or a downloaded one without options that the task names, such as Mockito's; a `Class-Path` in a jar that leads off the classpath; and a link to a directory inside a classpath directory. Other class loaders can look anywhere, among them Robolectric's sandbox (the optional locale data that Android's own ICU looks for is tracked there);
 - a call shape whose argument cannot be captured (`CLASSPATH_RESOURCE_LOOKUP`, `REFLECTION_CLASS_FOR_NAME`, `FILESYSTEM_READ`);
 - `ServiceLoader.load(ModuleLayer, ...)` (`REFLECTION_SERVICE_LOADER`) and `System.getenv` (`ENV_VAR_LOOKUP`), always.
 
-A dynamic proxy records its interfaces and their annotations. Scratch files under the JVM's temporary directory are not dependencies, unless the checkout itself is there. Keep external services and cross-process state on full runs. `axiom snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
+A dynamic proxy records its interfaces and their annotations. Scratch files under the JVM's temporary directory are not dependencies, unless the checkout itself is there. Keep external services and cross-process state on full runs. `axiomatic snapshot` prints how many tests are unsealed, the reasons, and the call sites that unseal the most tests; `--unsealed-out <file.tsv>` writes the full list.
 
 Any previously failed test (`PREVIOUSLY_FAILED`) or zero-atom test (`EMPTY_WITNESS`) is likewise never skipped.
 
@@ -98,15 +98,15 @@ Because instrumentation only hooks a finite set of JDK/Kotlin APIs and tracks in
 
 ## Stage 3: Forked Worker Runner, Local Daemon, or Gradle Filter
 
-Gradle `Test` tasks add daemon coordination and task-startup overhead even when only a few tests are selected. Axiom offers three ways to run selected tests:
+Gradle `Test` tasks add daemon coordination and task-startup overhead even when only a few tests are selected. Axiomatic offers three ways to run selected tests:
 
-- **`axiom run` (`AxiomRunner`):** Executes JUnit 4 (including Robolectric 4.x and JUnit 3) and JUnit 5 / JUnit Platform tests (including ArchUnit `@ArchTest` fields and `[engine:...]` unique IDs) directly from `classpaths.tsv`:
+- **`axiomatic run` (`AxiomRunner`):** Executes JUnit 4 (including Robolectric 4.x and JUnit 3) and JUnit 5 / JUnit Platform tests (including ArchUnit `@ArchTest` fields and `[engine:...]` unique IDs) directly from `classpaths.tsv`:
   - **Worker JVMs launched like Gradle's:** one worker per `Test` task, started in the task's working directory with its classpath as the application class path, its system properties and JVM arguments, and hash-verified environment overrides from the owner-only `0600` `<manifest>.env` sidecar.
   - **LPT (Longest Processing Time) class-batch sharding** balances workers using recorded `duration_us` witnesses.
   - **Memory-aware:** workers are sized from available memory (and cgroup limits on Linux), and paused or preempted under memory pressure. Heavy classes (such as ArchUnit) run on a dedicated heavy heap.
   - **Order-dependent retries:** classes that fail after other classes in the same JVM are retried alone before counting as failed.
   - **Reports:** console logs, JUnit XML (`--junit-xml`), and TSV and metrics files (`--reconcile-out`, `--metrics-out`). There is no HTML report and no coverage.
   - **Inherited `@Nested` tests:** a selected `Contract$Shared#one` runs once in every concrete test class of the task that inherits it, as in Gradle. All of these runs have the same id, so the result fails if one of them fails.
-  - **Limits:** `axiom run` does not run TestNG, and does not enforce Gradle `Test.include`, `TestFilter` include/exclude patterns, JUnit 4 categories, or closure `Spec`s (only `Test.exclude` and JUnit Platform tag/engine filters).
-- **`axiom daemon` / `axiom daemon-run` (`AxiomDaemon`):** Keeps per-task class loaders warm in-process on localhost for fast local edit-test loops on pure-JVM modules (measured at ~87 ms for 3 tests on HomeSafe; uses the daemon's own working directory and JVM arguments, so prefer `axiom run` in CI).
+  - **Limits:** `axiomatic run` does not run TestNG, and does not enforce Gradle `Test.include`, `TestFilter` include/exclude patterns, JUnit 4 categories, or closure `Spec`s (only `Test.exclude` and JUnit Platform tag/engine filters).
+- **`axiomatic daemon` / `axiomatic daemon-run` (`AxiomDaemon`):** Keeps per-task class loaders warm for local runs of pure JVM tests. The daemon uses its own working directory and JVM arguments, so prefer `axiomatic run` in CI.
 - **Gradle-native filtering (`axiom-filter.init.gradle.kts`):** Runs selected tests inside Gradle's own `Test` tasks (`--gradle-filter-out` / `--gradle-tasks-out`) when you need HTML reports, coverage, TestNG, or Gradle's own test filters and listeners.
