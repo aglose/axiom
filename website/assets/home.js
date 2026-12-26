@@ -110,3 +110,38 @@ const scenarios = [
 bindSwitch("#queue .switch", index => {
   [title.textContent, reason.textContent] = scenarios[index];
 });
+
+// All proposals are readable in order without JavaScript.
+const route = document.querySelector(".route");
+const stops = [...route.querySelectorAll('[role="tab"]')];
+const panels = stops.map(stop => document.getElementById(stop.getAttribute("aria-controls")));
+function showStop(index) {
+  route.style.setProperty("--position", (index + .5) * 100 / stops.length + "%");
+  stops.forEach((stop, i) => {
+    stop.setAttribute("aria-selected", i === index);
+    stop.tabIndex = i === index ? 0 : -1;
+    panels[i].hidden = i !== index;
+  });
+}
+stops.forEach((stop, index) => {
+  panels[index].setAttribute("role", "tabpanel");
+  panels[index].setAttribute("aria-labelledby", stop.id);
+  panels[index].tabIndex = 0;
+  stop.addEventListener("click", () => showStop(index));
+  stop.addEventListener("keydown", event => {
+    const keys = {
+      ArrowRight: (index + 1) % stops.length,
+      ArrowLeft: (index + stops.length - 1) % stops.length,
+      Home: 0,
+      End: stops.length - 1,
+    };
+    if (!Object.hasOwn(keys, event.key)) return;
+    event.preventDefault();
+    const next = keys[event.key];
+    showStop(next);
+    stops[next].focus();
+  });
+});
+const plan = new URLSearchParams(location.search).get("plan");
+showStop(Math.max(0, stops.findIndex(stop => stop.id === "stop-" + plan)));
+route.hidden = false;

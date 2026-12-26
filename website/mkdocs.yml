@@ -105,6 +105,6 @@ nav:
       - 'Benchmarks': benchmarks.md
   - 'Reference':
       - 'CLI & Init Scripts': cli-reference.md
-      - 'Roadmap': roadmap.md
       - 'Changelog': changelog.md
       - 'Releases ↗': https://github.com/aglose/axiom/releases
+  - 'Roadmap': './#roadmap'

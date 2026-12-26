@@ -6,7 +6,7 @@
 
 **Axiom selects and runs affected JVM tests for Kotlin, Java and Android on Gradle.** It records the methods, files and resources each test uses, then compares that recording with your next build. It’s free under [Apache 2.0](LICENSE), including for private projects.
 
-[**Explore Axiom**](https://axiom-ci.web.app/) · [Quick start](https://axiom-ci.web.app/quickstart/) · [Roadmap](https://axiom-ci.web.app/roadmap/) · [Changelog](https://axiom-ci.web.app/changelog/)
+[**Explore Axiom**](https://axiom-ci.web.app/) · [Quick start](https://axiom-ci.web.app/quickstart/) · [Roadmap](https://axiom-ci.web.app/#roadmap) · [Changelog](https://axiom-ci.web.app/changelog/)
 
 ## Measurements
 

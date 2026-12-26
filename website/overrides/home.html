@@ -23,7 +23,7 @@
         <a href="#features">Features</a>
         <a href="#queue">Merge queue</a>
         <a href="#comparison">Compare</a>
-        <a href="roadmap/">Roadmap</a>
+        <a href="#roadmap">Roadmap</a>
         <a href="quickstart/">Docs</a>
       </nav>
       <a class="github" href="{{ config.repo_url }}">
@@ -33,7 +33,10 @@
       </a>
     </div>
   </header>
-  <main id="main">{{ page.content | safe }}</main>
+  <main id="main">
+    {{ page.content | safe }}
+    {% include "roadmap.html" %}
+  </main>
   <footer class="wrap">
     <a class="brand" href="#top"><img src="site-assets/logo.svg" width="30" height="27" alt="">Axiom</a>
     <a href="quickstart/">Quick start</a>

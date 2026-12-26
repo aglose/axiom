@@ -135,9 +135,3 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
   </table>
   <small>Our <a href="#benchmarks">benchmarks</a> compare Axiom with full Gradle runs. We haven’t timed Axiom and Develocity PTS head to head.</small>
 </section>
-
-<section class="wrap block" id="roadmap">
-  <h2>What’s next for Axiom?</h2>
-  <p>Explore plans for a live merge queue pilot, faster Gradle builds and new Greenlight rules for spotting hidden test inputs.</p>
-  <a class="primary" href="roadmap/">View roadmap</a>
-</section>

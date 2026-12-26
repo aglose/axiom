@@ -181,9 +181,6 @@ small { display: block; font-size: .9rem; color: #aeb0ca }
 #comparison :is(td, th):nth-child(2) { background: #b19bff0a }
 #comparison thead { font-size: 1.1rem }
 #comparison code { font-size: .95em }
-#roadmap { text-align: center; background: radial-gradient(ellipse at 50% 115%, #36296066, transparent 67%) }
-#roadmap p { max-width: 35em; margin: 1.5rem auto 2rem }
-#roadmap .primary { margin-inline: auto }
 footer { padding: 2.5rem 0; gap: 2rem; flex-wrap: wrap; border-top: 1px solid var(--line) }
 footer .brand { font-size: 1.35rem; margin-right: auto }
 @media (prefers-reduced-motion: no-preference) {
@@ -297,4 +294,161 @@ footer .brand { font-size: 1.35rem; margin-right: auto }
   .github .stroke { display: none }
   .github, #menu { padding-inline: .55rem }
   .bar { gap: .5rem }
+}
+
+/* The five stops sit on the same track at every width. */
+#roadmap {
+  min-height: calc(100svh - var(--head));
+  border-top: 1px solid var(--line);
+  padding-bottom: clamp(3rem, 6vw, 6rem);
+}
+.station {
+  display: grid;
+  align-items: center;
+  min-height: clamp(268px, 21.25vw, 384px);
+  padding: 2rem 0 3.5rem;
+  background: url(station.png) center bottom / max(100%, 1260px) auto no-repeat;
+  image-rendering: pixelated;
+}
+.station h2 { font-size: clamp(3.25rem, 4.8vw, 4.5rem); letter-spacing: -.05em }
+.station p { max-width: min(25em, 38vw); margin: .75rem 0 0; color: #d6d5eb }
+.route {
+  --position: 10%;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  position: relative;
+  background: linear-gradient(to right, transparent, #4f4776 10% 90%, transparent) no-repeat 0 0 / 100% 2px;
+}
+.route::before, .route::after { content: ""; position: absolute; pointer-events: none }
+.route::before {
+  height: 2px;
+  width: var(--position);
+  background: linear-gradient(90deg, transparent, #916bff 12%, #e2b7ff);
+}
+.route::after {
+  bottom: 100%;
+  left: var(--position);
+  transform: translateX(-50%);
+  width: min(19%, 9.5rem);
+  aspect-ratio: 102 / 20;
+  background: url(shuttle.png) center / contain no-repeat;
+  image-rendering: pixelated;
+}
+.route button span:last-child { display: none }
+.route button {
+  min-height: 48px;
+  position: relative;
+  color: var(--muted);
+  padding: 1.5rem 0 .75rem;
+  font-weight: 700;
+}
+.route button::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 1px;
+  transform: translate(-50%, -50%);
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid #79769f;
+  background: var(--night);
+}
+.route button:hover { color: white }
+.route button:hover::before { border-color: white }
+.route button[aria-selected=true] { color: var(--iris) }
+.route button[aria-selected=true]::before {
+  background: #fcf0ff;
+  border-color: #cbb7ff;
+  box-shadow: 0 0 0 4px #ad94ff40, 0 0 16px 4px #a284ff88;
+}
+.plan {
+  display: grid;
+  grid-template-columns: minmax(0, 40fr) minmax(0, 54fr);
+  gap: 6%;
+  align-items: start;
+  margin-top: clamp(2rem, 3.3vw, 3rem);
+  overflow-wrap: anywhere;
+}
+.plan h3 { font-size: clamp(2rem, 2.65vw, 2.7rem); line-height: 1.14; margin-top: .55em; text-wrap: balance }
+.stage { display: inline-flex; align-items: center; gap: .65em; font-size: .9rem; color: var(--peach); font-weight: 700 }
+.stage::before { content: ""; width: .57em; height: .57em; background: currentColor; border-radius: 50%; box-shadow: 0 0 12px #ff9b73aa }
+.plan > div:last-child {
+  padding: clamp(1.2rem, 2.2vw, 2rem);
+  background: linear-gradient(125deg, #191931, #101123);
+  border: 1px solid #33334e;
+  border-radius: 18px;
+}
+.plan h4 { margin: 0 0 .85rem; font-size: 1.15rem; letter-spacing: -.02em; line-height: 1.35 }
+.plan dl { margin: 0 }
+.plan dl div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: .8rem 0;
+  gap: 1rem;
+  font-size: .92rem;
+  color: var(--muted);
+}
+.plan dl div + div { border-top: 1px solid var(--line) }
+.plan dd { margin: 0; white-space: nowrap; color: var(--iris); font-weight: 700 }
+.decisions div:first-child dd { color: #8ce5c5 }
+.decisions div:last-child dd { color: var(--peach) }
+.plan details { margin: 0; padding: .85rem 0 }
+.plan details:last-child { padding-bottom: 0 }
+.plan summary { font-size: .96rem }
+.plan details p { margin: .75rem 0 .25rem; font-size: .94rem }
+.time-bar {
+  margin: 1.75rem 0 .55rem;
+  height: 1rem;
+  display: grid;
+  grid-template-columns: 488fr 197fr;
+  gap: 4px;
+}
+.time-bar::before, .time-bar::after { content: ""; border-radius: 4px; background: var(--iris) }
+.time-bar::after { background: var(--peach) }
+.times div:last-child dd { color: var(--peach) }
+.trace { padding-left: 1.6rem; color: var(--muted); margin: 1rem 0 }
+.trace li { padding: .5rem 0 .5rem .35rem }
+.trace li::marker, .trace code { color: var(--iris) }
+@media (prefers-reduced-motion: no-preference) {
+  .route::before { transition: width .52s cubic-bezier(.38,0,.22,1) }
+  .route::after { transition: left .52s cubic-bezier(.38,0,.22,1) }
+  .route button, .route button::before { transition: color .2s, background-color .2s, box-shadow .2s }
+  .route:focus-within ~ .plan[role=tabpanel] { animation: arrive .28s ease-out }
+  @keyframes arrive { from { opacity: .25; transform: translateY(6px) } }
+}
+@media (min-width: 1800px) {
+  .station {
+    background-size: 1800px auto;
+    mask-image: linear-gradient(90deg, transparent calc(50% - 900px), black calc(50% - 780px) calc(50% + 780px), transparent calc(50% + 900px));
+  }
+}
+@media (max-width: 1020px) {
+  .station {
+    background-image: linear-gradient(90deg, var(--night), #090b1ab8 38%, transparent 60%), url(station.png);
+    background-size: cover, 1260px auto;
+    background-position: 55% bottom;
+  }
+  .plan { gap: 4%; grid-template-columns: minmax(0, 38fr) minmax(0, 58fr) }
+}
+@media (max-width: 820px) {
+  .station {
+    background-size: cover, 1020px auto;
+    background-position: 65% bottom;
+    padding: 1.5rem 0 6rem;
+  }
+  .station p { font-size: 1rem; max-width: 39vw }
+  .route button { font-size: .9rem }
+  .plan { grid-template-columns: 1fr; gap: 1.6rem; margin-top: 1.5rem }
+}
+@media (max-width: 640px) {
+  .station { background-image: url(station.png); background-size: 800px auto; background-position: 94% bottom; padding: 2.25rem 0 10.5rem }
+  .station h2 { font-size: 2.75rem }
+  .station p { max-width: 27em }
+  .route { width: 110%; margin-left: -5% }
+  .route button { font-size: clamp(.76rem, 3.2vw, .86rem); padding: 1.3rem .1rem .5rem }
+  .plan .decisions div { flex-direction: column; align-items: start; gap: .18rem }
+  .route button span:first-child { display: none }
+  .route button span:last-child { display: inline }
 }
