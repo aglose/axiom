@@ -1,107 +1,119 @@
 ---
 title: Axiom
-hide:
-  - navigation
-  - toc
+template: home.html
+description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, see how Axiom validates merge queue results, and try it alongside your full suite.
 ---
 
-<div class="hero" markdown>
-<div markdown>
+<section class="hero">
+  <div class="wrap">
+    <a class="release" href="changelog/"><span>v@VERSION@</span> What’s new <svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a>
+    <h1>Run fewer tests.<br>Ship faster.</h1>
+    <p>Axiom records what each JVM test uses, then reruns the tests your change can affect. Use it with Gradle on Kotlin, Java and Android projects.</p>
+    <div class="actions">
+      <a class="primary" href="quickstart/">Get started <svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      <div class="install">
+        <code>brew install aglose/tap/axiom</code>
+        <button id="copy" hidden aria-label="Copy install command"><svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg></button>
+        <span role="status"></span>
+      </div>
+    </div>
+  </div>
+</section>
 
-# Select JVM tests for your Gradle build
+<section class="wrap split" id="benchmarks">
+  <div>
+    <h2 aria-live="polite"><span id="saving">66–86%</span> less <span id="phase">CI</span> time.</h2>
+    <p id="context">Six replayed pull requests on Element X Android, with 4,895 recorded tests. Each job includes a cold Gradle start, compilation and export.</p>
+    <a class="more" href="benchmarks/#six-merged-pull-requests">Explore the benchmarks</a>
+  </div>
+  <div class="figure">
+    <div class="figure-top">
+      <div class="legend"><span>Full suite</span><span>Axiom</span></div>
+      <div class="switch" role="group" aria-label="Time comparison" hidden>
+        <button aria-pressed="true">Whole job</button>
+        <button aria-pressed="false">Select + run</button>
+      </div>
+    </div>
+    <div class="chart" aria-label="Elapsed seconds by pull request" role="group">
+      <div><b>332</b><b>72</b><span>PR 1</span></div>
+      <div><b>375</b><b>93</b><span>PR 2</span></div>
+      <div><b>455</b><b>155</b><span>PR 3</span></div>
+      <div><b>495</b><b>157</b><span>PR 4</span></div>
+      <div><b>529</b><b>134</b><span>PR 5</span></div>
+      <div><b>544</b><b>74</b><span>PR 6</span></div>
+    </div>
+  </div>
+</section>
 
-<p class="lead">Axiom records the methods and resources your tests use, then selects tests to rerun after a change. Try it on Kotlin, Java, or Android projects with JUnit and Robolectric. Start alongside a full Gradle run to check for missed dependencies.</p>
+<section class="wrap block" id="features">
+  <h2>From a code change to a test run</h2>
+  <div class="features">
+    <div>
+      <svg class="stroke" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9v14m0-7h12q7 0 7-7m-7 7q7 0 7 7"/><circle cx="6" cy="6" r="3"/><circle cx="6" cy="26" r="3"/><circle cx="25" cy="6" r="3"/><circle cx="25" cy="26" r="3"/></svg>
+      <h3>Trace each test</h3>
+      <p>Attach a Gradle init script without editing your build. One full run records methods, files and resources down to individual Android string keys.</p>
+      <a class="more" href="how-it-works/">How recording works</a>
+    </div>
+    <div>
+      <svg class="stroke" viewBox="0 0 32 32" aria-hidden="true"><path d="m19 2-15 17h10l-1 11 15-18H18z"/></svg>
+      <h3>Run the affected tests</h3>
+      <p>Compare the compiled build with the recording. Run selected tests in Gradle, use forked JVMs in CI or keep a warm daemon for local edits.</p>
+      <a class="more" href="cli-reference/">Choose a runner</a>
+    </div>
+    <div>
+      <svg class="stroke" viewBox="0 0 32 32" aria-hidden="true"><path d="m16 2 12 5v8q0 10-12 15Q4 25 4 15V7zM10 16l4 4 8-9"/></svg>
+      <h3>Check for missed failures</h3>
+      <p>Start in shadow mode. Compare decisions with your full Gradle job using <code>axiom verify</code>. Keep a full run on main or nightly to catch missed dependencies.</p>
+      <a class="more" href="soundness/">See selection limits</a>
+    </div>
+  </div>
+  <details>
+    <summary>Which test frameworks work with Axiom?</summary>
+    <p>JUnit 4, JUnit 5 and Robolectric support individual test selection. Axiom selects TestNG, Spock and Kotest by class. Use the Gradle filter for TestNG, HTML reports or coverage. It runs unsupported engines such as jqwik and Cucumber in full.</p>
+    <a class="more" href="ci-and-merge-queue/#compatibility-and-rollout">Check compatibility</a>
+  </details>
+  <details>
+    <summary>When does Axiom run extra tests?</summary>
+    <p>New tests, earlier failures and tests flagged for untracked inputs run again. Changes to shared code can select most of a suite. For a tiny suite, selection can cost more than it saves.</p>
+    <p>Some inputs can escape detection entirely, including external services and state shared between processes. Run those suites in full.</p>
+    <a class="more" href="soundness/#2-207-change-audit-on-element-x-android">Read the Android failure audit</a>
+  </details>
+</section>
 
-```bash
-brew install aglose/tap/axiom
-axiom replay --repo . --commits 50
-```
+<section class="wrap split" id="queue">
+  <div>
+    <h2>Validate the merge queue.</h2>
+    <p>A passing test on one PR can fail when two changes meet. Axiom checks what the test ran against changes from every other queued PR and from main.</p>
+    <p>Configure the GitHub Action to verify signed results and compile the merge. It runs the remaining tests, or the full suite if evidence is missing or rejected.</p>
+    <a class="more" href="ci-and-merge-queue/#phase-3-merge-queue-checks-axiom-merge-check">Set up merge checks</a>
+  </div>
+  <div class="example">
+    <h3>Can we reuse this result?</h3>
+    <p>In PR 1, <code>PriceTest</code> passed using <code>RateTable</code>. What happens when PR 2 joins the queue?</p>
+    <div class="switch" role="group" aria-label="Merge queue scenario" hidden>
+      <button aria-pressed="true">Unrelated edit</button>
+      <button aria-pressed="false">Shared code</button>
+      <button aria-pressed="false">Missing proof</button>
+    </div>
+    <div class="outcome" aria-live="polite">
+      <strong>Reuse the result</strong>
+      <p>PR 2 edits an unrelated icon. The recorded inputs to PriceTest are unchanged, and its signed result checks out.</p>
+    </div>
+    <small>Illustration only. The workflow example has been tested with a simulated queue. Keep an unfiltered job required during rollout.</small>
+  </div>
+</section>
 
-[Quick start](quickstart.md){ .md-button .md-button--primary }
-[Selection model & limits](soundness.md){ .md-button }
-[Benchmarks](benchmarks.md){ .md-button }
+<section class="wrap split" id="comparison">
+  <h2>How does Axiom differ from Develocity PTS?</h2>
+  <div>
+    <p>Develocity Predictive Test Selection (PTS) offers two <a href="https://docs.gradle.com/downloads/gradle-plugin-javadoc/4.4.3/com/gradle/develocity/agent/gradle/test/PredictiveTestSelectionMode.html">Gradle modes</a>. One predicts which test classes are relevant. The other runs classes without a previous successful or flaky outcome for the same inputs.</p>
+    <p>Axiom can select individual JUnit tests from one local recording. Its <code>merge-check</code> workflow also checks signed PR results against changes across a merge group. The PTS modes don’t describe that validation.</p>
+    <small>We haven’t benchmarked the two tools head to head.</small>
+  </div>
+</section>
 
-<p class="hero-release">Release <a href="https://github.com/aglose/axiom/releases/tag/v@VERSION@">v@VERSION@</a> · <a href="changelog/">Changelog</a> · <a href="https://github.com/aglose/axiom">GitHub</a></p>
-
-</div>
-</div>
-
-<div class="stat-strip">
-<div class="stat-card">
-<div class="stat-value">66–86%</div>
-<div class="stat-label">Less PR time</div>
-<div class="stat-note">Six Element X Android PRs replayed on #47 with cold Gradle</div>
-</div>
-<div class="stat-card">
-<div class="stat-value">76%</div>
-<div class="stat-label">Less nightly capture time</div>
-<div class="stat-note">Element X Android capture, snapshot, and pack: 1,603 s → 387 s (v0.11.0)</div>
-</div>
-<div class="stat-card">
-<div class="stat-value">0 / 6,820</div>
-<div class="stat-label">Missed in Element X audit</div>
-<div class="stat-note">207 changes tested together in seven rounds on #47</div>
-</div>
-<div class="stat-card">
-<div class="stat-value">34.2×</div>
-<div class="stat-label">Smaller witness store</div>
-<div class="stat-note">4.23 MB .axb binary store on HomeSafe (159,255 atoms, 3,679 tests)</div>
-</div>
-</div>
-
-## Why Axiom
-
-<div class="grid cards" markdown>
-
--   **Bytecode, resource, and task witnesses**
-
-    Records method (`M:`), class hierarchy + `<clinit>` (`H:`), per-key XML resource (`R:`), manifest/asset (`ENV:`), task classpath/launch (`TASK:`), and test declaration (`TDECL:`/`TMEM:`) atoms per test — deterministic selection from what each test actually ran.
-
-    [How it works →](how-it-works.md)
-
--   **Zero build-file changes**
-
-    Attach stateless Gradle init scripts via `-I "$(axiom path shadow-init)"`. Works with Gradle Configuration Cache and Isolated Projects across JUnit 4, JUnit 5, Robolectric 4.x, TestNG, Spock and Kotest test tasks. [Maven](maven.md) support is experimental.
-
-    [Quick start →](quickstart.md)
-
--   **Plan work across composite builds**
-
-    Stage-1 out-of-band planning parses single-root and rootless multi-composite `includeBuild` graphs in milliseconds — skipping 74.7% of modules on `duckduckgo/Android` (206 modules) in commit replay, with `--graph` support for binary convention plugins.
-
-    [Benchmarks →](benchmarks.md)
-
--   **Flexible execution (`AxiomRunner` or Gradle)**
-
-    Run selected JUnit 4/5 and Robolectric tests directly in memory-aware forked workers (`axiom run`), a warm local daemon (`axiom daemon`), or inside Gradle via `axiom-filter.init.gradle.kts` when you need HTML reports, coverage, TestNG or Gradle's test filters.
-
-    [CLI reference →](cli-reference.md)
-
--   **Conservative `[UNSEALED]` fallbacks**
-
-    Tracks supported file reads, classpath resource lookups, `Class.forName`, `ClassLoader.loadClass`, and `ServiceLoader` calls as exact dependencies; some observed calls, including `System.getenv`, mark a test `[UNSEALED]` for rerun. Other calls may escape detection.
-
-    [Selection model & limits →](soundness.md)
-
--   **Shadow Mode & independent full-suite safety net**
-
-    Evaluate Axiom's skip decisions against your existing full-suite CI runs with `axiom verify` before enabling PR selection, and keep an independent full-suite job on `main` or nightly to catch unmodeled dependencies and refresh baselines.
-
-    [CI & Merge Queue →](ci-and-merge-queue.md)
-
-</div>
-
-## Scope and trade-offs
-
-| Area | What Axiom does | Important limits |
-|---|---|---|
-| **Test frameworks** | Hooks JUnit 4 (including Robolectric 4.x) and JUnit 5 / JUnit Platform; `axiom run` runs JUnit 4/5, Robolectric, and ArchUnit `@ArchTest` fields. TestNG, Spock and Kotest are selected by class | `axiom run` does not run TestNG: use the Gradle filter script. Other engines (jqwik, Cucumber) run in full |
-| **Task filters & reports** | `axiom run` honors `Test.exclude` and JUnit Platform tag/engine filters; writes console logs, JUnit XML (`--junit-xml`), `--reconcile-out` TSV, and `--metrics-out` | Does not enforce Gradle `Test.include`, `TestFilter`, JUnit 4 categories, closure `Spec`s, and writes no HTML or coverage reports — use Gradle + `axiom-filter.init.gradle.kts` when needed |
-| **Risk of missed changes** | Tracks bytecode, `<clinit>`, `by lazy`, static writes, per-key XML resources, task classpaths, and hooked file/reflection/service lookups; flags some unresolved lookups | Unmodeled file APIs, files read by a child process, external state (DB, network, `java.io.tmpdir`, clocks), and untaken timing branches can still be missed |
-| **Recommended CI rollout** | Validate with `axiom verify` in Shadow Mode alongside full CI runs before gating PRs | Keep an independent full-suite Gradle job on `main` / nightly (and merge queue if desired) even after enabling PR selection |
-
-## Architecture
-
-[![Axiom architecture](architecture.svg)](how-it-works.md)
-
-Read [How it works](how-it-works.md) for the technical design, [Selection model & limits](soundness.md) for the empirical audits and known boundaries, or [CLI reference](cli-reference.md) for every command.
+<section class="wrap block" id="roadmap">
+  <h2>What’s next for Axiom?</h2>
+  <p>Explore plans for a live merge queue pilot, faster Gradle builds and new Greenlight rules for spotting hidden test inputs.</p>
+  <a class="primary" href="roadmap/">View roadmap</a>
+</section>

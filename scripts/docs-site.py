@@ -41,6 +41,8 @@ def assemble():
         shutil.rmtree(WORK)
     os.makedirs(docs_dst, exist_ok=True)
 
+    shutil.copytree(os.path.join(ROOT, "website", "overrides"), os.path.join(WORK, "overrides"))
+
     # Copy shared site assets
     shutil.copytree(
         os.path.join(ROOT, "website", "assets"),
