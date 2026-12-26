@@ -908,7 +908,7 @@ public final class AxiomMain {
         } else if (hasManifest) {
             System.err.println(
                     "[axiom] WARNING: --manifest was provided, but golden store has no TASK: atoms (captured without --manifest). "
-                            + "Re-run `axiom snapshot --manifest <classpaths.tsv>` to track build-logic and classpath changes.");
+                            + "Re-run `axiomatic snapshot --manifest <classpaths.tsv>` to track build-logic and classpath changes.");
         }
 
         // Phase 6: Atom diff (changed: another hash than in the baseline, gone since, or new)
@@ -1075,7 +1075,7 @@ public final class AxiomMain {
             System.err.println("[axiom] WARNING: " + (neverRecorded.startsWith(AxiomCanonicalHasher.SCANNED_PREFIX)
                     ? neverRecorded.substring(AxiomCanonicalHasher.SCANNED_PREFIX.length())
                             + " became or no longer is an extension or a configuration that Kotest applies to every spec"
-                    : neverRecorded + " changed. Axiom does not record classes of this package"
+                    : neverRecorded + " changed. Axiomatic does not record classes of this package"
                             + " (test frameworks, logging, Kotlin and the JDK), so it cannot tell which tests use it")
                     + ": every test is selected.");
             for (String tid : indexedGolden != null ? List.of(indexedGolden.testIds) : golden.tests.keySet()) {
@@ -1278,7 +1278,7 @@ public final class AxiomMain {
         if (!TaskEnvironments.hasTaskAtoms(atoms)) {
             throw new IOException("The manifest has tasks with TestNG, Spock or Kotest tests, but the baseline was made without"
                     + " a manifest and cannot tell which of their classes are new. Capture again and run"
-                    + " 'axiom snapshot --manifest'.");
+                    + " 'axiomatic snapshot --manifest'.");
         }
     }
 
@@ -2547,7 +2547,7 @@ public final class AxiomMain {
                 // Robolectric start-up) however few tests it runs, so say how many the floor adds.
                 System.out.printf(
                         "[axiom] Gradle filter: %d test task(s) will run; %d of them only for the %d always-run test(s)"
-                                + " (unsealed, previously failed or no witness). `axiom snapshot` lists what unseals tests.%n",
+                                + " (unsealed, previously failed or no witness). `axiomatic snapshot` lists what unseals tests.%n",
                         filter.testTasks(), filter.floorOnlyTestTasks(), filter.floorTests());
             }
             if (filter.wholeClassTests() > 0) {
@@ -2584,10 +2584,10 @@ public final class AxiomMain {
             heavySelectedCount = heavy.tests().size();
             heavyIds = Set.copyOf(heavy.tests());
             if (heavy.tests().isEmpty()) {
-                System.out.println("[axiom] No selected test is in a heavy class (ArchUnit): `axiom run --lane heavy` has nothing to run.");
+                System.out.println("[axiom] No selected test is in a heavy class (ArchUnit): `axiomatic run --lane heavy` has nothing to run.");
             } else {
                 System.out.printf(
-                        "[axiom] %d selected test(s) are in %d heavy class(es) (ArchUnit): %s. `axiom run --lane fast` runs"
+                        "[axiom] %d selected test(s) are in %d heavy class(es) (ArchUnit): %s. `axiomatic run --lane fast` runs"
                                 + " the rest; run `--lane heavy` in a parallel job.%n",
                         heavy.tests().size(), heavy.classes().size(), AxiomRunner.sampleOf(heavy.classes(), 10));
             }
@@ -3607,7 +3607,7 @@ public final class AxiomMain {
         CaptureInventory.checkTasks(actualWitnessDir, rows);
         if (goldenHasTasks && rows.isEmpty()) {
             System.err.println(
-                    "[axiom] ERROR: golden store tracks task environments (TASK: atoms), so `axiom verify` requires a "
+                    "[axiom] ERROR: golden store tracks task environments (TASK: atoms), so `axiomatic verify` requires a "
                             + "valid --manifest <classpaths.tsv>; refusing to verify without it.");
             return 1;
         }
@@ -3836,7 +3836,7 @@ public final class AxiomMain {
         return out;
     }
 
-    private static final String RESNAPSHOT = "Run `axiom snapshot` again, or restore a complete copy of the file.";
+    private static final String RESNAPSHOT = "Run `axiomatic snapshot` again, or restore a complete copy of the file.";
 
     public static GoldenStore readGolden(Path goldenFile) throws IOException {
         if (goldenFile.toString().endsWith(".axb")) {
@@ -3848,8 +3848,8 @@ public final class AxiomMain {
             String header = r.readLine();
             if (header == null || !header.startsWith("#AXIOM-GOLDEN-V4 ")) {
                 throw new IOException((header != null && header.startsWith("#AXIOM-GOLDEN-V")
-                        ? goldenFile + " was made by another version of Axiom" : goldenFile + " is not an .axg baseline")
-                        + ". Run a full capture and `axiom snapshot` with this version, and change the cache key if CI"
+                        ? goldenFile + " was made by another version of Axiomatic" : goldenFile + " is not an .axg baseline")
+                        + ". Run a full capture and `axiomatic snapshot` with this version, and change the cache key if CI"
                         + " restores this file.");
             }
             int number = 1;
@@ -4053,7 +4053,7 @@ public final class AxiomMain {
                     continue;
                 }
                 if (requireCurrent && (!(obj.get("capture_v") instanceof Number n) || n.doubleValue() != 5)) {
-                    throw new IOException(f + " was recorded by another version of Axiom. Run the capture again with this version.");
+                    throw new IOException(f + " was recorded by another version of Axiomatic. Run the capture again with this version.");
                 }
                 inventory.record(obj, requireCurrent);
                 Object testVal = obj.get("test");
@@ -4803,7 +4803,7 @@ public final class AxiomMain {
 
     private static void printUsage() {
         String[] usage = {
-            "Usage: axiom <command> [flags]   (a flag whose value starts with -- is written --flag=value)",
+            "Usage: axiomatic <command> [flags]   (a flag whose value starts with -- is written --flag=value)",
             "",
             "  snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--manifest <classpaths.tsv>] [--target android] [--unsealed-out <file.tsv>]",
             "      --allow-empty               allow a zero-witness APKSim seed",

@@ -215,7 +215,7 @@ public final class AxiomMavenExtension extends AbstractMavenLifecycleParticipant
             }
         }
         for (Path place : places) if (Files.isRegularFile(place)) return place;
-        throw new IOException("Cannot find " + name + " in " + places + ". Set AXIOM_HOME to the Axiom installation");
+        throw new IOException("Cannot find " + name + " in " + places + ". Set AXIOM_HOME to the Axiomatic installation");
     }
 
     @Override
@@ -311,7 +311,7 @@ public final class AxiomMavenExtension extends AbstractMavenLifecycleParticipant
         }
         module.runs.put(run.name(), run);
         if (run.unsupported() != null) {
-            LOG.warn("[axiom] {} {}, which Axiom does not support. All of its tests run every time.", run.path(), run.unsupported());
+            LOG.warn("[axiom] {} {}, which Axiomatic does not support. All of its tests run every time.", run.path(), run.unsupported());
         } else if (manifest != null && Files.isDirectory(run.testClasses())) {
             boolean repackaged = resolved.stream().anyMatch(d -> d.repackaged);
             writeRow(run.manifestRow(project, session, toolchains, execution, params, classpath, digests(project, resolved, repackaged)));
@@ -524,7 +524,7 @@ public final class AxiomMavenExtension extends AbstractMavenLifecycleParticipant
         }
         if (!stale.isEmpty()) {
             throw new MojoExecutionException("[axiom] " + run.path() + " has no test classes " + stale + ". The selection belongs"
-                    + " to another build: compile the tests and run 'axiom select' again.");
+                    + " to another build: compile the tests and run 'axiomatic select' again.");
         }
         if (lines.isEmpty()) {
             params.set("skipExec", true);

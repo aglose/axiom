@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" role="img" aria-label="Axiom architecture: Stage-1 Planner, Bytecode Witness Agent, Compact Binary Store, and JVM Runner">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" role="img" aria-label="Axiomatic architecture: Stage-1 Planner, Bytecode Witness Agent, Compact Binary Store, and JVM Runner">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#3b5bdb"/>
@@ -72,7 +72,7 @@
   <rect x="652" y="190" width="280" height="96" class="box"/>
   <text x="666" y="213" class="badge">CI &amp; MERGE QUEUE</text>
   <text x="666" y="234" class="title">Review merge candidates</text>
-  <text x="666" y="254" class="sub">axiom verify · axiom merge-check</text>
+  <text x="666" y="254" class="sub" style="font-size:10px">axiomatic verify · axiomatic merge-check</text>
   <text x="666" y="270" class="sub">Recorded PR results (.axp)</text>
 
   <!-- Vertical connectors -->

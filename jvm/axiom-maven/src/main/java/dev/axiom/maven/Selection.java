@@ -33,10 +33,10 @@ record Selection(List<Line> lines, String problem) {
             int tab = line.indexOf('\t');
             if (tab <= 0) {
                 return new Selection(List.of(), "the selection file names no module for " + line.trim()
-                        + ". Write it with axiom select --manifest and --gradle-filter-out");
+                        + ". Write it with axiomatic select --manifest and --gradle-filter-out");
             }
             Line parsed = parse(line.substring(0, tab), line.substring(tab + 1));
-            if (parsed == null) return new Selection(List.of(), "the selection file has a line Axiom cannot read: " + line);
+            if (parsed == null) return new Selection(List.of(), "the selection file has a line Axiomatic cannot read: " + line);
             lines.add(parsed);
         }
         return new Selection(lines, null);

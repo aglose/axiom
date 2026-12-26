@@ -1,4 +1,4 @@
-name: 'Axiom Test Selection'
+name: 'Axiomatic Test Selection'
 description: 'Select and run JVM tests for Kotlin, Java and Android Gradle builds'
 branding:
   icon: 'shield'
@@ -6,7 +6,7 @@ branding:
 
 inputs:
   version:
-    description: 'Axiom release tag. Leave it empty for the release this action belongs to. An older minor release is replaced by that one: it may not read the same baselines.'
+    description: 'Axiomatic release tag. Leave it empty for the release this action belongs to. An older minor release is replaced by that one: it may not read the same baselines.'
     required: false
     default: ''
   mode:
@@ -318,7 +318,7 @@ runs:
         path: ${{ steps.prepare.outputs.path }}
         key: ${{ steps.prepare.outputs.parent-key }}
 
-    - name: Install Axiom CLI bundle
+    - name: Install Axiomatic CLI bundle
       id: install
       if: steps.legacy.outputs.use != 'true'
       shell: bash
@@ -349,7 +349,7 @@ runs:
         export AXIOM_HOME="$INSTALL_DIR"
         AXIOM="$INSTALL_DIR/bin/axiom"
         [[ "$("$AXIOM" --version)" == "axiom ${VER#v}" ]] || {
-          echo "::error::Installed Axiom does not match the requested release $VER"
+          echo "::error::Installed Axiomatic does not match the requested release $VER"
           exit 1
         }
         echo "$INSTALL_DIR/bin" >> "$GITHUB_PATH"
@@ -438,7 +438,7 @@ runs:
           echo "::warning::No result of the pull requests is reused: the lines above say which one was refused, and why."
         fi
 
-    - name: Execute Axiom mode
+    - name: Execute Axiomatic mode
       if: steps.legacy.outputs.use != 'true' && steps.prepare.outputs.key == ''
       id: run
       shell: bash
@@ -578,7 +578,7 @@ runs:
               echo "[axiom-action] Restored $BASELINE_PATH"
             else
               echo "baseline-hit=false" >> "$GITHUB_OUTPUT"
-              echo "::warning::No baseline is cached as $BASELINE_KEY. Run the full suite. If this goes on, check that the promotion on the default branch uses the same Axiom release and baseline-name."
+              echo "::warning::No baseline is cached as $BASELINE_KEY. Run the full suite. If this goes on, check that the promotion on the default branch uses the same Axiomatic release and baseline-name."
             fi
             ;;
           shadow)

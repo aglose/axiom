@@ -107,7 +107,7 @@ gradle.lifecycle.beforeProject {
         // SKIPPED stays only if another onlyIf of the build keeps the task from starting.
         val identity = java.util.Base64.getUrlEncoder().withoutPadding()
             .encodeToString("$moduleDir\n$name".toByteArray(Charsets.UTF_8))
-        onlyIf("record Axiom task inventory") {
+        onlyIf("record Axiomatic task inventory") {
             val test = it as org.gradle.api.tasks.testing.Test
             val state = when {
                 !test.candidateClassFiles.isEmpty -> "SKIPPED"
@@ -215,6 +215,6 @@ gradle.lifecycle.beforeProject {
         }
         jvmArgs("-javaagent:$aPath=$agentArg")
         outputs.upToDateWhen { false }
-        outputs.doNotCacheIf("Axiom needs live Gradle results and worker witnesses") { true }
+        outputs.doNotCacheIf("Axiomatic needs live Gradle results and worker witnesses") { true }
     }
 }

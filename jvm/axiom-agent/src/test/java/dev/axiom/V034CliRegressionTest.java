@@ -105,7 +105,7 @@ class V034CliRegressionTest {
         Output o = cli(() -> assertEquals(0, AxiomMain.runCli("select", "--repo", repo.toString(), "--golden", golden.toString(),
                 "--out", out.toString(), "--manifest", manifest.toString(), "--heavy-out", heavyOut.toString())));
         assertTrue(o.out().contains("[axiom] 2 selected test(s) are in 1 heavy class(es) (ArchUnit): " + HEAVY
-                + ". `axiom run --lane fast` runs the rest; run `--lane heavy` in a parallel job."), o.out());
+                + ". `axiomatic run --lane fast` runs the rest; run `--lane heavy` in a parallel job."), o.out());
         assertEquals(List.of(HEAVY + "#layersAreRespected", HEAVY + "#noCycles", FAST + "#first"),
                 Files.readAllLines(out), "the selection itself is unchanged");
         assertEquals(List.of(HEAVY + "#layersAreRespected", HEAVY + "#noCycles"), Files.readAllLines(heavyOut));
@@ -157,7 +157,7 @@ class V034CliRegressionTest {
 
         BuildStatus.Decision badHeader = decide(now, "outcome=success");
         assertFalse(badHeader.proceed());
-        assertTrue(badHeader.message().contains("is not one axiom can read"), badHeader.message());
+        assertTrue(badHeader.message().contains("is not one Axiomatic can read"), badHeader.message());
 
         BuildStatus.Decision ok = decide(now, "axiom-build-status 1", "outcome=success",
                 "finishedAtMs=1765000058000", "gradleVersion=8.14.2", "someNewKey=1");

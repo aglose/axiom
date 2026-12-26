@@ -1,5 +1,5 @@
 name: A failing test was skipped
-description: Axiom did not select a test that fails
+description: Axiomatic did not select a test that fails
 title: 'Missed failure: '
 body:
   - type: markdown
@@ -13,8 +13,8 @@ body:
   - type: input
     id: axiom
     attributes:
-      label: Axiom version
-      description: The output of `axiom --version`, and the release of the GitHub Action if you use it
+      label: Axiomatic version
+      description: The output of `axiomatic --version`, and the release of the GitHub Action if you use it
     validations: {required: true}
   - type: input
     id: tools
@@ -36,16 +36,16 @@ body:
   - type: textarea
     id: verify
     attributes:
-      label: Output of axiom verify, and of axiom select with --verbose
+      label: Output of axiomatic verify, and of axiomatic select with --verbose
       render: text
   - type: textarea
     id: audit
     attributes:
-      label: missing.tsv of axiom audit
+      label: missing.tsv of axiomatic audit
       render: text
   - type: textarea
     id: options
     attributes:
-      label: Axiom options
+      label: Axiomatic options
       description: All `-Daxiom.*` options, and the inputs of the GitHub Action
       render: text

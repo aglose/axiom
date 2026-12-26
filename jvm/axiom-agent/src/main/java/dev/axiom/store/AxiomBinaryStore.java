@@ -50,10 +50,10 @@ public final class AxiomBinaryStore {
         if (magic == 0x41584231 || magic == 0x41584232 || magic == 0x41584431
                 || magic == 0x41584432 || magic == 0x41584433) {
             throw new IOException(file + " was made by Axiom v0.12.x or older, which recorded less. Run a full"
-                    + " capture and `axiom snapshot` with this version, and change the cache key if CI restores this file.");
+                    + " capture and `axiomatic snapshot` with this version, and change the cache key if CI restores this file.");
         }
         throw new IOException(file + (expected == MAGIC_STORE ? " is not an .axb baseline" : " is not an .axd delta")
-                + " this version can read. Check the path, or run a full capture and `axiom snapshot` with this version.");
+                + " this version can read. Check the path, or run a full capture and `axiomatic snapshot` with this version.");
     }
 
     /** Fast in-memory queryable binary store backed by dense integer IDs &amp; BitSets. */

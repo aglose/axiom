@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, preview, and deploy the Axiom documentation site (https://axiom-ci.web.app).
+"""Build, preview, and deploy the Axiomatic documentation site (https://axiom-ci.web.app).
 
 Usage:
   scripts/docs-site.py            # build static site into work/site/out
@@ -70,7 +70,7 @@ def assemble():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build and deploy the Axiom documentation site.")
+    parser = argparse.ArgumentParser(description="Build and deploy the Axiomatic documentation site.")
     parser.add_argument("--serve", action="store_true", help="Serve locally on http://localhost:8000")
     parser.add_argument("--deploy", action="store_true", help="Deploy built site to Firebase Hosting")
     args = parser.parse_args()

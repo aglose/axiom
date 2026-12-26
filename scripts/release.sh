@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release plumbing for Axiom. Each command prints a short summary and keeps long tool output in a log
+# Release plumbing for Axiomatic. Each command prints a short summary and keeps long tool output in a log
 # (the path is printed on failure with its last lines), so the caller reads little. Re-runnable: every
 # step checks what is already done and skips it.
 #
@@ -280,6 +280,8 @@ cmd_check() {
   [ "$("$bin" --version)" = "axiom $v" ] || die "$bin --version says '$("$bin" --version)', want 'axiom $v'"
   rm -rf "$dist"; mkdir -p "$dist/bin" "$dist/libexec" "$dist/gradle"
   cp "$bin" "$dist/bin/"
+  ln "$dist/bin/axiom" "$dist/bin/axiomatic"
+  [ "$("$dist/bin/axiomatic" --version)" = "axiomatic $v" ] || die "wrong axiomatic version"
   cp jvm/axiom-boot/build/libs/axiom-boot.jar jvm/axiom-agent/build/libs/axiom-agent-all.jar "$dist/libexec/"
   cp jvm/axiom-dsl/build/libs/axiom-dsl-*.jar jvm/axiom-maven/build/libs/axiom-maven.jar "$dist/libexec/"
   cp gradle/*.init.gradle.kts "$dist/gradle/"
@@ -505,6 +507,11 @@ tarballs() {
   printf '%s' "$d"
 }
 
+# Older tags shipped only axiom. Inspect the tag, not a potentially incomplete archive.
+has_axiomatic() {
+  file_at "$1" crates/axiom-cli/Cargo.toml | grep -qx 'name = "axiomatic"'
+}
+
 cmd_verify() {
   local v; v="$(need_version "${1:-}")"
   fetch
@@ -513,11 +520,18 @@ cmd_verify() {
   local d mac linux; d="$(tarballs "$v")"
   mac="axiom-v$v-aarch64-apple-darwin.tar.gz"; linux="axiom-v$v-x86_64-unknown-linux-gnu.tar.gz"
   local want_init; want_init="$(git ls-tree --name-only "refs/tags/v$v" gradle/ | grep -c '\.init\.gradle\.kts$')"
+  local commands=(axiom) name
+  if has_axiomatic "refs/tags/v$v"; then
+    commands+=(axiomatic)
+  fi
   local t list
   for t in "$mac" "$linux"; do
     [ -f "$d/$t" ] || die "release v$v lacks $t"
     list="$(tar -tzf "$d/$t")"
-    for f in ./bin/axiom ./libexec/axiom-boot.jar ./libexec/axiom-agent-all.jar ./libexec/axiom-maven.jar; do
+    for name in "${commands[@]}"; do
+      grep -Fxq "./bin/$name" <<<"$list" || die "$t lacks $name"
+    done
+    for f in ./libexec/axiom-boot.jar ./libexec/axiom-agent-all.jar ./libexec/axiom-maven.jar; do
       grep -qx "$f" <<<"$list" || die "$t lacks $f"
     done
     grep -qE '^\./libexec/axiom-dsl-.*\.jar$' <<<"$list" || die "$t lacks libexec/axiom-dsl-*.jar"
@@ -527,51 +541,71 @@ cmd_verify() {
   local host=; case "$(uname -s)-$(uname -m)" in Darwin-arm64) host="$mac" ;; Linux-x86_64) host="$linux" ;; esac
   if [ -n "$host" ]; then
     local x="$CACHE/v$v/extract"; rm -rf "$x"; mkdir -p "$x"; tar -xzf "$d/$host" -C "$x"
-    [ "$(env -u AXIOM_HOME "$x/bin/axiom" --version)" = "axiom $v" ] || die "$host: axiom --version says '$("$x/bin/axiom" --version)'"
-    [ -f "$(env -u AXIOM_HOME "$x/bin/axiom" path build-status-init)" ] || die "$host: init scripts do not resolve"
-    ok "$host runs here: axiom $v, init scripts resolve"
+    for name in "${commands[@]}"; do
+      [ "$(env -u AXIOM_HOME "$x/bin/$name" --version)" = "$name $v" ] || die "$host: wrong $name version"
+      [ -f "$(env -u AXIOM_HOME "$x/bin/$name" path build-status-init)" ] || die "$host: init scripts do not resolve"
+      ok "$host runs here: $name $v, init scripts resolve"
+    done
   fi
   case "$v" in *-*) ok "prerelease: release.yml makes no formula"; say "verified v$v: $(jq -r .html_url <<<"$rel")"; return 0 ;; esac
-  local form="$CACHE/v$v/axiom.rb" mv
-  git show origin/main:Formula/axiom.rb >"$form"
+  for name in "${commands[@]}"; do
+    verify_formula "$name"
+  done
+  say "verified v$v: $(jq -r .html_url <<<"$rel")"
+}
+
+# Uses the tag and both archive paths from cmd_verify.
+verify_formula() {
+  local name="$1"
+  local form="$CACHE/v$v/$name.rb" mv
+  git show "origin/main:Formula/$name.rb" >"$form" 2>/dev/null || : # first publication may need the attached formula
   mv="$(formula_version <"$form")"
-  if [ "$mv" != "$v" ] && [ "$(vmax "$mv" "$v")" = "$mv" ]; then
-    warn "maintenance release: Formula/axiom.rb stays at the newer $mv (release.yml leaves it, tap skips it)"
-    say "verified v$v: $(jq -r .html_url <<<"$rel")"; return 0
+  if [ -n "$mv" ] && [ "$mv" != "$v" ] && [ "$(vmax "$mv" "$v")" = "$mv" ]; then
+    warn "maintenance release: Formula/$name.rb stays at the newer $mv (release.yml leaves it, tap skips it)"
+    return 0
   fi
   if [ "$(formula_version <"$form")" != "$v" ]; then
-    if asset "$v" axiom.rb "$CACHE/v$v" 2>/dev/null; then
-      warn "Formula/axiom.rb on main is at $(git show origin/main:Formula/axiom.rb | formula_version); release.yml attached axiom.rb instead (main refused the push): open a PR with it"
+    if asset "$v" "$name.rb" "$CACHE/v$v" 2>/dev/null; then
+      warn "Formula/$name.rb on main is at ${mv:-missing}; release.yml attached $name.rb instead (main refused the push): open a PR with it"
     else
-      die "Formula/axiom.rb on main is at $(formula_version <"$form"), not $v, and the release has no axiom.rb"
+      die "Formula/$name.rb on main is at $(formula_version <"$form"), not $v, and the release has no $name.rb"
     fi
   fi
+  [ "$(formula_version <"$form")" = "$v" ] || die "wrong $name formula version"
   grep -qF "$(sha256 "$d/$mac")" "$form" && grep -qF "$(sha256 "$d/$linux")" "$form" || die "formula sha256 does not match the release tarballs"
   grep -qF "releases/download/v$v/$mac" "$form" && grep -qF "releases/download/v$v/$linux" "$form" || die "formula urls do not point at v$v"
-  ok "formula $v: urls and sha256 match the release tarballs"
-  say "verified v$v: $(jq -r .html_url <<<"$rel")"
+  ok "$name formula $v: urls and sha256 match the release tarballs"
 }
 
 cmd_tap() {
   local v; v="$(need_version "${1:-}")" install=0
   [ "${2:-}" = "--install" ] && install=1
   case "$v" in *-*) die "prereleases do not go to the tap" ;; esac
-  # the formula verify checked (main's, or the release's fallback axiom.rb)
-  # Always re-verify: the formula pushed must match the release's current tarballs.
-  local form="$CACHE/v$v/axiom.rb" fv
   ( cmd_verify "$v" >/dev/null ) || die "verify $v failed: run scripts/release.sh verify $v"
+  # verify downloads into a fresh directory. Only new releases have both formulas.
+  if [ -f "$CACHE/v$v/axiomatic.rb" ]; then
+    update_formula axiomatic "$v" "$install"
+    update_formula axiom "$v" 0
+  else
+    update_formula axiom "$v" "$install"
+  fi
+}
+
+update_formula() {
+  local name="$1" v="$2" install="$3" fv
+  local form="$CACHE/v$v/$name.rb" tap_path="Formula/$name.rb"
   fv="$(formula_version <"$form")"
   if [ "$fv" != "$v" ] && [ "$(vmax "$fv" "$v")" = "$fv" ]; then ok "maintenance release: tap stays at $fv"; return 0; fi
   [ "$fv" = "$v" ] || die "no formula for $v (run verify)"
   local cur sha tapv
-  cur="$(gh api "repos/$TAP_REPO/contents/$TAP_FORMULA" 2>/dev/null || true)"
+  cur="$(gh api "repos/$TAP_REPO/contents/$tap_path" 2>/dev/null || true)"
   sha="$(jq -r '.sha // empty' <<<"$cur")"
   tapv="$(jq -r '.content // empty' <<<"$cur" | base64 -d 2>/dev/null | formula_version || true)"
   if [ -n "$tapv" ] && [ "$(vmax "$tapv" "$v")" != "$v" ]; then die "tap is at $tapv, newer than $v: leaving it"; fi
   if [ "$(jq -r '.content // empty' <<<"$cur" | base64 -d 2>/dev/null)" = "$(cat "$form")" ]; then
     ok "tap already has the $v formula"
   else
-    local args=(-X PUT "repos/$TAP_REPO/contents/$TAP_FORMULA" -f "message=axiom $v"
+    local args=(-X PUT "repos/$TAP_REPO/contents/$tap_path" -f "message=$name $v"
       -f "content=$(base64 <"$form" | tr -d '\n')"
       -f "author[name]=$(git config user.name)" -f "author[email]=$NOREPLY"
       -f "committer[name]=$(git config user.name)" -f "committer[email]=$NOREPLY")
@@ -583,16 +617,16 @@ cmd_tap() {
   local tapdir; tapdir="$(brew --repo aglose/tap 2>/dev/null || true)"
   if [ -d "$tapdir/.git" ]; then git -C "$tapdir" pull -q --ff-only || warn "could not fast-forward the local tap $tapdir"
   else run "brew tap aglose/tap" brew tap aglose/tap; fi
-  local bv; bv="$(brew info --json=v2 aglose/tap/axiom | jq -r '.formulae[0].versions.stable')"
-  [ "$bv" = "$v" ] || die "brew sees aglose/tap/axiom $bv, not $v"
-  run "brew fetch aglose/tap/axiom (download + sha256)" brew fetch --force --formula aglose/tap/axiom
+  local bv; bv="$(brew info --json=v2 aglose/tap/$name | jq -r '.formulae[0].versions.stable')"
+  [ "$bv" = "$v" ] || die "brew sees aglose/tap/$name $bv, not $v"
+  run "brew fetch aglose/tap/$name (download + sha256)" brew fetch --force --formula aglose/tap/$name
   if [ $install = 1 ]; then
-    if brew list --formula aglose/tap/axiom >/dev/null 2>&1; then run "brew upgrade" brew upgrade --formula aglose/tap/axiom
-    else run "brew install" brew install --formula aglose/tap/axiom; fi
-    run "brew test" brew test aglose/tap/axiom
-    ok "installed: $("$(brew --prefix)/bin/axiom" --version)"
+    if brew list --formula aglose/tap/$name >/dev/null 2>&1; then run "brew upgrade" brew upgrade --formula aglose/tap/$name
+    else run "brew install" brew install --formula aglose/tap/$name; fi
+    run "brew test" brew test aglose/tap/$name
+    ok "installed: $("$(brew --prefix)/bin/$name" --version)"
   fi
-  ok "brew: aglose/tap/axiom $v"
+  ok "brew: aglose/tap/$name $v"
 }
 
 cmd_notes() {
@@ -611,7 +645,9 @@ cmd_notes() {
   say ""
   say "### Install"
   say '```sh'
-  say "brew install aglose/tap/axiom    # or: brew upgrade aglose/tap/axiom"
+  local formula=axiom
+  if has_axiomatic "$to"; then formula=axiomatic; fi
+  say "brew install aglose/tap/$formula    # or: brew upgrade aglose/tap/$formula"
   say '```'
   if [ -n "$prev" ]; then say ""; say "Full diff: https://github.com/$REPO/compare/$prev...v$v"; fi
 }

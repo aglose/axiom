@@ -62,7 +62,7 @@ reset() {
     mkdir "$STUB/ci/$a"
     cat > "$STUB/ci/$a/axiom" <<'AXIOM'
 #!/usr/bin/env bash
-if [[ "$1" == --version ]]; then echo "axiom 9.9.9"
+if [[ "$1" == --version ]]; then echo "${0##*/} 9.9.9"
 elif [[ "$2" == maven-extension ]]; then echo "$(dirname "$0")/../libexec/axiom-maven.jar"
 else echo "$(dirname "$0")/../gradle/axiom-${2%-init}.init.gradle.kts"; fi
 AXIOM
@@ -114,7 +114,7 @@ reset 9.9.8
 publish v9.9.9
 is "both tarballs" "$(cd "$STUB/assets" && echo *)" "axiom-v9.9.9-aarch64-apple-darwin.tar.gz axiom-v9.9.9-x86_64-unknown-linux-gnu.tar.gz"
 for t in "$STUB"/assets/*.tar.gz; do
-  is "contents of ${t##*/}" "$(tar -tzf "$t" | grep -v '/$' | sort | tr '\n' ' ')" "./bin/axiom ./gradle/axiom-build-status.init.gradle.kts ./gradle/axiom-export.init.gradle.kts ./gradle/axiom-filter.init.gradle.kts ./gradle/axiom-graph.init.gradle.kts ./gradle/axiom-shadow.init.gradle.kts ./libexec/axiom-agent-all.jar ./libexec/axiom-boot.jar ./libexec/axiom-dsl-0.1.jar ./libexec/axiom-maven.jar "
+  is "contents of ${t##*/}" "$(tar -tzf "$t" | grep -v '/$' | sort | tr '\n' ' ')" "./bin/axiom ./bin/axiomatic ./gradle/axiom-build-status.init.gradle.kts ./gradle/axiom-export.init.gradle.kts ./gradle/axiom-filter.init.gradle.kts ./gradle/axiom-graph.init.gradle.kts ./gradle/axiom-shadow.init.gradle.kts ./libexec/axiom-agent-all.jar ./libexec/axiom-boot.jar ./libexec/axiom-dsl-0.1.jar ./libexec/axiom-maven.jar "
   is "the binary is executable" "$(tar -tvzf "$t" ./bin/axiom | cut -c1-10)" "-rwxr-xr-x"
   is "its sha256 follows its url in the formula" "$(git -C "$tmp/origin.git" show main:Formula/axiom.rb | grep -A1 "download/v9.9.9/${t##*/}\"" | tail -1)" \
     "    sha256 \"$(sha256sum "$t" | cut -d' ' -f1)\""
@@ -124,6 +124,12 @@ is "Linux gets the Linux binary" "$(tar -xzOf "$STUB/assets/axiom-v9.9.9-x86_64-
 is "main has the formula" "$(formula origin)" 9.9.9
 is "one commit on main" "$(git -C "$tmp/origin.git" log --format='%s|%an' main | head -1)" "Update Formula/axiom.rb to v9.9.9|github-actions[bot]"
 is "the tap has the formula" "$(formula tap)" 9.9.9
+for repo in origin tap; do
+  formula_text=$(git -C "$tmp/$repo.git" show main:Formula/axiomatic.rb)
+  is "$repo has Axiomatic" "$(head -1 <<<"$formula_text")" "class Axiomatic < Formula"
+  is "$repo installs only axiomatic" "$(grep 'bin.install' <<<"$formula_text")" '    bin.install "bin/axiomatic"'
+  is "$repo tests the new command" "$(grep -c 'axiomatic 9.9.9' <<<"$formula_text")" 1
+done
 sha256sum "$STUB"/assets/*.tar.gz > "$tmp/first"
 sleep 1.1 # a tarball that records the time would differ now
 publish v9.9.9
@@ -156,6 +162,7 @@ reset 9.9.8
 printf '#!/bin/sh\nexit 1\n' > "$tmp/origin.git/hooks/pre-receive"; chmod +x "$tmp/origin.git/hooks/pre-receive"
 publish v9.9.9
 is "a protected main gets the formula as an asset" "$(ls "$STUB/assets/axiom.rb")" "$STUB/assets/axiom.rb"
+is "and the new formula" "$(ls "$STUB/assets/axiomatic.rb")" "$STUB/assets/axiomatic.rb"
 is "with the warning that release.sh looks for" "$(grep -c '::warning::Could not push Formula' "$tmp/out")" 1
 
 reset 9.9.8
@@ -170,7 +177,7 @@ fails "a missing jar" publish v9.9.9
 is "publishes nothing either" "$(ls "$STUB/assets")" ""
 
 reset 9.9.8
-sed -i.bak 's/axiom 9.9.9/axiom 9.9.9-rc1/' "$STUB"/ci/axiom-*/axiom
+sed -i.bak 's/9.9.9/9.9.9-rc1/' "$STUB"/ci/axiom-*/axiom
 publish v9.9.9-rc1
 is "a prerelease has tarballs" "$(ls "$STUB/assets" | wc -l | tr -d ' ')" 2
 is "but no formula" "$(formula origin)" 9.9.8
@@ -187,7 +194,7 @@ version() {
   sed -E "s/^( +ACTION_RELEASE: )v.*$/\\1v$1/" "$source_root/action.yml" > action.yml
   sed -E "s/(aglose\/axiom@|^ +version: |^ +EXPECTED: )v[0-9].*$/\\1v$1/" "$source_root/.github/workflows/promote.yml" > .github/workflows/promote.yml
   echo "const VERSION: &str = \"$1\";" > crates/axiom-cli/src/main.rs
-  grep 'axiom {VERSION} —' "$source_root/crates/axiom-cli/src/main.rs" >> crates/axiom-cli/src/main.rs
+  grep 'CARGO_PKG_DESCRIPTION' "$source_root/crates/axiom-cli/src/main.rs" >> crates/axiom-cli/src/main.rs
   echo "VERSION = \"$1\"" > scripts/docs-site.py
   printf '\n# Changelog\n\n## v%s\n\n%s\n\n---\n\n## v1.0.0\n\nOld.\n' "$1" "${2:-See [it](guide.md#new) and [that](how-it-works.md).}" > website/pages/changelog.md
   git add . && git commit -qm "Release $1" && git push -q origin HEAD:main

@@ -1,18 +1,18 @@
-# The Axiom documentation site (https://axiom-ci.web.app/), built by Zensical with the Material theme.
+# The Axiomatic documentation site (https://axiom-ci.web.app/), built by Zensical with the Material theme.
 # Run via scripts/docs-site.py:
 #   scripts/docs-site.py             build into work/site/out
 #   scripts/docs-site.py --serve     live preview on http://localhost:8000
 #   scripts/docs-site.py --deploy    build and deploy to Firebase Hosting (project axiom-ci)
 
-site_name: Axiom
+site_name: Axiomatic
 site_url: https://axiom-ci.web.app/
-site_description: "Witness-based deterministic test selection and execution for Kotlin, Java, and Android Gradle monorepos."
+site_description: "Axiomatic (formerly Axiom) provides deterministic test selection and execution for Kotlin, Java, and Android Gradle monorepos."
 repo_name: aglose/axiom
 repo_url: https://github.com/aglose/axiom
 docs_dir: docs
 site_dir: out
 
-copyright: 'Axiom is released under the Apache License 2.0.'
+copyright: 'Axiomatic is released under the Apache License 2.0.'
 
 theme:
   name: 'material'

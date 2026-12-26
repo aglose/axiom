@@ -155,7 +155,7 @@ final class CaptureInventory {
                     if (!Files.isRegularFile(result)) problems.add("no test results " + result);
                 } else if (name.endsWith(".jsonl.gradle")) {
                     Path witness = path.resolveSibling(name.substring(0, name.length() - ".gradle".length()));
-                    if (!Files.isRegularFile(witness)) problems.add("no Axiom witnesses " + witness);
+                    if (!Files.isRegularFile(witness)) problems.add("no Axiomatic witnesses " + witness);
                 }
             }
         }
@@ -430,10 +430,10 @@ final class CaptureInventory {
             return;
         }
         throw new IOException("The build ran " + missing.size() + " test(s) in task " + task + " of " + directory
-                + " that Axiom did not record: " + sample(missing.stream().map(Result::id).toList())
-                + ". This capture cannot be used, because Axiom could then skip them without evidence. Run the capture"
-                + " again. If it fails again, the tests probably use a framework that Axiom cannot record (such as Cucumber):"
-                + " leave this task out of the capture command and run it without Axiom.");
+                + " that Axiomatic did not record: " + sample(missing.stream().map(Result::id).toList())
+                + ". This capture cannot be used, because Axiomatic could then skip them without evidence. Run the capture"
+                + " again. If it fails again, the tests probably use a framework that Axiomatic cannot record (such as Cucumber):"
+                + " leave this task out of the capture command and run it without Axiomatic.");
     }
 
     private static String sample(List<String> items) {

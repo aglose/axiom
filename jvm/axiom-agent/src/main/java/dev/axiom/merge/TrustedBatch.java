@@ -111,7 +111,7 @@ public record TrustedBatch(List<MergeQueueVerifier.PrAttestation> prs, Map<Strin
             String head = headCommits[i].trim();
             if (!head.equals(pr.headCommit())) {
                 throw new IOException(file + " is from commit " + pr.headCommit() + " of PR " + pr.prId()
-                        + ", but the merge group has " + head + ". Run axiom attest on that commit.");
+                        + ", but the merge group has " + head + ". Run axiomatic attest on that commit.");
             }
             if (!repo.equals(pr.repoId()) || !suite.equals(pr.suite())) {
                 throw new IOException(file + " is for suite " + pr.suite() + " of " + pr.repoId() + ", not "
@@ -132,7 +132,7 @@ public record TrustedBatch(List<MergeQueueVerifier.PrAttestation> prs, Map<Strin
             Path store = storeByDigest.get(base.getValue());
             if (store == null) {
                 throw new IOException("Pass the baseline of commit " + base.getKey() + " in --base-stores: the exact file with"
-                        + " SHA-256 " + base.getValue() + " that axiom attest read.");
+                        + " SHA-256 " + base.getValue() + " that axiomatic attest read.");
             }
             if (mainAtoms == null) mainAtoms = new TreeMap<>(AxiomMain.readGolden(golden).atoms());
             var atoms = new TreeSet<>(AtomDiff.between(new TreeMap<>(AxiomMain.readGolden(store).atoms()), mainAtoms).atoms());

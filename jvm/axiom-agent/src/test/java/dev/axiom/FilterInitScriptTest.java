@@ -148,7 +148,7 @@ class FilterInitScriptTest {
         assertEquals(List.of(":empty test", ":rates extraTest", ":rates test"), rows(manifest));
 
         BuildResult named = export(manifest, "axiomExportClasspath", "-Daxiom.export.tasks=:custom:test,:rates:test").buildAndFail();
-        assertTrue(named.getOutput().contains("Axiom cannot select the tests of :custom:test"), named.getOutput());
+        assertTrue(named.getOutput().contains("Axiomatic cannot select the tests of :custom:test"), named.getOutput());
         BuildResult only = export(manifest, ":custom:axiomExportClasspath", "-Daxiom.export.tasks=test").buildAndFail();
         assertTrue(only.getOutput().contains("supports none of the tasks in -Daxiom.export.tasks: [:custom:test]"), only.getOutput());
 

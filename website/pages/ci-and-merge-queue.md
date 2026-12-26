@@ -19,7 +19,7 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 
 **Use one release everywhere.** The reusable workflow, the action and the CLI of a release share the format of the cached baseline, so move every `aglose/axiom` reference to the same tag. Leave the `version` input out, or set it to that tag. The action replaces a `version` of an earlier minor release by its own and warns. After an upgrade the first promotion records a new baseline. Until then pull requests run the full suite.
 
-**Upgrading to v0.13.0.** Move all workflow and action references together. Remove a pinned older `version`. Axiom refuses older captures, text and packed baselines and deltas because they lack the new input evidence. Record the full suite again with the current shadow and export scripts. Repacking an older recording cannot add that evidence. Use a current manifest for every selection.
+**Upgrading to v0.13.0.** Move all workflow and action references together. Remove a pinned older `version`. Axiomatic refuses older captures, text and packed baselines and deltas because they lack the new input evidence. Record the full suite again with the current shadow and export scripts. Repacking an older recording cannot add that evidence. Use a current manifest for every selection.
 
 - The action uses the `axiom-v3` cache prefix. Change any custom cache key and discard old signed results. Keep the full test task list in the workflow so the first PR can run before promotion.
 - Restart shadow verification after the new baseline exists. Until then, running everything cannot tell you which tests a selection would miss.
@@ -27,16 +27,16 @@ Start with shadow verification alongside your existing tests. Enable PR selectio
 **Upgrading from v0.11.0 or older.**
 
 - Set `test-tasks` in `pr` and `merge-check` jobs. It is the suite that runs when there is no usable baseline.
-- `merge-check` needs `trusted-batch` or `signer-workflow`, with `main-commit` and `suite`, and it now runs tests. `main-drift` is ignored: such a job runs the full suite until you [change it](#phase-3-merge-queue-checks-axiom-merge-check). `axiom attest` needs `--base-commit`, `--head-commit`, `--repo-id` and `--suite`.
+- `merge-check` needs `trusted-batch` or `signer-workflow`, with `main-commit` and `suite`, and it now runs tests. `main-drift` is ignored: such a job runs the full suite until you [change it](#phase-3-merge-queue-checks-axiomatic-merge-check). `axiomatic attest` needs `--base-commit`, `--head-commit`, `--repo-id` and `--suite`.
 - A workflow that still calls `promote.yml` of v0.11.0 or older keeps running v0.11.0, with a warning. Its baselines do not work with newer pull request jobs.
 - The export script now takes [every enabled test task](cli-reference.md#axiom-exportinitgradlekts), not only those with well-known names. If you run it yourself, use `-Daxiom.export.tasks` to choose the suite.
 
 ## Turnkey GitHub Action (`aglose/axiom`)
 
-Skip boilerplate setup with Axiom's composite GitHub Action ([`action.yml`](https://github.com/aglose/axiom/blob/main/action.yml)):
+Skip boilerplate setup with Axiomatic's composite GitHub Action ([`action.yml`](https://github.com/aglose/axiom/blob/main/action.yml)):
 
 ```yaml
-- name: Install Axiom
+- name: Install Axiomatic
   id: axiom
   uses: aglose/axiom@v@VERSION@
   with:
@@ -87,7 +87,7 @@ jobs:
 
 The reusable workflow of a release calls the action and the CLI of that same release by tag. If you need commit SHAs only, call the action directly by SHA instead of the reusable workflow.
 
-Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@v@VERSION@` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiom's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
+Each suite runs in a separate job on Ubuntu with Java 21. If you need custom runner setup, call `aglose/axiom@v@VERSION@` directly with the corresponding mode after checkout with `fetch-depth: 2` or deeper. Promotion requires Axiom v0.10.0 or newer and Python 3. The push trigger in Axiomatic's own workflow uses the same JSON from the optional `AXIOM_PROMOTION_SUITES` repository variable.
 
 The action discovers the inventory automatically. No inventory script is required.
 
@@ -128,7 +128,7 @@ On a missing, stale or corrupt parent the action quarantines the restored bundle
 
 The reusable workflow puts forced captures in a separate recovery namespace. Check the full result against the independent nightly job. To retire a bad immutable key, increment the suite name in **both** producer and consumers, seed a cold capture on the next protected push and verify the inventory before re-enabling selection. Jobs finishing out of order write separate SHA keys. Never save a replacement on failure.
 
-If a pull request merged with a failing test that Axiom had skipped, follow the [triage steps](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped).
+If a pull request merged with a failing test that Axiomatic had skipped, follow the [triage steps](https://github.com/aglose/axiom/blob/main/CONTRIBUTING.md#a-failing-test-was-skipped).
 
 ## Keep Gradle's configuration cache between jobs
 
@@ -172,11 +172,11 @@ For a trusted change, restore the entry before `mode: pr`. Keep both the key and
 
 Save it on `main`, whose caches every pull request can read. There, run the Gradle command that the pull request job prints after `[axiom-action]`, with the same `GRADLE_ENCRYPTION_KEY`, then use `actions/cache/save@v4` with the same `path` and `key`. An entry stored by another command, such as the capture, does not help. The [two-worker exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) stores a fresh configuration, restores it on another hosted worker at the same absolute workspace and Gradle home paths, requires a reported cache hit and changes build logic to require a miss. The job summaries include transfer times. Its key is public and only suitable for the generated fixture. Use a private encryption key for actual builds.
 
-## Phase 1. Shadow verification (`axiom verify`)
+## Phase 1. Shadow verification (`axiomatic verify`)
 
 Keep the unfiltered Gradle job required. Compare its task list, test IDs and outcomes with the recorded tests. Without a baseline that this version can read, the action's `mode: shadow` checks nothing: it warns, succeeds and sets the output `verified` to `false`, so that a later step can record one. Seed a fresh baseline from an independent unfiltered run before enabling the check.
 
-With the exact base store restored, run the following after installing Axiom. Replace the example test task with your full suite. Save the Gradle exit status so verification can run on failing tests without masking the failure.
+With the exact base store restored, run the following after installing Axiomatic. Replace the example test task with your full suite. Save the Gradle exit status so verification can run on failing tests without masking the failure.
 
 ```bash
 set -eu
@@ -184,14 +184,14 @@ test -s .axiom/golden.axb
 out="$(mktemp -d)"
 gradle_status=0
 ./gradlew --continue \
-  -Daxiom.home="$(axiom path home)" \
-  -I "$(axiom path shadow-init)" \
-  -I "$(axiom path export-init)" \
+  -Daxiom.home="$(axiomatic path home)" \
+  -I "$(axiomatic path shadow-init)" \
+  -I "$(axiomatic path export-init)" \
   -Daxiom.manifest="$out/classpaths.tsv" \
   -Daxiom.witness.dir="$out/witness" \
   :shared:testAndroidHostTest axiomExportClasspath || gradle_status=$?
 
-axiom verify --repo . --golden .axiom/golden.axb \
+axiomatic verify --repo . --golden .axiom/golden.axb \
   --manifest "$out/classpaths.tsv" --actual-witness-dir "$out/witness" --target android
 exit "$gradle_status"
 ```
@@ -204,8 +204,8 @@ One green comparison proves little. [`scripts/shadow-scorecard.py`](https://gith
 
 Keep two files of every shadow run as an artifact named `axiom-shadow-<suite>-<PR number>`:
 
-- `verify.json`, from the action's `verify-report` output or `axiom verify --report-out`.
-- `phases.tsv`, to compare times. Wrap the required, unfiltered run in `axiom phase --name full --log .axiom/phases.tsv -- ./gradlew test`, and run `mode: pr` with the same `phase-log` in the same job, without letting it decide anything. Whichever runs second finds the classes compiled, so run `clean` in between. The shadow capture itself is slower than both and is not counted.
+- `verify.json`, from the action's `verify-report` output or `axiomatic verify --report-out`.
+- `phases.tsv`, to compare times. Wrap the required, unfiltered run in `axiomatic phase --name full --log .axiom/phases.tsv -- ./gradlew test`, and run `mode: pr` with the same `phase-log` in the same job, without letting it decide anything. Whichever runs second finds the classes compiled, so run `clean` in between. The shadow capture itself is slower than both and is not counted.
 
 ```yaml
 - uses: actions/upload-artifact@v4
@@ -229,30 +229,30 @@ python3 scripts/shadow-scorecard.py shadow
 
 The script exits 0 only if every suite is ready. List a missed failure that you have looked into in a file with `suite<TAB>test<TAB>reason` lines and pass it as `--explained`. The scorecard cannot see whether your pull requests were consecutive, whether you tried a deliberate failure, or whether your full-run switch works. Check those yourself.
 
-After a merge, [promote the instrumented results](cli-reference.md#incremental-baseline-promotion) for the exact merged revision with `axiom promote` or `axiom apksim-promote`. Publish the resulting bundle to your CI cache. If you only have a pass list, keep the previous baseline until you can collect fresh dependencies.
+After a merge, [promote the instrumented results](cli-reference.md#incremental-baseline-promotion) for the exact merged revision with `axiomatic promote` or `axiomatic apksim-promote`. Publish the resulting bundle to your CI cache. If you only have a pass list, keep the previous baseline until you can collect fresh dependencies.
 
 ## Measuring a job: time and memory by step
 
 Before changing a default (worker count, stopping daemons, one job or two lanes), measure the job you have. Three things make a job's own numbers hard to read: its steps outlive each other (the Gradle daemon that compiled still holds its heap while test workers start), the memory cgroup's high-water mark covers everything the job did, and a run that waits for one slow class hides when everything else was done.
 
-`axiom phase` runs a step unchanged and records its wall time, the resident memory of the job's processes by kind, what is still held when it ends, and the cgroup's usage. `axiom phase report` prints the table; `--format markdown` is made for the job summary:
+`axiomatic phase` runs a step unchanged and records its wall time, the resident memory of the job's processes by kind, what is still held when it ends, and the cgroup's usage. `axiomatic phase report` prints the table; `--format markdown` is made for the job summary:
 
 ```yaml
 - name: Capture witnesses
   run: |
-    axiom phase --name capture -- ./gradlew \
-      -I "$(axiom path shadow-init)" -I "$(axiom path export-init)" \
+    axiomatic phase --name capture -- ./gradlew \
+      -I "$(axiomatic path shadow-init)" -I "$(axiomatic path export-init)" \
       -Daxiom.witness.dir=.axiom/witness -Daxiom.manifest=.axiom/classpaths.tsv \
       -Daxiom.export.tasks=testDebugUnitTest testDebugUnitTest axiomExportClasspath
 - name: Snapshot, pack and replay
   run: |
-    axiom phase --name snapshot -- axiom snapshot --repo . --witness-dir .axiom/witness --manifest .axiom/classpaths.tsv --out .axiom/golden.axg
-    axiom phase --name pack     -- axiom pack --golden .axiom/golden.axg --out .axiom/golden.axb
-    axiom phase --name replay   -- axiom run --manifest .axiom/classpaths.tsv --golden .axiom/golden.axb \
+    axiomatic phase --name snapshot -- axiomatic snapshot --repo . --witness-dir .axiom/witness --manifest .axiom/classpaths.tsv --out .axiom/golden.axg
+    axiomatic phase --name pack     -- axiomatic pack --golden .axiom/golden.axg --out .axiom/golden.axb
+    axiomatic phase --name replay   -- axiomatic run --manifest .axiom/classpaths.tsv --golden .axiom/golden.axb \
       --tests ALL --metrics-out .axiom/replay.metrics
 - name: Phase table
   if: always()
-  run: axiom phase report --format markdown >> "$GITHUB_STEP_SUMMARY"
+  run: axiomatic phase report --format markdown >> "$GITHUB_STEP_SUMMARY"
 ```
 
 The action records its own steps the same way (`compile`, `select`, `run`, `snapshot`, `pack`, `verify`) into `phase-log` (default `.axiom/phases.tsv`) and writes the table to the job summary; steps you wrap yourself with the same `--log` appear in the same table.
@@ -260,7 +260,7 @@ The action records its own steps the same way (`compile`, `select`, `run`, `snap
 What to read from it:
 
 - **Which step holds the memory.** *Peak RSS* with its largest kinds says whether a peak is Gradle's (daemon, Kotlin daemon, test workers of a capture) or the replay's (`axiom worker`). *Held after* is what the next step starts with: a daemon that still holds several GiB after `compile` is what `run --stop-build-daemons` gives back to the test workers. The report names the step during which the cgroup's high-water mark was last raised.
-- **Whether the heavy class is the critical path.** `axiom run` prints a timeline: `no failure | normal workers done at 41.2 s | heavy classes done at 312.3 s | …`. When the heavy classes finish long after the normal workers, the job waits for them alone. Two jobs (`--lane fast` and `--lane heavy`) then report the fast lane's result when the normal workers are done; they cost a second runner and a second checkout and compile. Compare `normalDoneMs` and `heavyDoneMs` of one `--lane all` run with the wall time of the two lanes on the same selection.
+- **Whether the heavy class is the critical path.** `axiomatic run` prints a timeline: `no failure | normal workers done at 41.2 s | heavy classes done at 312.3 s | …`. When the heavy classes finish long after the normal workers, the job waits for them alone. Two jobs (`--lane fast` and `--lane heavy`) then report the fast lane's result when the normal workers are done; they cost a second runner and a second checkout and compile. Compare `normalDoneMs` and `heavyDoneMs` of one `--lane all` run with the wall time of the two lanes on the same selection.
 - **How early a failure is known.** The first failures are printed when they are final (`FAIL at 12.3 s`), and `firstFailureMs` is in `--metrics-out`.
 - **What a capture costs over the test job you already run.** Measure both with the same tasks and the same cache state. The shadow init script already makes every `Test` task run again, so `--rerun-tasks` is not needed and makes Gradle recompile everything as well.
 
@@ -280,13 +280,13 @@ Without the action, the same four steps are:
 mkdir -p .axiom
 rm -f .axiom/build-status.txt .axiom/classpaths.tsv   # an old stamp must not vouch for this build
 ./gradlew \
-  -I "$(axiom path build-status-init)" -Daxiom.buildStatus="$PWD/.axiom/build-status.txt" \
-  -I "$(axiom path export-init)" -Daxiom.manifest="$PWD/.axiom/classpaths.tsv" \
+  -I "$(axiomatic path build-status-init)" -Daxiom.buildStatus="$PWD/.axiom/build-status.txt" \
+  -I "$(axiomatic path export-init)" -Daxiom.manifest="$PWD/.axiom/classpaths.tsv" \
   -Daxiom.export.tasks=:app:testDebugUnitTest,:core:test \
   :app:compileDebugUnitTestKotlin :core:compileTestKotlin axiomExportClasspath || exit $?
-axiom select --repo . --golden .axiom/golden.axb --manifest .axiom/classpaths.tsv \
+axiomatic select --repo . --golden .axiom/golden.axb --manifest .axiom/classpaths.tsv \
   --build-status .axiom/build-status.txt --out .axiom/selected.txt
-axiom run --manifest .axiom/classpaths.tsv --tests @.axiom/selected.txt \
+axiomatic run --manifest .axiom/classpaths.tsv --tests @.axiom/selected.txt \
   --build-status .axiom/build-status.txt --stop-build-daemons
 ```
 
@@ -300,7 +300,7 @@ A large selection can run as a CI matrix. [`scripts/shard-tests.py`](https://git
 
 ```bash
 set -euo pipefail
-axiom select --repo . --manifest classpaths.tsv --build-status status \
+axiomatic select --repo . --manifest classpaths.tsv --build-status status \
   --golden golden.axb --out selected --durations-out history.tsv
 common=(--plan plan.json --revision "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
 python3 shard-tests.py plan "${common[@]}" --selected selected --history history.tsv \
@@ -326,19 +326,21 @@ python3 shard-tests.py join "${common[@]}" --selected selected --results results
 - Every selected test must run and pass. A skipped test, a missing or swapped part, or a part of another plan fails the job. Run suites that skip tests on purpose without sharding.
 - Test ids and times are private CI data. Upload results only after a success.
 - The results are no recording. They cannot refresh a baseline.
-- Axiom's CI has a [plan, run and join exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) with two jobs. The time it saves on a real suite has not been measured.
+- Axiomatic's CI has a [plan, run and join exercise](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) with two jobs. The time it saves on a real suite has not been measured.
 
-## Phase 3. Merge queue checks (`axiom merge-check`)
+<a id="phase-3-merge-queue-checks-axiom-merge-check"></a>
+
+## Phase 3. Merge queue checks (`axiomatic merge-check`)
 
 Each `.axp` is an **unsigned** record. On GitHub, [signed results](#signed-pull-request-results) let the action check where a record comes from. Otherwise a protected workflow must independently obtain the actual PRs, base and head revisions in the merge group, and verify that trusted jobs produced the records for those exact revisions, suite and store. Never accept a batch descriptor from PR code or artifacts. On GitHub Actions write it under `RUNNER_TEMP` outside the checkout.
 
-In each PR job, record the affected tests and write the attestation (`axiom attest`, see the [CLI reference](cli-reference.md)). Then, in the protected job of the merge group:
+In each PR job, record the affected tests and write the attestation (`axiomatic attest`, see the [CLI reference](cli-reference.md)). Then, in the protected job of the merge group:
 
 ```bash
-axiom merge-batch --golden .axiom/golden.axb --main-commit "$MAIN_SHA" \
+axiomatic merge-batch --golden .axiom/golden.axb --main-commit "$MAIN_SHA" \
   --attestations pr1.axp,pr2.axp --heads "$PR1_HEAD,$PR2_HEAD" --base-stores older-base.axb \
   --repo-id "$GITHUB_REPOSITORY" --suite host --out "$RUNNER_TEMP/group.tsv"
-axiom merge-check --golden .axiom/golden.axb --attestations pr1.axp,pr2.axp \
+axiomatic merge-check --golden .axiom/golden.axb --attestations pr1.axp,pr2.axp \
   --trusted-batch "$RUNNER_TEMP/group.tsv" --main-commit "$MAIN_SHA" \
   --repo-id "$GITHUB_REPOSITORY" --suite host
 ```
@@ -390,14 +392,14 @@ jobs:
           golden=.axiom/promote-host/golden.axb
           work=$RUNNER_TEMP/axiom
           mkdir -p "$work" "$RUNNER_TEMP/results"
-          ./gradlew -I "$(axiom path build-status-init)" -I "$(axiom path export-init)" \
+          ./gradlew -I "$(axiomatic path build-status-init)" -I "$(axiomatic path export-init)" \
             -Daxiom.buildStatus="$work/status" -Daxiom.manifest="$work/classpaths.tsv" \
             -Daxiom.export.tasks=:app:testDebugUnitTest :app:compileDebugUnitTestKotlin axiomExportClasspath
-          axiom select --repo . --target android --golden "$golden" --manifest "$work/classpaths.tsv" \
+          axiomatic select --repo . --target android --golden "$golden" --manifest "$work/classpaths.tsv" \
             --build-status "$work/status" --out "$work/selected.txt" --gradle-filter-out "$work/filter.tsv"
-          ./gradlew -I "$(axiom path shadow-init)" -I "$(axiom path filter-init)" \
+          ./gradlew -I "$(axiomatic path shadow-init)" -I "$(axiomatic path filter-init)" \
             -Daxiom.witness.dir="$work/witness" -Daxiom.selected.file="$work/filter.tsv" :app:testDebugUnitTest
-          axiom attest --repo . --target android --golden "$golden" --manifest "$work/classpaths.tsv" \
+          axiomatic attest --repo . --target android --golden "$golden" --manifest "$work/classpaths.tsv" \
             --witness-dir "$work/witness" --pr "$GITHUB_REF_NAME" --base-commit "$BASE" --head-commit "$GITHUB_SHA" \
             --repo-id "$GITHUB_REPOSITORY" --suite host --out "$RUNNER_TEMP/results/host.axp"
           # merge-check needs the same baseline again. The signed file holds its SHA-256.
@@ -493,4 +495,4 @@ jobs:
 
 **What a signature does not prove.** It names the workflow file and the commit. It does not show that the pull request's own code behaved during that run, and somebody who can push a branch can also change the workflow on it. Require a review for `.github/workflows`. If you keep both jobs in a reusable workflow on `main`, set `signer-workflow` to that file followed by `@refs/heads/main`: a version from any other branch is then refused.
 
-Axiom's own CI [signs and verifies a file with GitHub's service](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) and checks that altered files and other commits are refused. The scripts of both examples were run on a small Gradle project with a stand-in for GitHub's queue, not yet in a live merge queue. Keep an unfiltered job required until you have seen yours reuse results and refuse them.
+Axiomatic's own CI [signs and verifies a file with GitHub's service](https://github.com/aglose/axiom/blob/main/.github/workflows/gradle-reuse.yml) and checks that altered files and other commits are refused. The scripts of both examples were run on a small Gradle project with a stand-in for GitHub's queue, not yet in a live merge queue. Keep an unfiltered job required until you have seen yours reuse results and refuse them.

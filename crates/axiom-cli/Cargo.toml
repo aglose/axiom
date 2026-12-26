@@ -1,13 +1,20 @@
 [package]
-name = "axiom"
+default-run = "axiomatic"
+name = "axiomatic"
 version = "0.13.0"
 edition = "2021"
 description = "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
 license = "Apache-2.0"
 
 [[bin]]
-name = "axiom"
+name = "axiomatic"
 path = "src/main.rs"
+
+# Older CI workflows still build and invoke target/debug/axiom.
+[[bin]]
+name = "axiom"
+path = "src/legacy.rs"
+test = false
 
 # Zero external dependencies (mirrors dittomark): fast static builds & trivial Homebrew packaging.
 [dependencies]

@@ -1,4 +1,4 @@
-name: Promote Axiom baselines
+name: Promote Axiomatic baselines
 
 on:
   push:

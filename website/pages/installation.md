@@ -4,13 +4,21 @@ title: Installation
 
 # Installation
 
-Axiom ships as a single self-contained bundle containing:
+Axiomatic ships as a single self-contained bundle containing:
 
-- `bin/axiom` — zero-dependency native Rust CLI
+- `bin/axiomatic` and `bin/axiom` — zero-dependency native Rust CLI
 - `libexec/axiom-agent-all.jar` — shaded ASM bytecode agent, selector, store, and test runner
 - `libexec/axiom-boot.jar` — Bootstrap-ClassLoader probe bridge
 - `libexec/axiom-dsl-*.jar` — optional `@UnitProof` / `AxiomFakes` hermetic DSL
 - `gradle/*.init.gradle.kts` — zero-touch Gradle init scripts
+
+## Moving from Axiom
+
+Existing scripts and pinned GitHub workflows can keep using `axiom`. Releases through v0.13.0 ship only that name. The new Homebrew formula links only `axiomatic`, so it can coexist with a different tool named `axiom`.
+
+To switch, install the new formula and replace the executable name in your scripts. For example, use `-Daxiom.home="$(axiomatic path home)"`. Keep `-Daxiom.*`, `AXIOM_*`, Gradle task names, `.axiom/`, and `aglose/axiom` Action references unchanged. If you set `AXIOM_HOME`, unset it before switching or point it at the new bundle so the CLI and JARs come from the same release.
+
+The rename alone does not require a fresh baseline. Follow the [changelog](changelog.md) for version-specific upgrade steps.
 
 ## Requirements
 
@@ -21,13 +29,13 @@ Axiom ships as a single self-contained bundle containing:
 ## Homebrew (macOS & Linux)
 
 ```bash
-brew install aglose/tap/axiom
+brew install aglose/tap/axiomatic
 ```
 
 Upgrade to the latest release:
 
 ```bash
-brew upgrade aglose/tap/axiom
+brew upgrade aglose/tap/axiomatic
 ```
 
 ## Direct Release Tarball (No Homebrew / No CLT)
@@ -35,29 +43,29 @@ brew upgrade aglose/tap/axiom
 === "macOS (Apple Silicon)"
 
     ```bash
-    mkdir -p ~/.local/axiom ~/.local/bin && \
+    mkdir -p ~/.local/axiomatic ~/.local/bin && \
     curl -fsSL https://github.com/aglose/axiom/releases/download/v@VERSION@/axiom-v@VERSION@-aarch64-apple-darwin.tar.gz \
-      | tar -xz -C ~/.local/axiom && \
-    ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
+      | tar -xz -C ~/.local/axiomatic && \
+    ln -sf ~/.local/axiomatic/bin/axiomatic ~/.local/bin/axiomatic
     ```
 
 === "Linux (x86_64)"
 
     ```bash
-    mkdir -p ~/.local/axiom ~/.local/bin && \
+    mkdir -p ~/.local/axiomatic ~/.local/bin && \
     curl -fsSL https://github.com/aglose/axiom/releases/download/v@VERSION@/axiom-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz \
-      | tar -xz -C ~/.local/axiom && \
-    ln -sf ~/.local/axiom/bin/axiom ~/.local/bin/axiom
+      | tar -xz -C ~/.local/axiomatic && \
+    ln -sf ~/.local/axiomatic/bin/axiomatic ~/.local/bin/axiomatic
     ```
 
 Verify the install and check resolved bundle paths:
 
 ```bash
-axiom --version
-axiom path home
-axiom path shadow-init
-axiom path export-init
-axiom path agent-jar
+axiomatic --version
+axiomatic path home
+axiomatic path shadow-init
+axiomatic path export-init
+axiomatic path agent-jar
 ```
 
 ## Building from Source
@@ -65,8 +73,9 @@ axiom path agent-jar
 Requires JDK 21+ and Rust 1.80+:
 
 ```bash
-git clone https://github.com/aglose/axiom && cd axiom
-gradle -p jvm test shadowJar :jvm:axiom-dsl:jar
+git clone https://github.com/aglose/axiom axiomatic && cd axiomatic
+gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar :jvm:axiom-dsl:jar :jvm:axiom-maven:jar
 cargo test --manifest-path crates/axiom-cli/Cargo.toml
 cargo build --release --manifest-path crates/axiom-cli/Cargo.toml
+AXIOM_HOME="$PWD" crates/axiom-cli/target/release/axiomatic path agent-jar
 ```

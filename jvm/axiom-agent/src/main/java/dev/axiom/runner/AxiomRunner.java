@@ -2470,8 +2470,8 @@ public final class AxiomRunner {
             this.classpaths = readManifest(manifestFile);
             if (classpaths.values().stream().anyMatch(row -> row.launch().isMaven())) {
                 launcher.invalidate();
-                throw new IllegalArgumentException("Axiom cannot run the tests of a Maven build itself. Run them in Maven with"
-                        + " -Daxiom.selected.file, the file that axiom select --gradle-filter-out writes.");
+                throw new IllegalArgumentException("Axiomatic cannot run the tests of a Maven build itself. Run them in Maven with"
+                        + " -Daxiom.selected.file, the file that axiomatic select --gradle-filter-out writes.");
             }
             if (goldenFile != null && Files.isRegularFile(goldenFile)) {
                 // Only ids and durations. The atoms and witnesses of the store are of no use here,

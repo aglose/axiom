@@ -31,9 +31,13 @@ for pin in re.findall(r"uses: aglose/axiom(?:/\S+)?@(\S+)", Path("README.md").re
     require(pin == version, f"README.md pins {pin}, but Cargo.toml has {version}. The examples must use one release.")
 
 description = one(cargo, r'^description = "([^"]+)"$')
-require(f"axiom {{VERSION}} — {description}" in Path("crates/axiom-cli/src/main.rs").read_text(),
+require('env!("CARGO_PKG_DESCRIPTION")' in Path("crates/axiom-cli/src/main.rs").read_text(),
         "CLI help banner differs from Cargo.toml")
-for path in (Path("Formula/axiom.rb"), Path("scripts/release-bundle.sh"), action):
+# The release workflow adds the second formula on the first stable Axiomatic release.
+formulas = [Path("Formula/axiom.rb")]
+if Path("Formula/axiomatic.rb").exists():
+    formulas.append(Path("Formula/axiomatic.rb"))
+for path in (*formulas, Path("scripts/release-bundle.sh"), action):
     require(description == one(path, r"""^(?:  desc |description: )['"]([^'"]+)['"]$"""),
             f"Package description in {path} differs from Cargo.toml")
 for path in [Path("README.md"), action, cargo, *Path("website/pages").glob("*.md")]:
