@@ -8,7 +8,7 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
   <div class="wrap">
     <a class="release" href="changelog/"><span>v@VERSION@</span> What’s new <svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a>
     <h1>Run fewer tests.<br>Ship faster.</h1>
-    <p>Axiom records what each JVM test uses, then reruns the tests your change can affect. Use it with Gradle on Kotlin, Java and Android projects.</p>
+    <p>Axiom records what each JVM test uses, then reruns the tests your change can affect. Use it with Gradle on Kotlin, Java and Android projects. <span>All for free.</span></p>
     <div class="actions">
       <a class="primary" href="quickstart/">Get started <svg class="stroke" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
       <div class="install">
@@ -103,13 +103,37 @@ description: Run fewer JVM tests in Gradle. Explore six Android PR benchmarks, s
   </div>
 </section>
 
-<section class="wrap split" id="comparison">
-  <h2>How does Axiom differ from Develocity PTS?</h2>
-  <div>
-    <p>Develocity Predictive Test Selection (PTS) offers two <a href="https://docs.gradle.com/downloads/gradle-plugin-javadoc/4.4.3/com/gradle/develocity/agent/gradle/test/PredictiveTestSelectionMode.html">Gradle modes</a>. One predicts which test classes are relevant. The other runs classes without a previous successful or flaky outcome for the same inputs.</p>
-    <p>Axiom can select individual JUnit tests from one local recording. Its <code>merge-check</code> workflow also checks signed PR results against changes across a merge group. The PTS modes don’t describe that validation.</p>
-    <small>We haven’t benchmarked the two tools head to head.</small>
-  </div>
+<section class="wrap block" id="comparison">
+  <h2>Axiom and Develocity PTS</h2>
+  <p>Both tools help you run fewer tests. Axiom is free under the <a href="https://github.com/aglose/axiom/blob/main/LICENSE">Apache 2.0 license</a>. You can use it locally and in CI without buying a license or running a selection server.</p>
+  <table>
+    <thead>
+      <tr><th scope="col">In a Gradle build</th><th scope="col">Axiom</th><th scope="col">Develocity Predictive Test Selection</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <th scope="row">Cost</th>
+        <td>Free for every contributor, including on private projects.</td>
+        <td>Develocity lists <a href="https://develocity.ai/pricing/">annual pricing per committer</a> and offers a free trial.</td>
+      </tr>
+      <tr>
+        <th scope="row">Test selection</th>
+        <td>One local recording maps inputs to tests. A change to a single method can select individual JUnit tests.</td>
+        <td>A <a href="https://develocity.ai/product/predictive-test-selection/">model trained on your build history</a> predicts which test classes are relevant.</td>
+      </tr>
+      <tr>
+        <th scope="row">Result reuse</th>
+        <td>In a <a href="#queue">merge queue</a>, Axiom can verify signed PR results and check whether another PR or main changed what a test ran.</td>
+        <td>The <a href="https://docs.gradle.com/downloads/gradle-plugin-javadoc/4.4.3/com/gradle/develocity/agent/gradle/test/PredictiveTestSelectionMode.html">remaining tests mode</a> checks prior outcomes for the same inputs. The documented modes don’t describe signed checks across queued PRs.</td>
+      </tr>
+      <tr>
+        <th scope="row">Before rollout</th>
+        <td>Run <code>axiom verify</code> alongside your full suite to check for missed failures on incoming changes.</td>
+        <td>Use the PTS simulator to evaluate predictions against past builds in Build Scan history.</td>
+      </tr>
+    </tbody>
+  </table>
+  <small>Our <a href="#benchmarks">benchmarks</a> compare Axiom with full Gradle runs. We haven’t timed Axiom and Develocity PTS head to head.</small>
 </section>
 
 <section class="wrap block" id="roadmap">

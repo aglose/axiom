@@ -4,7 +4,7 @@
 [![release](https://img.shields.io/github/v/release/aglose/axiom)](https://github.com/aglose/axiom/releases)
 [![license](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-**Axiom selects and runs affected JVM tests for Kotlin, Java and Android on Gradle.** It records the methods, files and resources each test uses, then compares that recording with your next build.
+**Axiom selects and runs affected JVM tests for Kotlin, Java and Android on Gradle.** It records the methods, files and resources each test uses, then compares that recording with your next build. It’s free under [Apache 2.0](LICENSE), including for private projects.
 
 [**Explore Axiom**](https://axiom-ci.web.app/) · [Quick start](https://axiom-ci.web.app/quickstart/) · [Roadmap](https://axiom-ci.web.app/roadmap/) · [Changelog](https://axiom-ci.web.app/changelog/)
 
@@ -15,8 +15,10 @@
 ## How it works
 
 - **Select from one recording.** Axiom can pick individual JUnit tests without training on build history. New tests, previous failures and tests marked `[UNSEALED]` run again. [What Axiom tracks](https://axiom-ci.web.app/how-it-works/)
-- **Validate the merge queue.** The GitHub Action can verify signed PR results, check for changes from other PRs and main, and rerun affected tests on the compiled merge. Missing or rejected evidence triggers a full run. The example has only run against a simulated queue. [Try the example](https://axiom-ci.web.app/#queue) · [How this differs from Develocity PTS](https://axiom-ci.web.app/#comparison)
+- **Validate the merge queue.** The GitHub Action can verify signed PR results, check for changes from other PRs and main, and rerun affected tests on the compiled merge. Missing or rejected evidence triggers a full run. The example has only run against a simulated queue. [Try the example](https://axiom-ci.web.app/#queue)
 - **Check decisions in shadow mode.** Start with `axiom verify` alongside full CI. Native calls, external state and rarely taken branches can escape tracking. Keep an independent full run on main or nightly. [Selection limits and audits](https://axiom-ci.web.app/soundness/)
+
+[Compare Axiom with Develocity PTS](https://axiom-ci.web.app/#comparison) for differences in selection, result reuse and pricing. Axiom needs no paid license or selection server.
 
 ## Quick start
 

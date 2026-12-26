@@ -1,3 +1,5 @@
+const header = document.querySelector("header");
+const nav = document.querySelector("#nav");
 const menu = document.querySelector("#menu");
 menu.hidden = false;
 const closeMenu = () => menu.setAttribute("aria-expanded", "false");
@@ -5,7 +7,10 @@ menu.addEventListener("click", () => {
   menu.setAttribute("aria-expanded", menu.getAttribute("aria-expanded") !== "true");
 });
 document.addEventListener("click", event => {
-  if (event.target !== menu) closeMenu();
+  if (!menu.contains(event.target)) closeMenu();
+});
+document.addEventListener("focusin", event => {
+  if (event.target !== menu && !nav.contains(event.target)) closeMenu();
 });
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
@@ -13,6 +18,30 @@ document.addEventListener("keydown", event => {
     menu.focus();
   }
 });
+matchMedia("(max-width: 880px)").addEventListener("change", closeMenu);
+
+// Preserve native fragment links, keyboard navigation and back/forward history.
+const sections = [...nav.querySelectorAll('a[href^="#"]')].map(link => ({
+  link, section: document.querySelector(link.hash),
+}));
+let activeLink;
+function trackSection() {
+  const marker = header.offsetHeight + Math.min(140, innerHeight / 4);
+  const current = sections.find(({ section }) => {
+    const { top, bottom } = section.getBoundingClientRect();
+    return top <= marker && bottom > marker;
+  })?.link;
+  header.classList.toggle("scrolled", scrollY > 12);
+  if (current !== activeLink) {
+    activeLink?.removeAttribute("aria-current");
+    current?.setAttribute("aria-current", "location");
+    activeLink = current;
+  }
+}
+window.addEventListener("scroll", trackSection, { passive: true });
+window.addEventListener("resize", trackSection);
+window.addEventListener("pageshow", trackSection);
+trackSection();
 
 const copy = document.querySelector("#copy");
 const command = document.querySelector(".install code");

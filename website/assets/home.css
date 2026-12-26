@@ -20,6 +20,7 @@
 * { box-sizing: border-box }
 [hidden] { display: none !important }
 body, h1, h2, h3, p { margin: 0 }
+main, section[id], main :focus-visible { scroll-margin-top: var(--head) }
 a { color: var(--iris); text-underline-offset: .24em }
 a:hover { color: white }
 button { cursor: pointer; background: none; color: inherit; font: inherit; border: 0 }
@@ -28,14 +29,31 @@ button { cursor: pointer; background: none; color: inherit; font: inherit; borde
 .skip:focus { top: 0 }
 .wrap { width: min(84%, 1220px); margin-inline: auto }
 .stroke { width: 1.25em; height: 1.25em; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
-header, nav, .brand, .github, .release, .primary, .install, .actions, footer { display: flex; align-items: center }
+.bar, nav, .brand, .github, .release, .primary, .install, .actions, footer { display: flex; align-items: center }
 #menu { display: none }
-header { position: relative; z-index: 1; justify-content: space-between; min-height: var(--head) }
+header { position: sticky; top: 0; z-index: 2 }
+.bar { position: relative; justify-content: space-between; min-height: var(--head) }
+header.scrolled, header:has(#menu[aria-expanded=true]) {
+  background: #090b1afa;
+  box-shadow: 0 1px 0 var(--line);
+}
+header:has(#menu[hidden]) { position: relative }
 header a, footer a, .primary, .release, .more { text-decoration: none }
 header, footer { font-size: .93rem; font-weight: 650 }
 header a, footer a { color: #dadbec }
 .brand { color: var(--text); gap: .5rem; font-size: 1.68rem; font-weight: 800; letter-spacing: -.055em }
-nav { gap: clamp(22px, 3vw, 50px) }
+nav { gap: clamp(18px, 2.3vw, 40px) }
+nav a { position: relative; padding-block: .7rem }
+nav a[aria-current] { color: var(--iris) }
+nav a::after {
+  content: "";
+  position: absolute;
+  height: 2px;
+  inset: auto 0 4px;
+  background: var(--iris);
+  transform: scaleX(0);
+}
+nav a:is(:hover, :focus-visible, [aria-current])::after { transform: scaleX(1) }
 .github, #menu { gap: .55em; background: #ffffff06; border: 1px solid #ffffff36; border-radius: 9px; padding: .52em 1em; color: white }
 .github svg { width: 1.25em; height: 1.25em }
 .github .stroke { width: 1em; color: var(--muted) }
@@ -75,6 +93,7 @@ h1 { font-size: clamp(4rem, 5.95vw, 5.6rem); margin: .31em 0 .32em; letter-spaci
 h2 { font-size: clamp(2.4rem, 3.55vw, 3.4rem); line-height: 1.13; text-wrap: balance }
 h3 { font-size: 1.36rem; letter-spacing: -.03em; line-height: 1.35 }
 p { color: var(--muted); margin-block: 1.1em; font-size: 1.07rem }
+.hero p span { white-space: nowrap }
 .hero p { font-size: clamp(1.08rem, 1.4vw, 1.26rem); max-width: min(25em, 36vw); color: #d1d1e3; line-height: 1.6 }
 .actions { gap: 14px; flex-wrap: wrap; margin-top: 2.1rem }
 .primary, .install { min-height: 54px; border-radius: 10px; width: fit-content }
@@ -147,13 +166,33 @@ details p { max-width: 46rem }
 .outcome strong { color: var(--peach); font-size: 1.2rem }
 .outcome p { margin: .3rem 0 }
 small { display: block; font-size: .9rem; color: #aeb0ca }
-#comparison p:first-child { margin-top: 0 }
+#comparison p { max-width: 47em }
+#comparison table {
+  width: 100%;
+  margin: 2.25rem 0 1.5rem;
+  border-collapse: collapse;
+  color: var(--muted);
+  text-align: left;
+}
+#comparison th, #comparison td { padding: 1.25rem 1.5rem; vertical-align: top; border-bottom: 1px solid var(--line) }
+#comparison th { color: var(--text); font-weight: 700 }
+#comparison th:first-child { padding-left: 0; width: 20% }
+#comparison th:nth-child(2) { width: 40%; color: var(--iris) }
+#comparison :is(td, th):nth-child(2) { background: #b19bff0a }
+#comparison thead { font-size: 1.1rem }
+#comparison code { font-size: .95em }
 #roadmap { text-align: center; background: radial-gradient(ellipse at 50% 115%, #36296066, transparent 67%) }
 #roadmap p { max-width: 35em; margin: 1.5rem auto 2rem }
 #roadmap .primary { margin-inline: auto }
 footer { padding: 2.5rem 0; gap: 2rem; flex-wrap: wrap; border-top: 1px solid var(--line) }
 footer .brand { font-size: 1.35rem; margin-right: auto }
 @media (prefers-reduced-motion: no-preference) {
+  :root { scroll-behavior: smooth }
+  header { transition: background-color .18s, box-shadow .18s }
+  nav a, .github, .release, .primary { transition: color .16s, background-color .16s }
+  nav a::after { transition: transform .2s ease-out }
+  .more::after, .primary svg { transition: transform .18s ease-out }
+  .more:hover::after, .primary:hover svg { transform: translateX(4px) }
   .ready b { transition: height .32s ease-out }
 }
 @media (min-width: 1800px) {
@@ -179,26 +218,29 @@ footer .brand { font-size: 1.35rem; margin-right: auto }
   h1 { font-size: 3.6rem }
   .actions { align-items: flex-start; flex-direction: column }
   .split { grid-template-columns: 1fr; gap: 2.5rem }
-  #benchmarks br { display: none }
   .features { grid-template-columns: 1fr; gap: 2.8rem }
   .features svg { margin: 0 0 .8rem }
   p { max-width: 38em }
   .outcome { min-height: 6rem }
   footer { gap: 1.25rem }
 }
-@media (max-width: 760px) {
-  .wrap { width: 88% }
+@media (max-width: 880px) {
   #menu { display: block }
-  header { flex-wrap: wrap; padding-block: 1rem; gap: .8rem }
+  .bar { flex-wrap: wrap; padding-block: 1rem; gap: .8rem }
   .brand { font-size: 1.4rem; margin-right: auto }
   .brand img { width: 30px }
   .github, #menu { font-size: .85rem; min-height: 40px; padding: .45rem .8rem }
   nav { order: 1; width: 100%; flex-wrap: wrap; gap: .6rem 1rem }
-  #menu:not([hidden]) + nav { display: none }
-  #menu[aria-expanded=true] + nav {
+  #menu:not([hidden]) + nav {
     display: grid;
     position: absolute;
-    top: 92%;
+    top: 100%;
+    max-height: calc(100dvh - var(--head) - 1rem);
+    overflow-y: auto;
+    visibility: hidden;
+    opacity: 0;
+    transform: translateY(-8px);
+    box-shadow: 0 1rem 2rem #0005;
     border: 1px solid #383751;
     border-radius: 12px;
     background: #13142a;
@@ -206,7 +248,15 @@ footer .brand { font-size: 1.35rem; margin-right: auto }
     gap: 0;
     font-size: 1rem;
   }
-  nav a { padding-block: .45rem }
+  #menu[aria-expanded=true] + nav { visibility: visible; opacity: 1; transform: none }
+  @media (prefers-reduced-motion: no-preference) {
+    nav { transition: opacity .16s, transform .16s ease-out, visibility .16s }
+  }
+  nav a { padding-block: .65rem }
+  nav a::after { display: none }
+}
+@media (max-width: 760px) {
+  .wrap { width: 88% }
   .hero { padding: calc(var(--head) + 2.2rem) 0 clamp(310px, 70vw, 410px); min-height: 0 }
   .hero::before {
     background-image: url(express.png);
@@ -233,10 +283,18 @@ footer .brand { font-size: 1.35rem; margin-right: auto }
   .example .switch { font-size: .8rem }
   .example .switch button { padding-inline: .4em }
   .outcome { min-height: 9rem }
+  #comparison thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+  #comparison :is(table, tbody, tr, th, td) { display: block }
+  #comparison th:first-child { width: auto; border: 0; padding-block: 1rem .25rem; font-size: 1.15rem }
+  #comparison td { border: 0; padding: .7rem 0 }
+  #comparison td:nth-child(2) { background: transparent }
+  #comparison tr { border-bottom: 1px solid var(--line); padding-bottom: .7rem }
+  #comparison td::before { display: block; font-weight: 750; margin-bottom: .22rem; content: "Develocity PTS" }
+  #comparison td:nth-child(2)::before { content: "Axiom"; color: var(--iris) }
   footer .brand { width: 100% }
 }
 @media (max-width: 370px) {
   .github .stroke { display: none }
   .github, #menu { padding-inline: .55rem }
-  header { gap: .5rem }
+  .bar { gap: .5rem }
 }

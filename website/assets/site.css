@@ -226,3 +226,8 @@
     min-width: 12rem;
   }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth }
+  .md-tabs__link, .md-nav__link { transition: color .16s ease-out }
+}
