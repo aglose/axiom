@@ -40,12 +40,14 @@ Follow the [full setup](https://axiom-ci.web.app/quickstart/) to capture a basel
 | **Run in full by the Gradle filter** | Tasks with other engines (jqwik, Cucumber), JUnit `@Suite` classes, or TestNG classes that depend on each other |
 | **Always selected** | Test methods that overlap in time in one JVM, and tests Axiom marks as having untracked inputs |
 | **Build** | Gradle: CI uses 8.14.2 with JDK 21. The command line tools need JDK 17 or newer. [Maven](website/pages/maven.md) is experimental |
-| **Android device tests** | [APKSim recordings](website/pages/cli-reference.md#apksim-baseline-selection-and-verification) |
+| **Android device tests** | [Run full APKSim suites in a local loop](docs/android-pipeline.md#repeat-a-check-after-each-edit) or [select from recordings](website/pages/cli-reference.md#apksim-baseline-selection-and-verification) |
 | **Systems** | macOS on Apple silicon, Linux on x86-64 |
 
 ## In CI
 
 Use the same release for the CLI, agent, init scripts and Actions. [Refresh the baseline after merges and restore it for each PR](https://axiom-ci.web.app/ci-and-merge-queue/#automatic-promotion-after-merges). Turn on selection one verified suite at a time. Set `full-suite: true` to roll back.
+
+For Android instrumentation tests, try the [optional headless APKSim recipes for one machine or existing CI shards](website/pages/ci-and-merge-queue.md#optional-headless-apksim-checks). Each job checks its full suites. Class sharding is opt-in and leaves the promotion workflow unchanged.
 
 <details>
 <summary>Example GitHub Actions workflows</summary>

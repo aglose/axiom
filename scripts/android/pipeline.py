@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Overlap APK production and full, headless APKSim runs. See docs/android-pipeline.md."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -37,13 +40,17 @@ def load_plan(path, jobs):
     for name, suite in plan.items():
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or type(suite) is not dict:
             raise ValueError(f"invalid suite {name}")
-        if "test" not in suite or suite.keys() - {"app", "test", "shards", "priority", "required_ids"}:
-            raise ValueError(f"{name}: expected test, optional app, shards, priority and required_ids")
-        for key, default in (("shards", 1), ("priority", 0)):
+        if "test" not in suite or suite.keys() - {"app", "test", "shards", "class_shards", "priority", "required_ids"}:
+            raise ValueError(f"{name}: expected test, optional app, shards or class_shards, priority and required_ids")
+        if "class_shards" in suite and "shards" in suite:
+            raise ValueError(f"{name}: choose either class_shards or shards")
+        mode = "class_shards" if "class_shards" in suite else "shards"
+        for key, default in ((mode, 1), ("priority", 0)):
             if type(suite.setdefault(key, default)) is not int:
                 raise ValueError(f"{name}: {key} must be an integer")
-        if not 1 <= suite["shards"] <= jobs:
-            raise ValueError(f"{name}: shards must be between 1 and --jobs")
+        if not 1 <= suite[mode] <= jobs:
+            raise ValueError(f"{name}: {mode} must be between 1 and --jobs")
+        suite["slots"] = suite[mode]
         if "required_ids" in suite:
             if type(suite["required_ids"]) is not str:
                 raise ValueError(f"{name}: required_ids must be a file path")
@@ -67,12 +74,8 @@ def load_plan(path, jobs):
     return plan, producers
 
 
-def schedule(plan, history):
+def schedule(plan, previous):
     """Use history only to order ready work, never to decide which tests to run."""
-    previous = {}
-    if history:
-        previous = json.loads(history.read_text(), object_pairs_hook=unique).get("suites", {})
-
     def rank(name):
         prior = previous.get(name, {})
         duration = prior.get("end", 0) - prior.get("start", 0)
@@ -108,11 +111,34 @@ def snapshot(source, cache):
         stage.unlink(missing_ok=True)
 
 
-def check_report(path, expected, required=frozenset()):
-    root = ET.parse(path).getroot()
+def failed(case):
+    return (case.find("failure") is not None or case.find("error") is not None
+            or case.find("./properties/property[@name='apksim.shared_failure']") is not None)
+
+
+def failed_ids(path):
+    """A nonzero driver exit can still leave useful diagnostics for an agent."""
+    try:
+        report = ET.parse(path)
+        return [c.attrib["classname"] + "#" + c.attrib["name"] for c in report.iter("testcase") if failed(c)]
+    except (OSError, ET.ParseError, LookupError, ValueError):
+        return []
+
+
+def report_cases(root):
     cases = list(root.iter("testcase"))
     if root.find("testsuite") is not None or root.find("error") is not None or root.find("failure") is not None:
         raise ValueError("unexpected APKSim report structure")
+    skipped = sum(c.find("skipped") is not None for c in cases)
+    if (root.tag != "testsuite" or int(root.get("tests", -1)) != len(cases)
+            or int(root.get("skipped", 0)) != skipped
+            or int(root.get("failures", -1)) or int(root.get("errors", 0))):
+        raise ValueError("failed or incomplete APKSim report")
+    return cases
+
+
+def check_report(path, expected, required=frozenset(), ignored=frozenset(), durations=None):
+    cases = report_cases(ET.parse(path).getroot())
     seen, ran = set(), set()
     for case in cases:
         key = case.attrib["classname"] + "#" + case.attrib["name"]
@@ -121,43 +147,152 @@ def check_report(path, expected, required=frozenset()):
         seen.add(key)
         if case.find("skipped") is None:
             ran.add(key)
-        if (case.find("failure") is not None or case.find("error") is not None
-                or case.find("./properties/property[@name='apksim.shared_failure']") is not None):
+        if failed(case):
             raise ValueError(f"failure in {key}")
-    if (root.tag != "testsuite" or not ran or int(root.get("tests", -1)) != len(cases)
-            or int(root.get("skipped", 0)) != len(seen - ran)
-            or int(root.get("failures", -1)) or int(root.get("errors", 0))):
-        raise ValueError("empty, failed or incomplete APKSim report")
-    if not expected <= seen or not ran <= expected:
-        raise ValueError(f"inventory drift: {len(expected - seen)} missing, {len(ran - expected)} unexpected")
+        if durations is not None:
+            try:
+                seconds = float(case.get("time", "0"))
+            except ValueError:
+                continue
+            if math.isfinite(seconds):
+                durations[case.attrib["classname"]] += max(0.001, seconds)
+    if not ran:
+        raise ValueError("empty or all-skipped APKSim report")
+    listed = expected | ignored
+    if seen != listed or not ran <= expected:
+        raise ValueError(f"inventory drift: {len(listed - seen)} missing, "
+                         f"{len(seen - listed)} unexpected, {len(ran & ignored)} ignored tests ran")
     if not required <= ran:
         raise ValueError(f"{len(required - ran)} required tests did not execute")
     return {"tests": len(seen), "skipped": len(seen - ran)}
 
 
-def run_suite(args, name, suite, apks):
-    app, test = (apks[suite[k]] for k in ("app", "test"))
-    folder = args.out / "reports" / name
-    folder.mkdir()
-    report = folder / "junit.xml"
-    listing = folder / "listing.txt"
-    env = dict(os.environ, APKSIM_STANDBY="0", APKSIM_NO_TRAIN="1")
-    env.setdefault("APKSIM_HOME", str(args.out.resolve() / "state"))
-    Path(env["APKSIM_HOME"]).mkdir(parents=True, exist_ok=True)
-    with (folder / "run.log").open("wb") as log:
-        with listing.open("wb") as ids:
-            discovery = subprocess.run([args.apksim / "apksim", *HEADLESS, "--instrument", test,
-                                        "-e", "log", "true", "-e", "apksimListIgnored", "true", app],
-                                       env=env, stdout=ids, stderr=log)
-        # Always run the whole suite, even when the independent inventory is incomplete.
-        driver = [sys.executable, args.apksim / "scripts/instrument.py", app, test, "--xml", report]
-        if suite["shards"] > 1:
-            driver += ["--shards", str(suite["shards"])]
-        run = subprocess.run([*driver, "--", *HEADLESS], env=env, stdout=log, stderr=log)
-    if run.returncode or discovery.returncode:
-        raise ValueError(f"discovery exit {discovery.returncode}, test exit {run.returncode}")
-    expected = LISTING_IDS(listing.read_text().splitlines())
-    return check_report(report, expected, suite.get("required_ids", frozenset()))
+def named_groups(ids, slots, timings):
+    """Keep class fixtures and method order intact. History only weights current names."""
+    # Nested classes can be children of a suite runner. Leave them and unusual
+    # display names in the default APK scan instead of naming them as entry points.
+    names = (t.split("#", 1)[0] for t in ids)
+    counts = Counter(c for c in names if re.fullmatch(r"[\w.]+", c))
+    if slots == 1 or len(counts) < 2:
+        return []
+    groups = [[] for _ in range(min(slots, len(counts)))]
+    loads = [0.0] * len(groups)
+    known = {c: t for c, t in timings.items() if c in counts and isinstance(t, (int, float))
+             and math.isfinite(t) and t > 0}
+    per_test = sum(known.values()) / sum(counts[c] for c in known) if known else 1
+    weights = {c: known.get(c, per_test * count) for c, count in counts.items()}
+    for name in sorted(counts, key=lambda c: (-weights[c], c)):
+        index = min(range(len(groups)), key=loads.__getitem__)
+        groups[index].append(name)
+        loads[index] += weights[name]
+    # Group zero also runs any class absent from discovery, including ignored classes.
+    # Leave room for the launcher prefix under the usual 128 KiB argument limit.
+    if sum(len(c.encode()) + 1 for group in groups[1:] for c in group) > 96000:
+        return []
+    return groups[1:]
+
+
+@dataclass
+class SuiteRun:
+    apksim: Path
+    app: Path
+    test: Path
+    folder: Path
+    env: dict
+
+    def discover(self, options=(), prefix=""):
+        cmd = [self.apksim / "apksim", *HEADLESS, "--instrument", self.test,
+               "-e", "log", "true", "-e", "apksimListIgnored", "true", *options, self.app]
+        path = self.folder / (prefix + "listing.txt")
+        with path.open("wb") as ids, (self.folder / (prefix + "discovery.log")).open("wb") as log:
+            return subprocess.run(cmd, env=self.env, stdout=ids, stderr=log).returncode
+
+    def partition(self, expected, ignored, slots, timings):
+        groups = named_groups(expected, slots, timings)
+        if not groups:
+            return [[]]
+        # A custom JUnit runner can ignore notClass. Probe the remaining shard
+        # before execution so we don't also send its classes to another process.
+        named = [c for group in groups for c in group]
+        if self.discover(["-e", "notClass", ",".join(named)], "remainder-"):
+            raise ValueError("remainder discovery failed")
+        skipped = set()
+        kept = LISTING_IDS((self.folder / "remainder-listing.txt").read_text().splitlines(), skipped)
+        moved = set(named) - {t.partition("#")[0] for t in kept | skipped}
+        # A partial class or a different inventory is unsafe to split.
+        remainder = {t for t in expected | ignored if t.partition("#")[0] not in moved}
+        if not moved or (kept | skipped) != remainder:
+            return [[]]
+        selectors = [",".join(c for c in group if c in moved) for group in groups]
+        return [["-e", "notClass", ",".join(sorted(moved))]] + [
+            ["-e", "class", selector] for selector in selectors if selector
+        ]
+
+    def instrument(self, folder, options):
+        folder.mkdir(exist_ok=True)
+        # Keep recursive XML collectors from counting both a successful shard and its merged suite.
+        report = folder / ("junit.xml" if folder == self.folder else "junit.xml.part")
+        cmd = [sys.executable, self.apksim / "scripts/instrument.py", self.app, self.test,
+               "--xml", report, *options, "--", *HEADLESS]
+        with (folder / "run.log").open("wb") as log:
+            return subprocess.run(cmd, env=self.env, stdout=log, stderr=log).returncode
+
+    def run_classes(self, filters, report):
+        parts = [self.folder / f"part-{i}" for i in range(len(filters))]
+        with ThreadPoolExecutor(len(parts)) as pool:
+            exits = list(pool.map(self.instrument, parts, filters))
+        if any(exits):
+            raise ValueError(f"class shard exits {exits}")
+        root = ET.Element("testsuite", name="apksim", failures="0")
+        for part, (_, mode, selector) in zip(parts, filters):
+            cases = report_cases(ET.parse(part / "junit.xml.part").getroot())
+            names = set(selector.split(","))
+            if not cases or any((case.attrib["classname"] in names) != (mode == "class") for case in cases):
+                raise ValueError(f"unexpected test assignment in {part.name}")
+            root.extend(cases)
+        root.set("tests", str(len(root)))
+        root.set("skipped", str(sum(c.find("skipped") is not None for c in root)))
+        ET.ElementTree(root).write(report, encoding="utf-8", xml_declaration=True)
+
+    def run(self, suite, listing, timings, durations):
+        ignored = set()
+        path = self.folder / "listing.txt"
+        report = self.folder / "junit.xml"
+        if "class_shards" in suite:
+            # A broken listing cannot authorize any partition. Still run everything for diagnostics.
+            try:
+                code = self.discover()
+                if code:
+                    raise ValueError(f"discovery exit {code}")
+                expected = LISTING_IDS(path.read_text().splitlines(), ignored)
+                filters = self.partition(expected, ignored, suite["class_shards"], timings)
+            except (OSError, ValueError):
+                self.instrument(self.folder, [])
+                raise
+            if len(filters) > 1:
+                # Publish a merged XML file only after verifying the combined inventory.
+                report = self.folder / "merged.xml.part"
+                self.run_classes(filters, report)
+            else:
+                code = self.instrument(self.folder, [])
+                if code:
+                    raise ValueError(f"test exit {code}")
+        else:
+            if listing is None:
+                code = self.discover()
+            options = ["--shards", str(suite["shards"])] if suite["shards"] > 1 else []
+            run = self.instrument(self.folder, options)
+            if listing is not None:
+                code = listing.result()
+            if run or code:
+                raise ValueError(f"discovery exit {code}, test exit {run}")
+            expected = LISTING_IDS(path.read_text().splitlines(), ignored)
+        result = check_report(report, expected, suite.get("required_ids", frozenset()), ignored, durations)
+        if "class_shards" in suite:
+            if len(filters) > 1:
+                report.replace(self.folder / "junit.xml")
+            result["class_shards"] = len(filters)
+        return result
 
 
 def is_output(path, roots):
@@ -205,7 +340,13 @@ def run_pipeline(args, plan, producers):
     (args.out / "reports").mkdir()
     cache = (args.apk_cache or args.out / "apks").resolve()
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    order = schedule(plan, args.history)
+    home = Path(os.environ.get("APKSIM_HOME") or (args.loop or args.out) / "state").resolve()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env = dict(os.environ, APKSIM_STANDBY="0", APKSIM_NO_TRAIN="1", APKSIM_HOME=str(home))
+    previous = {}
+    if args.history:
+        previous = json.loads(args.history.read_text(), object_pairs_hook=unique).get("suites", {})
+    order = schedule(plan, previous)
     tasks = list(dict.fromkeys(producers.values()))
     cmd = [args.gradle, *args.gradle_arg, "-I", HERE / "apk-ready.init.gradle.kts",
            "-Daxiom.apk.tasks=" + ",".join(tasks), *tasks]
@@ -213,11 +354,17 @@ def run_pipeline(args, plan, producers):
     summary = {"suites": results, "errors": [], "jobs": args.jobs, "after_build": args.after_build}
     apks, active, waiting, declarations = {}, {}, set(plan), {}
 
-    def execute(name, artifacts):
+    def progress(name, text):
+        print(f"{elapsed():.3f}s {name}: {text}", file=sys.stderr if args.loop else sys.stdout, flush=True)
+
+    durations = {name: Counter() for name in plan}
+
+    def execute(name, run, listing):
         results[name]["start"] = elapsed()
-        print(f"{elapsed():.3f}s {name}: started", flush=True)
+        progress(name, "started")
         try:
-            return run_suite(args, name, plan[name], artifacts)
+            timings = previous.get(name, {}).get("class_seconds", {})
+            return run.run(plan[name], listing, timings, durations[name])
         finally:
             results[name]["end"] = elapsed()
 
@@ -234,8 +381,8 @@ def run_pipeline(args, plan, producers):
                         summary["errors"].append(f"Gradle exit {code}")
                         waiting.clear()
                 ready_apks(events, producers, apks, cache, declarations)
-                for name, future in list(active.items()):
-                    if not future.done():
+                for name, (future, listing) in list(active.items()):
+                    if not future.done() or (listing is not None and not listing.done()):
                         continue
                     del active[name]
                     result = results[name]
@@ -245,9 +392,14 @@ def run_pipeline(args, plan, producers):
                     except Exception as error:
                         state = result["error"] = str(error)
                         summary["errors"].append(f"{name}: {error}")
-                    print(f"{elapsed():.3f}s {name}: {state}", flush=True)
+                        folder = args.out / "reports" / name
+                        paths = sorted(folder.glob("part-*/junit.xml.part")) or [folder / "junit.xml"]
+                        result["failed_ids"] = [t for p in paths for t in failed_ids(p)]
+                    progress(name, state)
                 if code is not None or not args.after_build:
-                    free = args.jobs - sum(plan[n]["shards"] for n in active)
+                    free = args.jobs - sum(plan[n]["slots"] for n in active)
+                    free -= sum(1 for _, listing in active.values() if listing and not listing.done())
+                    batch = []
                     for name in order:
                         if name not in waiting:
                             continue
@@ -258,11 +410,24 @@ def run_pipeline(args, plan, producers):
                                 waiting.remove(name)
                             continue
                         results[name].setdefault("ready", elapsed())
-                        if suite["shards"] > free:
+                        if suite["slots"] > free:
                             continue
                         waiting.remove(name)
-                        free -= suite["shards"]
-                        active[name] = workers.submit(execute, name, dict(apks))
+                        free -= suite["slots"]
+                        batch.append(name)
+                    # Keep --out discovery sequential within each suite. In loop mode
+                    # only use slots left over after scheduling ready suites.
+                    for name in batch:
+                        app, test = (apks[plan[name][k]] for k in ("app", "test"))
+                        folder = args.out / "reports" / name
+                        folder.mkdir()
+                        run = SuiteRun(args.apksim, app, test, folder, env)
+                        listing = None
+                        if args.loop and free and "class_shards" not in plan[name]:
+                            listing = workers.submit(run.discover)
+                            free -= 1
+                        results[name]["parallel_discovery"] = listing is not None
+                        active[name] = workers.submit(execute, name, run, listing), listing
                 if code is not None and not waiting and not active:
                     break
                 time.sleep(0.05)
@@ -277,6 +442,14 @@ def run_pipeline(args, plan, producers):
         if (not path.is_file() or digest(path) != key
                 or path in declarations and not is_output(path.resolve(), declarations[path])):
             summary["errors"].append(f"{path} changed after publication")
+    if args.loop:
+        history = {}
+        for name, result in results.items():
+            last = previous.get(name, {}).get("class_seconds", {})
+            history[name] = dict(result, class_seconds=durations[name] if "tests" in result else last)
+        pending = args.out / "history.tmp"
+        pending.write_text(json.dumps({"suites": history}))
+        pending.replace(args.loop / "history.json")
     summary["wall_seconds"] = elapsed()
     return summary
 
@@ -285,25 +458,39 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
     parser.add_argument("--apksim", required=True, type=Path, help="APKSim distribution root")
-    parser.add_argument("--out", required=True, type=Path, help="new directory for this run")
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--out", type=Path, help="new directory for this run")
+    output.add_argument("--loop", type=Path, help="reuse local caches, create a fresh run and print JSON on stdout")
     parser.add_argument("--history", type=Path, help="previous summary.json to prioritize failures and long suites")
     parser.add_argument("--apk-cache", type=Path, help="optional trusted local APK store")
     parser.add_argument("--gradle", default="./gradlew")
     parser.add_argument("--gradle-arg", action="append", default=[])
-    parser.add_argument("--jobs", type=int, default=1, help="maximum total shards")
+    parser.add_argument("--jobs", type=int, default=1, help="maximum concurrent APKSim slots, including discovery")
     parser.add_argument("--after-build", action="store_true", help="wait for Gradle before testing")
     args = parser.parse_args()
     args.apksim = args.apksim.resolve()
     try:
         plan, producers = load_plan(args.plan, args.jobs)
-        args.out.mkdir(mode=0o700, parents=True)
+        if args.loop:
+            args.loop = args.loop.resolve()
+            args.loop.mkdir(mode=0o700, parents=True, exist_ok=True)
+            args.out = Path(tempfile.mkdtemp(prefix="run-", dir=args.loop))
+            args.apk_cache = args.apk_cache or args.loop / "apks"
+            history = args.loop / "history.json"
+            if not args.history and history.is_file():
+                args.history = history
+        else:
+            args.out.mkdir(mode=0o700, parents=True)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     try:
         summary = run_pipeline(args, plan, producers)
     except (OSError, ValueError) as error:
         summary = {"errors": [str(error)]}
+    summary["run_dir"] = str(args.out.resolve())
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if args.loop:
+        print(json.dumps(summary))
     for error in summary["errors"]:
         print(error, file=sys.stderr)
     return int(bool(summary["errors"]))

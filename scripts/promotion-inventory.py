@@ -69,7 +69,7 @@ def apk_pair(variant):
     return None
 
 
-def listing_ids(lines):
+def listing_ids(lines, ignored=None):
     block = {}
     counts = set()
     finished = 0
@@ -87,9 +87,16 @@ def listing_ids(lines):
                 finished += 1
             if code == 0:
                 name = test_id(block.get("class"), block.get("test"))
-                if name in ids:
+                if name in ids or (ignored is not None and name in ignored):
                     raise ValueError(f"Duplicate APKSim ID: {name}")
                 ids.add(name)
+            elif code in (-3, -4) and ignored is not None:
+                # A class-level @Ignore has no method. It still needs a corresponding XML result.
+                cls, method = block.get("class"), block.get("test")
+                name = cls + "#null" if cls and method == "null" else test_id(cls, method)
+                if name in ids or name in ignored:
+                    raise ValueError(f"Duplicate APKSim ID: {name}")
+                ignored.add(name)
             elif code not in (1, -3, -4):
                 raise ValueError(f"APKSim listing failed with status {code}")
             block = {}
@@ -114,7 +121,8 @@ def main(mode, arg, previous=None):
         if not pair:
             return 3
         app, test = pair
-        result = subprocess.run([launcher, "--instrument", test, "-e", "log", "true", "-e", "apksimListIgnored", "true", app],
+        result = subprocess.run([launcher, "--headless", "--instrument", test,
+                                 "-e", "log", "true", "-e", "apksimListIgnored", "true", app],
                                 check=True, stdout=subprocess.PIPE, text=True)
         ids = listing_ids(result.stdout.splitlines())
     elif mode == "recorded":
