@@ -51,8 +51,8 @@ import java.util.function.LongSupplier;
  * in another order and in other company, so a class can fail here only because of what ran
  * before it in the same JVM (a leaked static, a Mockito matcher left on the thread). A class
  * that fails in a JVM that had already run other classes is therefore run once more, alone in
- * a fresh JVM, and that second result is the one that counts. A class that passes alone is
- * listed in the notes; a real failure fails twice and is reported once. How many classes may
+ * a fresh JVM. The original result still counts, including in XML. The retry distinguishes
+ * a repeatable failure from one seen only after another class. How many classes may
  * be run again alone grows with the run ({@link #isolatedRetryBudget}).
  *
  * <p><b>Every failure says how it came about.</b> Its message starts with a tag in brackets
@@ -84,6 +84,7 @@ final class ForkedRun {
 
     // How a failure came about: the tag at the start of its message
     static final String FAILED_ALONE = "failed alone";
+    static final String FAILED_ONLY_SHARED = "failed in a shared JVM, not reproduced alone";
     static final String FAILED_AGAIN_ALONE = "failed in a shared JVM and again alone";
     static final String NOT_RETRIED_BUDGET = "failed in a shared JVM; not retried: isolated-retry budget used up";
     static final String NOT_RETRIED_OFF = "failed in a shared JVM; not retried: isolated retries are off";
@@ -142,7 +143,7 @@ final class ForkedRun {
     private final List<String> notes = Collections.synchronizedList(new ArrayList<>());
     private final AtomicInteger namesOfOtherTasks = new AtomicInteger();
     /** First failure of a class that is being run again alone, by row and class. */
-    private final Map<String, String> firstAttemptFailure = new ConcurrentHashMap<>();
+    private final Map<String, ClassOutcome> firstAttemptFailure = new ConcurrentHashMap<>();
     /** Rows whose worker JVM cannot be started at all, and why. */
     private final Map<String, String> brokenRows = new ConcurrentHashMap<>();
     private final Set<Worker> liveNormalWorkers = ConcurrentHashMap.newKeySet();
@@ -884,11 +885,26 @@ final class ForkedRun {
             String retryKey = chunk.moduleId() + "\t" + o.className();
             boolean shared = !alone && !chunk.isolated();
             if (o.failed() > 0 && shared && takeTicket(isolatedRetriesLeft)) {
-                firstAttemptFailure.put(retryKey, o.failures().isEmpty() ? "" : o.failures().get(0));
+                firstAttemptFailure.put(retryKey, o);
                 long us = 0L;
                 for (TestSpec s : specs) us += s.estimatedUs();
                 runAgainAlone.add(new ModuleChunk(chunk.moduleId(), specs, us, chunk.attempt(), true));
                 continue;
+            }
+            ClassOutcome original = firstAttemptFailure.remove(retryKey);
+            ClassOutcome retry = o;
+            boolean reproduced = retry.failed() > 0;
+            if (original != null) {
+                if (!reproduced) {
+                    notes.add(o.className() + " failed after other classes had run in the same JVM and "
+                            + (o.skipped() > 0 ? "skipped tests when run alone" : "passed when run alone")
+                            + ". The original failure counts.");
+                }
+                if (reproduced && o.failed() != original.failed()) {
+                    notes.add(o.className() + " had " + original.failed() + " failures in the shared JVM and "
+                            + o.failed() + " alone. The original failures count.");
+                }
+                o = original;
             }
             passedCount.addAndGet(o.passed());
             failedCount.addAndGet(o.failed());
@@ -896,8 +912,8 @@ final class ForkedRun {
             reportOutcomes(o, specs);
             if (xml != null) xml.completed(chunk.moduleId(), specs, o);
             String tag;
-            if (firstAttemptFailure.containsKey(retryKey)) {
-                tag = FAILED_AGAIN_ALONE;
+            if (original != null) {
+                tag = reproduced ? FAILED_AGAIN_ALONE : FAILED_ONLY_SHARED;
             } else if (!shared) {
                 tag = FAILED_ALONE;
             } else if (isolatedRetries == 0) {
@@ -906,7 +922,17 @@ final class ForkedRun {
                 tag = NOT_RETRIED_BUDGET;
                 if (o.failed() > 0) notRetriedForBudget.incrementAndGet();
             }
-            for (String failure : o.failures()) addFailure(tag, failure);
+            for (String failure : o.failures()) {
+                // A class can have both an order-dependent failure and a repeatable one.
+                int separator = failure.indexOf(" -> ");
+                if (original != null && reproduced && separator >= 0) {
+                    String prefix = failure.substring(0, separator + 4);
+                    addFailure(retry.failures().stream().anyMatch(f -> f.startsWith(prefix))
+                            ? FAILED_AGAIN_ALONE : FAILED_ONLY_SHARED, failure);
+                } else {
+                    addFailure(tag, failure);
+                }
+            }
             // A class that several test tasks have was recorded once per task, and each task's
             // names were asked of all of them: a name of the free flavor is expected to be
             // missing from the paid one. One line for all of those instead of one per class.
@@ -914,11 +940,6 @@ final class ForkedRun {
             for (String note : o.notes()) {
                 if (inSeveralRows && note.contains(TestExecution.GONE_MARKER)) namesOfOtherTasks.incrementAndGet();
                 else notes.add(note);
-            }
-            if (chunk.isolated() && o.failed() == 0) {
-                String first = firstAttemptFailure.get(retryKey);
-                notes.add(o.className() + " failed after other classes had run in the same JVM and passed when run alone"
-                        + " (it depends on what runs before it)" + (first == null || first.isEmpty() ? "" : ": " + first));
             }
         }
         // A class the worker did not report on was not run: that is never a pass

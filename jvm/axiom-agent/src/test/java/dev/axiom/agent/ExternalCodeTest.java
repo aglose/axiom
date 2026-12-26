@@ -312,6 +312,34 @@ class ExternalCodeTest {
         return "missing";
     }
 
+    static class Readers {
+        @org.junit.jupiter.params.provider.CsvFileSource(files = "rates.csv")
+        void rates(int value) {}
+
+
+        void read(java.io.File file) throws Exception {
+            new ProcessBuilder("tool").start();
+            System.load(file.getPath());
+            javax.imageio.ImageIO.read(file);
+            javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file);
+        }
+    }
+
+    @Test
+    void inputsOpenedOutsideTheRecorderTaintTheirCaller() throws Exception {
+        byte[] bytes = library(Readers.class, "prices/Readers");
+        assertTrue(AxiomClassTransformer.needsLookupProbes(new org.objectweb.asm.ClassReader(bytes), null,
+                ExternalCode.Origin.LIBRARY));
+        byte[] probed = new AxiomClassTransformer(List.of(), false)
+                .transform(getClass().getClassLoader(), "prices/Readers", null, null, bytes);
+        String code = new String(probed, StandardCharsets.ISO_8859_1);
+        assertTrue(code.contains("OPAQUE_INPUT:CsvFileSource:prices/Readers#rates"));
+        for (String call : List.of("java/lang/ProcessBuilder#start", "java/lang/System#load",
+                "javax/imageio/ImageIO#read", "javax/xml/parsers/DocumentBuilder#parse")) {
+            assertTrue(code.contains("OPAQUE_INPUT:" + call + ":prices/Readers#read"), call);
+        }
+    }
+
     /** Kotest scans with ClassGraph, whose own code has no probes. Any other caller depends on what a scan finds. */
     @Test
     void aCallToClassGraphIsATaint() throws Exception {

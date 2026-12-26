@@ -101,6 +101,9 @@ class RunTimelineTest {
         Properties saved = (Properties) System.getProperties().clone();
         V034RunnerRegressionTest.Captured c;
         try {
+            // Previous CLI runs can leave a machine-sized budget. This fixture requires
+            // the minimum budget derived from the two explicit heaps.
+            System.clearProperty("axiom.worker.budget.bytes");
             System.setProperty("axiom.worker.xmx", "96m");
             System.setProperty(AxiomRunner.MemoryPlan.HEAVY_AUTO_PROPERTY, "false");
             c = V034RunnerRegressionTest.withProperty("axiom.worker.heavy.xmx", "1g",

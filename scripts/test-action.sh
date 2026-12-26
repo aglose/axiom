@@ -122,6 +122,20 @@ grep -qx -- '-Pflavor=ci --max-workers=2 --no-build-cache --rerun-tasks :lib:tes
 printf 'AXB1\0\0' > golden
 run 0 full
 says 'written by an older Axiom'
+printf 'AXB2\0\0' > golden
+run 0 full
+says 'written by an older Axiom'
+printf 'AXB2\0\0' | gzip -c > golden
+run 0 full
+says 'written by an older Axiom'
+IN_MODE=shadow run 0 none
+has verified=false
+printf 'AXB3\0\0' | gzip -c > golden
+VERIFY_RC=0 IN_MODE=shadow run 0 none
+has verified=true
+printf '#AXIOM-GOLDEN-V3 0 0\n' > golden
+run 0 full
+says 'written by an older Axiom'
 printf '#AXIOM-GOLDEN-V2 atoms\n' > golden
 IN_MODE=shadow run 0 none
 has verified=false
@@ -133,18 +147,18 @@ says 'There is no baseline'
 echo data > golden
 VERIFY_RC=0 IN_MODE=shadow run 0 none
 has verified=true
-BASELINE_KEY=axiom-v2-Linux-promote-host-abc BASELINE_PATH=.axiom/promote-host
+BASELINE_KEY=axiom-v3-Linux-promote-host-abc BASELINE_PATH=.axiom/promote-host
 export BASELINE_KEY BASELINE_PATH
 IN_MODE=restore-baseline BASELINE_HIT=true run 0 none
 has baseline-hit=true
 has "baseline-dir=$PWD/.axiom/promote-host"
 IN_MODE=restore-baseline BASELINE_HIT='' run 0 none
 has baseline-hit=false
-says 'No baseline is cached as axiom-v2-Linux-promote-host-abc'
+says 'No baseline is cached as axiom-v3-Linux-promote-host-abc'
 sha=$(printf '%040d' 1)
 : > output
 SUITE=host MODE=restore-baseline REPO=. RUNNER_OS=Linux BASELINE_REVISION=$sha BASELINE_MODE=promote bash prepare
-has "parent-key=axiom-v2-Linux-promote-host-$sha"
+has "parent-key=axiom-v3-Linux-promote-host-$sha"
 if SUITE=host MODE=restore-baseline REPO=. RUNNER_OS=Linux BASELINE_REVISION=main BASELINE_MODE=promote bash prepare; then exit 1; fi
 # Only promote.yml of v0.11.0 and older calls main without a version
 for caller in main: v9.9.8: main:v9.9.8; do

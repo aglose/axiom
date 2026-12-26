@@ -118,6 +118,7 @@ public final class AxiomRunner {
      *     only runs more than Gradle does, never less
      * @param otherTaskExcludes every other {@code Test} task of the project, by name, with its
      *     exclude patterns. A class this task leaves out may still run in one of them
+     * @param declaredInputs digest of extra Gradle Test inputs, or null for a task without them
      * @param byClass the {@code classEngine} and {@code testngOption} lines, see {@link #enginesByClass}
      */
     public record Launch(
@@ -145,7 +146,8 @@ public final class AxiomRunner {
             List<String> excludeGroups,
             String envOverridesHash,
             String javaRelease,
-            List<String> byClass) {
+            List<String> byClass,
+            String declaredInputs) {
         public static final Launch NONE = new Launch(null, null, List.of(), List.of(), 0L, null);
 
         /** A launch without include or exclude patterns. */
@@ -189,7 +191,7 @@ public final class AxiomRunner {
             this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
                     testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
                     filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
-                    includeGroups, excludeGroups, null, null, List.of());
+                    includeGroups, excludeGroups, null, null, List.of(), null);
         }
 
         public Launch(
@@ -203,7 +205,7 @@ public final class AxiomRunner {
             this(workingDir, javaExecutable, jvmArgs, testClassesDirs, forkEvery, tmpDir, excludes, otherTaskExcludes,
                     testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines, incompleteFields,
                     filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories, excludeCategories,
-                    includeGroups, excludeGroups, envOverridesHash, null, List.of());
+                    includeGroups, excludeGroups, envOverridesHash, null, List.of(), null);
         }
 
         /**
@@ -233,7 +235,7 @@ public final class AxiomRunner {
             return new Launch(workingDir, javaExecutable, args, testClassesDirs, forkEvery, tmpDir, excludes,
                     otherTaskExcludes, testFramework, includes, includeTags, excludeTags, includeEngines, excludeEngines,
                     incompleteFields, filterIncludes, filterExcludes, filterFailOnNoMatching, includeCategories,
-                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease, byClass);
+                    excludeCategories, includeGroups, excludeGroups, envOverridesHash, javaRelease, byClass, declaredInputs);
         }
 
         /**
@@ -319,6 +321,7 @@ public final class AxiomRunner {
             List<String> excludeCategories = new ArrayList<>();
             List<String> includeGroups = new ArrayList<>();
             List<String> excludeGroups = new ArrayList<>();
+            String declaredInputs = null;
             String envOverridesHash = null;
             String javaRelease = null;
             List<String> byClass = new ArrayList<>();
@@ -377,6 +380,7 @@ public final class AxiomRunner {
                         case "excludeGroup" -> {
                             if (!value.isBlank()) excludeGroups.add(value);
                         }
+                        case "declaredInputs" -> declaredInputs = value;
                         case "envOverridesHash" -> envOverridesHash = value.isBlank() ? null : value;
                         case "classEngine", "testngOption" -> byClass.add(line);
                         case "javaRelease" -> javaRelease = value.isBlank() ? null : value;
@@ -411,7 +415,7 @@ public final class AxiomRunner {
                     List.copyOf(filterIncludes), List.copyOf(filterExcludes), filterFailOnNoMatching,
                     List.copyOf(includeCategories), List.copyOf(excludeCategories),
                     List.copyOf(includeGroups), List.copyOf(excludeGroups), envOverridesHash, javaRelease,
-                    List.copyOf(byClass));
+                    List.copyOf(byClass), declaredInputs);
         }
 
         /** The manifest column for this launch (what the export script writes). */
@@ -441,6 +445,7 @@ public final class AxiomRunner {
             if (envOverridesHash != null && !envOverridesHash.isBlank()) {
                 sb.append("envOverridesHash=").append(envOverridesHash).append('\n');
             }
+            if (declaredInputs != null) sb.append("declaredInputs=").append(declaredInputs).append('\n');
             for (String line : byClass) sb.append(line).append('\n');
             for (String f : incompleteFields) sb.append("incomplete=").append(f).append('\n');
             for (String a : jvmArgs) sb.append("jvmArg=").append(a).append('\n');

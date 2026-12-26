@@ -330,10 +330,11 @@ public final class SyntheticRepo {
                 case 13 -> mv.visitLookupSwitchInsn(labels.get(3), new int[] {-7, 40, 1000}, new Label[] {labels.get(4), labels.get(5), labels.get(0)});
                 case 14 -> mv.visitMultiANewArrayInsn("[[Lcom/demo/Cell" + r.nextInt(4) + ";", 2);
                 default -> {
-                    // around the 65535-byte limit of one written string: just below it, at it, above it
-                    int[] lengths = {65_500, 65_514, 65_515, 65_535};
+                    // The v0.3.2 oracle drops oversized instructions. Stay within its limit here.
+                    // AxiomCanonicalHasherTest checks the intentional divergence above that limit.
+                    int[] lengths = {65_500, 65_512, 65_513, 65_514};
                     if (r.nextInt(40) == 0) mv.visitLdcInsn("x".repeat(lengths[r.nextInt(lengths.length)]));
-                    else if (r.nextInt(40) == 0) mv.visitLdcInsn("中".repeat(r.nextBoolean() ? 21_838 : 21_839));
+                    else if (r.nextInt(40) == 0) mv.visitLdcInsn("中".repeat(r.nextBoolean() ? 21_838 : 21_837));
                     else mv.visitInsn(Opcodes.POP);
                 }
             }
