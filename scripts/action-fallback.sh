@@ -15,10 +15,18 @@ quarantine() {
   } >> "$GITHUB_OUTPUT"
 }
 
-# Whether an Axiom up to 0.11 wrote this baseline. The current CLI refuses it: record it again.
+# Whether an Axiom up to 0.12 wrote this baseline. The current CLI refuses it: record it again.
 old_baseline() {
-  case "$(head -c 18 "$1" 2>/dev/null | LC_ALL=C tr -d "\0")" in
-    AXB1* | '#AXIOM-GOLDEN-V1'* | '#AXIOM-GOLDEN-V2'*) return 0 ;;
+  local header
+  # Packed stores put the format marker inside gzip. Stop after the header. gzip
+  # can exit on a closed pipe when head has enough bytes for a large baseline.
+  if [[ "$(head -c 2 "$1" 2>/dev/null | LC_ALL=C tr -d '\0')" == $'\037\213' ]]; then
+    header=$(gzip -dc < "$1" 2>/dev/null | head -c 18 | LC_ALL=C tr -d '\0' || true)
+  else
+    header=$(head -c 18 "$1" 2>/dev/null | LC_ALL=C tr -d '\0')
+  fi
+  case "$header" in
+    AXB[12]* | '#AXIOM-GOLDEN-V'[123]*) return 0 ;;
     *) return 1 ;;
   esac
 }

@@ -428,7 +428,7 @@ class SelectSpeedEquivalenceTest {
         int[][] postings = {{0, 2}, {1}, {}, {0, 1, 2}, {2}, {0}};
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(new GZIPOutputStream(bytes))) {
-            out.writeInt(0x41584232);
+            out.writeInt(0x41584233);
             out.writeInt(atoms.length);
             for (String[] atom : atoms) {
                 out.writeUTF(atom[0]);
@@ -467,7 +467,7 @@ class SelectSpeedEquivalenceTest {
             }
             Path file = temp.resolve("damaged.axb");
             Files.write(file, packed.toByteArray());
-            // AXB2 also validates the trailer and posting bounds. Any damage we accept must still
+            // AXB3 also validates the trailer and posting bounds. Any damage we accept must still
             // have exactly the same interpretation as the reference reader.
             String actual = outcome(() -> AxiomBinaryStore.readGoldenStore(file));
             if (!actual.startsWith("java.io.IOException: Invalid AXB posting")

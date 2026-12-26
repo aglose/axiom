@@ -292,6 +292,69 @@ abstract class AxiomExportScope : org.gradle.api.services.BuildService<AxiomExpo
     }
 }
 
+// Gradle's Test inputs also contain candidate class files and the runtime classpath. Those
+// have their own indexes. Extra files (including file trees) are read at execution time,
+// after their producers, even on a configuration-cache hit.
+class AxiomInputDigest {
+    private val digest = java.security.MessageDigest.getInstance("SHA-256")
+    private var empty = true
+
+    fun field(value: String) {
+        empty = false
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+        digest.update(bytes)
+    }
+
+    fun file(file: File) {
+        field(file.absolutePath)
+        when {
+            file.isFile -> {
+                val content = java.security.MessageDigest.getInstance("SHA-256")
+                java.security.DigestInputStream(file.inputStream(), content).use {
+                    it.transferTo(java.io.OutputStream.nullOutputStream())
+                }
+                field("file")
+                digest.update(content.digest())
+            }
+            file.isDirectory -> {
+                field("directory")
+                val children = checkNotNull(file.listFiles()) { "Cannot list test input $file" }
+                children.sortedBy { it.name }.forEach { file(it) }
+                field("end")
+            }
+            java.nio.file.Files.notExists(file.toPath()) -> field("absent")
+            else -> error("Cannot fingerprint test input $file")
+        }
+    }
+
+    fun finish(): String = if (empty) "" else java.util.Base64.getEncoder().encodeToString(digest.digest())
+
+    // Do not put property values (which may be secrets) in the manifest. The launch
+    // fields below already cover the JVM, engine and discovery options.
+    fun properties(task: org.gradle.api.tasks.testing.Test): String {
+        val standard = setOf("filter", "reports", "javaLauncher", "debugOptions", "testFrameworkProperty",
+            "systemProperties", "modularity", "minHeapSize", "options", "defaultCharacterEncoding",
+            "scanForTestClasses", "enableAssertions", "dryRun", "javaVersion", "jvmArgs", "maxHeapSize",
+            "testLogging", "debug")
+        for ((key, value) in task.inputs.properties.toSortedMap()) {
+            if (key.substringBefore('.') in standard) continue
+            field(key)
+            // Gradle can snapshot custom types whose toString() need not identify their value.
+            // Force a fresh task fingerprint when we cannot represent the value ourselves.
+            when (value) {
+                null -> field("null")
+                is String, is Byte, is Short, is Int, is Long, is Float, is Double, is Boolean, is Char, is Enum<*> -> {
+                    field(value.javaClass.name)
+                    field(if (value is Enum<*>) value.name else value.toString())
+                }
+                else -> return "opaque"
+            }
+        }
+        return finish()
+    }
+}
+
 abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
     // One entry per exported Test task, in the same order in every list.
     /** Gradle path of each Test task, for messages. */
@@ -328,6 +391,12 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.Internal
     abstract val classpaths: org.gradle.api.provider.ListProperty<org.gradle.api.file.FileCollection>
 
+    @get:org.gradle.api.tasks.Internal
+    abstract val inputFiles: org.gradle.api.provider.ListProperty<org.gradle.api.file.FileCollection>
+
+    @get:org.gradle.api.tasks.Input
+    abstract val inputProperties: org.gradle.api.provider.ListProperty<String>
+
     /** The Test task's test classes directories, resolved only in the task action. */
     @get:org.gradle.api.tasks.Internal
     abstract val testClassesDirs: org.gradle.api.provider.ListProperty<org.gradle.api.file.FileCollection>
@@ -352,9 +421,11 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
         val tails = tails.get()
         val launches = launches.get()
         val envLines = envOverrideLines.get()
+        val inputFiles = inputFiles.get()
+        val inputProperties = inputProperties.get()
         val classpaths = classpaths.get()
         val testClassesDirs = testClassesDirs.get()
-        check(listOf(heads.size, tails.size, launches.size, envLines.size, classpaths.size, testClassesDirs.size).all { it == paths.size }) {
+        check(listOf(heads.size, tails.size, launches.size, envLines.size, classpaths.size, inputFiles.size, inputProperties.size, testClassesDirs.size).all { it == paths.size }) {
             "[axiom] axiomExportClasspath: internal error, the lists of ${paths.size} test tasks differ in size"
         }
         val out = ArrayList<String>()
@@ -423,6 +494,20 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                 if (launch.isNotEmpty()) launch.append('\n')
                 launch.append("testClassesDir=").append(dir)
             }
+            val declared = AxiomInputDigest()
+            // Generate the nonce here. Configuration-cache reuse would freeze a configuration-time UUID.
+            val properties = inputProperties[i]
+            if (properties.isNotEmpty()) declared.field(
+                if (properties == "opaque") java.util.UUID.randomUUID().toString() else properties
+            )
+            val covered = (cpFiles + dirs).toHashSet()
+            val roots = dirs.map { File(it).toPath() }
+            inputFiles[i].files.asSequence().filterNot { file ->
+                file.absolutePath in covered ||
+                    (file.extension == "class" && roots.any { file.toPath().startsWith(it) })
+            }.sortedBy { it.absolutePath }.forEach { declared.file(it) }
+            val fingerprint = declared.finish()
+            if (fingerprint.isNotEmpty()) launch.append("\ndeclaredInputs=").append(fingerprint)
             val launchB64 = java.util.Base64.getEncoder()
                 .encodeToString(launch.toString().toByteArray(Charsets.UTF_8))
             out.add("${heads[i]}\t${(cpFiles + listOfNotNull(launcher?.absolutePath)).joinToString(java.io.File.pathSeparator)}\t${tails[i]}\t$launchB64")
@@ -639,6 +724,8 @@ gradle.lifecycle.beforeProject {
                 }
             }
         )
+        inputFiles.set(project.provider { matched.map { it.inputs.files } })
+        inputProperties.set(project.provider { matched.map { AxiomInputDigest().properties(it) } })
         classpaths.set(project.provider { matched.map { it.classpath } })
         project.gradle.gradleHomeDir?.let { gradleHome.set(it.absolutePath) }
         testClassesDirs.set(project.provider { matched.map { it.testClassesDirs } })

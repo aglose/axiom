@@ -393,6 +393,75 @@ class SelectionPerformanceAndSelectivityTest {
         }
     }
 
+    @Test
+    void jarCacheReadsOnlyTheRequestedBucketAndRejectsTruncatedRecords() throws Exception {
+        Path repo = tmp.resolve("repo");
+        Path jar = repo.resolve("rates/build/libs/rates.jar");
+        Path classes = repo.resolve("rates/build/classes/java/main");
+        Path tests = repo.resolve("shop/build/classes/java/test");
+        byte[] code = simpleServiceBytes("demo/Price", 1, 10);
+        writeBytes(classes.resolve("demo/Price.class"), code);
+        writeJar(jar, Map.of("demo/Price.class", code));
+        writeTestClass(tests, "demo/PriceTest", List.of("t1"));
+        Path manifest = tmp.resolve("classpath.tsv");
+        writeManifest(manifest, List.of(row(":shop", "test", repo.resolve("shop"),
+                List.of(tests, jar), List.of(tests))));
+        var rows = AxiomRunner.readManifest(manifest);
+        var hashes = AxiomCanonicalHasher.hashRepositoryWithStats(repo, null).looseClassByteHashes();
+        Path cache = tmp.resolve("cache");
+        String previous = System.getProperty("axiom.cacheDir");
+        String disabled = System.getProperty("axiom.noCache");
+        try {
+            System.clearProperty("axiom.noCache");
+            System.setProperty("axiom.cacheDir", cache.toString());
+            var cold = TaskEnvironments.computeDetailed(repo, rows, hashes, null, false);
+            Path folder = cache.resolve("modjar-digests-v4");
+            Path bucket;
+            try (var files = Files.list(folder)) {
+                var entries = files.toList();
+                assertEquals(1, entries.size());
+                bucket = entries.get(0);
+            }
+            byte[] saved = Files.readAllBytes(bucket);
+            // A different raw digest must see new resources. If it lands in another bucket,
+            // publishing that entry must leave the first file untouched.
+            byte[] original = Files.readAllBytes(jar);
+            var oldTime = java.nio.file.attribute.FileTime.fromMillis(1000);
+            Files.setLastModifiedTime(bucket, oldTime);
+            for (int n = 0; ; n++) {
+                assertTrue(n < 32, "no digest in a different bucket");
+                writeJar(jar, Map.of("demo/Price.class", code, "units", new byte[] {(byte) n}));
+                String digest = java.util.HexFormat.of().formatHex(
+                        java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar)));
+                if (!bucket.getFileName().toString().startsWith(digest.substring(0, 1))) break;
+            }
+            var changed = TaskEnvironments.computeDetailed(repo, rows, hashes, null, false);
+            assertNotEquals(cold.atoms(), changed.atoms());
+            assertEquals(oldTime, Files.getLastModifiedTime(bucket));
+            try (var files = Files.list(folder)) {
+                assertEquals(2, files.count());
+            }
+            Files.write(jar, original);
+            // A different cache directory must be loaded from disk, even in a long-lived JVM.
+            for (boolean intact : List.of(true, false)) {
+                Path other = tmp.resolve("copy-" + intact);
+                Path file = other.resolve(cache.relativize(bucket));
+                writeBytes(file, intact ? saved : java.util.Arrays.copyOf(saved, saved.length - 1));
+                System.setProperty("axiom.cacheDir", other.toString());
+                var profile = new SelectionProfile();
+                var reloaded = TaskEnvironments.computeDetailed(repo, rows, hashes, null, false, null, profile);
+                assertEquals(cold.atoms(), reloaded.atoms());
+                assertEquals(intact ? 1 : 0, profile.taskModJarCacheHits.get());
+                assertEquals(intact ? 0 : 1, profile.taskModJarCacheMisses.get());
+            }
+        } finally {
+            if (previous == null) System.clearProperty("axiom.cacheDir");
+            else System.setProperty("axiom.cacheDir", previous);
+            if (disabled == null) System.clearProperty("axiom.noCache");
+            else System.setProperty("axiom.noCache", disabled);
+        }
+    }
+
     // ---- Helpers ----------------------------------------------------------------------------
 
     private static String captureStdout(ThrowingRunnable action) throws Exception {

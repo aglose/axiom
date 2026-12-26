@@ -20,7 +20,9 @@ class CaptureInventoryTest {
     }
 
     private GradleRunner gradle(String... args) {
-        List<String> command = new ArrayList<>(List.of("--configuration-cache", "--offline", "--max-workers=2"));
+        // Consecutive builds rewrite sources and build scripts outside Gradle. Recheck
+        // those inputs on disk even if the host file watcher has not delivered the event.
+        List<String> command = new ArrayList<>(List.of("--configuration-cache", "--no-watch-fs", "--offline", "--max-workers=2"));
         command.addAll(List.of(args));
         return GradleRunner.create().withProjectDir(root.toFile()).withArguments(command);
     }
@@ -111,7 +113,7 @@ class CaptureInventoryTest {
         Files.delete(Path.of(file + ".expected"));
         assertThrows(IOException.class, () -> CaptureInventory.checkTasks(w, rows));
         assertThrows(IOException.class, () -> CaptureInventory.open(file).record(
-                Map.of("capture_v", 4, "task_dir", root.toString(), "task_name", "test"), true));
+                Map.of("capture_v", 5, "task_dir", root.toString(), "task_name", "test"), true));
     }
 
     private static void write(Path file, String text) throws IOException {

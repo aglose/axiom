@@ -229,12 +229,22 @@ class ShadowInitCaptureTest {
         Files.writeString(app.resolve("config/more.txt"), "");
         assertEquals(Set.of("app.TogetherTest#t", "app.ListingTest#t"), selected(root, golden, rows));
         Files.delete(app.resolve("config/more.txt"));
+        // Restore Gradle's original bytes between independent edits. Compiling the same
+        // source with javac defaults can change debug attributes in unobserved classes.
+        Path classes = app.resolve("build/classes/java/test");
+        Path rateLog = classes.resolve("org/slf4j/RateLog.class");
+        Path rateTable = classes.resolve("app/RateTable.class");
+        Path subclass = classes.resolve("app/RateTable$Subclass.class");
+        byte[] originalLog = Files.readAllBytes(rateLog);
+        byte[] originalTable = Files.readAllBytes(rateTable);
+        byte[] originalSubclass = Files.readAllBytes(subclass);
         recompile(app, client, "RateLog", log.replace("info", "warn"));
         assertEquals(Set.copyOf(ids), selected(root, golden, rows));
-        recompile(app, client, "RateLog", log);
+        Files.write(rateLog, originalLog);
         recompile(app, client, "RateTable", table.replace("return 1", "return 2"));
         assertEquals(Set.copyOf(ids), selected(root, golden, rows));
-        recompile(app, client, "RateTable", table);
+        Files.write(rateTable, originalTable);
+        Files.write(subclass, originalSubclass);
         recompile(app, client, "Api", api.replace("/rates", "/prices"));
         assertEquals(Set.of("app.TogetherTest#t", "app.ClientTest#t"), selected(root, golden, rows));
     }

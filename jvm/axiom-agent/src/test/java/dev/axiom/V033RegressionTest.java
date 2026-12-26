@@ -309,6 +309,14 @@ class V033RegressionTest {
     }
 
     @Test
+    void aCustomRunnerCanRunWithoutKnowingItsChildNames(@TempDir Path temp) throws Exception {
+        Path manifest = V032RegressionTest.fixtureManifest(temp);
+        var result = AxiomRunner.run(manifest, List.of("dev.axiom.fixtures.RunWithOnlyFixture"), null, 1);
+        assertEquals(0, result.failed(), result.failures().toString());
+        assertEquals(1, result.passed());
+    }
+
+    @Test
     void theSameProjectPathInTwoBuildsOfACompositeIsTwoRows(@TempDir Path temp) throws Exception {
         Path a = writeClasses(temp.resolve("featureA/impl/build/classes/java/test"), Map.of("a/ATest", new byte[] {1}));
         Path b = writeClasses(temp.resolve("featureB/impl/build/classes/java/test"), Map.of("b/BTest", new byte[] {1}));
@@ -351,7 +359,7 @@ class V033RegressionTest {
     // ---- Classes that only fail after other classes ----------------------------------------
 
     @Test
-    void aClassThatFailsAfterAnotherClassIsRunAgainAloneAndThatResultCounts(@TempDir Path temp) throws Exception {
+    void passingAloneDoesNotEraseTheSharedFailure(@TempDir Path temp) throws Exception {
         Path manifest = V032RegressionTest.fixtureManifest(temp);
         List<String> ids = List.of(
                 POLLUTER + "#leavesStateBehind",
@@ -360,8 +368,9 @@ class V033RegressionTest {
                 VICTIM + "#failsEvenAlone");
         forked(() -> {
             AxiomRunner.RunSummary s = AxiomRunner.run(manifest, ids, null, 1);
-            assertEquals(0, s.failed(), () -> "the victim passes alone, as it does under Gradle: " + s.failures());
-            assertEquals(4, s.passed());
+            assertEquals(1, s.failed(), s.failures().toString());
+            assertEquals(3, s.passed());
+            assertTrue(s.failures().get(0).startsWith(VICTIM + "#needsACleanJvm -> "));
             assertTrue(s.notes().stream().anyMatch(n -> n.startsWith(VICTIM) && n.contains("passed when run alone")),
                     s.notes().toString());
         });
@@ -380,7 +389,7 @@ class V033RegressionTest {
     }
 
     @Test
-    void aRealFailureStillFailsAfterItsRunAloneAndIsReportedOnce(@TempDir Path temp) throws Exception {
+    void bothOriginalFailuresCountWhenOnlyOneRepeats(@TempDir Path temp) throws Exception {
         AxiomRunner.Launch launch = new AxiomRunner.Launch(
                 null, null, List.of("-ea", "-Dfixture.really.broken=true"), List.of(), 0L, null);
         Path manifest = manifest(temp, List.of(row(":fixture", "test", temp, fixtureClasspath(), Map.of(), launch)));
@@ -388,10 +397,13 @@ class V033RegressionTest {
                 POLLUTER + "#leavesStateBehind",
                 VICTIM + "#needsACleanJvm",
                 VICTIM + "#failsEvenAlone"), null, 1);
-        assertEquals(1, s.failed(), s.failures().toString());
-        assertEquals(2, s.passed());
-        assertEquals(1, s.failures().size());
-        assertTrue(s.failures().get(0).startsWith(VICTIM + "#failsEvenAlone -> "), s.failures().toString());
+        assertEquals(2, s.failed(), s.failures().toString());
+        assertEquals(1, s.passed());
+        assertEquals(2, s.failures().size());
+        assertTrue(s.failures().stream().anyMatch(f -> f.startsWith(VICTIM + "#needsACleanJvm -> ")
+                && f.contains("not reproduced alone")), s.failures().toString());
+        assertTrue(s.failures().stream().anyMatch(f -> f.startsWith(VICTIM + "#failsEvenAlone -> ")
+                && f.contains("and again alone")), s.failures().toString());
     }
 
     @Test
