@@ -41,6 +41,8 @@ done
 cat > "$AXIOM_HOME/bin/apksim" <<'SCRIPT'
 #!/usr/bin/env bash
 set -eu
+[[ "$1" == --headless ]]
+shift
 [[ "$1" == --instrument && "$2" == */androidTest/debug/app.apk && "$3 $4 $5" == '-e log true' && "$6 $7 $8" == "-e apksimListIgnored true" && "$9" == */apk/debug/app.apk ]]
 for name in First Second; do
   echo "INSTRUMENTATION_STATUS: class=demo.$name"
