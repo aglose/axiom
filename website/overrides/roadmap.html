@@ -1,0 +1,128 @@
+<section id="roadmap" aria-labelledby="roadmap-title">
+  <div class="station">
+    <div class="wrap">
+      <h2 id="roadmap-title">Roadmap</h2>
+      <p>Choose a stop to explore the proposals for Axiomatic and Greenlight.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="route" role="tablist" aria-label="Roadmap topics" hidden>
+      <button role="tab" id="stop-queue" aria-controls="plan-queue" aria-label="Merge queue"><span>Merge queue</span><span>Queue</span></button>
+      <button role="tab" id="stop-builds" aria-controls="plan-builds" aria-label="Gradle builds"><span>Gradle builds</span><span>Builds</span></button>
+      <button role="tab" id="stop-reruns" aria-controls="plan-reruns" aria-label="Rerun reports"><span>Rerun reports</span><span>Reruns</span></button>
+      <button role="tab" id="stop-greenlight" aria-controls="plan-greenlight" aria-label="Greenlight rules"><span>Greenlight</span><span>Rules</span></button>
+      <button role="tab" id="stop-performance" aria-controls="plan-performance" aria-label="Performance and speed"><span>Performance</span><span>Speed</span></button>
+    </div>
+    <article class="plan" id="plan-queue">
+      <div>
+        <span class="stage">Next up</span>
+        <h3>A live merge queue pilot</h3>
+        <p>Which tests still pass when two PRs merge? We’ve tried a simulated queue. Next, we plan to compare 100 real PRs with full Gradle runs.</p>
+        <a class="more" href="ci-and-merge-queue/#signed-pull-request-results">How signed results work</a>
+      </div>
+      <div>
+        <h4>Which results can we reuse?</h4>
+        <dl class="decisions">
+          <div><dt>Another PR edits an unrelated file</dt><dd>Reuse signed pass</dd></div>
+          <div><dt>Another PR or main changes a method the test called</dt><dd>Rerun test</dd></div>
+          <div><dt>Kotlin inlines a constant across PRs</dt><dd>Check compiled merge</dd></div>
+          <div><dt>Proof is missing, stale or for another suite</dt><dd>Run full suite</dd></div>
+        </dl>
+        <details>
+          <summary>How we’ll evaluate the pilot</summary>
+          <p>Run in <a href="ci-and-merge-queue/#decide-with-a-scorecard">shadow mode</a> with compilation enabled. Track reused results, full runs, elapsed time and new failures. Investigate every disagreement and exclude incomplete runs from matches.</p>
+        </details>
+      </div>
+    </article>
+    <article class="plan" id="plan-builds">
+      <div>
+        <span class="stage">Next up</span>
+        <h3>Spend less time compiling</h3>
+        <p>Even when few tests run, Gradle still has to prepare the build. We’ll compare full preparation with Axiomatic’s opt-in module planner, one suite at a time.</p>
+        <a class="more" href="benchmarks/#six-merged-pull-requests">See the six Android replays</a>
+      </div>
+      <div>
+        <h4>Where the 685 seconds went</h4>
+        <div class="time-bar" aria-hidden="true"></div>
+        <dl class="times">
+          <div><dt>Compilation, export and other overhead</dt><dd>488 s</dd></div>
+          <div><dt>Test selection and execution</dt><dd>197 s</dd></div>
+        </dl>
+        <details>
+          <summary>When can we prepare fewer modules?</summary>
+          <p>Start with edits to leaf modules. Then test shared APIs, generated sources and build logic. Both paths must find the same tests and failures. Use full preparation whenever the evidence is incomplete.</p>
+        </details>
+      </div>
+    </article>
+    <article class="plan" id="plan-reruns">
+      <div>
+        <span class="stage">Later</span>
+        <h3>Explain repeat runs</h3>
+        <p>Some tests run on every PR because Axiomatic can’t track an input. Group those tests by cause so you can see which change would help the most.</p>
+        <a class="more" href="soundness/">What Axiomatic can track</a>
+      </div>
+      <div>
+        <h4>From a test to its hidden input</h4>
+        <ol class="trace">
+          <li><code>PriceTest</code> calls <code>Config.load()</code>.</li>
+          <li>The method reads an environment variable.</li>
+          <li>The report groups every affected test at <code>Config.load()</code> and counts each test once.</li>
+        </ol>
+        <details>
+          <summary>How the report would work</summary>
+          <p>Extend <code>axiomatic snapshot --unsealed-out</code> with the capture revision and method descriptor to distinguish overloads. Build the report separately so test selection stays fast.</p>
+        </details>
+      </div>
+    </article>
+    <article class="plan" id="plan-greenlight">
+      <div>
+        <span class="stage">Proposed rules</span>
+        <h3>Greenlight for Kotlin</h3>
+        <p>When a method reads an environment variable, show how many tests rerun as a result. Suggest passing the value into the test instead.</p>
+        <a class="more" href="https://github.com/aglose/greenlight">Explore Greenlight</a>
+      </div>
+      <div>
+        <h4>Opt-in checks</h4>
+        <details>
+          <summary>Import Axiomatic’s report on demand</summary>
+          <p>Stream rows only on request. Check the revision, map unambiguous declarations and count unresolved sites separately. Findings and suppressions must never authorize a test skip.</p>
+        </details>
+        <details>
+          <summary>Wall clocks in test assertions</summary>
+          <p>Suggest a fixed clock for a direct <code>System.currentTimeMillis()</code> read in a JUnit assertion. Inspect only assertion arguments and resolve matching names. Exclude injected clocks, benchmarks and unresolved calls.</p>
+        </details>
+        <details>
+          <summary>Hot flows created on every call</summary>
+          <p>Flag a getter that calls <code>events.stateIn(viewModelScope, …)</code> on every access. Check for <code>stateIn</code> or <code>shareIn</code> before consulting types. Ignore factories, cached values, caller-owned scopes and unknown types.</p>
+        </details>
+        <details>
+          <summary>Layer-specific imports</summary>
+          <p>Extend <code>ForbiddenImport</code> to keep Compose imports out of domain packages while allowing them in the UI. Compile filters once and inspect imports in the existing pass, including aliases and wildcards.</p>
+        </details>
+      </div>
+    </article>
+    <article class="plan" id="plan-performance">
+      <div>
+        <span class="stage">For every proposal</span>
+        <h3>Keep fast runs fast</h3>
+        <p>A quicker median doesn’t count if slow runs get slower or a failing test disappears. We’ll measure time and memory alongside correctness.</p>
+        <a class="more" href="https://github.com/aglose/axiomatic/blob/main/docs/ROADMAP.md">Past experiments and latency goals</a>
+      </div>
+      <div>
+        <h4>What we’ll check before rollout</h4>
+        <details open>
+          <summary>Axiomatic · 20 or more paired runs</summary>
+          <p>Run the same commits on the same machine. Compare median and p95 wall time, CPU time, peak memory, full-suite fallbacks and missed failures.</p>
+        </details>
+        <details>
+          <summary>Greenlight · Scan speed and memory</summary>
+          <p>Compare each change on and off with the current release. Test cold, full, changed-file and untyped scans with one worker and the default count. Investigate repeatable regressions in the <a href="https://github.com/aglose/greenlight/tree/main/bench/synth">performance checks</a> and <a href="benchmarks/#greenlight-on-the-full-checkout">Android replay</a>. Avoid another parse or JVM startup.</p>
+        </details>
+        <details>
+          <summary>Greenlight · Diagnostic accuracy</summary>
+          <p>Require identical results when disabled and only reviewed differences when enabled. Compare sorted findings across worker counts. Test aliases, shadowed names and missing classpaths with positive and negative fixtures. Review a public Android project before recommending fixes.</p>
+        </details>
+      </div>
+    </article>
+  </div>
+</section>

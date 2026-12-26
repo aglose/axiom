@@ -1,0 +1,18 @@
+<style>
+  @media (prefers-reduced-motion: no-preference) {
+    @view-transition { navigation: auto }
+    ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .18s }
+  }
+</style>
+<script>
+  // A local build opened from disk has no web server to resolve directory URLs.
+  if (location.protocol === "file:") {
+    document.addEventListener("DOMContentLoaded", () => {
+      for (const link of document.links) {
+        if (link.protocol === "file:" && link.pathname.endsWith("/")) {
+          link.pathname += "index.html";
+        }
+      }
+    });
+  }
+</script>
