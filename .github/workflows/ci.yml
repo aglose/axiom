@@ -116,7 +116,13 @@ jobs:
 
   rust-cli:
     name: Native Rust CLI (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    # For one release, set AXIOMATIC_MAC_RUNNER_AFTER to the full SHA currently on main.
+    # Only the next main push can use the disposable Mac. Other builds keep their matrix runner.
+    runs-on: >-
+      ${{ matrix.target == 'aarch64-apple-darwin' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          vars.AXIOMATIC_MAC_RUNNER_AFTER != '' && vars.AXIOMATIC_MAC_RUNNER_AFTER == github.event.before &&
+          'axiomatic-mac-arm64' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
