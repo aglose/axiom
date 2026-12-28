@@ -132,6 +132,7 @@ gradle.lifecycle.beforeProject {
                 AxiomResults(File("$witnessFilePath.gradle"), moduleDir, name)
             )
             java.io.File("$witnessFilePath.extjars").delete()
+            java.io.File("$witnessFilePath.loads").delete()
             require(java.io.File(bPath).isFile) { "Missing axiom-boot.jar at $bPath" }
             require(java.io.File(aPath).isFile) { "Missing axiom-agent-all.jar at $aPath" }
         }

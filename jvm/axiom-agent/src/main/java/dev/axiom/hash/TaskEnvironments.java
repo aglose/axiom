@@ -394,17 +394,19 @@ public final class TaskEnvironments {
          *     attributed to that task was recorded by a v2+ recorder with full class-availability probes
          */
         public Map<String, String> encodeMetadataAtoms(Map<String, Boolean> taskWitnessCapable) {
-            return encodeMetadataAtoms(taskWitnessCapable, Set.of());
+            return encodeMetadataAtoms(taskWitnessCapable, Set.of(), Map.of());
         }
 
-        public Map<String, String> encodeMetadataAtoms(
-                Map<String, Boolean> taskWitnessCapable, Set<String> withoutArchUnit) {
+        /** @param loadedUnread see {@link TaskEnvironmentAnalysis.TaskSnapshot}; no entry when the capture cannot tell */
+        public Map<String, String> encodeMetadataAtoms(Map<String, Boolean> taskWitnessCapable,
+                Set<String> withoutArchUnit, Map<String, Set<String>> loadedUnread) {
             if (taskSnapshots.isEmpty() && entrySnapshots.isEmpty()) return Map.of();
             Map<String, TaskEnvironmentAnalysis.TaskSnapshot> enriched = new TreeMap<>();
             for (Map.Entry<String, TaskEnvironmentAnalysis.TaskSnapshot> e : taskSnapshots.entrySet()) {
                 boolean capable = taskWitnessCapable != null
                         && Boolean.TRUE.equals(taskWitnessCapable.get(e.getKey()));
-                enriched.put(e.getKey(), e.getValue().withWitnessCapable(capable, withoutArchUnit.contains(e.getKey())));
+                enriched.put(e.getKey(), e.getValue().withWitnessCapable(
+                        capable, withoutArchUnit.contains(e.getKey()), loadedUnread.get(e.getKey())));
             }
             return TaskEnvironmentAnalysis.encodeAllMetadata(enriched, entrySnapshots);
         }

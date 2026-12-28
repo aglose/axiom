@@ -469,6 +469,7 @@ public final class AxiomMavenExtension extends AbstractMavenLifecycleParticipant
         }
 
         Files.writeString(witness, "");
+        Files.deleteIfExists(Path.of(witness + ".loads"));
         Files.writeString(expected(witness), expectation("EXPECTED", project, run.name()));
         String own = params.text("argLine");
         String argLine = "\"" + agent + ",out=" + witness + ",taskB64=" + base64(identity(project, run.name())) + "\"";

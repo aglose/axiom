@@ -192,6 +192,49 @@ public final class AxiomProbes {
             new java.util.concurrent.ConcurrentLinkedQueue<>();
 
     /**
+     * Suffix of the file next to a witness file that lists which classes of the repository each JVM loaded, for whatever
+     * reason. {@code S <jvm>} when it starts, {@code C <jvm> <class>} for each class and {@code E <jvm> <count>} when it
+     * ends. A JVM without its last line was killed, and nothing says what it loaded.
+     */
+    public static final String LOADED_CLASSES_SUFFIX = ".loads";
+    private static final Set<String> SEEN_CLASSES = ConcurrentHashMap.newKeySet();
+    /** Names this JVM in its witnesses and in the list; null when there is no list. */
+    private static volatile String jvmId;
+
+    /** Starts the list of loaded classes of this JVM. Only for an agent that sees every class. */
+    public static void listLoadedClasses() {
+        Path out = outputFile;
+        if (out == null || jvmId != null) return;
+        String id = ProcessHandle.current().pid() + "-" + Long.toHexString(System.currentTimeMillis())
+                + "-" + Long.toHexString(System.nanoTime());
+        Path list = Path.of(out + LOADED_CLASSES_SUFFIX);
+        try {
+            append(list, "S\t" + id + "\n");
+            // Also what loads after the last test, such as in its teardown
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                String[] classes = SEEN_CLASSES.toArray(new String[0]);
+                Arrays.sort(classes);
+                StringBuilder text = new StringBuilder(classes.length * 64);
+                for (String c : classes) text.append("C\t").append(id).append('\t').append(encodeField(c)).append('\n');
+                text.append("E\t").append(id).append('\t').append(classes.length).append('\n');
+                try {
+                    append(list, text.toString());
+                } catch (IOException e) {
+                    System.err.println("[axiom] Failed writing " + list + ": " + e.getMessage());
+                }
+            }, "axiom-loaded-classes"));
+            jvmId = id;
+        } catch (IOException | IllegalStateException e) {
+            System.err.println("[axiom] Failed writing " + list + ": " + e.getMessage());
+        }
+    }
+
+    /** A class that may be the repository's was loaded, in or outside a test, by any class loader. */
+    public static void classSeen(String internalName) {
+        SEEN_CLASSES.add(internalName);
+    }
+
+    /**
      * Witnesses no longer list the methods of downloaded artifacts that ran. {@code axiom snapshot
      * --manifest} makes up for that with the content of every such jar in {@code TASK:}.
      */
@@ -2643,6 +2686,8 @@ public final class AxiomProbes {
             sb.append(",\"rec_v\":").append(capV);
         }
         if (externalUnprobed) sb.append(",\"ext\":true");
+        String jvm = jvmId;
+        if (jvm != null) sb.append(",\"jvm\":\"").append(jvm).append('"');
         sb.append(",\"duration_us\":").append(durationUs)
                 .append(",\"sealed\":").append(taints.isEmpty())
                 .append(",\"taints\":[");

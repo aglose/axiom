@@ -1470,6 +1470,86 @@ class TaskEnvironmentsTest {
     }
 
     @Test
+    void aPromotionKeepsWhatTheJvmsOfItsCarriedTestsLoaded(@TempDir Path tmp) throws Exception {
+        Path repo = tmp.resolve("repo");
+        String mainDir = "app/build/classes/java/main", testDir = "app/build/classes/java/test";
+        Path main = writeClass(repo, mainDir, "com/ex/UnusedTable", "before");
+        for (String cls : List.of("LoadedTable", "OnceTable", "RateTable")) writeClass(repo, mainDir, "com/ex/" + cls, "before");
+        Path test = writeClass(repo, testDir, "com/ex/PriceTest", "price");
+        writeClass(repo, testDir, "com/ex/NameTest", "name");
+        Path app = repo.resolve("app");
+        Path manifest = tmp.resolve("m.tsv");
+        writeManifest(manifest, List.of(row(":app", "test", app, List.of(test, main), List.of(test))));
+        String price = "com.ex.PriceTest#price", name = "com.ex.NameTest#name";
+        Path first = Files.createDirectory(tmp.resolve("first"));
+        // One JVM ran both. It loaded LoadedTable for no test, and OnceTable only for the test that runs again
+        Files.writeString(first.resolve("app.jsonl"),
+                inJvm(app, "1", price, "H:com/ex/PriceTest", "H:com/ex/RateTable", "H:com/ex/OnceTable")
+                        + inJvm(app, "1", name, "H:com/ex/NameTest"));
+        Files.writeString(first.resolve("app.jsonl.loads"),
+                loads("1", "PriceTest", "NameTest", "RateTable", "OnceTable", "LoadedTable"));
+        Path base = tmp.resolve("base.axg");
+        AxiomMain.runSnapshot(repo, first, base, "android", null, true, manifest);
+        var rows = AxiomRunner.readManifest(manifest);
+        Set<String> both = Set.of(price, name);
+        assertEquals(Set.of(), afterEdit(repo, mainDir, "UnusedTable", base, rows));
+        assertEquals(both, afterEdit(repo, mainDir, "LoadedTable", base, rows));
+
+        writeClass(repo, mainDir, "com/ex/RateTable", "after");
+        assertEquals(Set.of(price), AxiomMain.computeSelection(repo, base, "android", rows).toRun());
+        Path fresh = Files.createDirectory(tmp.resolve("fresh"));
+        Files.writeString(fresh.resolve("app.jsonl"), inJvm(app, "2", price, "H:com/ex/PriceTest", "H:com/ex/RateTable"));
+        Path list = Files.writeString(fresh.resolve("app.jsonl.loads"), loads("2", "PriceTest", "RateTable"));
+        // What Gradle's side of a capture leaves
+        var b64 = Base64.getUrlEncoder().withoutPadding();
+        String dir = b64.encodeToString(app.toString().getBytes(StandardCharsets.UTF_8));
+        Files.writeString(fresh.resolve("app.jsonl.expected"),
+                "EXPECTED\t" + b64.encodeToString((app + "\ntest").getBytes(StandardCharsets.UTF_8)));
+        Files.writeString(fresh.resolve("app.jsonl.gradle"), "AXIOM1\t" + dir + "\t" + b64.encodeToString("test".getBytes())
+                + "\nSUCCESS\t" + b64.encodeToString(price.getBytes(StandardCharsets.UTF_8)) + "\nEND\t1\n");
+        for (boolean complete : new boolean[] {true, false}) {
+            if (!complete) Files.delete(list);
+            Path out = tmp.resolve("next-" + complete);
+            Files.writeString(tmp.resolve("revision"), "head");
+            Files.writeString(tmp.resolve("status"),
+                    "axiom-build-status 1\noutcome=success\nfinishedAtMs=" + System.currentTimeMillis());
+            Files.writeString(tmp.resolve("ids"), price + "\n" + name + "\n");
+            assertEquals(0, AxiomMain.runCli(new String[] {"promote", "--repo", repo.toString(), "--golden", base.toString(),
+                    "--witness-dir", fresh.toString(), "--inventory", tmp.resolve("ids").toString(), "--out", out.toString(),
+                    "--manifest", manifest.toString(), "--target", "android", "--results-revision",
+                    tmp.resolve("revision").toString(), "--target-revision", "head",
+                    "--build-status", tmp.resolve("status").toString()}));
+            Path next = out.resolve("golden.axb");
+            assertEquals(complete ? Set.of() : both, afterEdit(repo, mainDir, "UnusedTable", next, rows));
+            assertEquals(both, afterEdit(repo, mainDir, "LoadedTable", next, rows));
+            assertEquals(both, afterEdit(repo, mainDir, "OnceTable", next, rows), "the JVM of NameTest loaded it");
+        }
+    }
+
+    private static Set<String> afterEdit(Path repo, String dir, String cls, Path golden,
+            Map<String, AxiomRunner.ModuleClasspath> rows) throws Exception {
+        Path file = repo.resolve(dir).resolve("com/ex/" + cls + ".class");
+        byte[] before = Files.readAllBytes(file);
+        writeClass(repo, dir, "com/ex/" + cls, "edited");
+        try {
+            return AxiomMain.computeSelection(repo, golden, "android", rows).toRun();
+        } finally {
+            Files.write(file, before);
+        }
+    }
+
+    private static String inJvm(Path moduleDir, String jvm, String test, String... atoms) {
+        return "{\"capture_v\":5,\"rec_v\":2,\"cumulative\":true,\"jvm\":\"" + jvm + "\",\"task_dir\":\"" + moduleDir
+                + "\",\"task_name\":\"test\"," + witness(test, List.of(atoms)).substring(1);
+    }
+
+    private static String loads(String jvm, String... classes) {
+        StringBuilder out = new StringBuilder("S\t" + jvm + "\n");
+        for (String c : classes) out.append("C\t").append(jvm).append("\tcom/ex/").append(c).append('\n');
+        return out.append("E\t").append(jvm).append('\t').append(classes.length).append('\n').toString();
+    }
+
+    @Test
     void newTemplatesAndTheirComposedAnnotationsAreSelected(@TempDir Path tmp) throws Exception {
         Path repo = tmp.resolve("repo");
         String dir = "app/build/classes/java/test";

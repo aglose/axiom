@@ -249,6 +249,107 @@ class ShadowInitCaptureTest {
         assertEquals(Set.of("app.TogetherTest#t", "app.ClientTest#t"), selected(root, golden, rows));
     }
 
+    /** A class that no test JVM loaded cannot change a result. One that was loaded for another reason than a test still can. */
+    @Test
+    void anEditedClassThatNoJvmLoadedSelectsNothing() throws Exception {
+        Path root = Files.createDirectories(tmp.resolve("project"));
+        Files.writeString(root.resolve("settings.gradle"), "include 'app'\n");
+        Path app = module(root, "app", jars("jupiter", "junit-platform", "opentest4j", "apiguardian"), "useJUnitPlatform()");
+        java.util.Map<String, String> tables = new java.util.TreeMap<>();
+        for (String name : List.of("UnusedTable", "ClosingTable", "NamedTable", "ReadTable", "RateTable")) {
+            tables.put(name, "package app; public class " + name + " { public static int rate() { return 1; } }\n");
+            source(root, "app", name, tables.get(name));
+        }
+        String off = """
+                package app;
+                @org.junit.jupiter.api.Disabled class OffTest { @org.junit.jupiter.api.Test void t() { UnusedTable.rate(); } }
+                """;
+        source(root, "app", "OffTest", off);
+        source(root, "app", "PriceTest", """
+                package app;
+                class PriceTest {
+                    @org.junit.jupiter.api.Test void t() { if (RateTable.rate() < 1) throw new AssertionError(); }
+                    @org.junit.jupiter.api.AfterAll static void close() { ClosingTable.rate(); }
+                }
+                """);
+        source(root, "app", "NameTest", """
+                package app;
+                class NameTest {
+                    @org.junit.jupiter.api.Test void t() throws Exception {
+                        Class.forName("app.NamedTable", false, getClass().getClassLoader());
+                    }
+                }
+                """);
+        source(root, "app", "ReadTest", """
+                package app;
+                class ReadTest {
+                    @org.junit.jupiter.api.Test void t() throws Exception {
+                        try (var in = getClass().getResourceAsStream("ReadTable.class")) { in.readAllBytes(); }
+                    }
+                }
+                """);
+        Path manifest = tmp.resolve("classpaths.tsv");
+        List<String> witnesses = capture(root, "-I", initScript("axiom-export.init.gradle.kts").toString(),
+                "-Daxiom.classesPerJvm=1", "-Daxiom.manifest=" + manifest, "axiomExportClasspath");
+        Set<String> all = Set.of("app.NameTest#t", "app.PriceTest#t", "app.ReadTest#t");
+        assertEquals(all.size(), witnesses.size());
+        var rows = dev.axiom.runner.AxiomRunner.readManifest(manifest);
+        Path golden = tmp.resolve("golden.axg");
+        dev.axiom.cli.AxiomMain.runSnapshot(root, tmp.resolve("witness"), golden, null, null, true, manifest);
+        Set<String> always = selected(root, golden, rows); // at most the test that reads a class file
+        assertTrue(Set.of("app.ReadTest#t").containsAll(always), always.toString());
+
+        assertEquals(always, afterEdit(root, app, golden, rows, "UnusedTable", tables.get("UnusedTable")));
+        assertEquals(with(always, "app.PriceTest#t"), afterEdit(root, app, golden, rows, "RateTable", tables.get("RateTable")));
+        assertTrue(afterEdit(root, app, golden, rows, "ReadTable", tables.get("ReadTable")).contains("app.ReadTest#t"));
+        // Loaded for a test that it cannot break, or after the last one
+        assertTrue(afterEdit(root, app, golden, rows, "NamedTable",
+                "package app; public class NamedTable { }").contains("app.NameTest#t"));
+        assertEquals(all, afterEdit(root, app, golden, rows, "ClosingTable", tables.get("ClosingTable")));
+
+        // A JVM that was killed, and a list that was lost, leave no proof
+        Path list;
+        try (Stream<Path> files = Files.list(tmp.resolve("witness"))) {
+            list = files.filter(f -> f.toString().endsWith(".loads")).findFirst().orElseThrow();
+        }
+        List<String> lines = Files.readAllLines(list);
+        assertTrue(lines.stream().filter(l -> l.startsWith("E")).count() >= all.size(), lines.toString());
+        String end = lines.stream().filter(l -> l.startsWith("E")).findFirst().orElseThrow();
+        String cls = lines.stream().filter(l -> l.startsWith("C")).findFirst().orElseThrow();
+        // Gradle started one of the JVMs for a helper class alone: take one that ran a test
+        String jvm = witnesses.get(0).replaceAll(".*\"jvm\":\"([^\"]+)\".*", "$1");
+        for (List<String> broken : List.of(
+                lines.stream().filter(l -> !l.equals(end)).toList(),
+                lines.stream().filter(l -> !l.equals(cls)).toList(),
+                lines.stream().filter(l -> !l.contains(jvm)).toList(),
+                List.<String>of())) {
+            if (broken.isEmpty()) Files.delete(list);
+            else Files.write(list, broken);
+            dev.axiom.cli.AxiomMain.runSnapshot(root, tmp.resolve("witness"), golden, null, null, true, manifest);
+            assertEquals(all, afterEdit(root, app, golden, rows, "UnusedTable", tables.get("UnusedTable")));
+        }
+    }
+
+    private static Set<String> with(Set<String> set, String more) {
+        Set<String> out = new HashSet<>(set);
+        out.add(more);
+        return out;
+    }
+
+    /** What an edit of one class selects. Puts the compiled class back. */
+    private Set<String> afterEdit(Path root, Path module, Path golden,
+            java.util.Map<String, dev.axiom.runner.AxiomRunner.ModuleClasspath> rows, String name, String text) throws Exception {
+        Path compiled = module.resolve("build/classes/java/test/app/" + name + ".class");
+        byte[] before = Files.readAllBytes(compiled);
+        recompile(module, module, name, text.replace("return 1", "return 2"));
+        assertFalse(java.util.Arrays.equals(before, Files.readAllBytes(compiled)));
+        try {
+            return selected(root, golden, rows);
+        } finally {
+            Files.write(compiled, before);
+        }
+    }
+
     private void recompile(Path module, Path classpath, String name, String text) throws Exception {
         Path source = Files.writeString(Files.createDirectories(tmp.resolve("changed")).resolve(name + ".java"), text);
         assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null, "-cp", classpath.toString(),
