@@ -630,12 +630,19 @@ gradle.lifecycle.beforeProject {
                 doLast(AxiomStartSelection(buildScope, listOf("", ".env", ".filter", ".selected").map { manifest + it }))
             }
             // Only the paths of the other projects: isolated projects may not look any further
-            val exports = project.allprojects.map { it.path.removeSuffix(":") + ":axiomExportClasspath" }
+            val projects = project.allprojects.map { it.path.removeSuffix(":") }.toSet()
+            // Only absolute Test task paths unambiguously name their projects. For bare names, options or
+            // unknown paths keep the full graph and let the exporter interpret and validate the request.
+            val requested = (System.getProperty("axiom.export.tasks") ?: System.getenv("AXIOM_EXPORT_TASKS")).orEmpty()
+                .split(Regex("[,\\s]+")).filter { it.isNotBlank() }
+            val owners = requested.map { it.substringBeforeLast(':') }.toSet()
+            val exports = if (requested.isNotEmpty() && requested.all { it.startsWith(':') } && projects.containsAll(owners))
+                owners else projects
             tasks.register("axiomSelect", AxiomSelectTask::class.java) {
                 group = "verification"
                 description = "Selects the tests that the changes since the axiomatic baseline can affect."
                 dependsOn(start)
-                dependsOn(exports)
+                dependsOn(exports.map { "$it:axiomExportClasspath" })
                 usesService(buildScope)
                 scope.set(buildScope)
                 command.set(System.getProperty("axiom.select.command") ?: "axiomatic")

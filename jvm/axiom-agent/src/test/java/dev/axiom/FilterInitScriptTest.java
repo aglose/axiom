@@ -2,6 +2,7 @@ package dev.axiom;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -213,6 +214,40 @@ class FilterInitScriptTest {
         } finally {
             Files.deleteIfExists(late);
         }
+    }
+
+    @Test
+    void onlyProjectsNamedByAbsoluteTaskPathsNeedToExport() throws Exception {
+        Files.writeString(tmp.resolve("golden.axb"), "");
+        List<String> args = new ArrayList<>(selected(0, ":rates\tfixture.PriceListTest#total").getArguments());
+        args.removeIf(a -> a.startsWith("-Daxiom.export.tasks="));
+        args.add("-Daxiom.export.tasks=:rates:test,:empty:test");
+        BuildResult scoped = gradle(args).build();
+        assertNull(scoped.task(":axiomExportClasspath"));
+        assertNull(scoped.task(":custom:axiomPrepareTests"));
+        assertNull(scoped.task(":custom:axiomExportClasspath"));
+        assertEquals(List.of(":empty test", ":rates test"), rows(tmp.resolve("one/classpaths.tsv")));
+        assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
+        assertEquals(List.of("fixture.ExtraTest#extra"), ran("rates", "extraTest"));
+
+        BuildResult reused = gradle(args).build();
+        assertTrue(reused.getOutput().contains("Reusing configuration cache"), reused.getOutput());
+        assertNull(reused.task(":custom:axiomExportClasspath"));
+
+        // A task outside the manifest must still run in full, even when the selection is empty.
+        Files.writeString(tmp.resolve("answer.tsv"), "");
+        args.add("-Pseed");
+        BuildResult seeded = gradle(args).buildAndFail();
+        assertEquals(TaskOutcome.FAILED, seeded.task(":custom:test").getOutcome());
+
+        // A bare name can match any project. Unknown paths must still reach the exporter's validation.
+        args.remove("-Pseed");
+        args.remove("-Daxiom.export.tasks=:rates:test,:empty:test");
+        args.add("-Daxiom.export.tasks=:rates:test,test");
+        assertEquals(TaskOutcome.SUCCESS, gradle(args).build().task(":custom:axiomExportClasspath").getOutcome());
+        args.remove("-Daxiom.export.tasks=:rates:test,test");
+        args.add("-Daxiom.export.tasks=:gone:test");
+        assertTrue(gradle(args).buildAndFail().getOutput().contains("names no enabled Gradle Test task: [:gone:test]"));
     }
 
     // ---- fixture ---------------------------------------------------------------------------
