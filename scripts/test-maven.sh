@@ -198,11 +198,9 @@ is "every selected test runs in its phase" "$(ran)" \
   "failsafe:shop/ShopIT#sells surefire:rates/RateTableTest#price surefire:shop/PriceListTest#total surefire:shop/PriceListTest\$Inner#deep"
 undo
 
-# Surefire sees ShopIT on its classpath but recorded no reader. Editing ShopIT
-# selects all shop unit tests, while Failsafe can narrow the edit to sells.
+# Surefire has ShopIT on its class path, but none of its JVMs loaded it, so no unit test can depend on it.
 edit shop/src/test/java/demo/ShopIT.java "assertEquals(20" "assertEquals(21"
-shop_units="$unit demo.GreetingTest#greets;$unit demo.PriceListTest#name;$unit demo.PriceListTest#other;$unit demo.PriceListTest#total;$unit demo.PriceListTest\$Inner#deep;"
-is "an integration test edit also selects its untraced unit task" "$(select_tests)" "$it demo.ShopIT#sells;$shop_units"
+is "an integration test edit selects no unit test" "$(select_tests)" "$it demo.ShopIT#sells;"
 undo
 
 # Both phases read PriceList, but only the integration test calls pairPrice.

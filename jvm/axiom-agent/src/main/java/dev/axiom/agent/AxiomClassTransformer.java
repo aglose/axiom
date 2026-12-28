@@ -116,6 +116,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             origin = isKotlinFileHelper(className) ? ExternalCode.Origin.LIBRARY
                     : external == null || isComposeResourceAccessorClass(className)
                     ? ExternalCode.Origin.UNKNOWN : external.originOf(loader, className, protectionDomain);
+            if (origin == ExternalCode.Origin.UNKNOWN) sawClass(className);
             ClassReader cr = new ClassReader(classfileBuffer);
             if (GroovyCalls.isMadeByGroovy(cr)) origin = ExternalCode.Origin.LIBRARY; // a call to `Table.value`, in `Table$value`
             if (external != null) noteUsesByLibraries(className, cr, origin);
@@ -124,6 +125,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             }
             return instrumentAppClass(className, cr, inRobolectricSandbox, loader, origin);
         } catch (Throwable t) {
+            if (origin == ExternalCode.Origin.UNKNOWN) sawClass(className);
             // Without probes nothing says what this class does. A proxy the JDK made holds no code of the
             // repository, and Android's own classes are trusted like the JDK's
             if (origin == ExternalCode.Origin.ANDROID_FRAMEWORK || isJdkProxy(className)) {
@@ -139,6 +141,13 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             ? "Split the method to change that." : "Please report this with the class file."));
             return null;
         }
+    }
+
+    /** Lists a class as loaded in this JVM, unless a change to it selects every test anyway. */
+    void sawClass(String className) {
+        if (!shouldInstrument(className)) return;
+        AxiomProbes.classSeen(className);
+        if (className.endsWith("$-CC")) AxiomProbes.classSeen(className.substring(0, className.length() - 4));
     }
 
     /** A class made by {@code java.lang.reflect.Proxy}: in the package of its interface if that is not public. */

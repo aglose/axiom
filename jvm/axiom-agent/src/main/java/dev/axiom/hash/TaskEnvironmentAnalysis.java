@@ -182,17 +182,28 @@ public final class TaskEnvironmentAnalysis {
             String cbytesDigest,
             String inventoryDigest) {}
 
-    /** Complete per-task metadata snapshot persisted under {@code TENV_TASK|}. */
+    /**
+     * Complete per-task metadata snapshot persisted under {@code TENV_TASK|}.
+     *
+     * @param loadedUnread classes of the repository that a JVM of the task loaded although no witness of the task names
+     *     them; null when the capture cannot tell, because a JVM left no complete list
+     */
     record TaskSnapshot(
             String taskHash,
             String launchDigest,
             String missingEntriesDigest,
             List<TaskEntryRef> entries,
             boolean allWitnessesCapable,
-            boolean archUnitAbsent) {
+            boolean archUnitAbsent,
+            Set<String> loadedUnread) {
 
-        TaskSnapshot withWitnessCapable(boolean capable, boolean absent) {
-            return new TaskSnapshot(taskHash, launchDigest, missingEntriesDigest, entries, capable, absent);
+        TaskSnapshot(String taskHash, String launchDigest, String missingEntriesDigest, List<TaskEntryRef> entries,
+                boolean allWitnessesCapable, boolean archUnitAbsent) {
+            this(taskHash, launchDigest, missingEntriesDigest, entries, allWitnessesCapable, archUnitAbsent, null);
+        }
+
+        TaskSnapshot withWitnessCapable(boolean capable, boolean absent, Set<String> loaded) {
+            return new TaskSnapshot(taskHash, launchDigest, missingEntriesDigest, entries, capable, absent, loaded);
         }
     }
 
@@ -423,12 +434,17 @@ public final class TaskEnvironmentAnalysis {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
             DataOutputStream dos = new DataOutputStream(baos);
-            dos.writeByte(snap.archUnitAbsent() ? 3 : 2);
+            boolean loads = snap.loadedUnread() != null;
+            dos.writeByte(loads ? 4 : snap.archUnitAbsent() ? 3 : 2);
             writeString(dos, snap.taskHash());
             writeString(dos, snap.launchDigest());
             writeString(dos, snap.missingEntriesDigest());
             dos.writeBoolean(snap.allWitnessesCapable());
-            if (snap.archUnitAbsent()) dos.writeBoolean(true);
+            if (loads || snap.archUnitAbsent()) dos.writeBoolean(snap.archUnitAbsent());
+            if (loads) {
+                writeVarInt(dos, snap.loadedUnread().size());
+                for (String cls : new java.util.TreeSet<>(snap.loadedUnread())) writeString(dos, cls);
+            }
             writeVarInt(dos, snap.entries().size());
             for (TaskEntryRef ref : snap.entries()) {
                 dos.writeByte(ref.kind().ordinal());
@@ -448,12 +464,19 @@ public final class TaskEnvironmentAnalysis {
     private static TaskSnapshot deserializeTaskSnapshot(byte[] bytes) throws IOException {
         DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bytes));
         int ver = dis.readUnsignedByte();
-        if (ver < 1 || ver > 3) throw new IOException("unsupported task record version " + ver);
+        if (ver < 1 || ver > 4) throw new IOException("unsupported task record version " + ver);
         String taskHash = readString(dis);
         String launchDigest = readString(dis);
         String missingDigest = readString(dis);
         boolean allWitnessesCapable = ver >= 2 && dis.readBoolean();
         boolean archUnitAbsent = ver >= 3 && dis.readUnsignedByte() == 1;
+        Set<String> loadedUnread = null;
+        if (ver >= 4) {
+            int classes = readVarInt(dis);
+            if (classes < 0) throw new IOException("invalid class count " + classes);
+            loadedUnread = new HashSet<>();
+            for (int i = 0; i < classes; i++) loadedUnread.add(readString(dis));
+        }
         int count = readVarInt(dis);
         if (count < 0 || count > 100_000) throw new IOException("invalid entry count " + count);
         TaskEnvironments.EntryKind[] kinds = TaskEnvironments.EntryKind.values();
@@ -470,7 +493,7 @@ public final class TaskEnvironmentAnalysis {
                     readString(dis)));
         }
         if (dis.read() != -1) throw new IOException("trailing bytes in task metadata");
-        return new TaskSnapshot(taskHash, launchDigest, missingDigest, entries, allWitnessesCapable, archUnitAbsent);
+        return new TaskSnapshot(taskHash, launchDigest, missingDigest, entries, allWitnessesCapable, archUnitAbsent, loadedUnread);
     }
 
     private static byte[] serializeEntrySnapshot(EntrySnapshot snap) {
@@ -589,6 +612,45 @@ public final class TaskEnvironmentAnalysis {
             }
         });
         return byTask;
+    }
+
+    /** {@link TaskSnapshot#loadedUnread} of every task of a baseline that has it. */
+    public static Map<String, Set<String>> loadedUnread(Map<String, String> baseline, Set<String> tasks) {
+        MetadataIndex index = new MetadataIndex(baseline);
+        Map<String, Set<String>> out = new HashMap<>();
+        for (String task : tasks) {
+            DecodeResult<TaskSnapshot> decoded = index.decodeTask(task, baseline.get(task));
+            if (decoded.state() == DecodeState.OK && decoded.value().loadedUnread() != null) {
+                out.put(task, decoded.value().loadedUnread());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Takes the classes out of {@code untraced} that no JVM of their task loaded in the capture. A test can still depend
+     * on such a class by reading its file, which is what class path scanners do: a task that has one keeps its classes.
+     *
+     * @param untraced per task, edited classes on its class path that no witness of the task names
+     */
+    public static void removeNeverLoaded(Map<String, Set<String>> untraced, Map<String, String> baseline,
+            TaskEnvironments.Computed current, Map<String, AxiomRunner.ModuleClasspath> manifestRows,
+            TaskEnvironments.ManifestContext manifestContext) {
+        MetadataIndex index = new MetadataIndex(baseline);
+        ShadowAndScannerCache scanners = new ShadowAndScannerCache(current, new HashMap<>(), manifestContext);
+        for (AxiomRunner.ModuleClasspath row : manifestRows.values()) {
+            String task = current.rowKeyToAtom().get(row.key());
+            Set<String> classes = task == null ? null : untraced.get(task);
+            if (classes == null) continue;
+            DecodeResult<TaskSnapshot> decoded = index.decodeTask(task, baseline.get(task));
+            if (decoded.state() != DecodeState.OK || decoded.value().loadedUnread() == null) continue;
+            Set<String> left = new TreeSet<>(classes);
+            left.retainAll(decoded.value().loadedUnread());
+            if (left.size() < classes.size()
+                    && scanners.checkTaskForClasspathScanners(row, decoded.value().archUnitAbsent()) == null) {
+                untraced.put(task, left);
+            }
+        }
     }
 
     // ---- Analysis & Strict Tier-1 Narrowing -------------------------------------------------

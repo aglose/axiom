@@ -398,12 +398,11 @@ fi
 reported failures "${byClass[@]}" | sort | diff "$tmp/full.failures" - || fail "$tmp/filter.log" "A plain list skipped a failure"
 restore
 
-# Only Spock recorded a reader of Limits. The class is also on the TestNG and Kotest
-# classpaths, so both tasks must run in full when it changes. Keep this edit separate
-# so the fallback cannot hide a missed setup or factory dependency above.
+# Only Spock recorded a reader of Limits. It is also on the TestNG and Kotest class paths. No TestNG JVM loaded it, so
+# that task does not run. Kotest comes with a class path scanner, which could read the class without loading it, so its
+# task runs in full. Keep this edit separate so the fallback cannot hide a missed setup or factory dependency above.
 sed 's/3/4/' "$lib/Limits.java" > "$tmp/Limits.java" && mv "$tmp/Limits.java" "$lib/"
-check "a static field traced by only one task" \
-  "EnvSpec FeeKo FeeNgTest LimitSpec MadeNg PriceKo PriceNgFactory RateKo RateNgTest "
+check "a static field traced by only one task" "EnvSpec FeeKo LimitSpec PriceKo RateKo "
 [[ $(wc -l < "$tmp/filter.failures" | tr -d ' ') == 1 ]] || fail "$tmp/filter.failures" "Expected one failure"
 restore
 

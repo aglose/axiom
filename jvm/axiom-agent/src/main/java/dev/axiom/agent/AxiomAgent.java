@@ -91,6 +91,13 @@ public final class AxiomAgent {
         AxiomClassTransformer transformer = new AxiomClassTransformer(includePrefixes, debug, opts.get("env"), external);
         AxiomProbes.configureContracts(transformer::contractOf);
         inst.addTransformer(transformer, inst.isRetransformClassesSupported());
+        if (includePrefixes.isEmpty()) {
+            // Another agent of the build may have loaded classes before this one
+            for (Class<?> type : inst.getAllLoadedClasses()) {
+                if (!type.isArray() && !type.isPrimitive()) transformer.sawClass(type.getName().replace('.', '/'));
+            }
+            AxiomProbes.listLoadedClasses();
+        }
 
         // Only isolated, unfiltered captures can attest that an optional ArchUnit dependency
         // stayed dormant. Register the transformer before inspecting already-loaded classes.

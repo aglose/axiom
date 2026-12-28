@@ -535,10 +535,10 @@ public final class AxiomMain {
         Path witnesses = Promotion.file(flags, "witness-dir");
         if (!Files.isDirectory(witnesses)) throw new IOException("Missing fresh witness directory");
         snapshot(input.repo(), witnesses, stage.resolve("golden.axb"), input.target(), null, true, manifest,
-                new Refresh(input, reusable, base.tests()), true, true);
+                new Refresh(input, reusable, base.tests(), base.atoms()), true, true);
     }
 
-    private record Refresh(Promotion input, Set<String> skipped, Map<String, WitnessRecord> previous) {}
+    private record Refresh(Promotion input, Set<String> skipped, Map<String, WitnessRecord> previous, Map<String, String> baseAtoms) {}
 
     private static void snapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut,
             boolean createdCode, Path manifestFile, Refresh promotion, boolean requireCurrent, boolean allowEmpty)
@@ -607,7 +607,8 @@ public final class AxiomMain {
             if (promotion != null) checkFreshTasks(witnesses.keySet(), witnessSet, atoms, promotion.previous());
             witnesses = witnessSet.records();
             atoms.putAll(taskEnv.encodeMetadataAtoms(computeTaskWitnessCapability(witnessSet),
-                    tasksWithoutArchUnit(witnessSet)));
+                    tasksWithoutArchUnit(witnessSet), loadedUnread(witnessSet, taskEnv.dirAndTaskToAtom(), atoms,
+                            carried.keySet(), promotion)));
         }
         if (!carried.isEmpty() && manifestFile == null) witnesses.putAll(carried);
         if (createdCode) witnesses = withCreatedCode(witnesses, stats.enclosures(), atoms);
@@ -1065,7 +1066,7 @@ public final class AxiomMain {
 
         if (curTaskEnv != null && goldenAtoms.containsKey(CLASS_INPUT_VERSION)) {
             selectUntracedInputs(goldenAtoms, currentAtoms, changedLookup, curTaskEnv, stats, repo, taskAnalysis,
-                    golden, indexedGolden, toRun, reasons);
+                    golden, indexedGolden, manifestRows, manifestCtx, toRun, reasons);
         }
 
         // Soundness: no witness names a class that the recorder leaves alone, so any test may depend on it.
@@ -1187,6 +1188,7 @@ public final class AxiomMain {
             Map<String, String> baseline, Map<String, String> current, Set<String> changed,
             TaskEnvironments.Computed tasks, AxiomCanonicalHasher.HashStats stats, Path repo,
             TaskEnvironmentAnalysis.AnalysisResult analysis, GoldenStore golden, AxiomBinaryStore.IndexedStore indexed,
+            Map<String, AxiomRunner.ModuleClasspath> manifestRows, TaskEnvironments.ManifestContext manifestCtx,
             Set<String> toRun, Map<String, List<String>> reasons) {
         Set<String> edited = new TreeSet<>();
         for (String key : changed) {
@@ -1218,6 +1220,8 @@ public final class AxiomMain {
         // Narrowing one generated class must not exempt an unrelated edit in the same task.
         Map<String, Set<String>> affected = TaskEnvironmentAnalysis.tasksContaining(
                 baseline, tasks, edited, stats.looseClassPaths(), repo, changed);
+        Map<String, Set<String>> membersOf = new HashMap<>();
+        Map<String, Set<String>> untraced = new TreeMap<>();
         affected.forEach((task, classes) -> {
             Set<String> members = new HashSet<>();
             if (indexed != null) {
@@ -1236,11 +1240,18 @@ public final class AxiomMain {
                         .flatMap(entry -> java.util.stream.Stream.concat(
                                 entry.addedClasses().stream(), entry.removedClasses().stream()))
                         .anyMatch(name -> name.startsWith(cls + "$"))) continue;
-                for (String test : members) {
-                    toRun.add(test);
-                    reasons.computeIfAbsent(test, k -> new ArrayList<>()).add("UNTRACED_CLASS:" + cls);
-                }
-                break;
+                untraced.computeIfAbsent(task, k -> new TreeSet<>()).add(cls);
+            }
+            membersOf.put(task, members);
+        });
+        if (untraced.isEmpty()) return;
+        TaskEnvironmentAnalysis.removeNeverLoaded(untraced, baseline, tasks, manifestRows, manifestCtx);
+        untraced.forEach((task, classes) -> {
+            if (classes.isEmpty()) return;
+            String cls = classes.iterator().next();
+            for (String test : membersOf.get(task)) {
+                toRun.add(test);
+                reasons.computeIfAbsent(test, k -> new ArrayList<>()).add("UNTRACED_CLASS:" + cls);
             }
         });
     }
@@ -3963,7 +3974,8 @@ public final class AxiomMain {
             Map<String, Set<String>> testTasks,
             Set<String> testsWithUntaggedTask,
             Map<String, Integer> testRecorderVersions,
-            Set<String> archUnitAbsent) {
+            Set<String> archUnitAbsent,
+            Map<String, Loads> loads) {
         public WitnessSet(
                 Map<String, WitnessRecord> records,
                 Map<String, List<String>> unsealedTests,
@@ -3973,7 +3985,7 @@ public final class AxiomMain {
                 Set<String> testsWithUntaggedTask,
                 Map<String, Integer> testRecorderVersions) {
             this(records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks,
-                    testsWithUntaggedTask, testRecorderVersions, Set.of());
+                    testsWithUntaggedTask, testRecorderVersions, Set.of(), Map.of());
         }
 
         public WitnessSet(
@@ -4004,6 +4016,109 @@ public final class AxiomMain {
         }
     }
 
+    /**
+     * Classes that the JVMs of one Gradle test task loaded. A JVM without a witness does not count: Gradle also hands
+     * the helper classes among the tests to a test engine, and some JVMs get nothing else.
+     *
+     * @param complete whether each JVM with a witness left its whole list, and no other one was killed
+     */
+    record Loads(boolean complete, Set<String> classes) {
+        static final Loads UNKNOWN = new Loads(false, Set.of());
+
+        Loads and(Loads other) {
+            if (!complete || !other.complete) return UNKNOWN;
+            Set<String> all = new HashSet<>(classes);
+            all.addAll(other.classes);
+            return new Loads(true, all);
+        }
+    }
+
+    private static Loads readLoads(Path witnessFile, java.util.Collection<RawWitness> witnesses) {
+        Set<String> started = new HashSet<>();
+        Set<String> ended = new HashSet<>();
+        Map<String, Set<String>> classes = new HashMap<>();
+        Path list = Path.of(witnessFile + dev.axiom.boot.AxiomProbes.LOADED_CLASSES_SUFFIX);
+        if (!Files.isRegularFile(list)) return Loads.UNKNOWN;
+        try (BufferedReader reader = Files.newBufferedReader(list, StandardCharsets.UTF_8)) {
+            for (String line; (line = reader.readLine()) != null; ) {
+                String[] f = line.split("\t", -1);
+                switch (f[0] + f.length) {
+                    case "S2" -> started.add(f[1]);
+                    case "C3" -> classes.computeIfAbsent(f[1], k -> new HashSet<>())
+                            .add(dev.axiom.boot.AxiomProbes.decodeField(f[2]));
+                    case "E3" -> {
+                        if (!f[2].equals(Integer.toString(classes.getOrDefault(f[1], Set.of()).size()))) return Loads.UNKNOWN;
+                        ended.add(f[1]);
+                    }
+                    default -> { return Loads.UNKNOWN; }
+                }
+            }
+        } catch (IOException e) {
+            return Loads.UNKNOWN;
+        }
+        if (!started.equals(ended)) return Loads.UNKNOWN;
+        Set<String> withTests = new HashSet<>();
+        for (RawWitness w : witnesses) {
+            if (w.hasUntaggedTask || w.minRecorderVersion < 2 || !ended.containsAll(w.jvms)) return Loads.UNKNOWN;
+            withTests.addAll(w.jvms);
+        }
+        Set<String> all = new HashSet<>();
+        for (String jvm : withTests) all.addAll(classes.getOrDefault(jvm, Set.of()));
+        return new Loads(true, all);
+    }
+
+    /**
+     * Per {@code TASK:} atom, the classes that a JVM of the task loaded and no witness of the task names: a test engine
+     * looked at them, or they were first used after the last test. A change to one still selects the whole task. A task
+     * for which this is not known has no entry.
+     *
+     * @param carried tests whose record is from an earlier capture, and so are the JVMs that ran them
+     */
+    private static Map<String, Set<String>> loadedUnread(WitnessSet set, Map<String, String> taskOf,
+            Map<String, String> atoms, Set<String> carried, Refresh promotion) {
+        Map<String, Loads> byTask = new HashMap<>();
+        set.loads().forEach((task, loads) -> {
+            String atom = taskOf.get(task);
+            if (atom != null) byTask.merge(atom, loads, Loads::and);
+        });
+        if (promotion != null) {
+            Set<String> tasks = new HashSet<>();
+            for (String id : carried) {
+                for (String atom : set.records().get(id).atoms()) if (TaskEnvironments.isTaskAtom(atom)) tasks.add(atom);
+            }
+            Map<String, Set<String>> before = new HashMap<>();
+            TaskEnvironmentAnalysis.loadedUnread(promotion.baseAtoms(), tasks)
+                    .forEach((task, classes) -> before.put(task, new HashSet<>(classes)));
+            // A replaced record may have been the only one to name a class that a JVM of a carried test loaded
+            for (WitnessRecord record : promotion.previous().values()) {
+                if (carried.contains(record.testId())) continue;
+                for (String task : record.atoms()) {
+                    Set<String> classes = TaskEnvironments.isTaskAtom(task) ? before.get(task) : null;
+                    if (classes != null) for (String a : record.atoms()) if (a.startsWith("H:")) classes.add(a.substring(2));
+                }
+            }
+            for (String task : tasks) {
+                Set<String> classes = before.get(task);
+                byTask.merge(task, classes == null ? Loads.UNKNOWN : new Loads(true, classes), Loads::and);
+            }
+        }
+        Map<String, Set<String>> out = new HashMap<>();
+        byTask.forEach((task, loads) -> {
+            if (!loads.complete()) return;
+            Set<String> unread = new HashSet<>(loads.classes());
+            unread.removeIf(cls -> !atoms.containsKey(CLASS_INPUT + cls));
+            out.put(task, unread);
+        });
+        for (WitnessRecord record : set.records().values()) {
+            for (String task : record.atoms()) {
+                Set<String> unread = TaskEnvironments.isTaskAtom(task) ? out.get(task) : null;
+                if (unread == null || unread.isEmpty()) continue;
+                for (String a : record.atoms()) if (a.startsWith("H:")) unread.remove(a.substring(2));
+            }
+        }
+        return out;
+    }
+
     private static final class RawWitness {
         boolean passed = true;
         long durationUs;
@@ -4015,6 +4130,8 @@ public final class AxiomMain {
         boolean hasEmptyExecution;
         int minRecorderVersion = Integer.MAX_VALUE;
         boolean archUnitAbsent = true;
+        /** The JVMs it ran in; null for one that did not say. */
+        final Set<String> jvms = new HashSet<>();
         /** Library code got no method probes ({@code "ext":true}): its jars must be tracked otherwise. */
         boolean externalUnprobed;
     }
@@ -4082,6 +4199,7 @@ public final class AxiomMain {
                     raw.durationUs = Math.max(raw.durationUs, n.longValue());
                 }
                 raw.externalUnprobed |= Boolean.TRUE.equals(obj.get("ext"));
+                raw.jvms.add(obj.get("jvm") instanceof String jvm ? jvm : null);
                 Object recV = obj.get("rec_v");
                 int lineRecV = (recV instanceof Number n) ? n.intValue() : 0;
                 raw.minRecorderVersion = Math.min(raw.minRecorderVersion, lineRecV);
@@ -4409,6 +4527,7 @@ public final class AxiomMain {
             java.util.function.Predicate<Path> externalTracked, AbsentResources absent, boolean requireCurrent,
             CaptureInventory.Reconciliation gradleResults) throws IOException {
         Map<String, RawWitness> raws = new TreeMap<>();
+        Map<String, Loads> loads = new java.util.concurrent.ConcurrentHashMap<>();
         List<Path> files = witnessFiles(witnessDir);
         if (!files.isEmpty()) {
             // Files are parsed in parallel. Merging the witnesses of a test is a union of sets, an
@@ -4419,6 +4538,12 @@ public final class AxiomMain {
                         .map(f -> {
                             try {
                                 Map<String, RawWitness> fileRaws = readWitnessFile(f, requireCurrent, gradleResults);
+                                if (absent != null && !fileRaws.isEmpty()) {
+                                    Loads fileLoads = readLoads(f, fileRaws.values());
+                                    Set<String> tasks = new HashSet<>();
+                                    for (RawWitness w : fileRaws.values()) tasks.addAll(w.tasks);
+                                    for (String task : tasks) loads.merge(task, fileLoads, Loads::and);
+                                }
                                 if (fileRaws.values().stream().anyMatch(w -> w.externalUnprobed) && !externalTracked.test(f)) {
                                     for (RawWitness w : fileRaws.values()) {
                                         if (w.externalUnprobed) w.taints.add("EXTERNAL_CODE_NEEDS_MANIFEST");
@@ -4518,7 +4643,7 @@ public final class AxiomMain {
         }
         return new WitnessSet(
                 records, unsealedTests, dynamicAtoms, testsWithTrackedLookups, testTasks,
-                testsWithUntaggedTask, testRecorderVersions, archUnitAbsent);
+                testsWithUntaggedTask, testRecorderVersions, archUnitAbsent, loads);
     }
 
     /** Leaves the lookups of absent resources that can be tracked without their class path, and taints for the others. */
@@ -4715,7 +4840,8 @@ public final class AxiomMain {
                 witnessSet.testTasks(),
                 witnessSet.testsWithUntaggedTask(),
                 witnessSet.testRecorderVersions(),
-                witnessSet.archUnitAbsent());
+                witnessSet.archUnitAbsent(),
+                witnessSet.loads());
     }
 
     private static String extractJsonString(String s, String marker) {
