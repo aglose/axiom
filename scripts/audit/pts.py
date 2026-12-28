@@ -23,7 +23,7 @@ KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "baseline", "test
         "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "launchDiffers", "tasks", "invalidated", "onlyByTask", "alsoOther",
         "blocker", "changes", "unsealed", "entries", "addedClasses", "removedClasses")
 RESULTS = ("missed", "failures caught", "no new failure", "does not compile", "does not apply")
-ARMS = ("full", "axiom-gradle", "axiom-run", "pts")
+ARMS = ("full", "axiom-single", "axiom-gradle", "axiom-run", "pts")
 PROFILES = ("conservative", "standard", "fast", "unknown")
 # What selected a test, each test counted once. The first three name an input that the test was recorded to use
 LABELS = ("code-change", "file-or-resource-change", "discovery", "untraced-class", "never-recorded", "task-wide",
@@ -289,7 +289,7 @@ def table(shared):
         print("     tests that always run, by reason: " + ", ".join(f"{k} {n}" for k, n in shared["baseline"]["unsealed"].items()))
     for row in shared["steps"]:
         arms = row.get("arms", {})
-        axiom, pts = arms.get("axiom-gradle") or arms.get("axiom-run"), arms.get("pts")
+        axiom, pts = arms.get("axiom-single") or arms.get("axiom-gradle") or arms.get("axiom-run"), arms.get("pts")
         if not axiom or not pts:
             print(f"{row['change']:>4} {row['kind']:<9} {row['result']}")
             explain(row)

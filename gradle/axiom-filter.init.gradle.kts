@@ -35,6 +35,18 @@
 //   -Daxiom.filter.strict=true      fail when Gradle did not report a selected test
 //   -Daxiom.filter.requireAll=true  fail when an owner of the selection ran no Test task here
 
+// ONE BUILD FOR SELECTION AND TESTS: with -Daxiom.select.golden this script also makes the selection. The same
+// Gradle build compiles, selects and tests, so nothing has to be configured or checked twice:
+//   ./gradlew -I "$(axiomatic path export-init)" -I "$(axiomatic path filter-init)" \
+//     -Daxiom.select.golden=/path/to/golden.axb -Daxiom.manifest=/path/to/classpaths.tsv \
+//     -Daxiom.export.tasks=test test
+//   -Daxiom.select.command=<path>   the axiomatic command (default: axiomatic, from the PATH)
+//   -Daxiom.select.target=<name>    --target of the baseline
+// Every Test task then waits for :axiomSelect, which waits until everything the exported Test tasks read is built.
+// The selection is handed over in memory, so an old file cannot be mistaken for it. A Test task runs all of its
+// tests when it is not in the manifest, and every Test task does when there is no valid selection: no baseline, an
+// error, or one of these tasks left out with -x. Included builds run in full. -Daxiom.selected.file is ignored.
+
 // These init scripts are distributed independently, so both hold this class. It reads service
 // descriptors without loading project code into Gradle.
 class AxiomEngineCheck {
@@ -250,12 +262,15 @@ abstract class AxiomSelectionSource :
         if (!file.isFile) return listOf("none")
 
         // A Kotlin backtick test name may end in a space.
-        val allLines = file.readLines(Charsets.UTF_8)
+        return AxiomSelectionLines().read(file.readLines(Charsets.UTF_8), parameters.projectPath.get(), parameters.taskPath.get())
+    }
+}
+
+class AxiomSelectionLines {
+    fun read(allLines: List<String>, projectPath: String, taskPath: String): List<String> {
         val helpers = allLines.filter { it.startsWith("#helper\t") }.map { it.removePrefix("#helper\t") }.toSet()
         val rawLines = allLines.filter { it.isNotBlank() && !it.startsWith("#") }
         val isModuleScoped = rawLines.any { it.contains("\t") }
-        val projectPath = parameters.projectPath.get()
-        val taskPath = parameters.taskPath.get()
 
         val selectedIds: List<Triple<String, String, String>> = if (isModuleScoped) {
             if (rawLines.any { it.indexOf('\t') <= 0 }) return listOf("none")
@@ -334,6 +349,26 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
     @Volatile private var strict = false
     @Volatile private var requireAll = false
 
+    // One build for selection and tests: what :axiomSelect found, for this build only
+    private class Selected(val tasks: Set<String>, val lines: List<String>)
+    @Volatile private var selected: Selected? = null
+    @Volatile private var started = false
+    private val prepared = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun start() { started = true }
+    fun prepared(project: String) = prepared.add(project)
+
+    /** Whether this build itself wrote the manifest's rows of these projects, after it built their classes. */
+    fun isFresh(projects: Collection<String>) = started && prepared.containsAll(projects)
+
+    fun select(tasks: Set<String>, lines: List<String>) { selected = Selected(tasks, lines) }
+
+    /** What [AxiomSelectionSource] returns; "none", which runs every test, unless the selection covers the task. */
+    fun selection(project: String, task: String): List<String> {
+        val known = selected
+        return if (known == null || task !in known.tasks) listOf("none") else AxiomSelectionLines().read(known.lines, project, task)
+    }
+
     fun observe(project: String, task: String, strict: Boolean, requireAll: Boolean) {
         seen.add(project)
         seen.add(task)
@@ -362,13 +397,13 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
             check(!strict) { message }
             logger.warn(message)
         }
-        val file = File(parameters.file.get())
-        if (!file.isFile) return
+        val file = parameters.file.orNull?.let { File(it) }
+        val lines = selected?.lines ?: if (file != null && file.isFile) file.readLines() else return
         val prefix = parameters.buildPath.get()
         val included = parameters.included.get()
         val missing = mutableSetOf<String>()
-        file.forEachLine { line ->
-            if (line.startsWith('#') || '\t' !in line) return@forEachLine
+        for (line in lines) {
+            if (line.startsWith('#') || '\t' !in line) continue
             val owner = line.substringBefore('\t')
             if ((owner == prefix || owner.startsWith("$prefix:")) && owner !in seen &&
                 included.none { owner == it || owner.startsWith("$it:") }) missing.add(owner)
@@ -488,20 +523,137 @@ class AxiomApplySelection(
     }
 }
 
+/** The selection of one Test task in a build that selects and tests. Not a ValueSource: Gradle would keep its first value. */
+class AxiomSelectionOfTask(private val projectPath: String, private val taskPath: String) :
+    org.gradle.api.Transformer<List<String>, AxiomFilterScope> {
+    override fun transform(scope: AxiomFilterScope): List<String> = scope.selection(projectPath, taskPath)
+}
+
+class AxiomStartSelection(
+    private val scope: org.gradle.api.provider.Provider<AxiomFilterScope>, private val files: List<String>
+) : org.gradle.api.Action<org.gradle.api.Task> {
+    override fun execute(task: org.gradle.api.Task) {
+        // The export appends to the manifest
+        for (file in files) java.nio.file.Files.deleteIfExists(java.nio.file.Paths.get(file))
+        scope.get().start()
+    }
+}
+
+class AxiomPrepared(
+    private val scope: org.gradle.api.provider.Provider<AxiomFilterScope>, private val projectPath: String
+) : org.gradle.api.Action<org.gradle.api.Task> {
+    override fun execute(task: org.gradle.api.Task) { scope.get().prepared(projectPath) }
+}
+
+/** Runs `axiomatic select` on what this build just compiled. Whatever goes wrong here, all tests run. */
+abstract class AxiomSelectTask : org.gradle.api.DefaultTask() {
+    @get:org.gradle.api.tasks.Internal abstract val scope: org.gradle.api.provider.Property<AxiomFilterScope>
+    @get:org.gradle.api.tasks.Internal abstract val command: org.gradle.api.provider.Property<String>
+    @get:org.gradle.api.tasks.Internal abstract val repo: org.gradle.api.provider.Property<String>
+    @get:org.gradle.api.tasks.Internal abstract val golden: org.gradle.api.provider.Property<String>
+    @get:org.gradle.api.tasks.Internal abstract val target: org.gradle.api.provider.Property<String>
+    @get:org.gradle.api.tasks.Internal abstract val manifest: org.gradle.api.provider.Property<String>
+    @get:org.gradle.api.tasks.Internal abstract val filterFile: org.gradle.api.provider.Property<String>
+    @get:org.gradle.api.tasks.Internal abstract val idsFile: org.gradle.api.provider.Property<String>
+    @get:javax.inject.Inject abstract val exec: org.gradle.process.ExecOperations
+
+    @org.gradle.api.tasks.TaskAction
+    fun select() {
+        val problem = try {
+            selectOrProblem()
+        } catch (e: Exception) {
+            "${e.javaClass.simpleName}: ${e.message}"
+        } ?: return
+        logger.warn("[axiom] WARNING: No selection, so all tests run: $problem")
+    }
+
+    private fun selectOrProblem(): String? {
+        if (!File(golden.get()).isFile) return "there is no baseline at ${golden.get()}"
+        val rows = File(manifest.get())
+        if (!rows.isFile) return "no Test task was exported"
+        // Columns 1 and 2: project path and task name
+        val owners = rows.readLines().filter { it.isNotEmpty() }.map { it.split('\t') }
+        val projects = owners.map { it[0] }.toSet()
+        val tasks = owners.map { it[0].removeSuffix(":") + ":" + it[1] }.toSet()
+        if (!scope.get().isFresh(projects)) return "axiomStartSelection or axiomPrepareTests did not run"
+        val args = mutableListOf(command.get(), "select", "--repo", repo.get(), "--golden", golden.get(),
+            "--manifest", manifest.get(), "--gradle-filter-out", filterFile.get(), "--out", idsFile.get())
+        if (target.isPresent) args += listOf("--target", target.get())
+        val exit = exec.exec {
+            workingDir = File(repo.get())
+            commandLine(args)
+            isIgnoreExitValue = true
+        }.exitValue
+        if (exit != 0) return "axiomatic select ended with exit code $exit"
+        val filter = File(filterFile.get())
+        val ids = File(idsFile.get())
+        if (!filter.isFile || !ids.isFile) return "axiomatic select wrote no selection"
+        val lines = filter.readLines()
+        val requests = lines.filter { it.isNotBlank() && !it.startsWith("#") }
+        val stray = requests.firstOrNull { it.substringBefore('\t', "") !in projects + tasks }
+        if (stray != null) return "the selection names no exported Test task in the line '$stray'"
+        if (requests.isEmpty() && ids.length() > 0) return "the selection has tests but no Test task for them"
+        scope.get().select(tasks, lines)
+        return null
+    }
+}
+
 gradle.lifecycle.beforeProject {
+    val projectPath = project.buildTreePath
+    val golden = System.getProperty("axiom.select.golden").orEmpty()
+    val selects = golden.isNotEmpty()
+    // The selection covers the build that Gradle was started for, not the ones it includes
+    if (selects && projectPath != project.path) return@beforeProject
     // The path is the only thing read while configuring. The file behind it is not touched here.
-    val selectedPath = System.getProperty("axiom.selected.file")
+    val selectedPath = if (selects) "" else System.getProperty("axiom.selected.file")
         ?: System.getenv("AXIOM_SELECTED_FILE")
         ?: return@beforeProject
-    if (selectedPath.isEmpty()) return@beforeProject
+    if (selectedPath.isEmpty() && !selects) return@beforeProject
 
-    val projectPath = project.buildTreePath
     val providerFactory = providers
     val buildScope = project.gradle.sharedServices.registerIfAbsent("axiomFilterScope", AxiomFilterScope::class.java) {
         val prefix = projectPath.removeSuffix(project.path)
-        parameters.file.set(selectedPath)
+        if (!selects) parameters.file.set(selectedPath)
         parameters.buildPath.set(prefix)
         parameters.included.set(project.gradle.includedBuilds.map { "$prefix:${it.name}" })
+    }
+    if (selects) {
+        val manifest = System.getProperty("axiom.manifest")
+            ?: throw GradleException("[axiom] -Daxiom.select.golden also needs -Daxiom.manifest=<file>, a file of this build alone.")
+        // The export script would take a relative path from another directory
+        if (!File(manifest).isAbsolute || !File(golden).isAbsolute) {
+            throw GradleException("[axiom] -Daxiom.select.golden and -Daxiom.manifest must be absolute paths.")
+        }
+        if (project.path == ":") {
+            val start = tasks.register("axiomStartSelection") {
+                usesService(buildScope)
+                doLast(AxiomStartSelection(buildScope, listOf("", ".env", ".filter", ".selected").map { manifest + it }))
+            }
+            // Only the paths of the other projects: isolated projects may not look any further
+            val exports = project.allprojects.map { it.path.removeSuffix(":") + ":axiomExportClasspath" }
+            tasks.register("axiomSelect", AxiomSelectTask::class.java) {
+                group = "verification"
+                description = "Selects the tests that the changes since the axiomatic baseline can affect."
+                dependsOn(start)
+                dependsOn(exports)
+                usesService(buildScope)
+                scope.set(buildScope)
+                command.set(System.getProperty("axiom.select.command") ?: "axiomatic")
+                repo.set(project.rootDir.path)
+                this.golden.set(golden)
+                System.getProperty("axiom.select.target")?.let { target.set(it) }
+                this.manifest.set(manifest)
+                filterFile.set("$manifest.filter")
+                idsFile.set("$manifest.selected")
+            }
+        }
+        tasks.configureEach {
+            if (name == "axiomExportClasspath") dependsOn(":axiomStartSelection")
+            if (name == "axiomPrepareTests") {
+                usesService(buildScope)
+                doLast(AxiomPrepared(buildScope, projectPath))
+            }
+        }
     }
     // Not read while configuring, so switching it on or off keeps the configuration cache.
     val forceRerun = providerFactory.systemProperty("axiom.force.rerun")
@@ -510,7 +662,8 @@ gradle.lifecycle.beforeProject {
 
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
         val taskPath = projectPath.removeSuffix(":") + ":" + name
-        val selection = providerFactory.of(AxiomSelectionSource::class.java) {
+        if (selects) dependsOn(":axiomSelect")
+        val selection = if (selects) buildScope.map(AxiomSelectionOfTask(projectPath, taskPath)) else providerFactory.of(AxiomSelectionSource::class.java) {
             parameters.selectionFile.set(selectedPath)
             parameters.projectPath.set(projectPath)
             parameters.taskPath.set(taskPath)

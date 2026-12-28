@@ -15,6 +15,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.gradle.testkit.runner.BuildResult;
 import org.gradle.testkit.runner.GradleRunner;
+import org.gradle.testkit.runner.TaskOutcome;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -161,7 +162,82 @@ class FilterInitScriptTest {
         assertTrue(none.getOutput().contains("names no enabled Gradle Test task: [check]"), none.getOutput());
     }
 
+    @Test
+    void oneBuildSelectsOnWhatItJustCompiledAndNeverUsesAnOldSelection() throws Exception {
+        Path late = project.resolve("rates/src/test/java/fixture/LateTest.java");
+        Path golden = Files.writeString(tmp.resolve("golden.axb"), "");
+        Path manifest = tmp.resolve("one/classpaths.tsv");
+        List<String> all = List.of("fixture.PriceListTest#other", "fixture.PriceListTest#total");
+        try {
+            BuildResult first = selected(0, ":rates\tfixture.PriceListTest#total").build();
+            assertTrue(first.getOutput().contains("Configuration cache entry stored"), first.getOutput());
+            assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
+            // The manifest has neither: one was not asked for, the other has an unknown engine
+            assertEquals(List.of("fixture.ExtraTest#extra"), ran("rates", "extraTest"));
+            assertEquals(TaskOutcome.SUCCESS, first.task(":custom:test").getOutcome());
+
+            // The next build reuses the configuration. It must not reuse the selection that was made with it
+            Files.writeString(late, "package fixture; public class LateTest { @org.junit.Test public void late() {} }");
+            BuildResult second = selected(0, ":rates\tfixture.PriceListTest#other", ":rates\tfixture.LateTest#late").build();
+            assertTrue(second.getOutput().contains("Reusing configuration cache"), second.getOutput());
+            assertTrue(second.getOutput().contains("LateTest was compiled"), second.getOutput());
+            assertEquals(List.of("fixture.LateTest#late", "fixture.PriceListTest#other"), ran("rates"));
+
+            // The rows are those that the baseline's own export writes
+            List<String> rows = Files.readAllLines(manifest);
+            Path plain = tmp.resolve("plain.tsv");
+            export(plain, "axiomExportClasspath", "-Daxiom.export.tasks=test").build();
+            assertEquals(new TreeSet<>(Files.readAllLines(plain)), new TreeSet<>(rows));
+
+            BuildResult nothing = selected(0).build();
+            assertEquals(TaskOutcome.SKIPPED, nothing.task(":rates:test").getOutcome());
+
+            // No valid selection: everything runs, although a filtered run came before
+            selected(0, ":rates\tfixture.PriceListTest#total").build();
+            BuildResult refused = selected(4, ":rates\tfixture.PriceListTest#total").build();
+            assertTrue(refused.getOutput().contains("all tests run: axiomatic select ended with exit code 4"), refused.getOutput());
+            assertTrue(ran("rates").containsAll(all), ran("rates").toString());
+            for (String line : List.of("fixture.PriceListTest#total", ":gone\tfixture.PriceListTest#total")) {
+                assertTrue(selected(0, line).build().getOutput().contains("names no exported Test task"));
+                assertTrue(ran("rates").containsAll(all), ran("rates").toString());
+            }
+            for (String task : List.of(":axiomSelect", ":axiomStartSelection", ":rates:axiomPrepareTests", ":rates:axiomExportClasspath")) {
+                List<String> without = new ArrayList<>(selected(0, ":rates\tfixture.PriceListTest#total").getArguments());
+                without.addAll(List.of("-x", task));
+                gradle(without).build();
+                assertTrue(ran("rates").containsAll(all), task + ": " + ran("rates"));
+            }
+            Files.delete(golden);
+            assertTrue(selected(0, ":rates\tfixture.PriceListTest#total").build().getOutput().contains("there is no baseline"));
+            assertTrue(ran("rates").containsAll(all), ran("rates").toString());
+        } finally {
+            Files.deleteIfExists(late);
+        }
+    }
+
     // ---- fixture ---------------------------------------------------------------------------
+
+    /** One build that selects and tests. A script stands in for {@code axiomatic}: it answers with these lines. */
+    private static GradleRunner selected(int exit, String... lines) throws Exception {
+        String text = lines.length == 0 ? "" : String.join("\n", lines) + "\n";
+        Path answer = Files.writeString(tmp.resolve("answer.tsv"), text);
+        Files.writeString(tmp.resolve("exit"), exit + "\n");
+        Path command = tmp.resolve("axiomatic");
+        Files.writeString(command, """
+                #!/bin/sh
+                while [ $# -gt 0 ]; do
+                  case "$1" in --gradle-filter-out | --out) cp '%s' "$2" ;; esac
+                  shift
+                done
+                [ -f rates/build/classes/java/test/fixture/LateTest.class ] && echo "LateTest was compiled"
+                exit $(cat '%s')
+                """.formatted(answer, tmp.resolve("exit")));
+        assertTrue(command.toFile().setExecutable(true));
+        for (String module : List.of("rates", "custom")) deleteTree(project.resolve(module + "/build/test-results"));
+        return gradle(List.of("-I", script("export"), "-I", script("filter"), "-Daxiom.select.golden=" + tmp.resolve("golden.axb"),
+                "-Daxiom.manifest=" + tmp.resolve("one/classpaths.tsv"), "-Daxiom.select.command=" + command,
+                "-Daxiom.export.tasks=test", "-Dorg.gradle.unsafe.isolated-projects=true", "test", ":rates:extraTest"));
+    }
 
     /** Runs the tasks (space separated, options allowed) with a selection file of these lines. */
     private static GradleRunner filtered(String option, String tasks, String... lines) throws Exception {
