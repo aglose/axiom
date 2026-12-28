@@ -20,7 +20,7 @@ KINDS = ("source", "resource", "test", "build", "mixed", "control", "rebuild")
 CONTROLS = KINDS[-2:]
 KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "baseline", "tests", "failing", "fullMs", "captureMs", "usable", "steps", "change", "kind", "result",
         "testsKept", "files", "newFailures", "flaky", "compileMs", "axiomSelected", "axiomAlways", "axiomSelectMs", "axiomFallback", "axiomNotSelected", "why",
-        "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "tasks", "invalidated", "onlyByTask", "alsoOther",
+        "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "launchDiffers", "tasks", "invalidated", "onlyByTask", "alsoOther",
         "blocker", "changes", "unsealed", "entries", "addedClasses", "removedClasses")
 RESULTS = ("missed", "failures caught", "no new failure", "does not compile", "does not apply")
 ARMS = ("full", "axiom-gradle", "axiom-run", "pts")
@@ -61,6 +61,11 @@ UNSEALED = ("ARCHIVE_ENUMERATION", "BUILD_CONFIG_GLOBAL", "CLASSPATH_RESOURCE_LO
             "REFLECTION_CLASS_LOAD", "REFLECTION_LOOKUP_CTOR", "REFLECTION_LOOKUP_METHOD", "REFLECTION_METHOD_HANDLE", "REFLECTION_SERVICE_LOADER",
             "RESOURCE_HAS_NO_SOURCE_FILE", "RESOURCE_UNREADABLE", "RESOURCE_URL_UNSUPPORTED", "SERVICE_FILE_GENERATED", "STATIC_STATE_OF_UNFINISHED_PHASE",
             "TASK_ENV_MISSING", "TEST_CLASS_NOT_READ", "TEST_START_NOT_SEEN", "TRANSFORM_FAILED", "UNSEALED_BY_RECORDER", "OTHER")
+# What starts a test JVM: keys of the manifest that axiom-export.init.gradle.kts writes
+LAUNCH = ("systemProperties", "maxHeap", "workingDir", "javaExecutable", "javaRelease", "forkEvery", "maxParallelForks", "tmpDir", "testFramework",
+          "testClassesDir", "jvmArg", "include", "exclude", "otherTask", "otherExclude", "includeTag", "excludeTag", "includeEngine", "excludeEngine",
+          "includeCategory", "excludeCategory", "includeGroup", "excludeGroup", "testngOption", "filterInclude", "filterExclude",
+          "filterFailOnNoMatching", "envOverridesHash", "declaredInputs", "classEngine", "incomplete", "other")
 PTS_LINE = re.compile(r"Predictive Test Selection.*?(?<![-0-9.,])([0-9]+) of ([0-9]+) test classes selected", re.I)
 
 
@@ -213,6 +218,7 @@ def share(report, plan_files, classes, why=lambda step: {}, always=None):
                    axiomSelected=count(step["selected"]), axiomAlways=count(step["selectedAlways"]), axiomSelectMs=count(step["selectMs"]),
                    axiomFallback=bool(step["fallback"]), axiomNotSelected=len(step["missed"]),
                    why={"selectedBecause": None, "tasks": []} if step["fallback"] else why(step["id"]), arms={})
+        row["why"]["launchDiffers"] = sorted({key if key in LAUNCH else "other" for key in step.get("launchDiffers", [])})
         because = row["why"].get("selectedBecause")
         if because is not None and sum(because.values()) != row["axiomSelected"]:
             because = row["why"]["selectedBecause"] = None  # rather no reasons than wrong ones
@@ -245,7 +251,7 @@ def check(value, key=None):
         for v in value:
             check(v, key)
     elif isinstance(value, str):
-        words = {"kind": KINDS, "result": RESULTS, "ptsProfile": PROFILES, "blocker": (*BLOCKERS, "other")}.get(key, ())
+        words = {"kind": KINDS, "result": RESULTS, "ptsProfile": PROFILES, "blocker": (*BLOCKERS, "other"), "launchDiffers": LAUNCH}.get(key, ())
         if value not in words and not (key in ("axiomatic", "gradle", "java") and re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){1,2}", value)):
             raise ValueError("unexpected text")
     elif value is not None and type(value) not in (int, bool):
@@ -259,6 +265,8 @@ def explain(row):
     for i, task in enumerate(why.get("tasks", []), 1):
         print(f"       test task {i}: {task['onlyByTask']} tests only because it was " + ("invalidated, " + str(task["blocker"]) if task["invalidated"] else "narrowed")
               + f" ({', '.join(task['changes'])})")
+    if why.get("launchDiffers"):
+        print("       how the test JVMs start differs from the baseline in: " + ", ".join(why["launchDiffers"]))
     if row["kind"] in CONTROLS:
         because = why.get("selectedBecause")
         if row["result"] in ("does not compile", "does not apply") or row.get("axiomFallback") or because is None:

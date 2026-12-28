@@ -269,11 +269,26 @@ abstract class AxiomExportScope : org.gradle.api.services.BuildService<AxiomExpo
 
     fun leftOut(path: String) = leftOut.add(path)
 
+    private val unreadable = java.util.concurrent.ConcurrentSkipListMap<String, Int>()
+
+    fun unreadable(property: String, type: String) {
+        unreadable.merge("'$property' ($type)", 1, Int::plus)
+    }
+
+    // Many tasks have the same plugins, whose jars have to be read once
+    private val codeDigests = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun codeDigest(path: String): String = codeDigests.computeIfAbsent(path) { AxiomInputDigest().apply { content(File(it)) }.finish() }
+
     override fun close() {
         val logger = org.gradle.api.logging.Logging.getLogger("axiom")
         if (variants.isNotEmpty()) {
             logger.lifecycle("[axiom] Not exporting ${variants.joinToString()} in ${variantProjects.get()} project(s), because"
                 + " the debug unit tests cover the same tests. Name tasks in -Daxiom.export.tasks to export them.")
+        }
+        for ((property, tasks) in unreadable) {
+            logger.warn("[axiom] WARNING: Axiomatic cannot read the input property $property of $tasks test task(s), so it selects"
+                + " all of their tests for every change. Use text, numbers, files or lists and maps of them.")
         }
         val requested = parameters.requested.get()
         if (requested.isEmpty()) return
@@ -330,8 +345,101 @@ class AxiomInputDigest {
 
     fun finish(): String = if (empty) "" else java.util.Base64.getEncoder().encodeToString(digest.digest())
 
+    /** An input value that has no text or content we know to stand for all of it. */
+    private class Unknown(val type: String) : Exception(null, null, false, false)
+
+    // Where the classes of nested inputs come from
+    private val code = java.util.TreeSet<String>()
+
+    private fun nested(value: Any): String {
+        val inner = AxiomInputDigest()
+        inner.put(value)
+        code.addAll(inner.code)
+        return inner.finish()
+    }
+
+    // Everything that Gradle compares has to be in here, or a changed value would not run the tests
+    private fun put(value: Any?) {
+        when (value) {
+            null -> field("null")
+            is String, is Byte, is Short, is Int, is Long, is Float, is Double, is Boolean, is Char,
+            is java.math.BigDecimal, is java.math.BigInteger, is java.util.UUID, is java.net.URI, is java.io.File,
+            is java.time.Duration, is java.time.Instant, is java.time.LocalDate -> {
+                field(value.javaClass.name)
+                field(value.toString())
+            }
+            is Enum<*> -> {
+                field(value.javaClass.name)
+                field(value.name)
+            }
+            is List<*> -> sequence("list", value.map { nested(it ?: Absent) })
+            is Set<*> -> sequence("set", value.map { nested(it ?: Absent) }.let { if (hasNoOrder(value)) it.sorted() else it })
+            is Map<*, *> -> sequence("map", value.map { (k, v) -> nested(k ?: Absent) + nested(v ?: Absent) }
+                .let { if (hasNoOrder(value)) it.sorted() else it })
+            is Array<*> -> sequence("array", value.map { nested(it ?: Absent) })
+            is ByteArray -> sequence("bytes", value.map { it.toString() })
+            is IntArray -> sequence("ints", value.map { it.toString() })
+            is LongArray -> sequence("longs", value.map { it.toString() })
+            Absent -> field("null")
+            else -> throw Unknown(value.javaClass.name)
+        }
+    }
+
+    private object Absent
+
+    private fun sequence(kind: String, items: List<String>) {
+        field(kind)
+        field(items.size.toString())
+        items.forEach { field(it) }
+    }
+
+    /** These iterate in an order that can differ between two JVMs. The order of any other set or map can matter. */
+    private fun hasNoOrder(value: Any) = value.javaClass.name.let {
+        it == "java.util.HashSet" || it == "java.util.HashMap" || it.startsWith("java.util.ImmutableCollections$")
+    }
+
+    /**
+     * An object whose own inputs Gradle lists as properties of their own, such as a plugin's
+     * jvmArgumentProvider. What is left is its class: the name, and the content of the jar or
+     * directory it was loaded from, which the task action reads.
+     */
+    private fun implementation(key: String, value: Any) {
+        val type = value.javaClass.getMethod("getImplementationClassIdentifier").invoke(value) as String
+        val bean = value.javaClass.getMethod("getValue").invoke(value)
+        field("implementation")
+        if (bean == null || bean is groovy.lang.Closure<*> || "\$\$Lambda" in bean.javaClass.name) {
+            // Holds values that Gradle does not list. The arguments of a provider are in the manifest
+            // themselves, except one with a line break.
+            val provider = bean as? org.gradle.process.CommandLineArgumentProvider
+            if (provider == null || !key.startsWith("jvmArgumentProviders.") || provider.asArguments().any { '\n' in it || '\r' in it }) {
+                throw Unknown(type)
+            }
+            field("lambda")
+            return
+        }
+        field(type)
+        val source = bean.javaClass.protectionDomain?.codeSource?.location
+        if (source?.protocol != "file") throw Unknown(type)
+        code.add(File(source.toURI()).path)
+    }
+
+    /** The content of a jar or class directory, wherever it is. */
+    fun content(file: File, name: String = "") {
+        field(name)
+        if (file.isDirectory) {
+            checkNotNull(file.listFiles()) { "Cannot list $file" }.sortedBy { it.name }.forEach { content(it, "$name/${it.name}") }
+        } else {
+            val content = java.security.MessageDigest.getInstance("SHA-256")
+            java.security.DigestInputStream(file.inputStream(), content).use {
+                it.transferTo(java.io.OutputStream.nullOutputStream())
+            }
+            field(java.util.Base64.getEncoder().encodeToString(content.digest()))
+        }
+    }
+
     // Do not put property values (which may be secrets) in the manifest. The launch
     // fields below already cover the JVM, engine and discovery options.
+    // A digest and the places of the code to add to it, one per line; or "opaque", the property and its type.
     fun properties(task: org.gradle.api.tasks.testing.Test): String {
         val standard = setOf("filter", "reports", "javaLauncher", "debugOptions", "testFrameworkProperty",
             "systemProperties", "modularity", "minHeapSize", "options", "defaultCharacterEncoding",
@@ -342,16 +450,17 @@ class AxiomInputDigest {
             field(key)
             // Gradle can snapshot custom types whose toString() need not identify their value.
             // Force a fresh task fingerprint when we cannot represent the value ourselves.
-            when (value) {
-                null -> field("null")
-                is String, is Byte, is Short, is Int, is Long, is Float, is Double, is Boolean, is Char, is Enum<*> -> {
-                    field(value.javaClass.name)
-                    field(if (value is Enum<*>) value.name else value.toString())
-                }
-                else -> return "opaque"
+            try {
+                if (value != null && value.javaClass.name == "org.gradle.internal.snapshot.impl.ImplementationValue") implementation(key, value)
+                else put(value)
+            } catch (e: Unknown) {
+                return "opaque\n$key\n${e.type}"
+            } catch (e: ReflectiveOperationException) {
+                return "opaque\n$key\n${value?.javaClass?.name}"
             }
         }
-        return finish()
+        val digest = finish()
+        return if (digest.isEmpty()) "" else (listOf(digest) + code).joinToString("\n")
     }
 }
 
@@ -497,9 +606,16 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
             val declared = AxiomInputDigest()
             // Generate the nonce here. Configuration-cache reuse would freeze a configuration-time UUID.
             val properties = inputProperties[i]
-            if (properties.isNotEmpty()) declared.field(
-                if (properties == "opaque") java.util.UUID.randomUUID().toString() else properties
-            )
+            if (properties.isNotEmpty()) {
+                val lines = properties.split('\n')
+                if (lines[0] == "opaque") {
+                    declared.field(java.util.UUID.randomUUID().toString())
+                    scope.unreadable(lines[1], lines[2])
+                } else {
+                    declared.field(lines[0])
+                    lines.drop(1).map { scope.codeDigest(it) }.sorted().forEach { declared.field(it) }
+                }
+            }
             val covered = (cpFiles + dirs).toHashSet()
             val roots = dirs.map { File(it).toPath() }
             inputFiles[i].files.asSequence().filterNot { file ->
