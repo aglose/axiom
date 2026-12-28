@@ -178,7 +178,7 @@ class Audit:
                                      f"-Daxiom.buildStatus={status}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
                                      *self.export_tasks, *self.export_excludes])
         if rc:
-            return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
+            return {"ms": ms, "incomplete": rc < 0 or rc >= 124, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
         self.steps[-1]["launchDiffers"] = launch_differences(self.work / "baseline/classpaths.tsv", manifest)
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
@@ -186,7 +186,7 @@ class Audit:
         self.steps[-1].update(exportMs=ms, compileReused=self.reused("compile"), exportReused=self.reused("export"))
         ms += spent
         if rc:
-            return {"ms": ms, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}
+            return {"ms": ms, "incomplete": rc < 0 or rc >= 124, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}
         rows = [line.split("\t") for line in manifest.read_text().splitlines()]
         # Tests that every change selects say nothing about how well this change was traced
         reasons = re.findall(r"^  -> RUN (.*)  \[(.*)\]$", (self.work / "logs" / self.step_id / "select.log").read_text(errors="replace"), re.M)
@@ -271,6 +271,9 @@ class Audit:
         missed_failures -= flaky
         # A successful empty selection is legal. An empty reference run proves nothing.
         incomplete = {name for name, run in runs.items() if run is not None and incomplete_run(run)}
+        if selection.get("incomplete"):
+            step["selectionIncomplete"] = True
+            incomplete.update(name for name, run in runs.items() if run is None)
         if not any(set(results) - {"SKIPPED"} for results in full["tests"].values()):
             incomplete.add("full")
         # `axiomatic run` starts its own JVMs, so a test can fail there that Gradle passes
@@ -433,6 +436,9 @@ def native_results(path, expected):
             incomplete = True
             continue
         test_id, outcome, _, invocations, detail = fields
+        # A removed method needs no extra execution if the runner already ran every remaining method by name.
+        if outcome == "covered_by_class" and int(invocations) == 0:
+            continue
         if outcome in ("duplicate", "filtered_out", "other_lane"):
             continue
         # An aggregate across tasks can have positive invocations from one task and a dead worker in another.

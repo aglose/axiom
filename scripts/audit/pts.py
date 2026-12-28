@@ -231,7 +231,8 @@ def share(report, plan_files, classes, why=lambda step: {}, always=None):
         for name, arm in step["arms"].items():
             label = name if name in ARMS else "pts"
             if arm is None:  # Axiomatic could not select: its result is its own attempt and then the full run
-                arm = {**full, "ms": full["ms"] + step["selectMs"]}
+                arm = {**full, "ms": full["ms"] + step["selectMs"],
+                       "incomplete": full.get("incomplete") or step.get("selectionIncomplete")}
             row["arms"][label] = {"ms": count(arm["ms"]), "ran": count(arm["ran"]), "workMs": count(arm["workMs"]), "missed": len(arm["missed"]), "exit": count(arm["exit"])}
             if arm.get("incomplete") or arm["exit"] not in (0, 1):
                 row["arms"][label]["incomplete"] = True
@@ -300,9 +301,11 @@ def table(shared):
             continue
         active = row["ptsClasses"] is not None
         inactive += not active
+        # Older reports only had a step verdict. With per-arm evidence, keep independent valid comparisons.
+        unknown = row["result"] == "inconclusive" and not any(a.get("incomplete") for a in arms.values())
         for name in modes:
             axiom = arms[name]
-            if row["result"] == "inconclusive" or any(a.get("incomplete") for a in (arms["full"], axiom, pts)):
+            if unknown or any(a.get("incomplete") for a in (arms["full"], axiom, pts)):
                 print(f"{prefix}{name:<14} inconclusive, check the build logs")
                 continue
             fallback = row["axiomFallback"] and name != "axiom-single"

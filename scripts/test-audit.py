@@ -91,10 +91,24 @@ with tempfile.TemporaryDirectory() as work:
         assert not crash["tests"] and crash["incomplete"]
         result = step(failed, axiom=crash["tests"])
         assert result["result"] == "missed" and result["arms"]["axiom-run"]["ran"] == 0
+    covered = native("a.RateTest#removed\tcovered_by_class\t1\t0\tthe other methods ran")
+    assert not covered["incomplete"] and not covered["tests"]
     actual = native("a.RateTest#rounds\tfailed\t2\t2\tran in 2 test tasks")
     assert step(failed, axiom=actual["tests"])["result"] == "failures caught"
 
 for outcomes in (["SUCCESS", "FAILURE"], ["FAILURE", "SUCCESS", "FAILURE"]):
     assert step({ROUNDS: outcomes}, arms={"axiom-single": {}})["result"] == "missed"
 assert step({ROUNDS: ["FAILURE", "SUCCESS"]}, arms={"axiom-single": {}})["flaky"]
+with tempfile.TemporaryDirectory() as work:
+    it = audit.Audit.__new__(audit.Audit)
+    it.work, it.step_id, it.base, it.axiom = Path(work), "sample", {"error": None}, "axiomatic"
+    it.gradle = it.tasks = it.export_tasks = it.export_excludes = it.target = []
+    it.init = lambda name: []
+    it.log_line = lambda *_: "timed out"
+    it.reused = lambda *_: False
+    for command in ("export", "select"):
+        it.steps = [{"kind": "source"}]
+        it.run = lambda name, cmd: (124 if name == command else 0, 1)
+        selection = it.select()
+        assert selection["fallback"] and selection["incomplete"]
 print("audit tests passed")
