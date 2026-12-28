@@ -220,6 +220,23 @@ class FilterInitScriptTest {
     }
 
     @Test
+    void mixedOwnersKeepTheirRequestsAndAnIncompleteRowRunsEverything() throws Exception {
+        Files.writeString(tmp.resolve("golden.axb"), "");
+        BuildResult mixed = selected(0, ":rates\tfixture.PriceListTest#total",
+                ":rates:test\tfixture.RowsParameterizedTest#adds[1]",
+                "#helper\t:rates:test\tfixture.MissingHost",
+                ":rates:test\tfixture.MissingHost").build();
+        assertEquals(List.of("fixture.PriceListTest#total", "fixture.RowsParameterizedTest#adds[0]",
+                "fixture.RowsParameterizedTest#adds[1]"), ran("rates"));
+        assertFalse(mixed.getOutput().contains("Gradle did not report"), mixed.getOutput());
+
+        // A truncated row for a different owner cannot justify filtering :rates:test.
+        BuildResult broken = selected(0, ":rates:test\tfixture.PriceListTest#total", ":empty:test\t").build();
+        assertTrue(broken.getOutput().contains("all tests run"), broken.getOutput());
+        assertTrue(ran("rates").contains("fixture.PriceListTest#other"));
+    }
+
+    @Test
     void onlyProjectsNamedByAbsoluteTaskPathsNeedToExport() throws Exception {
         Files.writeString(tmp.resolve("golden.axb"), "");
         List<String> args = new ArrayList<>(selected(0, ":rates\tfixture.PriceListTest#total").getArguments());

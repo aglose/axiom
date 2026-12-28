@@ -350,7 +350,17 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
     @Volatile private var requireAll = false
 
     // One build for selection and tests: what :axiomSelect found, for this build only
-    private class Selected(val tasks: Set<String>, val lines: List<String>)
+    private class Selected(val tasks: Set<String>, val lines: List<String>) {
+        // Gradle asks for a task's selection several times (inputs, onlyIf and the test action).
+        // Index by owner once per build, keeping each #helper marker with its matching request.
+        private val byOwner = lines.groupBy { it.removePrefix("#helper\t").substringBefore('\t') }
+        private val parsed = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+        fun selection(project: String, task: String): List<String> = parsed.computeIfAbsent(task) {
+            val requests = byOwner[project].orEmpty() + byOwner[task].orEmpty()
+            AxiomSelectionLines().read(requests, project, task)
+        }
+    }
     @Volatile private var selected: Selected? = null
     @Volatile private var started = false
     private val prepared = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -366,7 +376,7 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
     /** What [AxiomSelectionSource] returns; "none", which runs every test, unless the selection covers the task. */
     fun selection(project: String, task: String): List<String> {
         val known = selected
-        return if (known == null || task !in known.tasks) listOf("none") else AxiomSelectionLines().read(known.lines, project, task)
+        return if (known == null || task !in known.tasks) listOf("none") else known.selection(project, task)
     }
 
     fun observe(project: String, task: String, strict: Boolean, requireAll: Boolean) {
@@ -589,10 +599,15 @@ abstract class AxiomSelectTask : org.gradle.api.DefaultTask() {
         val ids = File(idsFile.get())
         if (!filter.isFile || !ids.isFile) return "axiomatic select wrote no selection"
         val lines = filter.readLines()
-        val requests = lines.filter { it.isNotBlank() && !it.startsWith("#") }
-        val stray = requests.firstOrNull { it.substringBefore('\t', "") !in projects + tasks }
-        if (stray != null) return "the selection names no exported Test task in the line '$stray'"
-        if (requests.isEmpty() && ids.length() > 0) return "the selection has tests but no Test task for them"
+        var hasRequests = false
+        for (line in lines) {
+            if (line.isBlank() || line.startsWith("#")) continue
+            val owner = line.substringBefore('\t', "")
+            if (owner !in projects && owner !in tasks) return "the selection names no exported Test task in the line '$line'"
+            if (line.substringAfter('\t', "").isBlank()) return "the selection has an empty test ID for '$owner'"
+            hasRequests = true
+        }
+        if (!hasRequests && ids.length() > 0) return "the selection has tests but no Test task for them"
         scope.get().select(tasks, lines)
         return null
     }
