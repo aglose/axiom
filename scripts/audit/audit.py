@@ -218,16 +218,13 @@ class Audit:
                 arm = self.tests(name, [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), *self.init("filter"),
                                         f"-Daxiom.selected.file={self.work / 'filter.tsv'}", "--continue", *self.tasks])
             else:
-                outcome = self.work / "outcome.tsv"
+                outcome = self.work / "logs" / self.step_id / "outcome.tsv"
                 outcome.unlink(missing_ok=True)
                 rc, ms = self.run(name, [self.axiom, "run", "--manifest", str(self.work / "classpaths.tsv"), "--tests",
                                          f"@{self.work / 'selected.txt'}", "--golden", str(self.work / "baseline/golden.axb"),
                                          "--reconcile-out", str(outcome), *self.args.run_args.split()])
-                rows = [line.split("\t") for line in outcome.read_text().splitlines()[1:]] if outcome.exists() else []
-                tests = {}
-                for row in rows:
-                    tests.setdefault(("", *names(row[0])), []).append(row[1].upper())
-                arm = {"exit": rc, "ms": ms, "tests": tests}
+                tests, incomplete = native_results(outcome, len(selection["ids"]))
+                arm = {"exit": rc, "ms": ms, "tests": tests, "incomplete": incomplete}
             arm["ms"] += selection["ms"]
             return arm
         return self.tests(name, self.args.third[1], AXIOM_AUDIT_BASE=self.base["revision"], AXIOM_AUDIT_REVISION=self.git("rev-parse", "HEAD"))
@@ -255,7 +252,7 @@ class Audit:
 
         failed = failing(full["tests"])
         new = failed - self.base["failing"]
-        flaky = {k for k in new if "SUCCESS" in full["tests"][k] and len(full["tests"][k]) > 1 and "[" not in k[2]}
+        flaky = {k for k in new if full["tests"][k][-1] == "SUCCESS" and "[" not in k[2]}
         missed = {k for k in new if not runs_it(k)}
         # A selection is a prediction. Each arm must independently reproduce the failure.
         absent = {name: step_missed(new, run["tests"], name == "axiom-run")
@@ -266,21 +263,23 @@ class Audit:
                         if axiom_passed(k, run["tests"], name == "axiom-run")}
         doubt = missed_failures - flaky
         if doubt:
-            again = self.full("rerun", sorted({k[0] for k in doubt}))["tests"]
-            # Missing or skipped on the rerun is no evidence of a flaky test.
-            flaky |= {k for k in doubt - failing(again) if "SUCCESS" in again.get(k, [])}
+            rerun = self.full("rerun", sorted({k[0] for k in doubt}))
+            # Missing, skipped or interrupted on the rerun is no evidence of a flaky test.
+            if not incomplete_run(rerun):
+                again = rerun["tests"]
+                flaky |= {k for k in doubt - failing(again) if "SUCCESS" in again.get(k, [])}
         missed_failures -= flaky
         # A successful empty selection is legal. An empty reference run proves nothing.
-        inconclusive = (not any(set(results) - {"SKIPPED"} for results in full["tests"].values())
-                        or any(run["exit"] == 124 or run["exit"] < 0 or (run["exit"] and not failing(run["tests"]))
-                               for run in [full, *axiom_runs.values()]))
+        incomplete = {name for name, run in runs.items() if run is not None and incomplete_run(run)}
+        if not any(set(results) - {"SKIPPED"} for results in full["tests"].values()):
+            incomplete.add("full")
         # `axiomatic run` starts its own JVMs, so a test can fail there that Gradle passes
         only_axiom = {(c, n) for run in axiom_runs.values() for _, c, n in failing(run["tests"])} - {
             (c, name) for _, c, n in failed | self.base["failing"] for name in (n, ARGUMENTS.sub("", n))}
         only_axiom = {k for k in only_axiom if not any(c == k[0] and n in CLASS_RESULTS for _, c, n in failed)}
         known = {ARGUMENTS.sub("", f"{c}#{n}") for _, c, n in self.base["tests"]}
         verdict = "failures caught" if new - flaky else "no new failure"
-        if inconclusive:
+        if incomplete.intersection(("full", *AXIOM_ARMS)):
             verdict = "inconclusive"
         if missed_failures:
             verdict = "missed"
@@ -295,7 +294,7 @@ class Audit:
             "newTestsNotSelected": texts(k for k in full["tests"] if not runs_it(k) and ARGUMENTS.sub("", f"{k[1]}#{k[2]}") not in known),
             "unattributedFailure": bool(full["exit"] and not failed),
             "arms": {name: None if run is None else {
-                "ms": run["ms"], "exit": run["exit"], "executed": len(run["tests"]),
+                "ms": run["ms"], "exit": run["exit"], "executed": len(run["tests"]), "incomplete": name in incomplete,
                 "ran": sum(set(results) != {"SKIPPED"} for results in run["tests"].values()),
                 # What the tests of this arm take in the full run: the size of the selection without the noise of its own run
                 "workMs": work_ms(full, run["tests"], name == "axiom-run"),
@@ -422,6 +421,35 @@ def launch_differences(before, after):
         return []
     old, new = rows(before), rows(after)
     return sorted({key for task in old.keys() & new.keys() for key in old[task].keys() | new[task].keys() if old[task].get(key) != new[task].get(key)})
+
+
+def native_results(path, expected):
+    """Reconciliation also marks a worker crash as failed. Keep the original TSV in this step's logs."""
+    rows = path.read_text().splitlines()[1:] if path.exists() else []
+    tests, incomplete = {}, len(rows) != expected
+    for line in rows:
+        fields = line.split("\t")
+        if len(fields) != 5 or not fields[3].isdigit():
+            incomplete = True
+            continue
+        test_id, outcome, _, invocations, detail = fields
+        if outcome in ("duplicate", "filtered_out", "other_lane"):
+            continue
+        # An aggregate across tasks can have positive invocations from one task and a dead worker in another.
+        if outcome == "failed" and detail and not detail.startswith("ran "):
+            incomplete = True
+            continue
+        if outcome not in ("passed", "failed", "skipped", "aborted", "covered_by_class") or (
+                outcome != "skipped" and int(invocations) == 0):
+            incomplete = True
+            continue
+        tests.setdefault(("", *names(test_id)), []).append(outcome.upper())
+    return tests, incomplete
+
+
+def incomplete_run(run):
+    return (run.get("incomplete", False) or run["exit"] not in (0, 1)
+            or (run["exit"] == 1 and not failing(run["tests"])))
 
 
 def failing(tests):

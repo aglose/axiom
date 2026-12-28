@@ -74,9 +74,10 @@ The audit compiles and runs a separate selection before timing the arms. The fie
 | Field | Meaning |
 |---|---|
 | `ms` | time of the arm. For Axiomatic it includes export and selection, and the full run after a fallback. Compilation is in no arm |
-| `axiom-single`, `axiom-gradle` | the same selection. `axiom-single` selects and tests in one Gradle build, as a pull request would (v0.15.0 or newer). `axiom-gradle` starts a second build for the tests. The table shows `axiom-single` if it ran |
+| `axiom-single`, `axiom-gradle` | Each makes its own selection. `axiom-single` selects and tests in one Gradle build, as a pull request would (v0.15.0 or newer). `axiom-gradle` starts a second build for the tests. The table shows a separate row and totals for each mode |
 | `ran`, `workMs` | tests that ran, and how long those take in the full run. Compares the selections without the noise of a laptop |
 | `missed` | failures of the full run that this arm did not see. PTS has a chance of missing some by design. For Axiomatic each one is a bug |
+| `incomplete` | The run timed out, ended abnormally or lacked evidence of execution. The table excludes affected comparisons from the totals |
 | `baseline.unsealed` | why tests run for every change. A test can have several reasons |
 | `why.selectedBecause` | selected tests by reason. Each test counts once, code first, so these add up to `axiomSelected`. `null` if they do not |
 | `why.tasks` | one entry per changed test task, without its name: how many tests ran only because of it, the first thing that kept the selector from narrowing it (`blocker`), and all that changed |

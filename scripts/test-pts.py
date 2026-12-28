@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What pts.py shares must hold no name of the project, and a reverted commit must keep today's tests."""
-import json, subprocess, sys, tempfile
+import contextlib, io, json, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "audit"))
@@ -25,6 +25,23 @@ pts.table(shared)
 invalid = pts.share({**report, "steps": [{**step, "result": "inconclusive"}]}, {}, lambda *_: [1, 2])
 assert invalid["steps"][0]["result"] == "inconclusive"
 pts.table(invalid)
+def comparison(pts_arm):
+    arms = {"full": arm, "axiom-single": {**arm, "missed": []}, "axiom-gradle": arm, SECRET: pts_arm}
+    sample = {**step, "fallback": None, "arms": arms}
+    data = pts.share({**report, "steps": [sample]}, {}, lambda *_: [1, 2])
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        pts.table(data)
+    assert SECRET not in output.getvalue() + json.dumps(data)
+    return output.getvalue()
+
+
+summary = comparison(arm)
+assert "axiom-single 0, PTS 1" in summary and "axiom-gradle 1, PTS 1" in summary, summary
+for invalid_arm in ({**arm, "exit": 124}, {**arm, "exit": -9}, {**arm, "incomplete": True}):
+    summary = comparison(invalid_arm)
+    assert "inconclusive" in summary and "Faster" not in summary, summary
+
 for field, text in (("axiom", "https://10.23.45.67/x 0.14.0"), ("gradle", "Secret 8.14.2"), ("gradle", "Gradle \uff12.\uff11"), ("gradle", "Gradle 10.23.45.67")):
     assert pts.version(text, {"axiom": "axiom(?:atic)? ", "gradle": "Gradle "}[field]) is None, text
 

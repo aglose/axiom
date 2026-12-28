@@ -31,14 +31,14 @@ Name test tasks that must not run in `exclude`, by their full path. That leaves 
 | `result` | An empty full run or a build error without a test failure makes the step `inconclusive`. The audit exits with code 1 if any step is inconclusive and none has a miss |
 | `passedUnderAxiom` | Selected tests that passed in at least one Axiomatic run that missed their failure |
 | `alwaysSelectedFailures` | new failures selected only because the test runs for every change. They do not show that the change was traced |
-| `flaky`, `flakyUnselected` | The full run retried the test successfully, or a repeat of its task recorded a pass without a failure |
+| `flaky`, `flakyUnselected` | The last outcome after a failure was a pass, or a repeat of the task recorded a pass without a failure |
 | `baselineFailures` | failed before the change too |
 | `failedOnlyUnderAxiom` | An Axiomatic run reports a failure absent from the baseline and the full run |
 | `selected`, `selectedAlways`, `selectedPassing` | tests selected, those selected only because they run for every change, and test results selected without failing |
 | `fallback` | why Axiomatic selected nothing itself and everything has to run |
 | `arms` | time, exit code and missed failures of each run. The Axiomatic arms include export and selection, no arm includes compiling. `axiom-single` selects and tests in one Gradle build |
 
-`raw/<step>.json` has the selection and every test result of every arm, `logs/<step>/` the output of each command.
+`raw/<step>.json` has the selection and every test result of every arm, `logs/<step>/` the output of each command. For `axiom-run`, `logs/<step>/outcome.tsv` includes invocation counts and failure details. A worker crash cannot substitute for a test failure.
 
 ## Comparing with another tool, such as Develocity Predictive Test Selection
 

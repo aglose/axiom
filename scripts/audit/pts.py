@@ -20,7 +20,7 @@ KINDS = ("source", "resource", "test", "build", "mixed", "control", "rebuild")
 CONTROLS = KINDS[-2:]
 KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "baseline", "tests", "failing", "fullMs", "captureMs", "usable", "steps", "change", "kind", "result",
         "testsKept", "files", "newFailures", "flaky", "compileMs", "axiomSelected", "axiomAlways", "axiomSelectMs", "axiomExportMs", "compileReused", "exportReused", "axiomFallback", "axiomNotSelected", "why",
-        "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "launchDiffers", "tasks", "invalidated", "onlyByTask", "alsoOther",
+        "arms", "ptsClasses", "incomplete", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "launchDiffers", "tasks", "invalidated", "onlyByTask", "alsoOther",
         "blocker", "changes", "unsealed", "entries", "addedClasses", "removedClasses")
 RESULTS = ("inconclusive", "missed", "failures caught", "no new failure", "does not compile", "does not apply")
 ARMS = ("full", "axiom-single", "axiom-gradle", "axiom-run", "pts")
@@ -233,6 +233,8 @@ def share(report, plan_files, classes, why=lambda step: {}, always=None):
             if arm is None:  # Axiomatic could not select: its result is its own attempt and then the full run
                 arm = {**full, "ms": full["ms"] + step["selectMs"]}
             row["arms"][label] = {"ms": count(arm["ms"]), "ran": count(arm["ran"]), "workMs": count(arm["workMs"]), "missed": len(arm["missed"]), "exit": count(arm["exit"])}
+            if arm.get("incomplete") or arm["exit"] not in (0, 1):
+                row["arms"][label]["incomplete"] = True
             if label == "pts":
                 row["ptsClasses"] = classes(step["id"], name)
     shared = {"format": 1, "axiomatic": version(report.get("axiom"), r"axiom(?:atic)? "), "gradle": version(report.get("gradle"), "Gradle "), "java": version(report.get("java"), r'(?:java|openjdk) version "'),
@@ -282,32 +284,37 @@ def explain(row):
 
 
 def table(shared):
-    """One line per change, then where each tool had the smaller selection."""
-    print(f"{'':>4} {'kind':<9}{'fail':>5}{'full s':>9}{'axiom s':>9}{'pts s':>9}{'axiom ran':>11}{'pts ran':>9}{'missed a/p':>12}")
+    """Compare each Axiomatic run with PTS independently."""
+    print(f"{'':>4} {'kind':<9}{'arm':<14}{'fail':>5}{'full s':>9}{'axiom s':>9}{'pts s':>9}{'axiom ran':>11}{'pts ran':>9}{'missed a/p':>12}")
     kinds, inactive = {}, 0
     if shared["baseline"]["unsealed"]:
         print("     tests that always run, by reason: " + ", ".join(f"{k} {n}" for k, n in shared["baseline"]["unsealed"].items()))
     for row in shared["steps"]:
         arms = row.get("arms", {})
-        axiom, pts = arms.get("axiom-single") or arms.get("axiom-gradle") or arms.get("axiom-run"), arms.get("pts")
-        if row["result"] == "inconclusive":
-            print(f"{row['change']:>4} {row['kind']:<9} inconclusive, check the build logs")
-            continue
-        if not axiom or not pts:
-            print(f"{row['change']:>4} {row['kind']:<9} {row['result']}")
+        pts = arms.get("pts")
+        modes = [name for name in ARMS if name.startswith("axiom-") and name in arms]
+        prefix = f"{row['change']:>4} {row['kind']:<9}"
+        if not modes or not pts:
+            print(prefix + row["result"])
             explain(row)
             continue
         active = row["ptsClasses"] is not None
         inactive += not active
-        print(f"{row['change']:>4} {row['kind']:<9}{row['newFailures']:>5}{arms['full']['ms'] / 1000:>9.1f}{axiom['ms'] / 1000:>9.1f}{pts['ms'] / 1000:>9.1f}"
-              f"{axiom['ran']:>11}{pts['ran']:>9}{axiom['missed']:>10}/{pts['missed']}{'' if active else '  PTS not confirmed'}{'  fallback' if row['axiomFallback'] else ''}")
+        for name in modes:
+            axiom = arms[name]
+            if row["result"] == "inconclusive" or any(a.get("incomplete") for a in (arms["full"], axiom, pts)):
+                print(f"{prefix}{name:<14} inconclusive, check the build logs")
+                continue
+            fallback = row["axiomFallback"] and name != "axiom-single"
+            print(f"{prefix}{name:<14}{row['newFailures']:>5}{arms['full']['ms'] / 1000:>9.1f}{axiom['ms'] / 1000:>9.1f}{pts['ms'] / 1000:>9.1f}"
+                  f"{axiom['ran']:>11}{pts['ran']:>9}{axiom['missed']:>10}/{pts['missed']}{'' if active else '  PTS not confirmed'}{'  fallback' if fallback else ''}")
+            if active and row["kind"] not in CONTROLS:
+                total = kinds.setdefault((row["kind"], name), [0, 0, 0, 0, 0])
+                for i, n in enumerate((1, axiom["ms"] < pts["ms"], axiom["workMs"] < pts["workMs"], axiom["missed"], pts["missed"])):
+                    total[i] += n
         explain(row)
-        if active and row["kind"] not in CONTROLS:
-            total = kinds.setdefault(row["kind"], [0, 0, 0, 0, 0])
-            for i, n in enumerate((1, axiom["ms"] < pts["ms"], axiom["workMs"] < pts["workMs"], axiom["missed"], pts["missed"])):
-                total[i] += n
-    for kind, (n, faster, smaller, a, p) in sorted(kinds.items()):
-        print(f"{kind}: {n} changes. Axiomatic faster in {faster}, less test time selected in {smaller}. Missed failures: Axiomatic {a}, PTS {p}")
+    for (kind, name), (n, faster, smaller, a, p) in sorted(kinds.items()):
+        print(f"{kind}, {name}: {n} changes. Faster in {faster}, less test time selected in {smaller}. Missed failures: {name} {a}, PTS {p}")
     if inactive:
         print(f"{inactive} change(s) are not in the totals: the PTS log has no line that says what it selected. Check it before you trust them.")
 
