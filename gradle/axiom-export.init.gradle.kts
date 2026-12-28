@@ -447,6 +447,8 @@ class AxiomInputDigest {
             "testLogging", "debug")
         for ((key, value) in task.inputs.properties.toSortedMap()) {
             if (key.substringBefore('.') in standard) continue
+            // What axiom-filter.init.gradle.kts selects is no part of what the tests read
+            if (key == "axiom.selection") continue
             field(key)
             // Gradle can snapshot custom types whose toString() need not identify their value.
             // Force a fresh task fingerprint when we cannot represent the value ourselves.
@@ -748,14 +750,16 @@ gradle.lifecycle.beforeProject {
 
     // Also refresh this module's outgoing runtime JAR/classes artifacts when axiomPrepareTests runs
     // so downstream unaffected modules reusing their manifest rows read fresh jars on disk.
+    // A build that also selects and runs the tests reuses no rows, and needs no jar that no test reads.
+    val reusesRows = System.getProperty("axiom.select.golden").isNullOrEmpty()
     configurations.matching {
-        it.isCanBeConsumed && (it.name == "runtimeElements" || it.name == "jvmRuntimeElements")
+        reusesRows && it.isCanBeConsumed && (it.name == "runtimeElements" || it.name == "jvmRuntimeElements")
     }.configureEach {
         val outFiles = outgoing.artifacts.files
         prepare.configure { dependsOn(outFiles) }
     }
     configurations.matching {
-        it.isCanBeConsumed && it.name == "debugRuntimeElements"
+        reusesRows && it.isCanBeConsumed && it.name == "debugRuntimeElements"
     }.configureEach {
         outgoing.variants.matching { v -> v.name == "classes" }.configureEach {
             val outFiles = artifacts.files

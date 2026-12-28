@@ -193,9 +193,21 @@ class Audit:
         return {"ms": ms, "fallback": None, "always": always, "ids": [line for line in selected.read_text().split("\n") if line],
                 "tasks": {row[0].rstrip(":") + ":" + row[1] for row in rows}}
 
+    def single(self):
+        """Selection and tests in one Gradle build, as a pull request would run it. It makes its own selection."""
+        manifest, golden = self.work / "single/classpaths.tsv", self.work / "baseline/golden.axb"
+        manifest.parent.mkdir(exist_ok=True)
+        target = [f"-Daxiom.select.target={self.config['target']}"] if "target" in self.config else []
+        return self.tests("axiom-single", [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), *self.init("export"), *self.init("filter"),
+                                           f"-Daxiom.select.golden={golden}", f"-Daxiom.manifest={manifest}", *target,
+                                           f"-Daxiom.select.command={shutil.which(self.axiom)}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
+                                           "--continue", *self.tasks, *self.export_excludes])
+
     def arm(self, name, selection):
         if name == "full":
             return self.full()
+        if name == "axiom-single":
+            return self.single()
         if name in ("axiom-run", "axiom-gradle"):
             if selection["fallback"]:
                 return None  # the full run is the result
@@ -240,7 +252,7 @@ class Audit:
         new = failed - self.base["failing"]
         flaky = {k for k in new if "SUCCESS" in full["tests"][k] and len(full["tests"][k]) > 1 and "[" not in k[2]}
         missed = {k for k in new if not runs_it(k)}
-        axiom = runs.get("axiom-run") or runs.get("axiom-gradle")
+        axiom = runs.get("axiom-run") or runs.get("axiom-gradle") or runs.get("axiom-single")
         # Axiomatic ran it and saw no failure: as bad as not running it
         passed_there = set() if axiom is None else {k for k in new - missed if axiom_passed(k, axiom["tests"])}
         doubt = (missed | passed_there) - flaky
@@ -430,8 +442,8 @@ def main():
     parser.add_argument("--gradle-args", default="")
     parser.add_argument("--run-args", default="")
     args = parser.parse_args()
-    if not {"full"} <= set(args.arms) <= {"full", "axiom-run", "axiom-gradle"} or args.changes == args.commits:
-        parser.error("choose --changes or --commits, and arms from full (required), axiom-run and axiom-gradle")
+    if not {"full"} <= set(args.arms) <= {"full", "axiom-run", "axiom-gradle", "axiom-single"} or args.changes == args.commits:
+        parser.error("choose --changes or --commits, and arms from full (required), axiom-run, axiom-gradle and axiom-single")
     if args.third:
         args.arms.append(args.third[0])
     audit = Audit(json.loads(Path(args.config).read_text()), args)

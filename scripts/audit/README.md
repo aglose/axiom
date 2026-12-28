@@ -11,7 +11,7 @@ It needs `axiomatic` or `axiom` on the PATH (or set `$AXIOM` to the executable),
 
 - `--changes` records one baseline at `sha` and applies each change to it on its own.
 - `--commits` replays the first-parent commits in `commits`. The baseline of each is recorded at the commit before it.
-- `--only ID,ID`, `--arms full,axiom-run,axiom-gradle`, `--timeout SECONDS`, `--gradle-args '...'` and `--run-args '...'` do what they say. The order of the arms changes with every step.
+- `--only ID,ID`, `--arms full,axiom-run,axiom-gradle,axiom-single`, `--timeout SECONDS`, `--gradle-args '...'` and `--run-args '...'` do what they say. The order of the arms changes with every step.
 
 ## A config
 
@@ -34,7 +34,7 @@ Name test tasks that must not run in `exclude`, by their full path. That leaves 
 | `failedOnlyUnderAxiom` | `axiomatic run` reports a failure that Gradle does not |
 | `selected`, `selectedAlways`, `selectedPassing` | tests selected, those selected only because they run for every change, and test results selected without failing |
 | `fallback` | why Axiomatic selected nothing itself and everything has to run |
-| `arms` | time, exit code and missed failures of each run. The Axiomatic arms include export and selection, no arm includes compiling |
+| `arms` | time, exit code and missed failures of each run. The Axiomatic arms include export and selection, no arm includes compiling. `axiom-single` selects and tests in one Gradle build |
 
 `raw/<step>.json` has the selection and every test result of every arm, `logs/<step>/` the output of each command.
 

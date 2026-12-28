@@ -4,6 +4,17 @@ title: Changelog
 
 # Changelog
 
+## v0.15.0
+
+### Select and run the affected tests in one Gradle build
+
+- **One Gradle build compiles, selects and tests.** Add `-Daxiom.select.golden` to a build with the export and filter scripts, and `Test` tasks wait for the selection that this build makes. Before, a build exported the class paths and a second one ran the tests, so Gradle configured and checked the project twice. [How to use it](cli-reference.md#select-and-test-in-one-build).
+- **What it saves.** On three modules of resilience4j, an unchanged build took 13.1 s instead of 15.9 s, and one with a seeded bug 25.9 s instead of 28.0 s. All tests took 26.7 s and 36.5 s. On json-path, where all tests take about 1.9 s, five changes took 1.9 s on average instead of 2.6 s. These are single runs on one laptop.
+- **When in doubt, all tests run.** No baseline, a failed selection, an answer that does not fit the build or a task left out with `-x` runs everything. The selection is handed over in memory, so one of an earlier build cannot be used.
+- **The PTS comparison can time it.** The new arm `axiom-single` in `scripts/audit/` selects and tests in one build.
+
+---
+
 ## v0.14.2
 
 ### Skip tests for an edited class that no test JVM loaded
