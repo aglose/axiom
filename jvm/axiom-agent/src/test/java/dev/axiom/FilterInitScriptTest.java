@@ -92,7 +92,8 @@ class FilterInitScriptTest {
             ":rates\tfixture.AssumedTest#assumed", // assumption in @BeforeClass
         };
         // :empty calls useJUnitPlatform() without an engine or a test
-        BuildResult r = filtered("-Dorg.gradle.unsafe.isolated-projects=true", ":rates:test :empty:test", lines).build();
+        GradleRunner normal = filtered("-Dorg.gradle.unsafe.isolated-projects=true", ":rates:test :empty:test", lines);
+        BuildResult r = normal.build();
         assertEquals(List.of("fixture.PriceListTest#total", "fixture.RateTableTest#inherited", "fixture.RateTableTest#total",
                 "fixture.RowsParameterizedTest#adds[0]", "fixture.RowsParameterizedTest#adds[1]"), ran("rates"));
         String warning = r.getOutput().lines().filter(l -> l.contains("Gradle did not report")).findFirst().orElseThrow();
@@ -101,8 +102,10 @@ class FilterInitScriptTest {
         }
         assertFalse(warning.contains("total") || warning.contains("inherited") || warning.contains("adds"), warning);
 
-        BuildResult strict = filtered("-Dorg.gradle.unsafe.isolated-projects=true", "-Daxiom.filter.strict=true :rates:test :empty:test", lines)
-                .buildAndFail();
+        // Preserve the reports and the selection. Only strictness changes between these builds.
+        List<String> args = new ArrayList<>(normal.getArguments());
+        args.add("-Daxiom.filter.strict=true");
+        BuildResult strict = gradle(args).buildAndFail();
         assertTrue(strict.getOutput().contains("Gradle did not report"), strict.getOutput());
         assertTrue(strict.getOutput().contains("Reusing configuration cache"), strict.getOutput());
     }

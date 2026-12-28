@@ -679,6 +679,8 @@ gradle.lifecycle.beforeProject {
         // task's inputs. This input is what makes a changed selection run the task again and
         // keeps results of another selection out of the build cache key.
         inputs.property("axiom.selection", selection)
+        // A non-strict run can succeed with missing tests. Its result cannot satisfy a strict run.
+        inputs.property("axiom.filter.strict", strict.orElse("false"))
         usesService(buildScope)
         onlyIf("the axiom selection has tests for this task",
             AxiomHasSelectedTests(buildScope, projectPath, taskPath, selection, strict, requireAll))
