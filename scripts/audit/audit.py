@@ -22,6 +22,7 @@ ARGUMENTS = re.compile(r"\([^()]*\)(\[\d+\])*$")
 CLASS_RESULTS = {"classMethod", "initializationError", "executionError"}
 # Reasons of `axiomatic select --verbose` that hold for every change, whatever it is
 ALWAYS = re.compile(r"UNSEALED|PREVIOUSLY_FAILED|EMPTY_WITNESS")
+NOT_TESTS = ":(exclude,glob)**/src/*[tT]est*/**"
 
 
 def output(*cmd, cwd=None):
@@ -115,13 +116,14 @@ class Audit:
         shutil.rmtree(self.results, ignore_errors=True)
         self.results.mkdir(parents=True)
         rc, ms = self.run(name, cmd, **env)
-        tests = {}
+        tests, times = {}, {}
         for file in self.results.glob("*.jsonl"):
             for line in file.read_text().splitlines():
-                task, result, cls, test = json.loads(line)
+                task, result, cls, test, spent = json.loads(line)
                 # A repeated name is a retry or an invocation of one parameterized test. Keep every result.
                 tests.setdefault((task, cls, test), []).append(result)
-        return {"exit": rc, "ms": ms, "tests": tests}
+                times[task, cls, test] = times.get((task, cls, test), 0) + spent
+        return {"exit": rc, "ms": ms, "tests": tests, "times": times}
 
     def full(self, name="full", tasks=None):
         return self.tests(name, [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), "--continue", *(tasks or self.tasks)])
@@ -251,6 +253,9 @@ class Audit:
             "unattributedFailure": bool(full["exit"] and not failed),
             "arms": {name: None if run is None else {
                 "ms": run["ms"], "exit": run["exit"], "executed": len(run["tests"]),
+                "ran": sum(set(results) != {"SKIPPED"} for results in run["tests"].values()),
+                # What the tests of this arm take in the full run: the size of the selection without the noise of its own run
+                "workMs": work_ms(full, run["tests"]),
                 # The third command is judged like Axiomatic: what the full run saw fail and it did not
                 "missed": step_missed(new - flaky, run["tests"]),
             } for name, run in runs.items()},
@@ -276,6 +281,8 @@ class Audit:
         if not (self.repo / ".git").is_dir():
             self.repo.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.config["url"], self.repo], check=True)
+            # A clone of a local checkout has its branches only, not what they track
+            subprocess.run(["git", "fetch", "-q", "origin", self.config["sha"]], cwd=self.repo, check=True)
         self.checkout(self.config["sha"])
         cpu = output("sysctl", "-n", "machdep.cpu.brand_string") if sys.platform == "darwin" else platform.processor()
         memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
@@ -293,6 +300,9 @@ class Audit:
             if self.args.only and change["id"] not in self.args.only:
                 continue
             self.checkout(self.config["sha"])
+            if "revert" in change:
+                self.revert(change)
+                continue
             for edit in change.get("edits", [change]):
                 path = self.repo / edit["file"]
                 if edit.get("delete"):
@@ -308,6 +318,22 @@ class Audit:
             self.step(change["id"], change["kind"], change.get("note", ""))
         self.checkout(self.config["sha"])
 
+    def revert(self, change):
+        """Takes a past commit back but keeps the tests of today, which can then fail. If they no longer compile, takes them back too."""
+        for keep_tests in ((False,) if change["kind"] == "test" else (True, False)):
+            self.checkout(self.config["sha"])
+            patch = reverse_patch(self.repo, change["revert"], keep_tests)
+            if subprocess.run(["git", "apply", "--index", "-"], cwd=self.repo, input=patch, stderr=subprocess.DEVNULL).returncode:
+                continue
+            self.step(change["id"], change["kind"], change.get("note", ""))
+            self.steps[-1]["testsKept"] = keep_tests
+            if not self.steps[-1]["result"].startswith("does not compile"):
+                return
+            if keep_tests:
+                self.steps.pop()
+        if not self.steps or self.steps[-1]["id"] != change["id"]:
+            self.steps.append({"id": change["id"], "kind": change["kind"], "result": "does not apply"})
+
     def commits(self):
         spec = self.config["commits"]
         commits = self.git("rev-list", "--first-parent", "--reverse", f"{spec['from']}..{spec['to']}").split()
@@ -322,6 +348,16 @@ class Audit:
             self.about["commitBaselines"].append(about_baseline(self.base))
             self.checkout(commit)
             self.step(f"commit-{i + 1:02d}-{commit[:9]}", "commit", self.git("log", "-1", "--format=%s"))
+
+
+def reverse_patch(repo, commit, keep_tests):
+    return subprocess.run(["git", "diff", "--binary", "--no-ext-diff", "--no-color", "--no-renames", commit, commit + "^1", "--", ".", *([NOT_TESTS] if keep_tests else [])],
+                          cwd=repo, check=True, stdout=subprocess.PIPE).stdout
+
+
+def work_ms(full, tests):
+    ran = {(cls, ARGUMENTS.sub("", name)) for (_, cls, name), results in tests.items() if set(results) != {"SKIPPED"}}
+    return sum(ms for (_, cls, name), ms in full.get("times", {}).items() if (cls, ARGUMENTS.sub("", name)) in ran)
 
 
 def failing(tests):
@@ -373,6 +409,7 @@ def main():
     audit = Audit(json.loads(Path(args.config).read_text()), args)
     audit.start()
     audit.changes() if args.changes else audit.commits()
+    (audit.work / "report.json").write_text(json.dumps({**audit.about, "steps": audit.steps}, indent=1))
     missed = sum(len(s.get("missed", [])) + len(s.get("passedUnderAxiom", [])) for s in audit.steps)
     print(f"{len(audit.steps)} steps, {sum(bool(s.get('newFailures')) for s in audit.steps)} with new failures, "
           f"{missed} missed failure(s). {audit.work / 'report.json'}")

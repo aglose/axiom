@@ -2,6 +2,8 @@
 
 The project and raw results can stay on the benchmark machine. The [summary tool](../scripts/bench/private_comparison.py) uses the Python standard library. It reads a local CSV and writes aggregate JSON to standard output. It does not contact Develocity, run tests or require an APK. Only the person with access to the project checks the test identities.
 
+For unit tests, [scripts/audit/PTS.md](../scripts/audit/PTS.md) automates most of this and writes a file of numbers that names nothing in the project.
+
 ## Before collecting numbers
 
 1. Use a project with PTS already configured and a representative history. Record the PTS plugin version, profile, history depth, test distribution and compute budget. Confirm selection was active. Mark unsupported runs and silent fallbacks invalid for a head-to-head comparison.
