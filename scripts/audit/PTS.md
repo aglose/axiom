@@ -77,6 +77,7 @@ What the numbers do tell: how many tests there are, how long they take, how ofte
 | `baseline.unsealed` | why tests run for every change. A test can have several reasons |
 | `why.selectedBecause` | selected tests by reason. Each test counts once, code first, so these add up to `axiomSelected`. `null` if they do not |
 | `why.tasks` | one entry per changed test task, without its name: how many tests ran only because of it, the first thing that kept the selector from narrowing it (`blocker`), and all that changed |
+| `why.launchDiffers` | which settings of the test JVMs differ from the baseline, without their values. `declaredInputs` are the inputs that the build adds to its test tasks |
 | order in `arms` | the order in which they ran. The first Gradle run after a compilation can pay for work that the others reuse |
 | `axiomAlways` | tests selected only because Axiomatic runs them for every change. Others of that sort may also have a reason in the change. The control shows them all: their inputs are not fully tracked |
 | `baseline.captureMs` | what recording costs. PTS has no such cost |

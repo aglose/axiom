@@ -8,7 +8,7 @@ import audit, pts
 
 SECRET = "com.secret.RateTable"
 arm = {"ms": 10, "exit": 1, "executed": 3, "ran": 2, "workMs": 5, "missed": [f":app:test {SECRET}#a"]}
-step = {"id": SECRET, "kind": "source", "note": SECRET, "base": SECRET, "result": "missed", "tests": 3, "selected": 1, "selectedAlways": 0,
+step = {"launchDiffers": ["declaredInputs", SECRET], "id": SECRET, "kind": "source", "note": SECRET, "base": SECRET, "result": "missed", "tests": 3, "selected": 1, "selectedAlways": 0,
         "selectMs": 4, "compileMs": 1, "fallback": f"select exit 1: {SECRET}", "newFailures": [SECRET], "flaky": [], "missed": [SECRET],
         "failedOnlyUnderAxiom": [SECRET], "arms": {"full": arm, "axiom-gradle": None, SECRET: arm}}
 report = {"config": {"url": SECRET}, "third": [SECRET, f"./gradlew -Dpts.profile=FAST {SECRET}"], "axiom": f"axiomatic 0.14.0 {SECRET}",
@@ -18,6 +18,7 @@ shared = pts.share(report, {}, lambda *_: [1, 2])
 assert "ecret" not in json.dumps(shared) and "RateTable" not in json.dumps(shared), shared
 assert shared["ptsProfile"] == "fast" and shared["axiomatic"] == "0.14.0"
 assert shared["steps"][0]["arms"]["axiom-gradle"]["ms"] == 14, "a fallback costs the attempt and the full run"
+assert shared["steps"][0]["why"]["launchDiffers"] == ["declaredInputs", "other"]
 assert shared["steps"][0]["arms"]["pts"]["missed"] == 1 and shared["steps"][1]["result"] == "does not compile"
 pts.table(shared)
 for field, text in (("axiom", "https://10.23.45.67/x 0.14.0"), ("gradle", "Secret 8.14.2"), ("gradle", "Gradle \uff12.\uff11"), ("gradle", "Gradle 10.23.45.67")):
@@ -79,6 +80,9 @@ assert all(text in analysis for texts in pts.BLOCKERS.values() for text in start
 for phrase in pts.re.findall(r'(?:(?:blockReason|gateFailure) = |ClassQualification\.fail\()"([^"]+)"|"conservative: ([^"]{3,})"|return "([a-zA-Z][^"]*(?:shadow|scanner|ArchUnit|JDK|Class-Path)[^"]*)"', analysis):
     phrase = next(filter(None, phrase))
     assert any(phrase.startswith(texts) for texts in pts.BLOCKERS.values()), f"pts.py does not know: {phrase}"
+script = (Path(__file__).parent.parent / "gradle/axiom-export.init.gradle.kts").read_text()
+keys = set(pts.re.findall(r'put\("(\w+)", ', script)) | set(pts.re.findall(r'append\("(?:\\n)?(\w+)="\)', script))
+assert "declaredInputs" in keys and keys <= set(pts.LAUNCH), keys - set(pts.LAUNCH)
 labels = set(pts.re.findall(r'[?:] "([a-z-]+)"', (main_java / "cli/SelectionCosts.java").read_text()))
 assert labels - {"fast", "heavy"} == set(pts.SELECTOR_LABELS), labels
 for bad in ({"kind": SECRET}, {SECRET: 1}, {"why": {"RateTable": 1}}, {"secretCompany": 1}, {"kind": "jar-manifest"}, {"tests": 1.5}, {"axiomatic": SECRET}, {"steps": [{"x": [SECRET]}]}):

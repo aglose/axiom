@@ -13,7 +13,7 @@ For every step: compile, export and select, then run each arm in the same tree:
   NAME          COMMAND (a shell line, for example a Gradle call with Develocity's test selection)
 See README.md for the protocol and the output.
 """
-import argparse, json, os, platform, re, shutil, signal, subprocess, sys, time
+import argparse, base64, json, os, platform, re, shutil, signal, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -173,6 +173,7 @@ class Audit:
                                      *self.export_tasks, *self.export_excludes])
         if rc:
             return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
+        self.steps[-1]["launchDiffers"] = launch_differences(self.work / "baseline/classpaths.tsv", manifest)
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
                                         "--gradle-filter-out", str(self.work / "filter.tsv"), "--reasons-out", str(reasons_out)])
@@ -361,6 +362,24 @@ def reverse_patch(repo, commit, keep_tests):
 def work_ms(full, tests):
     ran = {(cls, ARGUMENTS.sub("", name)) for (_, cls, name), results in tests.items() if set(results) != {"SKIPPED"}}
     return sum(ms for (_, cls, name), ms in full.get("times", {}).items() if (cls, ARGUMENTS.sub("", name)) in ran)
+
+
+def launch_differences(before, after):
+    """What differs in how the test tasks start their JVMs: columns 5 to 7 of the manifest, without the values."""
+    def rows(file):
+        out = {}
+        for line in file.read_text().splitlines():
+            cells = line.split("\t")
+            launch = {}
+            for entry in base64.b64decode(cells[6]).decode().split("\n") if len(cells) > 6 else []:
+                key, _, value = entry.partition("=")
+                launch.setdefault(key, []).append(value)
+            out[tuple(cells[:2])] = {**launch, "systemProperties": cells[4:5], "maxHeap": cells[5:6]}
+        return out
+    if not before.is_file():
+        return []
+    old, new = rows(before), rows(after)
+    return sorted({key for task in old.keys() & new.keys() for key in old[task].keys() | new[task].keys() if old[task].get(key) != new[task].get(key)})
 
 
 def failing(tests):

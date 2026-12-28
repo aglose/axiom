@@ -129,7 +129,7 @@ class ExportInitScriptTest {
     void unsupportedInputValuesCannotFreezeInTheConfigurationCache(@TempDir Path temp) throws Exception {
         Path project = fixture(temp, false);
         Files.writeString(project.resolve("plain/build.gradle"),
-                "\ntest { inputs.property('customRules', [region: 'west']) }\n",
+                "\ntest { inputs.property('customRules', [region: new java.util.concurrent.atomic.AtomicReference('west')]) }\n",
                 java.nio.file.StandardOpenOption.APPEND);
         Path manifest = temp.resolve("inputs.tsv");
         export(project, manifest, "--configuration-cache").build();
@@ -137,6 +137,47 @@ class ExportInitScriptTest {
         BuildResult again = export(project, manifest, "--configuration-cache").build();
         assertTrue(again.getOutput().contains("Reusing configuration cache"), again.getOutput());
         assertFalse(before.equals(launch(rows(manifest).get(":plain|test"), "declaredInputs")));
+        // It names the property, because these tests now run for every change
+        assertTrue(again.getOutput().contains("input property 'customRules' (java.util.concurrent.atomic.AtomicReference) of 1 test task(s)"),
+                again.getOutput());
+    }
+
+    /** What a plugin adds to a Test task, as Develocity's does, must not look like a change in every export. */
+    @Test
+    void collectionsAndNestedInputsChangeOnlyWithTheirValuesOrTheirCode(@TempDir Path temp) throws Exception {
+        Path project = fixture(temp, false);
+        Path build = project.resolve("plain/build.gradle");
+        String inputs = """
+
+                class RegionArguments implements org.gradle.process.CommandLineArgumentProvider {
+                    @Input List<String> regions
+                    @Input Set<String> requirements = Set.of('a', 'b', 'c')
+                    @Override Iterable<String> asArguments() { return [] }
+                }
+                test {
+                    jvmArgumentProviders.add(new RegionArguments(regions: ['north', 'south']))
+                    inputs.property('rates', [low: [1, 2], high: null])
+                    inputs.property('order', ['x', 'y'] as LinkedHashSet)
+                }
+                """;
+        String original = Files.readString(build);
+        Files.writeString(build, original + inputs);
+        Path manifest = temp.resolve("inputs.tsv");
+        BuildResult first = export(project, manifest).build();
+        assertFalse(first.getOutput().contains("cannot read the input property"), first.getOutput());
+        var before = launch(rows(manifest).get(":plain|test"), "declaredInputs");
+        assertEquals(1, before.size());
+        export(project, manifest, "--configuration-cache").build();
+        assertEquals(before, launch(rows(manifest).get(":plain|test"), "declaredInputs"));
+        for (String[] edit : new String[][] {
+            {"'north', 'south'", "'south', 'north'"}, {"[1, 2]", "[1, 3]"}, {"high: null", "high: 'null'"}, {"high: null", "top: null"},
+            {"['x', 'y'] as Linked", "['y', 'x'] as Linked"}, {"'a', 'b', 'c'", "'a', 'b', 'd'"}, {"[1, 2]", "['1', '2']"},
+            {"return []", "return System.getenv('NO_SUCH_VARIABLE') ? ['-Dx=1'] : []"}}) {
+            assertTrue(inputs.contains(edit[0]), edit[0]);
+            Files.writeString(build, original + inputs.replace(edit[0], edit[1]));
+            export(project, manifest).build();
+            assertFalse(before.equals(launch(rows(manifest).get(":plain|test"), "declaredInputs")), edit[1]);
+        }
     }
 
     private static Path initScript;

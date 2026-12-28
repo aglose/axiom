@@ -4,6 +4,13 @@ title: Changelog
 
 # Changelog
 
+## Unreleased
+
+- **Builds with Develocity select tests again.** Since v0.13.0 every export gave a test task a new fingerprint if the build or a plugin added an input that is not plain text, a number or an enum. The Develocity Gradle plugin adds such inputs, so every test ran for every change. Lists, sets, maps and nested plugin inputs now have a fingerprint of their values and of the plugin's jar. Record a new baseline once: tasks with such inputs run in full until then.
+- **The export names inputs it cannot read.** The tests of those tasks still run for every change, and a warning now says which property causes it.
+
+---
+
 ## v0.14.0
 
 ### Axiom is now Axiomatic
