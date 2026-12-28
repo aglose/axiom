@@ -15,7 +15,7 @@ It needs `axiomatic` or `axiom` on the PATH (or set `$AXIOM` to the executable),
 
 ## A config
 
-`url`, `sha`, `java` (the version `java` must report), `gradle` (the command), `compile` and `tasks`; optional `exclude`, `target`, `env`, `changes` and `commits` (`from`, `to`). A change has an `id`, a `kind` (`source`, `resource`, `test`, `build`), a `note`, a `file` and one of `find` with `replace`, `create` or `delete`; or a list of those in `edits`.
+`url`, `sha`, `java` (the version `java` must report), `gradle` (the command), `compile` and `tasks`; optional `exclude`, `target`, `env`, `changes` and `commits` (`from`, `to`). A change has an `id`, a `kind` (`source`, `resource`, `test`, `build`), a `note`, a `file` and one of `find` with `replace`, `create` or `delete`; or a list of those in `edits`. Instead of a file it can name a past commit in `revert`: that commit is taken back and today's tests are kept, unless they no longer compile.
 
 Name test tasks that must not run in `exclude`, by their full path. That leaves out every test task of their module. Leave the module's test classes out of `compile` too, as [element-x-android.json](element-x-android.json) does with `-x`: Axiomatic refuses to select when there are test classes that no exported task runs.
 
@@ -47,7 +47,9 @@ python3 scripts/audit/audit.py CONFIG.json --work DIR --commits --arms full,axio
   --third pts './gradlew -I "$AXIOM_AUDIT_INIT" <the options that turn PTS on> --continue :app:test'
 ```
 
-**We have no Develocity licence and no PTS result.** Only dummy commands were run in this slot. For a fair comparison:
+For a private project, follow [PTS.md](PTS.md): it picks the changes and shares numbers without names.
+
+**We have no PTS result yet.** Only dummy commands were run in this slot. For a fair comparison:
 
 1. Give PTS the build history that it learns from, and write down how much that was. Without history it says little about PTS.
 2. Use the same commits, tasks, machine, `--max-workers` and cache settings for every arm.
