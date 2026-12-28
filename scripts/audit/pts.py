@@ -16,11 +16,12 @@ TEST = re.compile(r"(^|/)src/[^/]*[tT]est[^/]*/")
 BUILD = re.compile(r"\.gradle(\.kts)?$|(^|/)(gradle\.properties|[^/]*\.versions\.toml|gradle\.lockfile)$|(^|/)(buildSrc|build-logic)/")
 SOURCE = re.compile(r"\.(kt|java|groovy|scala)$")
 RESOURCE = re.compile(r"(^|/)src/[^/]+/(res|resources|assets)/")
-KINDS = ("source", "resource", "test", "build", "mixed", "control")
+KINDS = ("source", "resource", "test", "build", "mixed", "control", "rebuild")
+CONTROLS = KINDS[-2:]
 KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "baseline", "tests", "failing", "fullMs", "captureMs", "usable", "steps", "change", "kind", "result",
         "testsKept", "files", "newFailures", "flaky", "compileMs", "axiomSelected", "axiomAlways", "axiomSelectMs", "axiomFallback", "axiomNotSelected", "why",
         "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "historicalMs", "tasks", "invalidated", "onlyByTask", "alsoOther",
-        "blocker", "changes", "entries", "addedClasses", "removedClasses")
+        "blocker", "changes", "unsealed", "entries", "addedClasses", "removedClasses")
 RESULTS = ("missed", "failures caught", "no new failure", "does not compile", "does not apply")
 ARMS = ("full", "axiom-gradle", "axiom-run", "pts")
 PROFILES = ("conservative", "standard", "fast", "unknown")
@@ -45,6 +46,14 @@ CATEGORIES = ("NO_BASELINE_METADATA", "INVALID_BASELINE_METADATA", "LAUNCH_CONFI
               "UNIT_TEST_CONFIG", "ANDROID_RESOURCE_APK", "FULL_CONTENT_ENTRY", "JAR_MANIFEST",
               "JAR_RESOURCES", "JAR_UNVERIFIED_BYTES", "JAR_INVENTORY", "CLASSES_DIR_RESOURCES",
               "CLASSES_DIR_UNVERIFIED_BYTES", "CLASSES_DIR_INVENTORY")
+# Why a test runs for every change: the kinds that `axiomatic snapshot` counts
+UNSEALED = ("ARCHIVE_ENUMERATION", "BUILD_CONFIG_GLOBAL", "CLASSPATH_RESOURCE_LOOKUP", "CONCURRENT_TESTS", "DIRECTORY_IN_BUILD_DIR", "DIRECTORY_NOT_TRACKED",
+            "DYNAMIC_PROXY", "EMPTY_WITNESS", "ENV_VAR_LOOKUP", "EXTERNAL_CODE_NEEDS_MANIFEST", "EXTERNAL_STATE", "FILESYSTEM_METADATA", "FILESYSTEM_READ",
+            "FILE_IN_BUILD_DIR", "FILE_OUTSIDE_REPO", "GRADLE_RESULT_NOT_MATCHED", "GROOVY_CALL", "GROOVY_STATIC_STATE", "INITIALIZER_END_NOT_SEEN",
+            "LOOKUP_NOT_RESOLVED", "MALFORMED_LOOKUP", "MALFORMED_WITNESS_RECORD", "NOTHING_RECORDED", "OPAQUE_INPUT", "REFLECTION_CLASS_FOR_NAME",
+            "REFLECTION_CLASS_LOAD", "REFLECTION_LOOKUP_CTOR", "REFLECTION_LOOKUP_METHOD", "REFLECTION_METHOD_HANDLE", "REFLECTION_SERVICE_LOADER",
+            "RESOURCE_HAS_NO_SOURCE_FILE", "RESOURCE_UNREADABLE", "RESOURCE_URL_UNSUPPORTED", "SERVICE_FILE_GENERATED", "STATIC_STATE_OF_UNFINISHED_PHASE",
+            "TASK_ENV_MISSING", "TEST_CLASS_NOT_READ", "TEST_START_NOT_SEEN", "TRANSFORM_FAILED", "UNSEALED_BY_RECORDER", "OTHER")
 PTS_LINE = re.compile(r"Predictive Test Selection.*?([0-9]+) of ([0-9]+) test classes selected", re.I)
 
 
@@ -73,11 +82,11 @@ def plan(args):
     repo = git(args.repo, "rev-parse", "--show-toplevel").strip()
     base = git(repo, "rev-parse", args.base + "^{commit}").strip()
     counts = {}
-    # Nothing changed: whatever this selects, apart from tests that always run, comes from the build and not from an edit
-    changes = [{"id": "change-000", "kind": "control", "edits": [], "files": 0}]
+    # Nothing changed in either: what they select, apart from tests that always run, does not come from an edit
+    changes = [{"id": "control-1", "kind": "control", "edits": [], "files": 0}, {"id": "control-2", "kind": "rebuild", "edits": [], "files": 0}]
     # Not the newest commit: without it the tree is one that CI has built, and PTS may know its results
     for commit in git(repo, "rev-list", "--first-parent", f"--max-count={args.history}", base + "~1").split():
-        if len(changes) > args.count:
+        if len(changes) - 2 == args.count:
             break
         if subprocess.run(["git", "rev-parse", "-q", "--verify", commit + "^1"], cwd=repo, stdout=subprocess.DEVNULL).returncode:
             break
@@ -89,7 +98,7 @@ def plan(args):
         if not applies(repo, base, commit, kind != "test"):
             continue
         counts[kind] = counts.get(kind, 0) + 1
-        changes.append({"id": f"change-{len(changes):03d}", "kind": kind, "revert": commit, "files": len(files)})
+        changes.append({"id": f"change-{len(changes) - 1:03d}", "kind": kind, "revert": commit, "files": len(files)})
     config = {"name": "private", "url": repo, "sha": base, "gradle": args.gradle.split(), "compile": args.compile.split(","),
               "tasks": args.tasks.split(","), "changes": changes}
     if args.exclude:
@@ -97,7 +106,7 @@ def plan(args):
     if args.target:
         config["target"] = args.target
     Path(args.out).write_text(json.dumps(config, indent=1))
-    print(f"1 control and {len(changes) - 1} changes {counts}. {args.out} names commits: keep it on this machine.")
+    print(f"2 controls and {len(changes) - 2} changes {counts}. {args.out} names commits: keep it on this machine.")
     return 0 if counts else 1
 
 
@@ -150,15 +159,25 @@ def causes(work, step):
     return {"selectedBecause": because, "tasks": tasks}
 
 
-def share(report, plan_files, classes, why=lambda step: {}):
+def unsealed(work):
+    """How many tests run for every change, by kind. The log goes on with call sites, which have names."""
+    log, out = Path(work) / "logs/baseline/snapshot.log", {}
+    text = log.read_text(errors="replace") if log.is_file() else ""
+    for line in text.partition("  tests per reason")[2].partition("  call sites")[0].split("\n")[1:]:
+        if found := re.match(r" +([0-9]+)  (\w+)$", line):
+            kind = found[2] if found[2] in UNSEALED else "OTHER"
+            out[kind] = out.get(kind, 0) + int(found[1])
+    return out
+
+
+def share(report, plan_files, classes, why=lambda step: {}, always=None):
     """Numbers and fixed words only. Everything is built up from known fields, nothing is copied through."""
     base = report.get("baseline", {})
     third = report["third"][1] if report.get("third") else ""
     profile = re.search(r"pts\.profile=(\w+)", third)
     profile = profile[1].lower() if profile else "unknown"
     steps = []
-    # The control is number 0, as in the plan
-    for number, step in enumerate(report["steps"], 0 if report["steps"] and report["steps"][0]["kind"] == "control" else 1):
+    for number, step in enumerate(report["steps"], 1 - sum(s["kind"] in CONTROLS for s in report["steps"])):  # the controls come first
         result = next((r for r in RESULTS if step["result"].startswith(r)), None)
         row = {"change": number, "kind": step["kind"] if step["kind"] in KINDS else "mixed", "result": result,
                "testsKept": bool(step.get("testsKept")), "files": count(plan_files.get(step["id"], 0))}
@@ -168,17 +187,18 @@ def share(report, plan_files, classes, why=lambda step: {}):
         row.update(tests=count(step["tests"]), newFailures=len(step["newFailures"]), flaky=len(step["flaky"]), compileMs=count(step["compileMs"]),
                    axiomSelected=count(step["selected"]), axiomAlways=count(step["selectedAlways"]), axiomSelectMs=count(step["selectMs"]),
                    axiomFallback=bool(step["fallback"]), axiomNotSelected=len(step["missed"]), why=why(step["id"]), arms={})
+        full = step["arms"]["full"]
         for name, arm in step["arms"].items():
             label = name if name in ARMS else "pts"
             if arm is None:  # Axiomatic could not select: its result is its own attempt and then the full run
-                arm = {**step["arms"]["full"], "ms": step["arms"]["full"]["ms"] + step["selectMs"]}
+                arm = {**full, "ms": full["ms"] + step["selectMs"]}
             row["arms"][label] = {"ms": count(arm["ms"]), "ran": count(arm["ran"]), "workMs": count(arm["workMs"]), "missed": len(arm["missed"]), "exit": count(arm["exit"])}
             if label == "pts":
                 row["ptsClasses"] = classes(step["id"], name)
     shared = {"format": 1, "axiomatic": version(report.get("axiom"), r"axiom(?:atic)? "), "gradle": version(report.get("gradle"), "Gradle "), "java": version(report.get("java"), r'(?:java|openjdk) version "'),
               "ptsProfile": profile if profile in PROFILES else "unknown",
               "baseline": {"tests": count(base.get("tests", 0)), "failing": len(base.get("failing", [])), "fullMs": count(base.get("ms", 0)),
-                           "captureMs": count(base.get("captureMs", 0)), "usable": not base.get("error")}, "steps": steps}
+                           "captureMs": count(base.get("captureMs", 0)), "usable": not base.get("error"), "unsealed": always or {}}, "steps": steps}
     check(shared)
     return shared
 
@@ -187,7 +207,7 @@ def check(value, key=None):
     """The last gate: refuses any field and any text that is not in the lists above, and names neither."""
     if isinstance(value, dict):
         for k, v in value.items():
-            if k not in KEYS + ARMS + LABELS + CATEGORIES:
+            if k not in KEYS + ARMS + LABELS + CATEGORIES + UNSEALED:
                 raise ValueError("unexpected field name")
             check(v, k)
     elif isinstance(value, list):
@@ -208,12 +228,13 @@ def explain(row):
     for i, task in enumerate(why.get("tasks", []), 1):
         print(f"       test task {i}: {task['onlyByTask']} tests only because it was " + ("invalidated, " + task["blocker"] if task["invalidated"] else "narrowed")
               + f" ({', '.join(task['changes'])})")
-    if row["kind"] == "control":
+    if row["kind"] in CONTROLS:
         because = why.get("selectedBecause")
         if row["result"] in ("does not compile", "does not apply") or row.get("axiomFallback") or because is None:
             print("       The control says nothing: Axiomatic did not select, or its reasons were not recorded.")
         elif set(because) - set(ALWAYS):
-            print("       Nothing changed, yet Axiomatic selected more than the tests it always runs. Find out why before you compare anything.")
+            print("       No source changed, yet Axiomatic selected more than the tests it always runs. " +
+                  ("The build writes something different each time." if row["kind"] == "rebuild" else "Find out why before you compare anything."))
         else:
             print("       The control is clean: only tests that always run.")
 
@@ -222,6 +243,8 @@ def table(shared):
     """One line per change, then where each tool had the smaller selection."""
     print(f"{'':>4} {'kind':<9}{'fail':>5}{'full s':>9}{'axiom s':>9}{'pts s':>9}{'axiom ran':>11}{'pts ran':>9}{'missed a/p':>12}")
     kinds, inactive = {}, 0
+    if shared["baseline"]["unsealed"]:
+        print("     tests that always run, by reason: " + ", ".join(f"{k} {n}" for k, n in shared["baseline"]["unsealed"].items()))
     for row in shared["steps"]:
         arms = row.get("arms", {})
         axiom, pts = arms.get("axiom-gradle") or arms.get("axiom-run"), arms.get("pts")
@@ -234,7 +257,7 @@ def table(shared):
         print(f"{row['change']:>4} {row['kind']:<9}{row['newFailures']:>5}{arms['full']['ms'] / 1000:>9.1f}{axiom['ms'] / 1000:>9.1f}{pts['ms'] / 1000:>9.1f}"
               f"{axiom['ran']:>11}{pts['ran']:>9}{axiom['missed']:>10}/{pts['missed']}{'' if active else '  PTS not confirmed'}{'  fallback' if row['axiomFallback'] else ''}")
         explain(row)
-        if active and row["kind"] != "control":
+        if active and row["kind"] not in CONTROLS:
             total = kinds.setdefault(row["kind"], [0, 0, 0, 0, 0])
             for i, n in enumerate((1, axiom["ms"] < pts["ms"], axiom["workMs"] < pts["workMs"], axiom["missed"], pts["missed"])):
                 total[i] += n
@@ -270,8 +293,8 @@ def main():
     changes = json.loads(Path(args.plan).read_text())["changes"] if args.plan else []
     try:
         shared = share(json.loads((work / "report.json").read_text()), {c["id"]: c.get("files", 0) for c in changes},
-                       lambda step, arm: pts_classes(work, step, arm), lambda step: causes(work, step))
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
+                       lambda step, arm: pts_classes(work, step, arm), lambda step: causes(work, step), unsealed(work))
+    except (ValueError, LookupError, TypeError, AttributeError) as error:
         # Not the message: it can quote the report
         sys.exit(f"The report does not look as expected ({type(error).__name__}). Nothing was written.")
     Path(args.out).write_text(json.dumps(shared, indent=1) + "\n")

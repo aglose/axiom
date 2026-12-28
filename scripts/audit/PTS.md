@@ -32,7 +32,7 @@ Each change takes one past commit back and keeps the tests of today. The size of
 ```bash
 cd "$OUT"
 PTS='./gradlew -I "$AXIOM_AUDIT_INIT" --console=plain --no-build-cache --continue -Dpts.enabled=true -Dpts.profile=STANDARD :app:testDebugUnitTest :lib:testDebugUnitTest'
-python3 $AX/scripts/audit/audit.py plan.json --work "$OUT/try" --changes --only change-000,change-001,change-002,change-003 \
+python3 $AX/scripts/audit/audit.py plan.json --work "$OUT/try" --changes --only control-1,control-2,change-001,change-002,change-003 \
   --arms full,axiom-gradle --third pts "$PTS"
 python3 $AX/scripts/audit/pts.py share --work "$OUT/try" --plan plan.json --out "$OUT/try.json"
 ```
@@ -41,7 +41,8 @@ Use the same tasks as in the plan. If the build turns PTS on in another way, use
 
 Check before going on:
 
-- `change-000` changes nothing, and `share` should call the control clean. If Axiomatic selects more than the tests it always runs, find out why first. A clean control does not clear the build of noise: nothing was rebuilt, so a jar that gets a new date in its manifest with every build only shows up in the changes, as `jar-manifest`.
+- `control-1` changes nothing, and `share` should call it clean. If it selects more than the tests that always run, find out why first.
+- `control-2` changes nothing either, but builds everything again. What it selects comes from outputs that differ with every build, such as a date in the manifest of a jar. Those tests are then selected in each change too. It takes a full build without the cache, and its times mean nothing. Leave it out with `--only` if that is too much.
 - `selected by` says why, each test counted once. Many tests under `task-change` or `jar-change` mean that a whole test task was invalidated, not that the edit reaches them. The lines per test task say what did it.
 - `share` does not say `PTS not confirmed`. If it does, read `try/logs/change-001/pts.log`. PTS may have been off, unsupported or without data. If it did select and only words it differently, `PTS_LINE` in `pts.py` has to change.
 - The build scan of the PTS run shows a selection with reasons, and not "already passed for the same inputs".
@@ -69,6 +70,7 @@ What the numbers do tell: how many tests there are, how long they take, how ofte
 | `ms` | time of the arm. For Axiomatic it includes export and selection, and the full run after a fallback. Compilation is in no arm |
 | `ran`, `workMs` | tests that ran, and how long those take in the full run. Compares the selections without the noise of a laptop |
 | `missed` | failures of the full run that this arm did not see. PTS has a chance of missing some by design. For Axiomatic each one is a bug |
+| `baseline.unsealed` | why tests run for every change. A test can have several reasons |
 | `why.selectedBecause` | selected tests by reason. Each test counts once, code first, so these add up to `axiomSelected` |
 | `why.tasks` | one entry per changed test task, without its name: how many tests ran only because of it, the first thing that kept the selector from narrowing it (`blocker`), and all that changed |
 | order in `arms` | the order in which they ran. The first Gradle run after a compilation can pay for work that the others reuse |

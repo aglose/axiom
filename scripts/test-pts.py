@@ -41,6 +41,15 @@ with tempfile.TemporaryDirectory() as tmp:
                              "changes": {"CLASSES_DIR_INVENTORY": {"entries": 1, "addedClasses": 1, "removedClasses": 2}}},
                             {"invalidated": True, "onlyByTask": 1, "alsoOther": 0, "blocker": "other", "changes": {}}], why
     pts.check(why)
+    (logs.parent / "baseline").mkdir()
+    (logs.parent / "baseline/snapshot.log").write_text(f"""  tests per reason (a test can have several):
+        48  FILE_IN_BUILD_DIR
+         2  {SECRET.replace(".", "_")}
+  call sites that unseal the most tests:
+        50  DYNAMIC_PROXY
+        50  FILE_IN_BUILD_DIR @ {SECRET}
+""")
+    assert pts.unsealed(tmp) == {"FILE_IN_BUILD_DIR": 48, "OTHER": 2}
     (logs / "pts.log").write_text("Predictive Test Selection: 9 of 1 test classes selected")
     assert pts.pts_classes(tmp, "s", "pts") is None
 
@@ -85,7 +94,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = commit("three", "fixed", "new test")
     assert pts.applies(repo, base, fix, True)
     subprocess.run([sys.executable, pts.__file__, "plan", "--repo", repo, "--tasks", "test", "--compile", "testClasses", "--out", Path(tmp) / "plan.json"], check=True)
-    assert [c.get("revert", c["kind"]) for c in json.loads((Path(tmp) / "plan.json").read_text())["changes"]] == ["control", fix]
+    assert [c.get("revert", c["kind"]) for c in json.loads((Path(tmp) / "plan.json").read_text())["changes"]] == ["control", "rebuild", fix]
 
     it = audit.Audit.__new__(audit.Audit)
     it.repo, it.config, it.steps, seen = repo, {"sha": base}, [], []

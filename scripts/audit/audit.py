@@ -165,7 +165,9 @@ class Audit:
             old.unlink(missing_ok=True)
         if self.base["error"]:
             return {"ms": 0, "fallback": "no baseline: " + self.base["error"]}
-        rc, ms = self.run("export", [*self.gradle, *self.init("export"), *self.init("build-status"), f"-Daxiom.manifest={manifest}",
+        # The same sources built again: what this selects is what the build writes differently each time
+        rebuild = ["--rerun-tasks"] if self.steps[-1]["kind"] == "rebuild" else []
+        rc, ms = self.run("export", [*self.gradle, *rebuild, *self.init("export"), *self.init("build-status"), f"-Daxiom.manifest={manifest}",
                                      f"-Daxiom.buildStatus={status}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
                                      *self.export_tasks, *self.export_excludes])
         if rc:
@@ -180,7 +182,7 @@ class Audit:
             return {"ms": ms, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}
         rows = [line.split("\t") for line in manifest.read_text().splitlines()]
         # Tests that every change selects say nothing about how well this change was traced
-        reasons = re.findall(r"^  -> RUN (.*?)  \[(.*)\]$", (self.work / "logs" / self.step_id / "select.log").read_text(errors="replace"), re.M)
+        reasons = re.findall(r"^  -> RUN (.*)  \[(.*)\]$", (self.work / "logs" / self.step_id / "select.log").read_text(errors="replace"), re.M)
         always = [test for test, why in reasons if ALWAYS.match(why)]
         return {"ms": ms, "fallback": None, "always": always, "ids": [line for line in selected.read_text().split("\n") if line],
                 "tasks": {row[0].rstrip(":") + ":" + row[1] for row in rows}}
@@ -277,7 +279,7 @@ class Audit:
     # -- the two kinds of audit
 
     def start(self):
-        java = output("java", "-version").splitlines()[0]
+        java = next((l for l in output("java", "-version").splitlines() if ' version "' in l), "")  # not the line about JAVA_TOOL_OPTIONS
         if "java" in self.config and not re.search(rf'"{re.escape(self.config["java"])}\b', java):
             sys.exit(f"The config needs JDK {self.config['java']}, but java is {java}. Set JAVA_HOME and PATH.")
         if not (self.repo / ".git").is_dir():
