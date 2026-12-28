@@ -20,7 +20,23 @@ assert shared["ptsProfile"] == "fast" and shared["axiomatic"] == "0.14.0"
 assert shared["steps"][0]["arms"]["axiom-gradle"]["ms"] == 14, "a fallback costs the attempt and the full run"
 assert shared["steps"][0]["arms"]["pts"]["missed"] == 1 and shared["steps"][1]["result"] == "does not compile"
 pts.table(shared)
-for bad in ({"kind": SECRET}, {"axiomatic": SECRET}, {"steps": [{"x": [SECRET]}]}):
+with tempfile.TemporaryDirectory() as tmp:
+    log = Path(tmp) / "logs/s/select.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(f"""  -> RUN {SECRET}#a  [TASK:app:test, M:{SECRET}#b (+4 more)]
+  -> RUN {SECRET}#c(a, b)  [TASK:app:test]
+  -> RUN {SECRET}#d  [{SECRET}]
+  * TASK:app:test [INVALIDATED] — solely by TASK: 1, also matched other reasons: 1 (conservative: classes directory inventory changed ({SECRET}))
+      - CLASSES_DIR_INVENTORY app/build (-1 removed: {SECRET})
+      - RATETABLE x
+""")
+    why = pts.causes(tmp, "s")
+    assert why == {"reasons": {"TASK": 2, "M": 1, "OTHER": 1}, "tasksInvalidated": 1, "tasksNarrowed": 0, "onlyByTask": 1,
+                   "taskChanges": {"CLASSES_DIR_INVENTORY": 1}}, why
+    pts.check(why)
+java = (Path(__file__).parent.parent / "jvm/axiom-agent/src/main/java/dev/axiom/hash/TaskEnvironmentAnalysis.java").read_text()
+assert set(pts.re.findall(r"ChangeCategory\.([A-Z_]+)", java)) <= set(pts.CATEGORIES), "a category that pts.py does not know"
+for bad in ({"kind": SECRET}, {SECRET: 1}, {"why": {"RateTable": 1, "Rate_Table": 1}}, {"axiomatic": SECRET}, {"steps": [{"x": [SECRET]}]}):
     try:
         pts.check(bad)
     except ValueError as error:
@@ -52,7 +68,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = commit("three", "fixed", "new test")
     assert pts.applies(repo, base, fix, True)
     subprocess.run([sys.executable, pts.__file__, "plan", "--repo", repo, "--tasks", "test", "--compile", "testClasses", "--out", Path(tmp) / "plan.json"], check=True)
-    assert [c["revert"] for c in json.loads((Path(tmp) / "plan.json").read_text())["changes"]] == [fix]
+    assert [c.get("revert", c["kind"]) for c in json.loads((Path(tmp) / "plan.json").read_text())["changes"]] == ["control", fix]
 
     it = audit.Audit.__new__(audit.Audit)
     it.repo, it.config, it.steps, seen = repo, {"sha": base}, [], []

@@ -32,7 +32,7 @@ Each change takes one past commit back and keeps the tests of today. The size of
 ```bash
 cd "$OUT"
 PTS='./gradlew -I "$AXIOM_AUDIT_INIT" --console=plain --no-build-cache --continue -Dpts.enabled=true -Dpts.profile=STANDARD :app:testDebugUnitTest :lib:testDebugUnitTest'
-python3 $AX/scripts/audit/audit.py plan.json --work "$OUT/try" --changes --only change-001,change-002,change-003 \
+python3 $AX/scripts/audit/audit.py plan.json --work "$OUT/try" --changes --only change-000,change-001,change-002,change-003 \
   --arms full,axiom-gradle --third pts "$PTS"
 python3 $AX/scripts/audit/pts.py share --work "$OUT/try" --plan plan.json --out "$OUT/try.json"
 ```
@@ -41,6 +41,8 @@ Use the same tasks as in the plan. If the build turns PTS on in another way, use
 
 Check before going on:
 
+- `change-000` changes nothing. Axiomatic should select no more there than the tests it always runs. If it selects more, something in the build differs between two identical runs, and every later number is wrong.
+- `selected by` says why. Many tests `only by TASK` mean that a whole test task was invalidated, not that the edit reaches them. The names after it say what changed in the task.
 - `share` does not say `PTS not confirmed`. If it does, read `try/logs/change-001/pts.log`. PTS may have been off, unsupported or without data. If it did select and only words it differently, `PTS_LINE` in `pts.py` has to change.
 - The build scan of the PTS run shows a selection with reasons, and not "already passed for the same inputs".
 - PTS selects as many classes without `-I "$AXIOM_AUDIT_INIT"` as with it. That script adds a listener to the test tasks.
@@ -65,6 +67,8 @@ Read `share.json`, then send only that, the weeks of history and the numbers fro
 | `ms` | time of the arm. For Axiomatic it includes export and selection, and the full run after a fallback. Compilation is in no arm |
 | `ran`, `workMs` | tests that ran, and how long those take in the full run. Compares the selections without the noise of a laptop |
 | `missed` | failures of the full run that this arm did not see. PTS has a chance of missing some by design. For Axiomatic each one is a bug |
+| `why` | how many selected tests have each kind of reason, how many have only a task-wide one, and what changed in the test tasks |
+| order in `arms` | the order in which they ran. The first Gradle run after a compilation can pay for work that the others reuse |
 | `axiomAlways` | tests that Axiomatic runs for every change, because their inputs are not fully tracked |
 | `baseline.captureMs` | what recording costs. PTS has no such cost |
 
