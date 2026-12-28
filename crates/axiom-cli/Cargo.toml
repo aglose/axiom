@@ -1,7 +1,7 @@
 [package]
 default-run = "axiomatic"
 name = "axiomatic"
-version = "0.14.2"
+version = "0.15.0"
 edition = "2021"
 description = "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
 license = "Apache-2.0"

@@ -6,7 +6,7 @@ It has been tried with a stand-in for PTS, not with a Develocity server.
 
 ## 1. Set up
 
-- Install Axiomatic v0.14.2 or newer (v0.13.0 to v0.14.0 run every test on a build with the Develocity plugin, and v0.14.1 runs a whole task for an edited class that no test uses) and check out this repository at the commit you were given. Put both outside the project. Python 3.9 or newer and Git are needed.
+- Install Axiomatic v0.15.0 or newer (only it has the one-build arm. v0.13.0 to v0.14.0 run every test on a build with the Develocity plugin, and v0.14.1 runs a whole task for an edited class that no test uses) and check out this repository at the commit you were given. Put both outside the project. Python 3.9 or newer and Git are needed.
 - Set `ANDROID_HOME` for an Android project: the audit works in its own clone, which has no `local.properties`.
 - PTS must be enabled on the server and have history for these tests. Write down how many weeks.
 - Stop other heavy work and keep the laptop on power.
