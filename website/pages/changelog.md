@@ -4,6 +4,18 @@ title: Changelog
 
 # Changelog
 
+## v0.14.2
+
+### Skip tests for an edited class that no test JVM loaded
+
+- **An edit to a class that no test uses no longer reruns its whole task.** Each test JVM now lists every class of the repository that it loaded, in or outside a test. If the lists are complete and none has the edited class, no test of the task can depend on it. On json-path, an edit to such a class selected 712 tests before and 123 now.
+- **Without that proof nothing changes.** A JVM that was killed, a list that is lost, a class loaded outside a test and a class path scanner such as ArchUnit still select the whole task.
+- **Record a new baseline to get it.** Baselines of v0.14.1 still work and select as before.
+- **How it was checked.** Every class that counted as never loaded was broken at once, 784 across the eight test tasks of json-path and six modules of resilience4j, and all 1,852 tests ran: none failed. Recording took no longer on json-path.
+- **The PTS comparison shows where the time goes.** `share.json` now has the export time apart from the selection, and whether Gradle reused its configuration.
+
+---
+
 ## v0.14.1
 
 ### Select tests again on builds with Develocity

@@ -6,7 +6,7 @@ It has been tried with a stand-in for PTS, not with a Develocity server.
 
 ## 1. Set up
 
-- Install Axiomatic v0.14.1 or newer (older versions run every test on a build with the Develocity plugin) and check out this repository at the commit you were given. Put both outside the project. Python 3.9 or newer and Git are needed.
+- Install Axiomatic v0.14.2 or newer (v0.13.0 to v0.14.0 run every test on a build with the Develocity plugin, and v0.14.1 runs a whole task for an edited class that no test uses) and check out this repository at the commit you were given. Put both outside the project. Python 3.9 or newer and Git are needed.
 - Set `ANDROID_HOME` for an Android project: the audit works in its own clone, which has no `local.properties`.
 - PTS must be enabled on the server and have history for these tests. Write down how many weeks.
 - Stop other heavy work and keep the laptop on power.
@@ -45,7 +45,7 @@ Check before going on:
 - `control-2` changes nothing either, but builds everything again. What it selects comes from outputs that differ with every build, such as a date in the manifest of a jar. A change that builds the same outputs again selects those tests too. It runs last, because its outputs would otherwise be mistaken for a part of the changes. It takes a full build without the cache, and its times mean nothing. Leave it out with `--only` if that is too much.
 - `selected by` says why, each test counted once:
   - `code-change`, `file-or-resource-change`: the test was recorded to use what changed.
-  - `untraced-class`: a class changed that no recorded test uses, so every test of its task runs.
+  - `untraced-class`: a class changed that no recorded test uses, and nothing proves that no test JVM loaded it, so every test of its task runs.
   - `task-wide`: something changed for a whole test task, such as a jar or the list of its classes. The lines per test task say what.
   - `never-recorded`: a class changed in a package that Axiomatic does not record, so everything runs.
 - `share` does not say `PTS not confirmed`. If it does, read `try/logs/change-001/pts.log`. PTS may have been off, unsupported or without data. If it did select and only words it differently, `PTS_LINE` in `pts.py` has to change.

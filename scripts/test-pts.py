@@ -9,7 +9,7 @@ import audit, pts
 SECRET = "com.secret.RateTable"
 arm = {"ms": 10, "exit": 1, "executed": 3, "ran": 2, "workMs": 5, "missed": [f":app:test {SECRET}#a"]}
 step = {"launchDiffers": ["declaredInputs", SECRET], "id": SECRET, "kind": "source", "note": SECRET, "base": SECRET, "result": "missed", "tests": 3, "selected": 1, "selectedAlways": 0,
-        "selectMs": 4, "compileMs": 1, "fallback": f"select exit 1: {SECRET}", "newFailures": [SECRET], "flaky": [], "missed": [SECRET],
+        "selectMs": 4, "exportMs": 3, "compileReused": True, "exportReused": SECRET, "compileMs": 1, "fallback": f"select exit 1: {SECRET}", "newFailures": [SECRET], "flaky": [], "missed": [SECRET],
         "failedOnlyUnderAxiom": [SECRET], "arms": {"full": arm, "axiom-gradle": None, SECRET: arm}}
 report = {"config": {"url": SECRET}, "third": [SECRET, f"./gradlew -Dpts.profile=FAST {SECRET}"], "axiom": f"axiomatic 0.14.0 {SECRET}",
           "java": f'java version "17.0.11" {SECRET}', "gradle": "Gradle 8.14.2", "machine": SECRET, "baseline": {"tests": 3, "failing": [SECRET], "ms": 1, "captureMs": 2, "error": SECRET},
@@ -20,6 +20,7 @@ assert shared["ptsProfile"] == "fast" and shared["axiomatic"] == "0.14.0"
 assert shared["steps"][0]["arms"]["axiom-gradle"]["ms"] == 14, "a fallback costs the attempt and the full run"
 assert shared["steps"][0]["why"]["launchDiffers"] == ["declaredInputs", "other"]
 assert shared["steps"][0]["arms"]["pts"]["missed"] == 1 and shared["steps"][1]["result"] == "does not compile"
+assert [shared["steps"][0][k] for k in ("axiomExportMs", "compileReused", "exportReused")] == [3, True, False]
 pts.table(shared)
 for field, text in (("axiom", "https://10.23.45.67/x 0.14.0"), ("gradle", "Secret 8.14.2"), ("gradle", "Gradle \uff12.\uff11"), ("gradle", "Gradle 10.23.45.67")):
     assert pts.version(text, {"axiom": "axiom(?:atic)? ", "gradle": "Gradle "}[field]) is None, text

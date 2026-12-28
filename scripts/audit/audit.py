@@ -101,6 +101,11 @@ class Audit:
         found = [line.strip() for line in text.splitlines() if re.search(pattern, line)]
         return found[0][:300] if found else "see the log"
 
+    def reused(self, name):
+        """Whether Gradle took this build from its configuration cache."""
+        log = self.work / "logs" / self.step_id / (name + ".log")
+        return bool(re.search(r"^(Reusing configuration cache|Configuration cache entry reused)", log.read_text(errors="replace"), re.M))
+
     def git(self, *args):
         return output("git", *args, cwd=self.repo)
 
@@ -177,6 +182,7 @@ class Audit:
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
                                         "--gradle-filter-out", str(self.work / "filter.tsv"), "--reasons-out", str(reasons_out)])
+        self.steps[-1].update(exportMs=ms, compileReused=self.reused("compile"), exportReused=self.reused("export"))
         ms += spent
         if rc:
             return {"ms": ms, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}

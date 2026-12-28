@@ -19,7 +19,7 @@ RESOURCE = re.compile(r"(^|/)src/[^/]+/(res|resources|assets)/")
 KINDS = ("source", "resource", "test", "build", "mixed", "control", "rebuild")
 CONTROLS = KINDS[-2:]
 KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "baseline", "tests", "failing", "fullMs", "captureMs", "usable", "steps", "change", "kind", "result",
-        "testsKept", "files", "newFailures", "flaky", "compileMs", "axiomSelected", "axiomAlways", "axiomSelectMs", "axiomFallback", "axiomNotSelected", "why",
+        "testsKept", "files", "newFailures", "flaky", "compileMs", "axiomSelected", "axiomAlways", "axiomSelectMs", "axiomExportMs", "compileReused", "exportReused", "axiomFallback", "axiomNotSelected", "why",
         "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "launchDiffers", "tasks", "invalidated", "onlyByTask", "alsoOther",
         "blocker", "changes", "unsealed", "entries", "addedClasses", "removedClasses")
 RESULTS = ("missed", "failures caught", "no new failure", "does not compile", "does not apply")
@@ -218,6 +218,9 @@ def share(report, plan_files, classes, why=lambda step: {}, always=None):
                    axiomSelected=count(step["selected"]), axiomAlways=count(step["selectedAlways"]), axiomSelectMs=count(step["selectMs"]),
                    axiomFallback=bool(step["fallback"]), axiomNotSelected=len(step["missed"]),
                    why={"selectedBecause": None, "tasks": []} if step["fallback"] else why(step["id"]), arms={})
+        if "exportMs" in step:
+            # Of axiomSelectMs, what the Gradle export took; and which Gradle calls did not have to configure the build
+            row.update(axiomExportMs=count(step["exportMs"]), compileReused=step["compileReused"] is True, exportReused=step["exportReused"] is True)
         row["why"]["launchDiffers"] = sorted({key if key in LAUNCH else "other" for key in step.get("launchDiffers", [])})
         because = row["why"].get("selectedBecause")
         if because is not None and sum(because.values()) != row["axiomSelected"]:

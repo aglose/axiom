@@ -50,7 +50,7 @@ axiomatic snapshot --repo <dir> --witness-dir <dir> --out <golden.axg> [--manife
 ```
 
 - **One version for everything.** Use the CLI, both JARs and the init scripts of one release. A store that v0.11.0 or older wrote is refused with a message: record a new one, and change the cache key if you chose it yourself. A store of v0.12.0 is read, but selects every test until you record a new one. Witness files of v0.12.0 are refused.
-- **Complete captures only.** Snapshot compares the witnesses with the results that Gradle reported and refuses a capture that lost some. The files `*.jsonl.expected` and `*.jsonl.gradle` belong to the capture.
+- **Complete captures only.** Snapshot compares the witnesses with the results that Gradle reported and refuses a capture that lost some. The files `*.jsonl.expected`, `*.jsonl.gradle` and `*.jsonl.loads` belong to the capture. Without the last one, an edit to a class that no test uses selects its whole task.
 - **Tasks the capture did not run.** If the manifest has such a test task, snapshot warns and its tests are always selected. If `-Daxiom.export.tasks` was set in the capture, that is an error, except for a task that the build's own `onlyIf` turned off.
 - **Failed setup or teardown.** If a class fails in `@BeforeAll`, `@BeforeClass` or their counterparts, all its tests are selected until a capture in which they pass. `axiomatic promote` refuses such a capture.
 - `--allow-empty` accepts a capture without witnesses. It is meant for APKSim baselines.
