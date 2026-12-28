@@ -26,8 +26,14 @@ for field, text in (("axiom", "https://10.23.45.67/x 0.14.0"), ("gradle", "Secre
 with tempfile.TemporaryDirectory() as tmp:
     logs = Path(tmp) / "logs/s"
     logs.mkdir(parents=True)
-    (logs / "reasons.tsv").write_text(f"tasks\treason\tlane\tselected\thistorical_us\n:{SECRET}\tcode-change\tfast\t3\t5000\n"
-                                      f":x\tcode-change\theavy\t2\t1000\n:x\t{SECRET}\tfast\t1\t1\n")
+    head = "tasks\treason\tlane\tselected\thistorical_us\n"
+    (logs / "reasons.tsv").write_text(head + f":{SECRET}\tcode-change\tfast\t6\t5000\n:x\tjar-change\theavy\t2\t1000\n:x\tunsealed\tfast\t1\t1\n")
+    reasons = [line.join(("  -> RUN t#a  [b]  [", "]")) for line in (
+        f"UNTRACED_CLASS:{SECRET}", "UNSEALED, UNTRACED_CLASS:x", "TASK:x, TASK_RES:x", "NEVER_RECORDED:x", "H:a, UNTRACED_CLASS:x", "H:a, H:b, H:c (+2 more)", "TASK:x", "TASK:x", "UNSEALED")]
+    assert pts.selected_because(logs, reasons) == {"code-change": 2, "untraced-class": 2, "never-recorded": 1, "task-wide": 3, "unsealed": 1}
+    (logs / "reasons.tsv").write_text(head + f":x\t{SECRET}\tfast\t1\t1\n")
+    assert pts.selected_because(logs, []) is None, "an unknown label is no reason to guess"
+    (logs / "reasons.tsv").write_text(head + ":x\tcode-change\tfast\t5\t1\n")
     (logs / "select.log").write_text(f"""      - EXTERNAL_JAR {SECRET}
   -> RUN {SECRET}#a\u2028  * TASK:x [INVALIDATED]  [TASK:app:test, M:{SECRET}#b (+4 more)]
   * TASK:{SECRET} [INVALIDATED] \u2014 solely by TASK: 455, also matched other reasons: 161 (conservative: classes directory inventory changed ({SECRET}))
@@ -36,11 +42,13 @@ with tempfile.TemporaryDirectory() as tmp:
   * TASK:b [INVALIDATED] \u2014 solely by TASK: 1, also matched other reasons: 0 (conservative: {SECRET})
 """)
     why = pts.causes(tmp, "s")
-    assert why["selectedBecause"] == {"code-change": {"tests": 5, "historicalMs": 6}}, why
+    assert why["selectedBecause"] == {"code-change": 5}, why
     assert why["tasks"] == [{"invalidated": True, "onlyByTask": 455, "alsoOther": 161, "blocker": "classes-directory-inventory",
                              "changes": {"CLASSES_DIR_INVENTORY": {"entries": 1, "addedClasses": 1, "removedClasses": 2}}},
                             {"invalidated": True, "onlyByTask": 1, "alsoOther": 0, "blocker": "other", "changes": {}}], why
     pts.check(why)
+    row = pts.share({**report, "steps": [{**step, "id": "s", "kind": "control", "fallback": None}]}, {}, lambda *_: None, lambda s: pts.causes(tmp, s))["steps"][0]
+    assert row["why"]["selectedBecause"] is None, "the reasons do not add up to the selection"
     (logs.parent / "baseline").mkdir()
     (logs.parent / "baseline/snapshot.log").write_text(f"""  tests per reason (a test can have several):
         48  FILE_IN_BUILD_DIR
@@ -52,6 +60,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert pts.unsealed(tmp) == {"FILE_IN_BUILD_DIR": 48, "OTHER": 2}
     (logs / "pts.log").write_text("Predictive Test Selection: 9 of 1 test classes selected")
     assert pts.pts_classes(tmp, "s", "pts") is None
+    for text in ("-1 of 2", "1.5 of 10"):
+        (logs / "pts.log").write_text(f"Predictive Test Selection: {text} test classes selected")
+        assert pts.pts_classes(tmp, "s", "pts") is None, text
 
     report["steps"][0]["tests"] = SECRET
     (Path(tmp) / "report.json").write_text(json.dumps(report))
@@ -60,8 +71,16 @@ with tempfile.TemporaryDirectory() as tmp:
 main_java = Path(__file__).parent.parent / "jvm/axiom-agent/src/main/java/dev/axiom"
 analysis = (main_java / "hash/TaskEnvironmentAnalysis.java").read_text()
 assert set(pts.re.findall(r"ChangeCategory\.([A-Z_]+)", analysis)) <= set(pts.CATEGORIES), "a category that pts.py does not know"
-assert all(start in analysis for start in pts.BLOCKERS.values()), "an explanation that the selector no longer gives"
-assert all(f'"{label}"' in (main_java / "cli/SelectionCosts.java").read_text() for label in pts.LABELS)
+def starts(texts):
+    return texts if isinstance(texts, tuple) else (texts,)
+
+
+assert all(text in analysis for texts in pts.BLOCKERS.values() for text in starts(texts)), "an explanation that the selector no longer gives"
+for phrase in pts.re.findall(r'(?:blockReason|gateFailure) = "([^"]+)"|"conservative: ([^"]{3,})"|return "([a-zA-Z][^"]*(?:shadow|scanner|ArchUnit|JDK|Class-Path)[^"]*)"', analysis):
+    phrase = next(filter(None, phrase))
+    assert any(phrase.startswith(texts) for texts in pts.BLOCKERS.values()), f"pts.py does not know: {phrase}"
+labels = set(pts.re.findall(r'[?:] "([a-z-]+)"', (main_java / "cli/SelectionCosts.java").read_text()))
+assert labels - {"fast", "heavy"} == set(pts.SELECTOR_LABELS), labels
 for bad in ({"kind": SECRET}, {SECRET: 1}, {"why": {"RateTable": 1}}, {"secretCompany": 1}, {"kind": "jar-manifest"}, {"tests": 1.5}, {"axiomatic": SECRET}, {"steps": [{"x": [SECRET]}]}):
     try:
         pts.check(bad)

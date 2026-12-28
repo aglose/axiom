@@ -20,14 +20,18 @@ KINDS = ("source", "resource", "test", "build", "mixed", "control", "rebuild")
 CONTROLS = KINDS[-2:]
 KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "baseline", "tests", "failing", "fullMs", "captureMs", "usable", "steps", "change", "kind", "result",
         "testsKept", "files", "newFailures", "flaky", "compileMs", "axiomSelected", "axiomAlways", "axiomSelectMs", "axiomFallback", "axiomNotSelected", "why",
-        "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "historicalMs", "tasks", "invalidated", "onlyByTask", "alsoOther",
+        "arms", "ptsClasses", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "tasks", "invalidated", "onlyByTask", "alsoOther",
         "blocker", "changes", "unsealed", "entries", "addedClasses", "removedClasses")
 RESULTS = ("missed", "failures caught", "no new failure", "does not compile", "does not apply")
 ARMS = ("full", "axiom-gradle", "axiom-run", "pts")
 PROFILES = ("conservative", "standard", "fast", "unknown")
-# SelectionCosts.label in the selector: each selected test is counted once, by what the change did first
-LABELS = ("code-change", "file-or-resource-change", "jar-change", "task-change", "discovery", "previous-failure", "empty-witness", "unsealed")
+# What selected a test, each test counted once. The first three name an input that the test was recorded to use
+LABELS = ("code-change", "file-or-resource-change", "discovery", "untraced-class", "never-recorded", "task-wide",
+          "previous-failure", "empty-witness", "unsealed")
 ALWAYS = LABELS[-3:]  # these run without any change
+# SelectionCosts.label in the selector, where the kinds of a task-wide change are two labels
+SELECTOR_LABELS = {**{label: label for label in LABELS if label not in ("untraced-class", "never-recorded", "task-wide")},
+                   "jar-change": "task-wide", "task-change": "task-wide"}
 # Why a change in a test task selects all of its tests: how the selector's explanation starts, without the names that follow
 BLOCKERS = {
     "launch-config": "launch/JVM configuration", "missing-entries": "missing classpath entries", "classpath-order": "classpath structure/order",
@@ -37,9 +41,12 @@ BLOCKERS = {
     "transformed-bytecode": "transformed or untracked bytecode", "duplicate-classes": "duplicate class", "android-resources": "packaged Android resources",
     "service-loader": "ServiceLoader lookup", "removed-class": "class removed without", "removed-class-owner": "missing or unchanged enclosing owner",
     "removed-class-untracked": "packaging-only or untracked removal", "removed-class-lookup": "ambiguous source or resource lookup",
-    "shadowing": "shadowing", "added-class-untracked": "packaging-only addition", "added-class-ambiguous": "added class", "resource-collision": "resource lookup collision",
+    "platform-class": ("added class shadows platform", "added class in JDK"), "shadowing": ("shadowing", "multi-release shadowing"), "added-class-untracked": "packaging-only addition", "added-class-ambiguous": "added class", "resource-collision": "resource lookup collision",
     "new-task": "new task at HEAD", "baseline-metadata": "invalid baseline task metadata", "no-metadata": "golden store has no task-entry metadata",
-    "old-recorder": "baseline witnesses captured by older recorder", "unexplained": "unexplained task fingerprint", "scanner": "unsupported classpath entry"}
+    "old-recorder": "baseline witnesses captured by older recorder", "unexplained": "unexplained task fingerprint", "scanner": ("classpath scanner", "ArchUnit test class"),
+    "unreadable-entry": ("unreadable", "unsupported classpath entry", "missing classpath entry blocks"), "manifest-class-path": "manifest Class-Path",
+    "missing-task": ("task missing from current", "missing manifest row"), "unread-jar": "cannot read module JAR", "missing-inventory": "missing baseline inventory",
+    "removed-class-parent": "unverified enclosing class", "no-snapshot": "no current task snapshot"}
 # TaskEnvironmentAnalysis.ChangeCategory: what changed in the environment of a test task
 CATEGORIES = ("NO_BASELINE_METADATA", "INVALID_BASELINE_METADATA", "LAUNCH_CONFIG", "MISSING_CLASSPATH_ENTRIES",
               "CLASSPATH_STRUCTURE", "EXTERNAL_JAR", "R_JAR_SCHEMA", "RESOURCE_DIR",
@@ -54,7 +61,7 @@ UNSEALED = ("ARCHIVE_ENUMERATION", "BUILD_CONFIG_GLOBAL", "CLASSPATH_RESOURCE_LO
             "REFLECTION_CLASS_LOAD", "REFLECTION_LOOKUP_CTOR", "REFLECTION_LOOKUP_METHOD", "REFLECTION_METHOD_HANDLE", "REFLECTION_SERVICE_LOADER",
             "RESOURCE_HAS_NO_SOURCE_FILE", "RESOURCE_UNREADABLE", "RESOURCE_URL_UNSUPPORTED", "SERVICE_FILE_GENERATED", "STATIC_STATE_OF_UNFINISHED_PHASE",
             "TASK_ENV_MISSING", "TEST_CLASS_NOT_READ", "TEST_START_NOT_SEEN", "TRANSFORM_FAILED", "UNSEALED_BY_RECORDER", "OTHER")
-PTS_LINE = re.compile(r"Predictive Test Selection.*?([0-9]+) of ([0-9]+) test classes selected", re.I)
+PTS_LINE = re.compile(r"Predictive Test Selection.*?(?<![-0-9.,])([0-9]+) of ([0-9]+) test classes selected", re.I)
 
 
 def git(repo, *args, **more):
@@ -131,20 +138,36 @@ def pts_classes(work, step, arm):
     return [sum(column) for column in zip(*found)] if found and all(a <= b for a, b in found) else None
 
 
+def selected_because(logs, log):
+    """Selected tests by reason. The selector counts, but calls three kinds of selection a code change that are none. The log tells them apart."""
+    file = logs / "reasons.tsv"
+    if not file.is_file():
+        return None
+    out = dict.fromkeys(LABELS, 0)
+    for line in file.read_text(errors="replace").split("\n")[1:]:
+        if line:
+            cells = line.split("\t")
+            if len(cells) != 5 or cells[1] not in SELECTOR_LABELS or not re.fullmatch("[0-9]+", cells[3]):
+                return None
+            out[SELECTOR_LABELS[cells[1]]] += int(cells[3])
+    for line in log:
+        if line.startswith("  -> RUN ") and line.endswith("]"):
+            kinds = set(re.findall(r"(?:^|, )([A-Z][A-Z_]*)(?=:|, |$| \()", line.rpartition("  [")[2][:-1]))
+            kinds -= {"UNSEALED", "PREVIOUSLY_FAILED", "EMPTY_WITNESS", "NEW_TEST", "NEW_TASK_MEMBER", "MODIFIED_UNWITNESSED_TEST"}
+            # Reasons are in this order: recorded inputs, task, untraced class, never recorded. So these are not hidden behind the third
+            if kinds & {"TASK_RES", "UNTRACED_CLASS", "NEVER_RECORDED"} and kinds <= {"TASK", "TASK_RES", "UNTRACED_CLASS", "NEVER_RECORDED"}:
+                out["code-change"] -= 1
+                out["task-wide" if kinds & {"TASK", "TASK_RES"} else "untraced-class" if "UNTRACED_CLASS" in kinds else "never-recorded"] += 1
+    return {label: n for label, n in out.items() if n} if min(out.values()) >= 0 else None
+
+
 def causes(work, step):
     """What selected the tests, and what changed in each test task. The tasks have no names: only their order in the log."""
-    logs, because = Path(work) / "logs" / step, None
-    if (logs / "reasons.tsv").is_file():
-        because = {}
-        for line in (logs / "reasons.tsv").read_text(errors="replace").split("\n")[1:]:
-            cells = line.split("\t")
-            if len(cells) == 5 and cells[1] in LABELS:
-                total = because.setdefault(cells[1], {"tests": 0, "historicalMs": 0})
-                total["tests"] += int(cells[3])
-                total["historicalMs"] += int(cells[4]) // 1000
+    logs = Path(work) / "logs" / step
+    log = (logs / "select.log").read_text(errors="replace").split("\n") if (logs / "select.log").is_file() else []
+    because = selected_because(logs, log)
     tasks = []
-    log = logs / "select.log"
-    for line in log.read_text(errors="replace").split("\n") if log.is_file() else []:
+    for line in log:
         # The selector counts these itself, before it shortens the reasons of a test for the log
         if found := re.match(r"  \* TASK:.* \[(INVALIDATED|NARROWED)\] \S+ solely by TASK: ([0-9]+), also matched other reasons: ([0-9]+) \((.*)\)$", line):
             text = found[4].removeprefix("conservative: ")
@@ -186,7 +209,13 @@ def share(report, plan_files, classes, why=lambda step: {}, always=None):
             continue
         row.update(tests=count(step["tests"]), newFailures=len(step["newFailures"]), flaky=len(step["flaky"]), compileMs=count(step["compileMs"]),
                    axiomSelected=count(step["selected"]), axiomAlways=count(step["selectedAlways"]), axiomSelectMs=count(step["selectMs"]),
-                   axiomFallback=bool(step["fallback"]), axiomNotSelected=len(step["missed"]), why=why(step["id"]), arms={})
+                   axiomFallback=bool(step["fallback"]), axiomNotSelected=len(step["missed"]),
+                   why={"selectedBecause": None, "tasks": []} if step["fallback"] else why(step["id"]), arms={})
+        because = row["why"].get("selectedBecause")
+        if because is not None and sum(because.values()) != row["axiomSelected"]:
+            because = row["why"]["selectedBecause"] = None  # rather no reasons than wrong ones
+        if because is not None:
+            row["axiomAlways"] = sum(because.get(label, 0) for label in ALWAYS)
         full = step["arms"]["full"]
         for name, arm in step["arms"].items():
             label = name if name in ARMS else "pts"
@@ -224,9 +253,9 @@ def check(value, key=None):
 def explain(row):
     why = row.get("why") or {}
     if why.get("selectedBecause"):
-        print("       selected by " + ", ".join(f"{k} {v['tests']}" for k, v in sorted(why["selectedBecause"].items(), key=lambda e: -e[1]["tests"])))
+        print("       selected by " + ", ".join(f"{k} {v}" for k, v in sorted(why["selectedBecause"].items(), key=lambda e: -e[1])))
     for i, task in enumerate(why.get("tasks", []), 1):
-        print(f"       test task {i}: {task['onlyByTask']} tests only because it was " + ("invalidated, " + task["blocker"] if task["invalidated"] else "narrowed")
+        print(f"       test task {i}: {task['onlyByTask']} tests only because it was " + ("invalidated, " + str(task["blocker"]) if task["invalidated"] else "narrowed")
               + f" ({', '.join(task['changes'])})")
     if row["kind"] in CONTROLS:
         because = why.get("selectedBecause")
@@ -234,7 +263,7 @@ def explain(row):
             print("       The control says nothing: Axiomatic did not select, or its reasons were not recorded.")
         elif set(because) - set(ALWAYS):
             print("       No source changed, yet Axiomatic selected more than the tests it always runs. " +
-                  ("The build writes something different each time." if row["kind"] == "rebuild" else "Find out why before you compare anything."))
+                  ("Something in the rebuilt outputs differs." if row["kind"] == "rebuild" else "Find out why before you compare anything."))
         else:
             print("       The control is clean: only tests that always run.")
 
@@ -294,7 +323,7 @@ def main():
     try:
         shared = share(json.loads((work / "report.json").read_text()), {c["id"]: c.get("files", 0) for c in changes},
                        lambda step, arm: pts_classes(work, step, arm), lambda step: causes(work, step), unsealed(work))
-    except (ValueError, LookupError, TypeError, AttributeError) as error:
+    except (ValueError, OSError, LookupError, TypeError, AttributeError) as error:
         # Not the message: it can quote the report
         sys.exit(f"The report does not look as expected ({type(error).__name__}). Nothing was written.")
     Path(args.out).write_text(json.dumps(shared, indent=1) + "\n")

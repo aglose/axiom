@@ -43,7 +43,11 @@ Check before going on:
 
 - `control-1` changes nothing, and `share` should call it clean. If it selects more than the tests that always run, find out why first.
 - `control-2` changes nothing either, but builds everything again. What it selects comes from outputs that differ with every build, such as a date in the manifest of a jar. Those tests are then selected in each change too. It takes a full build without the cache, and its times mean nothing. Leave it out with `--only` if that is too much.
-- `selected by` says why, each test counted once. Many tests under `task-change` or `jar-change` mean that a whole test task was invalidated, not that the edit reaches them. The lines per test task say what did it.
+- `selected by` says why, each test counted once:
+  - `code-change`, `file-or-resource-change`: the test was recorded to use what changed.
+  - `untraced-class`: a class changed that no recorded test uses, so every test of its task runs.
+  - `task-wide`: something changed for a whole test task, such as a jar or the list of its classes. The lines per test task say what.
+  - `never-recorded`: a class changed in a package that Axiomatic does not record, so everything runs.
 - `share` does not say `PTS not confirmed`. If it does, read `try/logs/change-001/pts.log`. PTS may have been off, unsupported or without data. If it did select and only words it differently, `PTS_LINE` in `pts.py` has to change.
 - The build scan of the PTS run shows a selection with reasons, and not "already passed for the same inputs".
 - PTS selects as many classes without `-I "$AXIOM_AUDIT_INIT"` as with it. That script adds a listener to the test tasks.
@@ -71,7 +75,7 @@ What the numbers do tell: how many tests there are, how long they take, how ofte
 | `ran`, `workMs` | tests that ran, and how long those take in the full run. Compares the selections without the noise of a laptop |
 | `missed` | failures of the full run that this arm did not see. PTS has a chance of missing some by design. For Axiomatic each one is a bug |
 | `baseline.unsealed` | why tests run for every change. A test can have several reasons |
-| `why.selectedBecause` | selected tests by reason. Each test counts once, code first, so these add up to `axiomSelected` |
+| `why.selectedBecause` | selected tests by reason. Each test counts once, code first, so these add up to `axiomSelected`. `null` if they do not |
 | `why.tasks` | one entry per changed test task, without its name: how many tests ran only because of it, the first thing that kept the selector from narrowing it (`blocker`), and all that changed |
 | order in `arms` | the order in which they ran. The first Gradle run after a compilation can pay for work that the others reuse |
 | `axiomAlways` | tests selected only because Axiomatic runs them for every change. Others of that sort may also have a reason in the change. The control shows them all: their inputs are not fully tracked |

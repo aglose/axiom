@@ -161,7 +161,8 @@ class Audit:
     def select(self):
         """What Axiomatic would run. Every refusal means: run everything."""
         manifest, status, selected = (self.work / n for n in ("classpaths.tsv", "status.txt", "selected.txt"))
-        for old in (manifest, Path(f"{manifest}.env"), status, selected, self.work / "filter.tsv"):
+        reasons_out = self.work / "logs" / self.step_id / "reasons.tsv"
+        for old in (manifest, Path(f"{manifest}.env"), status, selected, self.work / "filter.tsv", reasons_out, reasons_out.with_name("select.log")):
             old.unlink(missing_ok=True)
         if self.base["error"]:
             return {"ms": 0, "fallback": "no baseline: " + self.base["error"]}
@@ -172,8 +173,6 @@ class Audit:
                                      *self.export_tasks, *self.export_excludes])
         if rc:
             return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
-        reasons_out = self.work / "logs" / self.step_id / "reasons.tsv"
-        reasons_out.unlink(missing_ok=True)
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
                                         "--gradle-filter-out", str(self.work / "filter.tsv"), "--reasons-out", str(reasons_out)])
