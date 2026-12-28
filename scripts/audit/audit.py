@@ -170,9 +170,11 @@ class Audit:
                                      *self.export_tasks, *self.export_excludes])
         if rc:
             return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
+        reasons_out = self.work / "logs" / self.step_id / "reasons.tsv"
+        reasons_out.unlink(missing_ok=True)
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
-                                        "--gradle-filter-out", str(self.work / "filter.tsv")])
+                                        "--gradle-filter-out", str(self.work / "filter.tsv"), "--reasons-out", str(reasons_out)])
         ms += spent
         if rc:
             return {"ms": ms, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}
@@ -245,7 +247,7 @@ class Audit:
         step.update({
             "result": "missed" if missed - flaky else "failures caught" if new - flaky else "no new failure",
             "tests": len(full["tests"]), "selected": len(ids), "fallback": selection["fallback"], "selectMs": selection["ms"],
-            "selectedAlways": len(always.tests), "selectedPassing": sum(1 for k in full["tests"] if k not in failed and chosen.covers(k[1], k[2])),
+            "selectedAlways": len(selection.get("always", [])), "selectedPassing": sum(1 for k in full["tests"] if k not in failed and chosen.covers(k[1], k[2])),
             "newFailures": texts(new), "alwaysSelectedFailures": texts(k for k in new if always.covers(k[1], k[2])),
             "failedOnlyUnderAxiom": sorted(f"{c}#{n}" for c, n in only_axiom), "missed": texts(missed - flaky), "passedUnderAxiom": texts(passed_there - flaky),
             "flaky": texts(flaky), "flakyUnselected": texts(flaky & missed), "baselineFailures": texts(failed & self.base["failing"]),

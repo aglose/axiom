@@ -32,7 +32,7 @@ Name test tasks that must not run in `exclude`, by their full path. That leaves 
 | `flaky`, `flakyUnselected` | the full run was repeated once for each miss, and the test passed |
 | `baselineFailures` | failed before the change too |
 | `failedOnlyUnderAxiom` | `axiomatic run` reports a failure that Gradle does not |
-| `selected`, `selectedAlways`, `selectedPassing` | tests selected, those selected for every change, and test results selected without failing |
+| `selected`, `selectedAlways`, `selectedPassing` | tests selected, those selected only because they run for every change, and test results selected without failing |
 | `fallback` | why Axiomatic selected nothing itself and everything has to run |
 | `arms` | time, exit code and missed failures of each run. The Axiomatic arms include export and selection, no arm includes compiling |
 

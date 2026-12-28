@@ -20,23 +20,40 @@ assert shared["ptsProfile"] == "fast" and shared["axiomatic"] == "0.14.0"
 assert shared["steps"][0]["arms"]["axiom-gradle"]["ms"] == 14, "a fallback costs the attempt and the full run"
 assert shared["steps"][0]["arms"]["pts"]["missed"] == 1 and shared["steps"][1]["result"] == "does not compile"
 pts.table(shared)
+for field, text in (("axiom", "https://10.23.45.67/x 0.14.0"), ("gradle", "Secret 8.14.2"), ("gradle", "Gradle \uff12.\uff11"), ("gradle", "Gradle 10.23.45.67")):
+    assert pts.version(text, {"axiom": "axiom(?:atic)? ", "gradle": "Gradle "}[field]) is None, text
+
 with tempfile.TemporaryDirectory() as tmp:
-    log = Path(tmp) / "logs/s/select.log"
-    log.parent.mkdir(parents=True)
-    log.write_text(f"""  -> RUN {SECRET}#a  [TASK:app:test, M:{SECRET}#b (+4 more)]
-  -> RUN {SECRET}#c(a, b)  [TASK:app:test]
-  -> RUN {SECRET}#d  [{SECRET}]
-  * TASK:app:test [INVALIDATED] — solely by TASK: 1, also matched other reasons: 1 (conservative: classes directory inventory changed ({SECRET}))
-      - CLASSES_DIR_INVENTORY app/build (-1 removed: {SECRET})
+    logs = Path(tmp) / "logs/s"
+    logs.mkdir(parents=True)
+    (logs / "reasons.tsv").write_text(f"tasks\treason\tlane\tselected\thistorical_us\n:{SECRET}\tcode-change\tfast\t3\t5000\n"
+                                      f":x\tcode-change\theavy\t2\t1000\n:x\t{SECRET}\tfast\t1\t1\n")
+    (logs / "select.log").write_text(f"""      - EXTERNAL_JAR {SECRET}
+  -> RUN {SECRET}#a\u2028  * TASK:x [INVALIDATED]  [TASK:app:test, M:{SECRET}#b (+4 more)]
+  * TASK:{SECRET} [INVALIDATED] \u2014 solely by TASK: 455, also matched other reasons: 161 (conservative: classes directory inventory changed ({SECRET}))
+      - CLASSES_DIR_INVENTORY app/build (+1 added: {SECRET}; -2 removed: {SECRET}, {SECRET})
       - RATETABLE x
+  * TASK:b [INVALIDATED] \u2014 solely by TASK: 1, also matched other reasons: 0 (conservative: {SECRET})
 """)
     why = pts.causes(tmp, "s")
-    assert why == {"reasons": {"TASK": 2, "M": 1, "OTHER": 1}, "tasksInvalidated": 1, "tasksNarrowed": 0, "onlyByTask": 1,
-                   "taskChanges": {"CLASSES_DIR_INVENTORY": 1}}, why
+    assert why["selectedBecause"] == {"code-change": {"tests": 5, "historicalMs": 6}}, why
+    assert why["tasks"] == [{"invalidated": True, "onlyByTask": 455, "alsoOther": 161, "blocker": "classes-directory-inventory",
+                             "changes": {"CLASSES_DIR_INVENTORY": {"entries": 1, "addedClasses": 1, "removedClasses": 2}}},
+                            {"invalidated": True, "onlyByTask": 1, "alsoOther": 0, "blocker": "other", "changes": {}}], why
     pts.check(why)
-java = (Path(__file__).parent.parent / "jvm/axiom-agent/src/main/java/dev/axiom/hash/TaskEnvironmentAnalysis.java").read_text()
-assert set(pts.re.findall(r"ChangeCategory\.([A-Z_]+)", java)) <= set(pts.CATEGORIES), "a category that pts.py does not know"
-for bad in ({"kind": SECRET}, {SECRET: 1}, {"why": {"RateTable": 1, "Rate_Table": 1}}, {"axiomatic": SECRET}, {"steps": [{"x": [SECRET]}]}):
+    (logs / "pts.log").write_text("Predictive Test Selection: 9 of 1 test classes selected")
+    assert pts.pts_classes(tmp, "s", "pts") is None
+
+    report["steps"][0]["tests"] = SECRET
+    (Path(tmp) / "report.json").write_text(json.dumps(report))
+    run = subprocess.run([sys.executable, pts.__file__, "share", "--work", tmp, "--out", Path(tmp) / "share.json"], text=True, capture_output=True)
+    assert run.returncode == 1 and "ecret" not in run.stdout + run.stderr and not (Path(tmp) / "share.json").exists(), run
+main_java = Path(__file__).parent.parent / "jvm/axiom-agent/src/main/java/dev/axiom"
+analysis = (main_java / "hash/TaskEnvironmentAnalysis.java").read_text()
+assert set(pts.re.findall(r"ChangeCategory\.([A-Z_]+)", analysis)) <= set(pts.CATEGORIES), "a category that pts.py does not know"
+assert all(start in analysis for start in pts.BLOCKERS.values()), "an explanation that the selector no longer gives"
+assert all(f'"{label}"' in (main_java / "cli/SelectionCosts.java").read_text() for label in pts.LABELS)
+for bad in ({"kind": SECRET}, {SECRET: 1}, {"why": {"RateTable": 1}}, {"secretCompany": 1}, {"kind": "jar-manifest"}, {"tests": 1.5}, {"axiomatic": SECRET}, {"steps": [{"x": [SECRET]}]}):
     try:
         pts.check(bad)
     except ValueError as error:
