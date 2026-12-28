@@ -33,7 +33,7 @@ Each change takes one past commit back and keeps the tests of today. The size of
 cd "$OUT"
 PTS='./gradlew -I "$AXIOM_AUDIT_INIT" --console=plain --no-build-cache --continue -Dpts.enabled=true -Dpts.profile=STANDARD :app:testDebugUnitTest :lib:testDebugUnitTest'
 python3 $AX/scripts/audit/audit.py plan.json --work "$OUT/try" --changes --only control-1,change-001,change-002,change-003,control-2 \
-  --arms full,axiom-gradle --third pts "$PTS"
+  --arms full,axiom-gradle,axiom-single --third pts "$PTS"
 python3 $AX/scripts/audit/pts.py share --work "$OUT/try" --plan plan.json --out "$OUT/try.json"
 ```
 
@@ -55,7 +55,7 @@ Check before going on:
 
 ## 4. Run all of them
 
-The same commands with `--work "$OUT/all"`, without `--only`. Each change costs one compilation and three test runs, so 30 changes can take a night. Do not change settings halfway, and do not leave out changes afterwards. For another profile use a new plan or accept that PTS has seen these inputs.
+The same commands with `--work "$OUT/all"`, without `--only`. Each change costs one compilation and four test runs, so 30 changes can take a night. Do not change settings halfway, and do not leave out changes afterwards. For another profile use a new plan or accept that PTS has seen these inputs.
 
 ## 5. Share
 
@@ -72,6 +72,7 @@ What the numbers do tell: how many tests there are, how long they take, how ofte
 | Field | Meaning |
 |---|---|
 | `ms` | time of the arm. For Axiomatic it includes export and selection, and the full run after a fallback. Compilation is in no arm |
+| `axiom-single`, `axiom-gradle` | the same selection. `axiom-single` selects and tests in one Gradle build, as a pull request would (v0.15.0 or newer). `axiom-gradle` starts a second build for the tests. The table shows `axiom-single` if it ran |
 | `ran`, `workMs` | tests that ran, and how long those take in the full run. Compares the selections without the noise of a laptop |
 | `missed` | failures of the full run that this arm did not see. PTS has a chance of missing some by design. For Axiomatic each one is a bug |
 | `baseline.unsealed` | why tests run for every change. A test can have several reasons |

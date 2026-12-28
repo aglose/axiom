@@ -503,6 +503,23 @@ The selection file is read when the tasks execute, not while the build is config
 
 The build fails if a class in the task-scoped TSV is in no `Test` task that ran for its owner, because the selection is then stale or belongs to another build. A selected test that Gradle does not report only prints a warning, since the build may disable or exclude it. So does an owner whose `Test` task is not part of this build, so CI jobs can share one selection. The filter widens parameterized names to a method pattern, and a request for a whole class includes its nested classes. Use the task-scoped TSV for multiple modules. A plain ID list applies the same requests to every invoked test task.
 
+#### Select and test in one build
+
+With `-Daxiom.select.golden` the script also makes the selection, so Gradle configures, checks and compiles the project once instead of twice:
+
+```bash
+./gradlew -I "$(axiomatic path export-init)" -I "$(axiomatic path filter-init)" \
+  -Daxiom.select.golden="$PWD/.axiom/golden.axb" -Daxiom.manifest="$PWD/.axiom/classpaths.tsv" \
+  -Daxiom.export.tasks=test test
+```
+
+Every `Test` task waits for `:axiomSelect`, which runs `axiomatic select` when everything the exported `Test` tasks read is built. No build status is needed: if a compilation fails, no test task runs and the build fails.
+
+- **When in doubt, all tests run.** That happens if there is no baseline, if `axiomatic select` fails or its answer does not fit the exported tasks, and if `-x` leaves out one of these tasks. The build prints why. A `Test` task that is not in the manifest always runs in full: one that `-Daxiom.export.tasks` does not name, one with an unsupported engine, or one of an included build.
+- **An old selection is never used.** It is handed over in memory. The files next to the manifest are only there to read.
+- **Name the same tasks twice.** `-Daxiom.export.tasks` takes the `Test` tasks to select for, and the build waits until all of them are compiled before the first test starts. If a `Test` task reads what another `Test` task writes, Gradle reports a circular dependency: use separate builds there.
+- **Give each build its own manifest path.** Both paths must be absolute.
+
 JUnit reports a `@Nested` test that a class inherits under the class that declares it, so Gradle only finds it when the inheriting test classes pass the filter too. The task-scoped TSV lists those classes on lines that start with `#helper`. They are never expected as results, also not with `-Daxiom.filter.strict=true`. Gradle may run other tests of such a class as well. A plain ID list has no such lines, so inherited `@Nested` tests need the TSV.
 
 Gradle retains its test listeners, XML and HTML reports and configured JaCoCo agent. Reports and coverage reflect **only the selected run**. Use separate output directories or clean stale results before aggregating. A skipped task can leave old reports on disk. Use an unfiltered build to measure full-suite coverage.
@@ -511,7 +528,10 @@ The patterns are task inputs, so a changed selection invalidates the previous ta
 
 | System Property / Env Var | Default | Description |
 |---|---|---|
-| `-Daxiom.selected.file` / `AXIOM_SELECTED_FILE` | *(required)* | Path to `selected-by-module.tsv` or `selected.txt` |
+| `-Daxiom.selected.file` / `AXIOM_SELECTED_FILE` | *(required without `axiom.select.golden`)* | Path to `selected-by-module.tsv` or `selected.txt` |
+| `-Daxiom.select.golden` | | Path to the baseline. Selects and tests in one build, together with `export-init` and `-Daxiom.manifest` |
+| `-Daxiom.select.command` | `axiomatic` | The command that makes the selection |
+| `-Daxiom.select.target` | | `--target` of the baseline |
 | `-Daxiom.force.rerun` | `false` | Set `true` to disable Gradle up-to-date caching on matched tasks |
 | `-Daxiom.filter.strict` | `false` | `true`: fail when Gradle did not report a selected test, or when no invoked task has a class from a plain ID list |
 | `-Daxiom.filter.requireAll` | `false` | `true`: fail when a project or task in the selection ran no `Test` task in this build |
