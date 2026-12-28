@@ -22,6 +22,9 @@ assert shared["steps"][0]["why"]["launchDiffers"] == ["declaredInputs", "other"]
 assert shared["steps"][0]["arms"]["pts"]["missed"] == 1 and shared["steps"][1]["result"] == "does not compile"
 assert [shared["steps"][0][k] for k in ("axiomExportMs", "compileReused", "exportReused")] == [3, True, False]
 pts.table(shared)
+invalid = pts.share({**report, "steps": [{**step, "result": "inconclusive"}]}, {}, lambda *_: [1, 2])
+assert invalid["steps"][0]["result"] == "inconclusive"
+pts.table(invalid)
 for field, text in (("axiom", "https://10.23.45.67/x 0.14.0"), ("gradle", "Secret 8.14.2"), ("gradle", "Gradle \uff12.\uff11"), ("gradle", "Gradle 10.23.45.67")):
     assert pts.version(text, {"axiom": "axiom(?:atic)? ", "gradle": "Gradle "}[field]) is None, text
 

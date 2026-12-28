@@ -1,6 +1,6 @@
 # Audit: did Axiomatic skip a test that would have failed?
 
-`audit.py` changes a pinned project, lets Axiomatic select, then runs **every** test with plain Gradle in the same tree. A test that newly fails there and was not selected is a missed failure. The results come from a Gradle listener ([results.init.gradle.kts](results.init.gradle.kts)) that knows nothing of Axiomatic.
+`audit.py` changes a pinned project, lets Axiomatic select, then runs **every** test with plain Gradle in the same tree. Every Axiomatic run must reproduce each new failure of the full run. Gradle results match by task, class and test name. The native runner reports a combined outcome by test ID across tasks. The results come from a Gradle listener ([results.init.gradle.kts](results.init.gradle.kts)) that knows nothing of Axiomatic.
 
 ```bash
 python3 scripts/audit/audit.py scripts/audit/json-path.json --work /tmp/audit --changes   # one edit at a time
@@ -26,12 +26,14 @@ Name test tasks that must not run in `exclude`, by their full path. That leaves 
 | Field | Meaning |
 |---|---|
 | `newFailures` | fail in the full run, passed at the baseline |
-| `missed` | **new failures that were not selected.** The exit code is 2 if there are any |
-| `passedUnderAxiom` | selected, but Axiomatic's run of them passed. Also exit code 2 |
+| `missedFailures` | New failures missed by the separate selection or by any Axiomatic run, counted once per step. Any miss gives exit code 2 |
+| `missed` | New failures omitted by the separate selection |
+| `result` | An empty full run or a build error without a test failure makes the step `inconclusive`. The audit exits with code 1 if any step is inconclusive and none has a miss |
+| `passedUnderAxiom` | Selected tests that passed in at least one Axiomatic run that missed their failure |
 | `alwaysSelectedFailures` | new failures selected only because the test runs for every change. They do not show that the change was traced |
-| `flaky`, `flakyUnselected` | the full run was repeated once for each miss, and the test passed |
+| `flaky`, `flakyUnselected` | The full run retried the test successfully, or a repeat of its task recorded a pass without a failure |
 | `baselineFailures` | failed before the change too |
-| `failedOnlyUnderAxiom` | `axiomatic run` reports a failure that Gradle does not |
+| `failedOnlyUnderAxiom` | An Axiomatic run reports a failure absent from the baseline and the full run |
 | `selected`, `selectedAlways`, `selectedPassing` | tests selected, those selected only because they run for every change, and test results selected without failing |
 | `fallback` | why Axiomatic selected nothing itself and everything has to run |
 | `arms` | time, exit code and missed failures of each run. The Axiomatic arms include export and selection, no arm includes compiling. `axiom-single` selects and tests in one Gradle build |

@@ -69,6 +69,8 @@ What the numbers do tell: how many tests there are, how long they take, how ofte
 
 ## Reading the result
 
+The audit compiles and runs a separate selection before timing the arms. The fields `axiomSelected`, `axiomSelectMs`, `axiomFallback` and `why` describe that separate selection. Use each arm’s own `ran`, `missed` and `exit` to check what happened in that build. The table excludes inconclusive steps. To measure total PR time, separately time each build starting from equivalent changed sources and build outputs, including compilation.
+
 | Field | Meaning |
 |---|---|
 | `ms` | time of the arm. For Axiomatic it includes export and selection, and the full run after a fallback. Compilation is in no arm |
