@@ -513,6 +513,8 @@ With `-Daxiom.select.golden` the script also makes the selection, so Gradle conf
   -Daxiom.export.tasks=test test
 ```
 
+For a PR job that already runs a fixed subset of projects, give both the export and Gradle the same absolute task paths. For example, replace the last line above with `-Daxiom.export.tasks=:app:test,:lib:test :app:test :lib:test`. The one-build script then schedules classpath exports only for those projects. Gradle still builds their dependencies. A bare task name such as `test` can match any project, so the script keeps all projects in the export graph.
+
 Every `Test` task waits for `:axiomSelect`, which runs `axiomatic select` when everything the exported `Test` tasks read is built. No build status is needed: if a compilation fails, no test task runs and the build fails.
 
 - **When in doubt, all tests run.** That happens if there is no baseline, if `axiomatic select` fails or its answer does not fit the exported tasks, and if `-x` leaves out one of these tasks. The build prints why. A `Test` task that is not in the manifest always runs in full: one that `-Daxiom.export.tasks` does not name, one with an unsupported engine, or one of an included build.
