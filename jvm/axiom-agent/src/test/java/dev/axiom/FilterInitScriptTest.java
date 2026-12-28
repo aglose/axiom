@@ -222,13 +222,23 @@ class FilterInitScriptTest {
     @Test
     void mixedOwnersKeepTheirRequestsAndAnIncompleteRowRunsEverything() throws Exception {
         Files.writeString(tmp.resolve("golden.axb"), "");
-        BuildResult mixed = selected(0, ":rates\tfixture.PriceListTest#total",
+        GradleRunner normal = selected(0, ":rates\tfixture.PriceListTest#total",
                 ":rates:test\tfixture.RowsParameterizedTest#adds[1]",
                 "#helper\t:rates:test\tfixture.MissingHost",
-                ":rates:test\tfixture.MissingHost").build();
+                ":rates:test\tfixture.MissingHost");
+        BuildResult mixed = normal.build();
         assertEquals(List.of("fixture.PriceListTest#total", "fixture.RowsParameterizedTest#adds[0]",
                 "fixture.RowsParameterizedTest#adds[1]"), ran("rates"));
         assertFalse(mixed.getOutput().contains("Gradle did not report"), mixed.getOutput());
+
+        // Strictness changes how the filter checks results, not the inputs recorded for the test JVM.
+        Path manifest = tmp.resolve("one/classpaths.tsv");
+        var before = new TreeSet<>(Files.readAllLines(manifest));
+        List<String> args = new ArrayList<>(normal.getArguments());
+        args.add("-Daxiom.filter.strict=true");
+        BuildResult strict = gradle(args).build();
+        assertEquals(TaskOutcome.SUCCESS, strict.task(":rates:test").getOutcome());
+        assertEquals(before, new TreeSet<>(Files.readAllLines(manifest)));
 
         // A truncated row for a different owner cannot justify filtering :rates:test.
         BuildResult broken = selected(0, ":rates:test\tfixture.PriceListTest#total", ":empty:test\t").build();

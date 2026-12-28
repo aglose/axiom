@@ -693,9 +693,11 @@ gradle.lifecycle.beforeProject {
         // The filter itself is set when the task executes, after Gradle has fingerprinted the
         // task's inputs. This input is what makes a changed selection run the task again and
         // keeps results of another selection out of the build cache key.
-        inputs.property("axiom.selection", selection)
-        // A non-strict run can succeed with missing tests. Its result cannot satisfy a strict run.
-        inputs.property("axiom.filter.strict", strict.orElse("false"))
+        // A non-strict result cannot satisfy a strict run. Keep this in the same input so the exporter
+        // excludes both from the fingerprint of what tests read, including with older export scripts.
+        inputs.property("axiom.selection", selection.zip(strict.orElse("false")) { requests, flag ->
+            if (flag == "true") listOf("strict") + requests else requests
+        })
         usesService(buildScope)
         onlyIf("the axiom selection has tests for this task",
             AxiomHasSelectedTests(buildScope, projectPath, taskPath, selection, strict, requireAll))
