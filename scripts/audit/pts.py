@@ -38,10 +38,10 @@ BLOCKERS = {
     "external-jar": "external jar", "r-jar": "R.jar schema", "resource-directory": "resource directory", "test-config": "unit test config",
     "other-entry": "full-content entry", "non-class-files": "non-class files", "classes-directory-inventory": "classes directory inventory",
     "jar-manifest": "JAR manifest", "jar-resources": "JAR resources", "conflicting-outputs": "conflicting loose class outputs",
-    "transformed-bytecode": "transformed or untracked bytecode", "duplicate-classes": "duplicate class", "android-resources": "packaged Android resources",
+    "transformed-bytecode": ("transformed or untracked bytecode", "transformed or multi-variant bytecode", "loose class verification", "unverified class bytes"), "duplicate-classes": "duplicate class", "android-resources": "packaged Android resources",
     "service-loader": "ServiceLoader lookup", "removed-class": "class removed without", "removed-class-owner": "missing or unchanged enclosing owner",
     "removed-class-untracked": "packaging-only or untracked removal", "removed-class-lookup": "ambiguous source or resource lookup",
-    "platform-class": ("added class shadows platform", "added class in JDK"), "shadowing": ("shadowing", "multi-release shadowing"), "added-class-untracked": "packaging-only addition", "added-class-ambiguous": "added class", "resource-collision": "resource lookup collision",
+    "platform-class": ("added class shadows platform", "added class in JDK"), "shadowing": ("shadowing", "multi-release shadowing"), "added-class-kind": "non-narrowable added class", "enclosing-class": ("enclosing ", "cyclic EnclosingMethod", "missing EnclosingMethod", "internal name mismatch"), "added-class-untracked": "packaging-only addition", "added-class-ambiguous": "added class", "resource-collision": "resource lookup collision",
     "new-task": "new task at HEAD", "baseline-metadata": "invalid baseline task metadata", "no-metadata": "golden store has no task-entry metadata",
     "old-recorder": "baseline witnesses captured by older recorder", "unexplained": "unexplained task fingerprint", "scanner": ("classpath scanner", "ArchUnit test class"),
     "unreadable-entry": ("unreadable", "unsupported classpath entry", "missing classpath entry blocks"), "manifest-class-path": "manifest Class-Path",
@@ -90,10 +90,10 @@ def plan(args):
     base = git(repo, "rev-parse", args.base + "^{commit}").strip()
     counts = {}
     # Nothing changed in either: what they select, apart from tests that always run, does not come from an edit
-    changes = [{"id": "control-1", "kind": "control", "edits": [], "files": 0}, {"id": "control-2", "kind": "rebuild", "edits": [], "files": 0}]
+    changes = [{"id": "control-1", "kind": "control", "edits": [], "files": 0}]
     # Not the newest commit: without it the tree is one that CI has built, and PTS may know its results
     for commit in git(repo, "rev-list", "--first-parent", f"--max-count={args.history}", base + "~1").split():
-        if len(changes) - 2 == args.count:
+        if len(changes) - 1 == args.count:
             break
         if subprocess.run(["git", "rev-parse", "-q", "--verify", commit + "^1"], cwd=repo, stdout=subprocess.DEVNULL).returncode:
             break
@@ -105,7 +105,9 @@ def plan(args):
         if not applies(repo, base, commit, kind != "test"):
             continue
         counts[kind] = counts.get(kind, 0) + 1
-        changes.append({"id": f"change-{len(changes) - 1:03d}", "kind": kind, "revert": commit, "files": len(files)})
+        changes.append({"id": f"change-{len(changes):03d}", "kind": kind, "revert": commit, "files": len(files)})
+    # Last: what it builds again stays on disk, and would look like a part of every change after it
+    changes.append({"id": "control-2", "kind": "rebuild", "edits": [], "files": 0})
     config = {"name": "private", "url": repo, "sha": base, "gradle": args.gradle.split(), "compile": args.compile.split(","),
               "tasks": args.tasks.split(","), "changes": changes}
     if args.exclude:
@@ -135,7 +137,7 @@ def pts_classes(work, step, arm):
     found = PTS_LINE.findall(log.read_text(errors="replace")) if log.is_file() else []
     found = [(int(selected), int(total)) for selected, total in found]
     # A line with impossible numbers means that this is not the text we think it is
-    return [sum(column) for column in zip(*found)] if found and all(a <= b for a, b in found) else None
+    return [sum(column) for column in zip(*found)] if found and all(a <= b for a, b in found) and sum(b for _, b in found) else None
 
 
 def selected_because(logs, log):
@@ -200,7 +202,7 @@ def share(report, plan_files, classes, why=lambda step: {}, always=None):
     profile = re.search(r"pts\.profile=(\w+)", third)
     profile = profile[1].lower() if profile else "unknown"
     steps = []
-    for number, step in enumerate(report["steps"], 1 - sum(s["kind"] in CONTROLS for s in report["steps"])):  # the controls come first
+    for number, step in enumerate(report["steps"], 0 if report["steps"] and report["steps"][0]["kind"] == "control" else 1):
         result = next((r for r in RESULTS if step["result"].startswith(r)), None)
         row = {"change": number, "kind": step["kind"] if step["kind"] in KINDS else "mixed", "result": result,
                "testsKept": bool(step.get("testsKept")), "files": count(plan_files.get(step["id"], 0))}
@@ -319,8 +321,8 @@ def main():
     if args.command == "plan":
         return plan(args)
     work = Path(args.work)
-    changes = json.loads(Path(args.plan).read_text())["changes"] if args.plan else []
     try:
+        changes = json.loads(Path(args.plan).read_text())["changes"] if args.plan else []
         shared = share(json.loads((work / "report.json").read_text()), {c["id"]: c.get("files", 0) for c in changes},
                        lambda step, arm: pts_classes(work, step, arm), lambda step: causes(work, step), unsealed(work))
     except (ValueError, OSError, LookupError, TypeError, AttributeError) as error:

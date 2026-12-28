@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert pts.unsealed(tmp) == {"FILE_IN_BUILD_DIR": 48, "OTHER": 2}
     (logs / "pts.log").write_text("Predictive Test Selection: 9 of 1 test classes selected")
     assert pts.pts_classes(tmp, "s", "pts") is None
-    for text in ("-1 of 2", "1.5 of 10"):
+    for text in ("-1 of 2", "1.5 of 10", "0 of 0"):
         (logs / "pts.log").write_text(f"Predictive Test Selection: {text} test classes selected")
         assert pts.pts_classes(tmp, "s", "pts") is None, text
 
@@ -76,7 +76,7 @@ def starts(texts):
 
 
 assert all(text in analysis for texts in pts.BLOCKERS.values() for text in starts(texts)), "an explanation that the selector no longer gives"
-for phrase in pts.re.findall(r'(?:blockReason|gateFailure) = "([^"]+)"|"conservative: ([^"]{3,})"|return "([a-zA-Z][^"]*(?:shadow|scanner|ArchUnit|JDK|Class-Path)[^"]*)"', analysis):
+for phrase in pts.re.findall(r'(?:(?:blockReason|gateFailure) = |ClassQualification\.fail\()"([^"]+)"|"conservative: ([^"]{3,})"|return "([a-zA-Z][^"]*(?:shadow|scanner|ArchUnit|JDK|Class-Path)[^"]*)"', analysis):
     phrase = next(filter(None, phrase))
     assert any(phrase.startswith(texts) for texts in pts.BLOCKERS.values()), f"pts.py does not know: {phrase}"
 labels = set(pts.re.findall(r'[?:] "([a-z-]+)"', (main_java / "cli/SelectionCosts.java").read_text()))
@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = commit("three", "fixed", "new test")
     assert pts.applies(repo, base, fix, True)
     subprocess.run([sys.executable, pts.__file__, "plan", "--repo", repo, "--tasks", "test", "--compile", "testClasses", "--out", Path(tmp) / "plan.json"], check=True)
-    assert [c.get("revert", c["kind"]) for c in json.loads((Path(tmp) / "plan.json").read_text())["changes"]] == ["control", "rebuild", fix]
+    assert [c.get("revert", c["kind"]) for c in json.loads((Path(tmp) / "plan.json").read_text())["changes"]] == ["control", fix, "rebuild"]
 
     it = audit.Audit.__new__(audit.Audit)
     it.repo, it.config, it.steps, seen = repo, {"sha": base}, [], []

@@ -32,7 +32,7 @@ Each change takes one past commit back and keeps the tests of today. The size of
 ```bash
 cd "$OUT"
 PTS='./gradlew -I "$AXIOM_AUDIT_INIT" --console=plain --no-build-cache --continue -Dpts.enabled=true -Dpts.profile=STANDARD :app:testDebugUnitTest :lib:testDebugUnitTest'
-python3 $AX/scripts/audit/audit.py plan.json --work "$OUT/try" --changes --only control-1,control-2,change-001,change-002,change-003 \
+python3 $AX/scripts/audit/audit.py plan.json --work "$OUT/try" --changes --only control-1,change-001,change-002,change-003,control-2 \
   --arms full,axiom-gradle --third pts "$PTS"
 python3 $AX/scripts/audit/pts.py share --work "$OUT/try" --plan plan.json --out "$OUT/try.json"
 ```
@@ -42,7 +42,7 @@ Use the same tasks as in the plan. If the build turns PTS on in another way, use
 Check before going on:
 
 - `control-1` changes nothing, and `share` should call it clean. If it selects more than the tests that always run, find out why first.
-- `control-2` changes nothing either, but builds everything again. What it selects comes from outputs that differ with every build, such as a date in the manifest of a jar. Those tests are then selected in each change too. It takes a full build without the cache, and its times mean nothing. Leave it out with `--only` if that is too much.
+- `control-2` changes nothing either, but builds everything again. What it selects comes from outputs that differ with every build, such as a date in the manifest of a jar. A change that builds the same outputs again selects those tests too. It runs last, because its outputs would otherwise be mistaken for a part of the changes. It takes a full build without the cache, and its times mean nothing. Leave it out with `--only` if that is too much.
 - `selected by` says why, each test counted once:
   - `code-change`, `file-or-resource-change`: the test was recorded to use what changed.
   - `untraced-class`: a class changed that no recorded test uses, so every test of its task runs.
