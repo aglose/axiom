@@ -161,24 +161,27 @@ class Audit:
     def select(self):
         """What Axiomatic would run. Every refusal means: run everything."""
         manifest, status, selected = (self.work / n for n in ("classpaths.tsv", "status.txt", "selected.txt"))
-        for old in (manifest, Path(f"{manifest}.env"), status, selected, self.work / "filter.tsv"):
+        reasons_out = self.work / "logs" / self.step_id / "reasons.tsv"
+        for old in (manifest, Path(f"{manifest}.env"), status, selected, self.work / "filter.tsv", reasons_out, reasons_out.with_name("select.log")):
             old.unlink(missing_ok=True)
         if self.base["error"]:
             return {"ms": 0, "fallback": "no baseline: " + self.base["error"]}
-        rc, ms = self.run("export", [*self.gradle, *self.init("export"), *self.init("build-status"), f"-Daxiom.manifest={manifest}",
+        # The same sources built again: what this selects is what the build writes differently each time
+        rebuild = ["--rerun-tasks"] if self.steps[-1]["kind"] == "rebuild" else []
+        rc, ms = self.run("export", [*self.gradle, *rebuild, *self.init("export"), *self.init("build-status"), f"-Daxiom.manifest={manifest}",
                                      f"-Daxiom.buildStatus={status}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
                                      *self.export_tasks, *self.export_excludes])
         if rc:
             return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
-                                        "--gradle-filter-out", str(self.work / "filter.tsv")])
+                                        "--gradle-filter-out", str(self.work / "filter.tsv"), "--reasons-out", str(reasons_out)])
         ms += spent
         if rc:
             return {"ms": ms, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}
         rows = [line.split("\t") for line in manifest.read_text().splitlines()]
         # Tests that every change selects say nothing about how well this change was traced
-        reasons = re.findall(r"^  -> RUN (.*?)  \[(.*)\]$", (self.work / "logs" / self.step_id / "select.log").read_text(errors="replace"), re.M)
+        reasons = re.findall(r"^  -> RUN (.*)  \[(.*)\]$", (self.work / "logs" / self.step_id / "select.log").read_text(errors="replace"), re.M)
         always = [test for test, why in reasons if ALWAYS.match(why)]
         return {"ms": ms, "fallback": None, "always": always, "ids": [line for line in selected.read_text().split("\n") if line],
                 "tasks": {row[0].rstrip(":") + ":" + row[1] for row in rows}}
@@ -245,7 +248,7 @@ class Audit:
         step.update({
             "result": "missed" if missed - flaky else "failures caught" if new - flaky else "no new failure",
             "tests": len(full["tests"]), "selected": len(ids), "fallback": selection["fallback"], "selectMs": selection["ms"],
-            "selectedAlways": len(always.tests), "selectedPassing": sum(1 for k in full["tests"] if k not in failed and chosen.covers(k[1], k[2])),
+            "selectedAlways": len(selection.get("always", [])), "selectedPassing": sum(1 for k in full["tests"] if k not in failed and chosen.covers(k[1], k[2])),
             "newFailures": texts(new), "alwaysSelectedFailures": texts(k for k in new if always.covers(k[1], k[2])),
             "failedOnlyUnderAxiom": sorted(f"{c}#{n}" for c, n in only_axiom), "missed": texts(missed - flaky), "passedUnderAxiom": texts(passed_there - flaky),
             "flaky": texts(flaky), "flakyUnselected": texts(flaky & missed), "baselineFailures": texts(failed & self.base["failing"]),
@@ -275,7 +278,7 @@ class Audit:
     # -- the two kinds of audit
 
     def start(self):
-        java = output("java", "-version").splitlines()[0]
+        java = next((l for l in output("java", "-version").splitlines() if ' version "' in l), "")  # not the line about JAVA_TOOL_OPTIONS
         if "java" in self.config and not re.search(rf'"{re.escape(self.config["java"])}\b', java):
             sys.exit(f"The config needs JDK {self.config['java']}, but java is {java}. Set JAVA_HOME and PATH.")
         if not (self.repo / ".git").is_dir():
