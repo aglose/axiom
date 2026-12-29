@@ -759,7 +759,7 @@ public final class AxiomMain {
             Path goldenFile,
             String target,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows) throws IOException {
-        return computeSelection(repo, goldenFile, target, manifestRows, null, null);
+        return computeSelection(repo, goldenFile, target, manifestRows, null);
     }
 
     public static SelectionResult computeSelection(
@@ -768,16 +768,22 @@ public final class AxiomMain {
             String target,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             SelectionProfile profile) throws IOException {
-        return computeSelection(repo, goldenFile, target, manifestRows, profile, null);
+        return select(repo, goldenFile, target, manifestRows, profile, false, false).result();
     }
 
-    private static SelectionResult computeSelection(
+    private record Selection(
+            SelectionResult result,
+            AxiomRunner.TestClassIndexes indexes,
+            Map<String, SelectionCosts.History> history) {}
+
+    private static Selection select(
             Path repo,
             Path goldenFile,
             String target,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             SelectionProfile profile,
-            AxiomRunner.TestClassIndexes[] sharedTestIndexesOut) throws IOException {
+            boolean durations,
+            boolean reasonsReport) throws IOException {
         long computeT0 = System.nanoTime();
         boolean hasManifest = manifestRows != null && !manifestRows.isEmpty();
 
@@ -868,6 +874,7 @@ public final class AxiomMain {
         boolean goldenHasTasks = TaskEnvironments.hasTaskAtoms(goldenAtoms);
         TaskEnvironments.Computed curTaskEnv = null;
         Map<String, String> tmemAtoms = Map.of();
+        AxiomRunner.TestClassIndexes testIndexes = null;
         if (goldenHasTasks) {
             if (hasManifest) {
                 long tEnv0 = System.nanoTime();
@@ -882,10 +889,7 @@ public final class AxiomMain {
                 }
 
                 long tMem0 = System.nanoTime();
-                AxiomRunner.TestClassIndexes testIndexes = AxiomRunner.indexTestClassRowsCombined(manifestRows);
-                if (sharedTestIndexesOut != null && sharedTestIndexesOut.length > 0) {
-                    sharedTestIndexesOut[0] = testIndexes;
-                }
+                testIndexes = AxiomRunner.indexTestClassRowsCombined(manifestRows);
                 java.util.Collection<String> witnessedIds = indexedGolden != null
                         ? java.util.Arrays.asList(indexedGolden.testIds)
                         : golden.tests.keySet();
@@ -1146,6 +1150,9 @@ public final class AxiomMain {
                 classesGone.add(spec.className());
             }
         }
+        Map<String, SelectionCosts.History> history = durations || reasonsReport
+                ? SelectionCosts.history(toRun, golden, indexedGolden, reasonsReport)
+                : Map.of();
         if (profile != null) {
             profile.impactedSelectionMs = SelectionProfile.nanosToMs(System.nanoTime() - tImpact0);
             profile.witnessSelected = witnessSelectedCount;
@@ -1157,9 +1164,10 @@ public final class AxiomMain {
             profile.computeSelectionWallMs = SelectionProfile.nanosToMs(System.nanoTime() - computeT0);
             profile.sampleHeap();
         }
-        return new SelectionResult(
+        var result = new SelectionResult(
                 changedAtoms, toRun, toSkip, reasons, totalGoldenTests, classesGone, taskAnalysis.taskChanges(),
                 inheritedClasses(tmemAtoms));
+        return new Selection(result, testIndexes, history);
     }
 
     /** The nested classes that a test class inherits, from the {@code HEIR:} atoms. */
@@ -2434,17 +2442,17 @@ public final class AxiomMain {
             return BuildStatus.EXIT_BUILD_NOT_SOUND;
         }
         long t0 = System.nanoTime();
-        AxiomRunner.TestClassIndexes[] sharedIndexes = new AxiomRunner.TestClassIndexes[1];
-        SelectionResult res = computeSelection(repo, goldenFile, target, rows, profile, sharedIndexes);
+        Selection selection = select(repo, goldenFile, target, rows, profile, durationsOut != null, reasonsOut != null);
+        SelectionResult res = selection.result();
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
 
         long tPost0 = System.nanoTime();
         Set<String> filteredOut;
         Map<String, List<AxiomRunner.ClassLocation>> index;
         if (haveManifest || gradleFilterOut != null || gradleTasksOut != null) {
-            if (sharedIndexes[0] != null) {
-                index = sharedIndexes[0].runnerIndex();
-                filteredOut = sharedIndexes[0].filteredOut();
+            if (selection.indexes() != null) {
+                index = selection.indexes().runnerIndex();
+                filteredOut = selection.indexes().filteredOut();
             } else {
                 filteredOut = new TreeSet<>();
                 index = AxiomRunner.indexTestClassRows(rows, filteredOut);
@@ -2611,18 +2619,19 @@ public final class AxiomMain {
             }
         }
         if (durationsOut != null) {
-            var durations = readTestDurations(goldenFile);
             Files.createDirectories(durationsOut.toAbsolutePath().getParent());
             try (var writer = Files.newBufferedWriter(durationsOut)) {
                 Map<String, Long> perLine = new TreeMap<>();
-                for (String id : res.toRun) perLine.merge(idLine(id), durations.getOrDefault(id, 0L), Long::sum);
+                for (String id : res.toRun) {
+                    perLine.merge(idLine(id), selection.history().get(id).durationUs(), Long::sum);
+                }
                 for (var e : perLine.entrySet()) writer.write(e.getKey() + "\t" + e.getValue() + "\n");
             }
         }
         if (reasonsOut != null) {
             Map<String, String> names = new HashMap<>();
             for (var row : rows.values()) names.put(TaskEnvironments.taskAtomKey(repo, row), row.taskPath());
-            SelectionCosts.write(reasonsOut, res, readGolden(goldenFile), names, heavyIds);
+            SelectionCosts.write(reasonsOut, res, selection.history(), names, heavyIds);
         }
         if (profile != null) {
             profile.postSelectMs = SelectionProfile.nanosToMs(System.nanoTime() - tPost0);
