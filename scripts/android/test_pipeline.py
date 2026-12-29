@@ -386,6 +386,91 @@ tasks.register("packageApp") {
                 self.assertEqual((result["tests"], result["skipped"]), (4, 0))
 
     @unittest.skipUnless(shutil.which("gradle"), "requires installed Gradle")
+    def test_shared_build_cache_and_pinned_replay(self):
+        self.setup_driver()
+        shared = self.tmp / "gradle-cache"
+        snapshots = self.tmp / "apks"
+        plan = {"rates": {"test": [":packageTest", "build/test.apk"]}}
+        self.path.write_text(json.dumps(plan))
+        main, agent = self.tmp / "main", self.tmp / "agent"
+        for root in (main, agent):
+            root.mkdir()
+            (root / "settings.gradle").write_text('rootProject.name = "rates"')
+            (root / "source.txt").write_text("apk")
+            (root / "build.gradle").write_text("""
+def output = layout.buildDirectory.file("test.apk")
+def source = layout.projectDirectory.file("source.txt")
+tasks.register("packageTest") {
+    inputs.file(source).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.file(output)
+    outputs.cacheIf { true }
+    doLast { output.get().asFile.bytes = source.asFile.bytes }
+}
+""")
+
+        def invoke(root, *options, failure=None):
+            command = [sys.executable, pipeline.__file__, self.path, "--loop", "loop", "--apksim", self.tmp,
+                       "--apk-cache", snapshots, *options]
+            run = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, int(failure is not None), run.stderr)
+            if failure is not None:
+                self.assertIn(failure, run.stderr)
+            return json.loads(run.stdout)
+
+        build = ["--gradle", "gradle", "--shared-build-cache", shared,
+                 "--gradle-arg=--configuration-cache", "--gradle-arg=--offline"]
+        seed = invoke(main, *build)
+        self.assertEqual(seed["build_mode"], "gradle")
+        self.assertTrue(any(shared.iterdir()))
+        fresh = invoke(agent, *build)
+        self.assertIn(":packageTest FROM-CACHE", (Path(fresh["run_dir"]) / "build.log").read_text())
+        self.assertEqual(seed["apks"], fresh["apks"])
+        # The agent replaced a file while preserving its size and modification time.
+        source = agent / "source.txt"
+        stamp = source.stat()
+        source.write_text("bad")
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        changed = invoke(agent, *build, "--fresh-inputs", failure="test exit 1")
+        self.assertTrue(changed["fresh_inputs"])
+        self.assertNotEqual(changed["apks"], seed["apks"])
+        source.write_text("apk")
+        # An existing output with no execution history can prevent Gradle from restoring a hit.
+        (agent / "build/test.apk").unlink()
+        restored = invoke(agent, *build, "--fresh-inputs")
+        self.assertEqual(restored["apks"], seed["apks"])
+        self.assertIn(":packageTest FROM-CACHE", (Path(restored["run_dir"]) / "build.log").read_text())
+
+        # No wrapper or build outputs are available in this checkout.
+        checkout = self.tmp / "checkout"
+        checkout.mkdir()
+        replay = ["--replay-apks", Path(seed["run_dir"]) / "summary.json"]
+        result = invoke(checkout, *replay)
+        self.assertEqual(result["build_mode"], "replay")
+        self.assertIsNone(result["build_exit"])
+        self.assertEqual(result["apks"], seed["apks"])
+        self.assertTrue((checkout / "started").exists())
+        invoke(checkout, "--replay-apks", Path(changed["run_dir"]) / "summary.json", failure="successful Gradle")
+        invoke(checkout, "--replay-apks", Path(result["run_dir"]) / "summary.json", failure="successful Gradle")
+
+        # Always discover and evaluate the current inventory, including new required tests.
+        (checkout / "ids").write_text("RateTest#added\n")
+        plan["rates"]["required_ids"] = "ids"
+        self.path.write_text(json.dumps(plan))
+        invoke(checkout, *replay, failure="required tests did not execute")
+        del plan["rates"]["required_ids"]
+        plan["rates"]["test"][0] = ":other"
+        self.path.write_text(json.dumps(plan))
+        invoke(checkout, *replay, failure="same suites and APK producers")
+        plan["rates"]["test"][0] = ":packageTest"
+        self.path.write_text(json.dumps(plan))
+        cached = snapshots / (seed["apks"]["build/test.apk"] + ".apk")
+        cached.unlink()
+        cached.write_text("bad")
+        (checkout / "started").unlink()
+        invoke(checkout, *replay, failure="missing or corrupt")
+        self.assertFalse((checkout / "started").exists())
+
+    @unittest.skipUnless(shutil.which("gradle"), "requires installed Gradle")
     def test_streamed_gradle_and_cached_replay(self):
         self.setup_driver()
         (self.tmp / "settings.gradle").write_text('rootProject.name = "rates"')

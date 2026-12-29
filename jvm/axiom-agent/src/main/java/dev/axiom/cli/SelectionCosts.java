@@ -1,6 +1,8 @@
 package dev.axiom.cli;
 
 import dev.axiom.hash.DynamicAtoms;
+import dev.axiom.hash.TaskEnvironments;
+import dev.axiom.store.AxiomBinaryStore;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -8,6 +10,51 @@ import java.util.*;
 
 /** Attribute a selected ID once, even when several reasons or tasks overlap. No raw lookup paths. */
 final class SelectionCosts {
+    record History(long durationUs, List<String> taskAtoms) {
+        static final History NEW = new History(0, List.of());
+    }
+
+    /** Keep just the selected tests' history before releasing the baseline. Only reasons need task postings. */
+    static Map<String, History> history(Set<String> selected, AxiomMain.GoldenStore golden,
+                                        AxiomBinaryStore.IndexedStore indexed, boolean includeTasks) {
+        Map<String, History> history = new HashMap<>();
+        if (selected.isEmpty()) return history;
+        if (indexed == null) {
+            for (String id : selected) {
+                var rec = golden.tests().get(id);
+                if (rec == null) {
+                    history.put(id, History.NEW);
+                } else {
+                    List<String> tasks = includeTasks
+                            ? rec.atoms().stream().filter(TaskEnvironments::isTaskAtom).toList() : List.of();
+                    history.put(id, new History(rec.durationUs(), tasks));
+                }
+            }
+            return history;
+        }
+
+        for (String id : selected) history.put(id, History.NEW);
+        Map<Integer, List<String>> tasks = new HashMap<>();
+        if (includeTasks) {
+            int[] range = indexed.prefixRange(TaskEnvironments.TASK_PREFIX);
+            for (int a = range[0]; a < range[1]; a++) {
+                for (int t : indexed.invertedIndex[a]) {
+                    if (history.containsKey(indexed.testIds[t])) {
+                        tasks.computeIfAbsent(t, ignored -> new ArrayList<>(1)).add(indexed.atomKeys[a]);
+                    }
+                }
+            }
+        }
+        // Test IDs need not be sorted. As in toGoldenStore(), the last record for an ID wins.
+        for (int t = 0; t < indexed.testIds.length; t++) {
+            String id = indexed.testIds[t];
+            if (history.containsKey(id)) {
+                history.put(id, new History(indexed.testDurationUs[t], tasks.getOrDefault(t, List.of())));
+            }
+        }
+        return history;
+    }
+
     private record Group(String task, String reason, String lane) {}
     private static final class Cost { long count, duration; }
 
@@ -33,25 +80,22 @@ final class SelectionCosts {
                 : reasons.contains("EMPTY_WITNESS") ? "empty-witness" : "unsealed";
     }
 
-    static void write(Path output, AxiomMain.SelectionResult selection, AxiomMain.GoldenStore store,
+    static void write(Path output, AxiomMain.SelectionResult selection, Map<String, History> history,
                       Map<String, String> taskNames, Set<String> heavy) throws IOException {
         Map<Group, Cost> totals = new HashMap<>();
         for (String id : selection.toRun()) {
-            var rec = store.tests().get(id);
+            var rec = history.get(id);
             Set<String> tasks = new TreeSet<>();
-            if (rec != null) {
-                for (String atom : rec.atoms()) {
-                    if (!atom.startsWith("TASK:")) continue;
-                    String task = taskNames.get(atom);
-                    tasks.add(task != null && task.matches(":[A-Za-z0-9_:.-]+") ? task : "(unknown)");
-                }
+            for (String atom : rec.taskAtoms()) {
+                String task = taskNames.get(atom);
+                tasks.add(task != null && task.matches(":[A-Za-z0-9_:.-]+") ? task : "(unknown)");
             }
             String label = label(selection.reasons().getOrDefault(id, List.of()), selection);
             Group group = new Group(tasks.isEmpty() ? "(unattributed)" : String.join(",", tasks), label,
                     heavy.contains(id) ? "heavy" : "fast");
             Cost cost = totals.computeIfAbsent(group, ignored -> new Cost());
             cost.count++;
-            if (rec != null) cost.duration += rec.durationUs();
+            cost.duration += rec.durationUs();
         }
         var groups = new ArrayList<>(totals.keySet());
         groups.sort(Comparator.<Group>comparingLong(g -> totals.get(g).duration).reversed()

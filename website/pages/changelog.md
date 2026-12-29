@@ -4,6 +4,19 @@ title: Changelog
 
 # Changelog
 
+## v0.16.0
+
+### Faster Gradle selection and reusable Android builds for local agents
+
+- **Export only the projects a PR needs.** When you name absolute test task paths in a one-build run, Axiomatic limits export to those projects. On a local 80-project fixture, median compile-to-test time fell from 742 to 696 ms with configuration-cache reuse and from 863 to 716 ms with it off. Each comparison used ten alternating pairs against v0.15.0. A broad `test` invocation showed no clear improvement.
+- **Read shared test selections more efficiently.** Gradle tasks reuse an index when selection files have identical bytes. The exporter also checks JUnit Platform engines in one classpath pass. Strict verification reruns a previously non-strict result without changing the fingerprint of the test environment.
+- **Write reports from the baseline already in memory.** `axiomatic select` reuses the selected tests' history for `--reasons-out` and `--durations-out`. The PR Action avoids starting a JVM for task discovery or scoped planning when the supplied Gradle arguments already determine the outcome.
+- **Share Android build outputs across trusted checkouts.** The local APKSim pipeline accepts `--shared-build-cache` for cacheable Gradle tasks. Add `--fresh-inputs` for edits that preserve file sizes and timestamps. It uses a fresh Gradle project cache while keeping shared task outputs available.
+- **Retest pinned APKs without Gradle.** In the [local Android loop](https://github.com/aglose/axiomatic/blob/main/docs/android-pipeline.md#share-main-branch-outputs-across-local-agents), `--replay-apks` verifies the APK hashes from a successful build and runs discovery and tests again. Replay checks those binaries only. Use a Gradle run to check source edits.
+- **Verify each comparison run independently.** The PTS audit checks that each run reproduced new failures. Worker crashes and timeouts no longer count as successful reproductions, and an incomplete run no longer discards valid comparisons for other modes.
+
+---
+
 ## v0.15.0
 
 ### Select and run the affected tests in one Gradle build

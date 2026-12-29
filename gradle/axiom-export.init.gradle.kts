@@ -92,31 +92,30 @@ class AxiomEngineCheck {
         else -> options.javaClass.name
     }
 
-    /** The engines of this task whose tests Axiom selects by class: spock, kotest, testng. */
-    fun classEngines(framework: String, classpath: Iterable<File>): List<String> = when {
-        framework == "TestNG" -> listOf("testng")
-        framework == "platform" -> classpath.flatMap { enginesOf(it) }.mapNotNull { byClass[it] }.distinct().sorted()
-        framework.startsWith("junit+") -> framework.split('+').drop(1)
-        else -> emptyList()
-    }
+    class Result(val unsupported: String? = null, val classEngines: List<String> = emptyList())
 
-    /** Why Axiom cannot select this task's tests, or null when it can or there are none. */
-    fun unsupported(framework: String, classpath: Iterable<File>, testClasses: Iterable<File>): String? {
-        if (framework == "junit4" || framework.substringBefore('+') == "junit") return null
-        if (framework == "TestNG") return coupledTestNg(classpath, testClasses)
+    // Use the same service descriptors for the support decision and class selection. Directories
+    // can be produced by tasks, so inspect them anew for each Test classpath.
+    fun inspect(framework: String, classpath: Iterable<File>, testClasses: Iterable<File>): Result {
+        if (framework == "junit4" || framework == "junit") return Result()
+        if (framework.startsWith("junit+")) return Result(classEngines = framework.split('+').drop(1))
+        if (framework == "TestNG") return Result(coupledTestNg(classpath, testClasses), listOf("testng"))
         val engines = if (framework == "platform") classpath.flatMapTo(java.util.TreeSet()) { enginesOf(it) } else emptySet()
         val others = engines - supported - byClass.keys
-        if (engines.isNotEmpty() && others.isEmpty()) return null
-        // Convention plugins configure modules that have no tests
-        if (classFiles(testClasses).none()) return null
-        if (framework != "platform") return "uses the test framework $framework"
-        if (engines.isEmpty()) return noEngine
-        if (others != setOf(suiteEngine)) return "uses the test engines ${others - suiteEngine}"
-        // A suite chooses and configures its tests itself. The engine alone, without a suite, does nothing.
-        val suites = classFiles(testClasses).any {
-            String(it.readBytes(), Charsets.ISO_8859_1).contains("org/junit/platform/suite/api/")
+        val reason = when {
+            engines.isNotEmpty() && others.isEmpty() -> null
+            // Convention plugins configure modules that have no tests
+            classFiles(testClasses).none() -> null
+            framework != "platform" -> "uses the test framework $framework"
+            engines.isEmpty() -> noEngine
+            others != setOf(suiteEngine) -> "uses the test engines ${others - suiteEngine}"
+            // A suite chooses and configures its tests itself. The engine alone, without a suite, does nothing.
+            classFiles(testClasses).any {
+                String(it.readBytes(), Charsets.ISO_8859_1).contains("org/junit/platform/suite/api/")
+            } -> "has JUnit Platform @Suite classes"
+            else -> null
         }
-        return if (suites) "has JUnit Platform @Suite classes" else null
+        return Result(reason, engines.mapNotNull { byClass[it] }.distinct().sorted())
     }
 
     private class ClassFile(val name: String, val parents: List<String>, val runs: Boolean, val strings: Set<String>,
@@ -212,8 +211,7 @@ class AxiomEngineCheck {
         roots.asSequence().flatMap { it.walkTopDown() }.filter { it.isFile && it.name.endsWith(".class") }
 
     private fun enginesOf(entry: File): List<String> = when {
-        entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines().orEmpty()
-        entry.isFile && entry.extension.equals("jar", ignoreCase = true) -> jarEngines.computeIfAbsent(entry) {
+        entry.path.endsWith(".jar", ignoreCase = true) && entry.isFile -> jarEngines.computeIfAbsent(entry) {
             try {
                 java.util.zip.ZipFile(it).use { zip ->
                     zip.getEntry(service)?.let { e -> zip.getInputStream(e).bufferedReader().readLines() }.orEmpty()
@@ -222,6 +220,7 @@ class AxiomEngineCheck {
                 emptyList() // The JVM ignores such a class path entry too
             }
         }
+        entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines().orEmpty()
         else -> emptyList()
     }.map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
 }
@@ -545,7 +544,7 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
         val refused = ArrayList<String>()
         for (i in paths.indices) {
             val cpFiles = try {
-                classpaths[i].files.map { it.absolutePath }
+                classpaths[i].files.map { if (it.isAbsolute) it else it.absoluteFile }
             } catch (e: Throwable) {
                 unresolved.add("${paths[i]}: classpath: ${e.javaClass.name}: ${e.message}")
                 continue
@@ -556,12 +555,13 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                 continue
             }
             val dirs = try {
-                testClassesDirs[i].files.map { it.absolutePath }
+                testClassesDirs[i].files.map { if (it.isAbsolute) it else it.absoluteFile }
             } catch (e: Throwable) {
                 unresolved.add("${paths[i]}: test classes directories: ${e.javaClass.name}: ${e.message}")
                 continue
             }
-            val reason = scope.engines.unsupported(frameworks[i], cpFiles.map { File(it) }, dirs.map { File(it) })
+            val inspection = scope.engines.inspect(frameworks[i], cpFiles, dirs)
+            val reason = inspection.unsupported
             if (reason != null) {
                 scope.leftOut(paths[i])
                 if (scope.isRequestedByPath(paths[i])) {
@@ -574,7 +574,7 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
             }
             // Gradle 8 runs a build that names no junit-platform-launcher with its own. Without it axiom run
             // could only call plain @Test methods: no @BeforeAll, no parameters and no extensions.
-            val launcher = if (frameworks[i] != "platform" || cpFiles.any { File(it).name.startsWith("junit-platform-launcher") }) null
+            val launcher = if (frameworks[i] != "platform" || cpFiles.any { it.name.startsWith("junit-platform-launcher") }) null
                 else File(gradleHome.getOrElse(""), "lib/plugins").listFiles()?.firstOrNull { it.name.startsWith("junit-platform-launcher-") }
             val launch = StringBuilder(launches[i])
             // Record a local toolchain release fingerprint (ignored by older readers and TaskEnvironments)
@@ -589,18 +589,19 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
             if (releaseFile != null && releaseFile.isFile) {
                 try {
                     val md = java.security.MessageDigest.getInstance("SHA-256")
-                    val digest = md.digest(releaseFile.readBytes()).take(16).joinToString("") { "%02x".format(it) }
+                    val digest = java.util.HexFormat.of().formatHex(md.digest(releaseFile.readBytes()), 0, 16)
                     if (launch.isNotEmpty()) launch.append('\n')
                     launch.append("javaRelease=").append(digest)
                 } catch (_: Throwable) {
                     // Best effort; ManifestReusePlanner also checks javaExecutable directly
                 }
             }
-            for (engine in scope.engines.classEngines(frameworks[i], cpFiles.map { File(it) })) {
+            for (engine in inspection.classEngines) {
                 if (launch.isNotEmpty()) launch.append('\n')
                 launch.append("classEngine=").append(engine)
             }
-            for (dir in dirs) {
+            val dirPaths = dirs.map { it.path }
+            for (dir in dirPaths) {
                 if (dir.indexOf('\n') >= 0 || dir.indexOf('\r') >= 0) continue
                 if (launch.isNotEmpty()) launch.append('\n')
                 launch.append("testClassesDir=").append(dir)
@@ -618,8 +619,10 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
                     lines.drop(1).map { scope.codeDigest(it) }.sorted().forEach { declared.field(it) }
                 }
             }
-            val covered = (cpFiles + dirs).toHashSet()
-            val roots = dirs.map { File(it).toPath() }
+            val cpPaths = cpFiles.map { it.path }
+            val covered = cpPaths.toHashSet()
+            covered.addAll(dirPaths)
+            val roots = dirs.map { it.toPath() }
             inputFiles[i].files.asSequence().filterNot { file ->
                 file.absolutePath in covered ||
                     (file.extension == "class" && roots.any { file.toPath().startsWith(it) })
@@ -628,7 +631,7 @@ abstract class AxiomExportClasspathTask : org.gradle.api.DefaultTask() {
             if (fingerprint.isNotEmpty()) launch.append("\ndeclaredInputs=").append(fingerprint)
             val launchB64 = java.util.Base64.getEncoder()
                 .encodeToString(launch.toString().toByteArray(Charsets.UTF_8))
-            out.add("${heads[i]}\t${(cpFiles + listOfNotNull(launcher?.absolutePath)).joinToString(java.io.File.pathSeparator)}\t${tails[i]}\t$launchB64")
+            out.add("${heads[i]}\t${(cpPaths + listOfNotNull(launcher?.absolutePath)).joinToString(java.io.File.pathSeparator)}\t${tails[i]}\t$launchB64")
             if (envLines[i].isNotEmpty()) {
                 envOut.add(envLines[i])
             }
@@ -834,7 +837,7 @@ gradle.lifecycle.beforeProject {
                                     rows.add("UNSET\t$kB64")
                                 }
                             }
-                            val digest = md.digest().take(16).joinToString("") { "%02x".format(it) }
+                            val digest = java.util.HexFormat.of().formatHex(md.digest(), 0, 16)
                             val payloadB64 = enc.encodeToString(rows.joinToString("\n").toByteArray(Charsets.UTF_8))
                             "$modPath\t${t.name}\t$modDir\t$digest\t$payloadB64"
                         }
@@ -983,7 +986,7 @@ gradle.lifecycle.beforeProject {
                                 md.update(vb)
                                 md.update('\n'.code.toByte())
                             }
-                            val digest = md.digest().take(16).joinToString("") { "%02x".format(it) }
+                            val digest = java.util.HexFormat.of().formatHex(md.digest(), 0, 16)
                             put("envOverridesHash", digest)
                         }
                     } catch (e: Throwable) {

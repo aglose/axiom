@@ -74,31 +74,30 @@ class AxiomEngineCheck {
         else -> options.javaClass.name
     }
 
-    /** The engines of this task whose tests Axiom selects by class: spock, kotest, testng. */
-    fun classEngines(framework: String, classpath: Iterable<File>): List<String> = when {
-        framework == "TestNG" -> listOf("testng")
-        framework == "platform" -> classpath.flatMap { enginesOf(it) }.mapNotNull { byClass[it] }.distinct().sorted()
-        framework.startsWith("junit+") -> framework.split('+').drop(1)
-        else -> emptyList()
-    }
+    class Result(val unsupported: String? = null, val classEngines: List<String> = emptyList())
 
-    /** Why Axiom cannot select this task's tests, or null when it can or there are none. */
-    fun unsupported(framework: String, classpath: Iterable<File>, testClasses: Iterable<File>): String? {
-        if (framework == "junit4" || framework.substringBefore('+') == "junit") return null
-        if (framework == "TestNG") return coupledTestNg(classpath, testClasses)
+    // Use the same service descriptors for the support decision and class selection. Directories
+    // can be produced by tasks, so inspect them anew for each Test classpath.
+    fun inspect(framework: String, classpath: Iterable<File>, testClasses: Iterable<File>): Result {
+        if (framework == "junit4" || framework == "junit") return Result()
+        if (framework.startsWith("junit+")) return Result(classEngines = framework.split('+').drop(1))
+        if (framework == "TestNG") return Result(coupledTestNg(classpath, testClasses), listOf("testng"))
         val engines = if (framework == "platform") classpath.flatMapTo(java.util.TreeSet()) { enginesOf(it) } else emptySet()
         val others = engines - supported - byClass.keys
-        if (engines.isNotEmpty() && others.isEmpty()) return null
-        // Convention plugins configure modules that have no tests
-        if (classFiles(testClasses).none()) return null
-        if (framework != "platform") return "uses the test framework $framework"
-        if (engines.isEmpty()) return noEngine
-        if (others != setOf(suiteEngine)) return "uses the test engines ${others - suiteEngine}"
-        // A suite chooses and configures its tests itself. The engine alone, without a suite, does nothing.
-        val suites = classFiles(testClasses).any {
-            String(it.readBytes(), Charsets.ISO_8859_1).contains("org/junit/platform/suite/api/")
+        val reason = when {
+            engines.isNotEmpty() && others.isEmpty() -> null
+            // Convention plugins configure modules that have no tests
+            classFiles(testClasses).none() -> null
+            framework != "platform" -> "uses the test framework $framework"
+            engines.isEmpty() -> noEngine
+            others != setOf(suiteEngine) -> "uses the test engines ${others - suiteEngine}"
+            // A suite chooses and configures its tests itself. The engine alone, without a suite, does nothing.
+            classFiles(testClasses).any {
+                String(it.readBytes(), Charsets.ISO_8859_1).contains("org/junit/platform/suite/api/")
+            } -> "has JUnit Platform @Suite classes"
+            else -> null
         }
-        return if (suites) "has JUnit Platform @Suite classes" else null
+        return Result(reason, engines.mapNotNull { byClass[it] }.distinct().sorted())
     }
 
     private class ClassFile(val name: String, val parents: List<String>, val runs: Boolean, val strings: Set<String>,
@@ -194,8 +193,7 @@ class AxiomEngineCheck {
         roots.asSequence().flatMap { it.walkTopDown() }.filter { it.isFile && it.name.endsWith(".class") }
 
     private fun enginesOf(entry: File): List<String> = when {
-        entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines().orEmpty()
-        entry.isFile && entry.extension.equals("jar", ignoreCase = true) -> jarEngines.computeIfAbsent(entry) {
+        entry.path.endsWith(".jar", ignoreCase = true) && entry.isFile -> jarEngines.computeIfAbsent(entry) {
             try {
                 java.util.zip.ZipFile(it).use { zip ->
                     zip.getEntry(service)?.let { e -> zip.getInputStream(e).bufferedReader().readLines() }.orEmpty()
@@ -204,6 +202,7 @@ class AxiomEngineCheck {
                 emptyList() // The JVM ignores such a class path entry too
             }
         }
+        entry.isDirectory -> File(entry, service).takeIf { it.isFile }?.readLines().orEmpty()
         else -> emptyList()
     }.map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
 }
@@ -248,24 +247,6 @@ class AxiomRequestedResults(private val task: org.gradle.api.Task, patterns: Lis
  *   ["skip"]            module-scoped file without a line for this task: the task is skipped
  *   ["filter", r1, ...] run only the tests that match
  */
-abstract class AxiomSelectionSource :
-    org.gradle.api.provider.ValueSource<List<String>, AxiomSelectionSource.Params> {
-
-    interface Params : org.gradle.api.provider.ValueSourceParameters {
-        val selectionFile: org.gradle.api.provider.Property<String>
-        val projectPath: org.gradle.api.provider.Property<String>
-        val taskPath: org.gradle.api.provider.Property<String>
-    }
-
-    override fun obtain(): List<String> {
-        val file = java.io.File(parameters.selectionFile.get())
-        if (!file.isFile) return listOf("none")
-
-        // A Kotlin backtick test name may end in a space.
-        return AxiomSelectionLines().read(file.readLines(Charsets.UTF_8), parameters.projectPath.get(), parameters.taskPath.get())
-    }
-}
-
 class AxiomSelectionLines {
     fun read(allLines: List<String>, projectPath: String, taskPath: String): List<String> {
         val helpers = allLines.filter { it.startsWith("#helper\t") }.map { it.removePrefix("#helper\t") }.toSet()
@@ -349,18 +330,35 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
     @Volatile private var strict = false
     @Volatile private var requireAll = false
 
-    // One build for selection and tests: what :axiomSelect found, for this build only
-    private class Selected(val tasks: Set<String>, val lines: List<String>) {
-        // Gradle asks for a task's selection several times (inputs, onlyIf and the test action).
-        // Index by owner once per build, keeping each #helper marker with its matching request.
-        private val byOwner = lines.groupBy { it.removePrefix("#helper\t").substringBefore('\t') }
-        private val parsed = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+    // Index scoped requests by owner, keeping each #helper marker with its matching request.
+    // A plain list applies to all tasks. Mixed or malformed owners must disable filtering for
+    // everyone, so parse those files as a whole before dropping any lines.
+    private class Requests(val lines: List<String>) {
+        private val shared = if (lines.any { it.isNotBlank() && !it.startsWith('#') && it.indexOf('\t') <= 0 })
+            AxiomSelectionLines().read(lines, "", "") else null
+        private val byOwner = if (shared != null) emptyMap() else
+            lines.groupBy { it.removePrefix("#helper\t").substringBefore('\t') }
 
-        fun selection(project: String, task: String): List<String> = parsed.computeIfAbsent(task) {
-            val requests = byOwner[project].orEmpty() + byOwner[task].orEmpty()
-            AxiomSelectionLines().read(requests, project, task)
-        }
+        fun selection(project: String, task: String): List<String> = shared ?:
+            AxiomSelectionLines().read(byOwner[project].orEmpty() + byOwner[task].orEmpty(), project, task)
     }
+
+    // A file can change between tasks. Reuse its index only for identical bytes, even if the
+    // writer preserved length and timestamps. Keep trailing spaces in Kotlin backtick names.
+    private var lastFile: Pair<ByteArray, Requests>? = null
+
+    @Synchronized
+    private fun snapshot(bytes: ByteArray): Requests {
+        val last = lastFile
+        if (last != null && bytes.contentEquals(last.first)) return last.second
+        val requests = Requests(bytes.inputStream().bufferedReader(Charsets.UTF_8).readLines())
+        lastFile = bytes to requests
+        return requests
+    }
+
+    // Gradle asks for a task's selection several times (inputs, onlyIf and the test action).
+    private val parsed = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+    private class Selected(val tasks: Set<String>, val requests: Requests)
     @Volatile private var selected: Selected? = null
     @Volatile private var started = false
     private val prepared = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -371,12 +369,17 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
     /** Whether this build itself wrote the manifest's rows of these projects, after it built their classes. */
     fun isFresh(projects: Collection<String>) = started && prepared.containsAll(projects)
 
-    fun select(tasks: Set<String>, lines: List<String>) { selected = Selected(tasks, lines) }
+    fun select(tasks: Set<String>, lines: List<String>) { selected = Selected(tasks, Requests(lines)) }
 
-    /** What [AxiomSelectionSource] returns; "none", which runs every test, unless the selection covers the task. */
-    fun selection(project: String, task: String): List<String> {
+    /** "none" runs every test when the selection does not cover the task. */
+    fun selection(project: String, task: String, path: String): List<String> {
+        if (path.isNotEmpty()) return parsed.computeIfAbsent(task) {
+            val file = File(path)
+            if (file.isFile) snapshot(file.readBytes()).selection(project, task) else listOf("none")
+        }
         val known = selected
-        return if (known == null || task !in known.tasks) listOf("none") else known.selection(project, task)
+        if (known == null || task !in known.tasks) return listOf("none")
+        return parsed.computeIfAbsent(task) { known.requests.selection(project, task) }
     }
 
     fun observe(project: String, task: String, strict: Boolean, requireAll: Boolean) {
@@ -408,7 +411,7 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
             logger.warn(message)
         }
         val file = parameters.file.orNull?.let { File(it) }
-        val lines = selected?.lines ?: if (file != null && file.isFile) file.readLines() else return
+        val lines = selected?.requests?.lines ?: if (file != null && file.isFile) file.readLines() else return
         val prefix = parameters.buildPath.get()
         val included = parameters.included.get()
         val missing = mutableSetOf<String>()
@@ -443,7 +446,8 @@ class AxiomHasSelectedTests(
         if (mode == "none") return true
         val test = task as org.gradle.api.tasks.testing.Test
         val framework = scope.engines.framework(test)
-        val reason = scope.engines.unsupported(framework, test.classpath, test.testClassesDirs)
+        val inspection = scope.engines.inspect(framework, test.classpath, test.testClassesDirs)
+        val reason = inspection.unsupported
         if (reason != null && !(mode == "skip" && reason == scope.engines.noEngine)) {
             // The exporter leaves such a task out, so no selection can ask for its tests
             task.logger.warn("[axiom] ${task.path} $reason, which Axiomatic does not support. Running all of its tests.")
@@ -452,7 +456,7 @@ class AxiomHasSelectedTests(
         }
         if (mode == "skip") return false
         // Every line of a plain list applies to every task. It cannot say that a new spec is missing from it
-        if (selected.drop(1).any { it.startsWith("any\t") } && scope.engines.classEngines(framework, test.classpath).isNotEmpty()) {
+        if (inspection.classEngines.isNotEmpty() && selected.any { it.startsWith("any\t") }) {
             task.logger.warn("[axiom] ${task.path} has TestNG, Spock or Kotest tests, which need a selection made with" +
                 " 'axiomatic select --manifest ... --gradle-filter-out ...'. Running all of its tests.")
             scope.runUnfiltered(taskPath)
@@ -533,10 +537,10 @@ class AxiomApplySelection(
     }
 }
 
-/** The selection of one Test task in a build that selects and tests. Not a ValueSource: Gradle would keep its first value. */
-class AxiomSelectionOfTask(private val projectPath: String, private val taskPath: String) :
+/** The selection of one Test task. A one-build selection becomes available only after :axiomSelect. */
+class AxiomSelectionOfTask(private val projectPath: String, private val taskPath: String, private val file: String) :
     org.gradle.api.Transformer<List<String>, AxiomFilterScope> {
-    override fun transform(scope: AxiomFilterScope): List<String> = scope.selection(projectPath, taskPath)
+    override fun transform(scope: AxiomFilterScope): List<String> = scope.selection(projectPath, taskPath, file)
 }
 
 class AxiomStartSelection(
@@ -685,11 +689,7 @@ gradle.lifecycle.beforeProject {
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
         val taskPath = projectPath.removeSuffix(":") + ":" + name
         if (selects) dependsOn(":axiomSelect")
-        val selection = if (selects) buildScope.map(AxiomSelectionOfTask(projectPath, taskPath)) else providerFactory.of(AxiomSelectionSource::class.java) {
-            parameters.selectionFile.set(selectedPath)
-            parameters.projectPath.set(projectPath)
-            parameters.taskPath.set(taskPath)
-        }
+        val selection = buildScope.map(AxiomSelectionOfTask(projectPath, taskPath, selectedPath))
         // The filter itself is set when the task executes, after Gradle has fingerprinted the
         // task's inputs. This input is what makes a changed selection run the task again and
         // keeps results of another selection out of the build cache key.
