@@ -138,6 +138,40 @@ class FilterInitScriptTest {
     }
 
     @Test
+    void aFileSelectionSeesSameLengthEditsBetweenTasksAndOnCacheReuse() throws Exception {
+        Path change = Files.writeString(tmp.resolve("change.init.gradle"), """
+                gradle.beforeProject { p ->
+                    if (p.path != ':rates') return
+                    def file = new File(System.getProperty('axiom.selected.file'))
+                    p.tasks.withType(Test).configureEach { t ->
+                        if (t.name == 'test') t.mustRunAfter('extraTest')
+                        if (t.name == 'extraTest') t.doLast {
+                            def stamp = file.lastModified()
+                            file.setText(file.getText('UTF-8').replace('#total', '#other'), 'UTF-8')
+                            assert file.setLastModified(stamp)
+                        }
+                    }
+                }
+                """);
+        String extra = ":rates:extraTest\tfixture.ExtraTest#extra";
+        String first = ":rates:test\tfixture.PriceListTest#total";
+        String tasks = ":rates:extraTest :rates:test";
+        String init = "--init-script=" + change;
+        GradleRunner run = filtered(init, "--configuration-cache " + tasks, extra, first);
+        run.build();
+        assertEquals(List.of("fixture.ExtraTest#extra"), ran("rates", "extraTest"));
+        assertEquals(List.of("fixture.PriceListTest#other"), ran("rates"));
+
+        // Preserve all outputs. Mixing a plain request into a scoped file must invalidate the
+        // filtered result and disable filtering for every owner, even on configuration-cache reuse.
+        Files.writeString(tmp.resolve("selected.tsv"), extra + "\n" + first + "\nfixture.PriceListTest#other\n");
+        BuildResult mixed = run.build();
+        assertTrue(mixed.getOutput().contains("Reusing configuration cache"), mixed.getOutput());
+        assertEquals(TaskOutcome.SUCCESS, mixed.task(":rates:test").getOutcome());
+        assertTrue(ran("rates").containsAll(List.of("fixture.PriceListTest#other", "fixture.PriceListTest#total")));
+    }
+
+    @Test
     void anUnsupportedEngineRunsInFullAndIsNotExported() throws Exception {
         // Nothing can select its tests, so a selection without them must not skip them either
         BuildResult r = filtered("-Pseed", "--continue :custom:test :empty:test", ":rates\tfixture.PriceListTest#total")
