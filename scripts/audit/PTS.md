@@ -71,11 +71,14 @@ What the numbers do tell: how many tests there are, how long they take, how ofte
 
 The audit compiles and runs a separate selection before timing the arms. The fields `axiomSelected`, `axiomSelectMs`, `axiomFallback` and `why` describe that separate selection. Use each arm’s own `ran`, `missed` and `exit` to check what happened in that build. The table excludes inconclusive steps. To measure total PR time, separately time each build starting from equivalent changed sources and build outputs, including compilation.
 
+Outside `audit.py`, give every arm its own configuration cache entry. Gradle keeps one entry per list of tasks, and arms that run the same tasks with other init scripts replace each other's. Set `GRADLE_OPTS=-Dorg.gradle.configuration-cache.entries-per-key=8` for all of them, as the audit does, and name `:axiomSelect` before the test tasks of the one-build arm. Run each arm once on the unchanged project to store its entry before timing. Arms with the same tasks and scripts, such as the full run and PTS, still share an entry: after a change to the build itself, only the first of them pays for configuring.
+
 | Field | Meaning |
 |---|---|
 | `ms` | time of the arm. For Axiomatic it includes export and selection, and the full run after a fallback. Compilation is in no arm |
 | `axiom-single`, `axiom-gradle` | Each makes its own selection. `axiom-single` selects and tests in one Gradle build, as a pull request would (v0.15.0 or newer). `axiom-gradle` starts a second build for the tests. The table shows a separate row and totals for each mode |
 | `ran`, `workMs` | tests that ran, and how long those take in the full run. Compares the selections without the noise of a laptop |
+| `cacheReused` | whether Gradle took the build of this arm from its configuration cache. Compare times only between arms where this is the same. `false` for all arms if the project does not use that cache |
 | `missed` | failures of the full run that this arm did not see. PTS has a chance of missing some by design. For Axiomatic each one is a bug |
 | `incomplete` | The run timed out, ended abnormally or lacked evidence of execution. The table excludes affected comparisons from the totals |
 | `baseline.unsealed` | why tests run for every change. A test can have several reasons |

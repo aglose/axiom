@@ -75,6 +75,9 @@ class Audit:
         self.axiom = os.environ.get("AXIOM") or shutil.which("axiomatic") or "axiom"
         self.env = {**os.environ, **config.get("env", {}), "AXIOM_AUDIT_RESULTS": str(self.results),
                     "AXIOM_AUDIT_INIT": str(HERE / "results.init.gradle.kts")}
+        # Gradle keeps one configuration cache entry per list of tasks, and the arms run the same tasks with other init
+        # scripts. Each would replace the entry of the one before, so only some arms would pay for configuring the build.
+        self.env["GRADLE_OPTS"] = (self.env.get("GRADLE_OPTS", "") + " -Dorg.gradle.configuration-cache.entries-per-key=8").strip()
         self.env.setdefault("AXIOM_HOME", output(self.axiom, "path", "home"))
         self.step_id = "setup"
         self.steps = []
@@ -103,8 +106,10 @@ class Audit:
         return found[0][:300] if found else "see the log"
 
     def reused(self, name):
-        """Whether Gradle took this build from its configuration cache."""
+        """Whether Gradle took this build from its configuration cache, or None without a Gradle build."""
         log = self.work / "logs" / self.step_id / (name + ".log")
+        if name == "axiom-run" or not log.is_file():
+            return None
         return bool(re.search(r"^(Reusing configuration cache|Configuration cache entry reused)", log.read_text(errors="replace"), re.M))
 
     def git(self, *args):
@@ -202,7 +207,7 @@ class Audit:
         return self.tests("axiom-single", [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), *self.init("export"), *self.init("filter"),
                                            f"-Daxiom.select.golden={golden}", f"-Daxiom.manifest={manifest}", *target,
                                            f"-Daxiom.select.command={shutil.which(self.axiom)}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
-                                           "--continue", *self.tasks, *self.export_excludes])
+                                           "--continue", ":axiomSelect", *self.tasks, *self.export_excludes])
 
     def arm(self, name, selection):
         if name == "full":
@@ -297,7 +302,7 @@ class Audit:
             "newTestsNotSelected": texts(k for k in full["tests"] if not runs_it(k) and ARGUMENTS.sub("", f"{k[1]}#{k[2]}") not in known),
             "unattributedFailure": bool(full["exit"] and not failed),
             "arms": {name: None if run is None else {
-                "ms": run["ms"], "exit": run["exit"], "executed": len(run["tests"]), "incomplete": name in incomplete,
+                "ms": run["ms"], "exit": run["exit"], "cacheReused": self.reused(name), "executed": len(run["tests"]), "incomplete": name in incomplete,
                 "ran": sum(set(results) != {"SKIPPED"} for results in run["tests"].values()),
                 # What the tests of this arm take in the full run: the size of the selection without the noise of its own run
                 "workMs": work_ms(full, run["tests"], name == "axiom-run"),

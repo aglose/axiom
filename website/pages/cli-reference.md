@@ -499,7 +499,7 @@ Applies Axiomatic's method-level test selection natively inside Gradle `Test` ta
 The selection file is read when the tasks execute, not while the build is configured. Only its *path* is a configuration input, so a new selection written to the same path reuses the configuration cache. Two things still decide whether the cache is hit:
 
 - **The task list.** Gradle keeps one cache entry per list of requested tasks as typed, order included. A fixed list (`testDebugUnitTest`) can reuse the entry if other configuration inputs are unchanged, but Gradle then checks or builds everything every test task depends on. The tasks from `--gradle-tasks-out` (sorted) build only what the selection needs, and miss the cache whenever the set of tasks is new. Use the fixed list where compilation is warm or build-cached and the selected tasks on cold runners.
-- **The init scripts.** A different set of `-I` scripts for the same task list rewrites the entry. Keep the recording (`shadow-init`), export and filter invocations on different task lists or accept the miss when alternating.
+- **The init scripts.** A different set of `-I` scripts for the same task list rewrites the entry. Keep the recording (`shadow-init`), export and filter invocations on different task lists or accept the miss when alternating. A one-build run gets a task list of its own from [`:axiomSelect`](#select-and-test-in-one-build).
 
 The build fails if a class in the task-scoped TSV is in no `Test` task that ran for its owner, because the selection is then stale or belongs to another build. A selected test that Gradle does not report only prints a warning, since the build may disable or exclude it. So does an owner whose `Test` task is not part of this build, so CI jobs can share one selection. The filter widens parameterized names to a method pattern, and a request for a whole class includes its nested classes. Use the task-scoped TSV for multiple modules. A plain ID list applies the same requests to every invoked test task.
 
@@ -510,10 +510,12 @@ With `-Daxiom.select.golden` the script also makes the selection, so Gradle conf
 ```bash
 ./gradlew -I "$(axiomatic path export-init)" -I "$(axiomatic path filter-init)" \
   -Daxiom.select.golden="$PWD/.axiom/golden.axb" -Daxiom.manifest="$PWD/.axiom/classpaths.tsv" \
-  -Daxiom.export.tasks=test test
+  -Daxiom.export.tasks=test :axiomSelect test
 ```
 
-For a PR job that already runs a fixed subset of projects, give both the export and Gradle the same absolute task paths. For example, replace the last line above with `-Daxiom.export.tasks=:app:test,:lib:test :app:test :lib:test`. The one-build script then schedules classpath exports only for those projects. Gradle still builds their dependencies. A bare task name such as `test` can match any project, so the script keeps all projects in the export graph.
+For a PR job that already runs a fixed subset of projects, give both the export and Gradle the same absolute task paths. For example, replace the last line above with `-Daxiom.export.tasks=:app:test,:lib:test :axiomSelect :app:test :lib:test`. The one-build script then schedules classpath exports only for those projects. Gradle still builds their dependencies. A bare task name such as `test` can match any project, so the script keeps all projects in the export graph.
+
+Name `:axiomSelect` even though the `Test` tasks already depend on it. Gradle keeps one configuration cache entry per list of tasks. Without it, this build and a plain `./gradlew test` replace each other's entry, and each configures the whole project again.
 
 Every `Test` task waits for `:axiomSelect`, which runs `axiomatic select` when everything the exported `Test` tasks read is built. No build status is needed: if a compilation fails, no test task runs and the build fails.
 
