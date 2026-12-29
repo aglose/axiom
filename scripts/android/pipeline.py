@@ -329,6 +329,29 @@ def ready_apks(events, producers, apks, cache, declarations):
         marker.unlink()
 
 
+def replay_apks(path, cache, bindings, producers):
+    """Pin a trusted build's exact suite, producer and APK bytes, independent of this checkout."""
+    prior = json.loads(path.read_text(), object_pairs_hook=unique)
+    if (not isinstance(prior, dict) or prior.get("build_mode") != "gradle"
+            or type(prior.get("build_exit")) is not int or prior["build_exit"] != 0
+            or prior.get("errors") != [] or prior.get("apk_inputs") != bindings):
+        raise ValueError("replay requires a successful Gradle summary with the same suites and APK producers")
+    hashes = prior.get("apks")
+    if not isinstance(hashes, dict) or set(hashes) != {str(p) for p in producers}:
+        raise ValueError("replay APK inventory does not match the plan")
+    apks = {}
+    for source in producers:
+        key = hashes[str(source)]
+        if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key):
+            raise ValueError(f"invalid replay digest for {source}")
+        target = cache / (key + ".apk")
+        if (target.is_symlink() or not target.is_file() or not target.stat().st_size
+                or digest(target) != key):
+            raise ValueError(f"missing or corrupt replay APK for {source}")
+        apks[source] = target
+    return apks
+
+
 def run_pipeline(args, plan, producers):
     start = time.monotonic()
 
@@ -348,11 +371,26 @@ def run_pipeline(args, plan, producers):
         previous = json.loads(args.history.read_text(), object_pairs_hook=unique).get("suites", {})
     order = schedule(plan, previous)
     tasks = list(dict.fromkeys(producers.values()))
-    cmd = [args.gradle, *args.gradle_arg, "-I", HERE / "apk-ready.init.gradle.kts",
-           "-Daxiom.apk.tasks=" + ",".join(tasks), *tasks]
+    cmd = [args.gradle, *args.gradle_arg]
+    if args.shared_build_cache:
+        shared = args.shared_build_cache.resolve()
+        shared.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if "--build-cache" not in args.gradle_arg:
+            cmd.append("--build-cache")
+        cmd.append(f"-Daxiom.apk.buildCache={shared}")
+    if args.fresh_inputs:
+        # Timestamp-preserving edits can fool both the daemon VFS and persisted file hashes.
+        cmd.extend(["--no-watch-fs", "--project-cache-dir", args.out.resolve() / "gradle-project"])
+    cmd.extend(["-I", HERE / "apk-ready.init.gradle.kts", "-Daxiom.apk.tasks=" + ",".join(tasks), *tasks])
     results = {name: {} for name in plan}
     summary = {"suites": results, "errors": [], "jobs": args.jobs, "after_build": args.after_build}
+    bindings = {name: {role: [producers[s[role]], str(s[role])] for role in ("app", "test")}
+                for name, s in plan.items()}
+    summary["apk_inputs"] = bindings
     apks, active, waiting, declarations = {}, {}, set(plan), {}
+    if args.replay_apks:
+        summary.update(replay_of=str(args.replay_apks.resolve()), build_seconds=0, build_exit=None)
+        apks = replay_apks(args.replay_apks, cache, bindings, producers)
 
     def progress(name, text):
         print(f"{elapsed():.3f}s {name}: {text}", file=sys.stderr if args.loop else sys.stdout, flush=True)
@@ -369,18 +407,23 @@ def run_pipeline(args, plan, producers):
             results[name]["end"] = elapsed()
 
     with (args.out / "build.log").open("wb") as log, ThreadPoolExecutor(args.jobs) as workers:
-        build = subprocess.Popen(cmd, env=dict(os.environ, AXIOM_APK_EVENTS=str(events.resolve())),
-                                 stdout=log, stderr=subprocess.STDOUT)
+        build = None
+        if args.replay_apks:
+            progress("replay", "testing pinned APKs only, checkout changes are not built")
+        else:
+            build = subprocess.Popen(cmd, env=dict(os.environ, AXIOM_APK_EVENTS=str(events.resolve())),
+                                     stdout=log, stderr=subprocess.STDOUT)
         try:
             while True:
-                code = build.poll()
+                code = build.poll() if build else 0
                 if code is not None and "build_exit" not in summary:
                     summary["build_seconds"] = elapsed()
                     summary["build_exit"] = code
                     if code:
                         summary["errors"].append(f"Gradle exit {code}")
                         waiting.clear()
-                ready_apks(events, producers, apks, cache, declarations)
+                if build:
+                    ready_apks(events, producers, apks, cache, declarations)
                 for name, (future, listing) in list(active.items()):
                     if not future.done() or (listing is not None and not listing.done()):
                         continue
@@ -432,14 +475,14 @@ def run_pipeline(args, plan, producers):
                     break
                 time.sleep(0.05)
         finally:
-            if build.poll() is None:
+            if build and build.poll() is None:
                 build.terminate()
                 build.wait()
     summary["apks"] = {str(source): target.stem for source, target in apks.items()}
-    expected = {s: t.stem for s, t in apks.items()}
+    expected = {s: t.stem for s, t in apks.items()} if build else {}
     expected.update({t: t.stem for t in apks.values()})
     for path, key in expected.items():
-        if (not path.is_file() or digest(path) != key
+        if (not path.is_file() or (path not in declarations and path.is_symlink()) or digest(path) != key
                 or path in declarations and not is_output(path.resolve(), declarations[path])):
             summary["errors"].append(f"{path} changed after publication")
     if args.loop:
@@ -463,11 +506,25 @@ def main():
     output.add_argument("--loop", type=Path, help="reuse local caches, create a fresh run and print JSON on stdout")
     parser.add_argument("--history", type=Path, help="previous summary.json to prioritize failures and long suites")
     parser.add_argument("--apk-cache", type=Path, help="optional trusted local APK store")
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument("--shared-build-cache", type=Path, metavar="DIR",
+                       help="enable Gradle task output reuse across trusted checkouts using DIR")
+    reuse.add_argument("--replay-apks", type=Path, metavar="SUMMARY",
+                       help="--loop only: retest the pinned APKs from a successful build without building this checkout")
+    parser.add_argument("--fresh-inputs", action="store_true",
+                        help="use fresh Gradle file hashes for edits preserving timestamps, keeping build cache hits")
     parser.add_argument("--gradle", default="./gradlew")
     parser.add_argument("--gradle-arg", action="append", default=[])
     parser.add_argument("--jobs", type=int, default=1, help="maximum concurrent APKSim slots, including discovery")
     parser.add_argument("--after-build", action="store_true", help="wait for Gradle before testing")
     args = parser.parse_args()
+    if args.replay_apks and (not args.loop or args.gradle_arg or args.gradle != "./gradlew" or args.after_build
+                             or args.fresh_inputs):
+        parser.error("--replay-apks requires --loop and cannot use Gradle options or --after-build")
+    if args.fresh_inputs and any(a.split("=")[0] in ("--project-cache-dir", "--watch-fs") for a in args.gradle_arg):
+        parser.error("--fresh-inputs conflicts with --project-cache-dir and --watch-fs")
+    if args.shared_build_cache and "--no-build-cache" in args.gradle_arg:
+        parser.error("--shared-build-cache conflicts with --no-build-cache")
     args.apksim = args.apksim.resolve()
     try:
         plan, producers = load_plan(args.plan, args.jobs)
@@ -487,6 +544,8 @@ def main():
         summary = run_pipeline(args, plan, producers)
     except (OSError, ValueError) as error:
         summary = {"errors": [str(error)]}
+    summary["build_mode"] = "replay" if args.replay_apks else "gradle"
+    summary["fresh_inputs"] = args.fresh_inputs
     summary["run_dir"] = str(args.out.resolve())
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if args.loop:

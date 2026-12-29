@@ -68,12 +68,41 @@ python3 "$AXIOM_SOURCE/scripts/android/pipeline.py" suites.json \
   --gradle-arg=--parallel --gradle-arg=--build-cache --gradle-arg=--configuration-cache
 ```
 
-- Use a private loop directory per trusted workspace. It keeps verified APK snapshots, APKSim state (including translated classes and past test timings) and the last suite history for scheduling. Explicit `--apk-cache`, `APKSIM_HOME` and `--history` override these locations for the run. Each invocation still runs Gradle, discovers the inventory and runs all tests. Delete old run directories and unused APKs between runs to reclaim space.
+- Use a private loop directory per trusted workspace. It keeps verified APK snapshots, APKSim state (including translated classes and past test timings) and the last suite history for scheduling. Explicit `--apk-cache`, `APKSIM_HOME` and `--history` override these locations for the run. By default each invocation still runs Gradle, discovers the inventory and runs all tests. Only explicit APK replay skips Gradle. Delete old run directories and unused APKs between runs to reclaim space.
 - `--loop` replaces `--out`. It creates a fresh `run-*` directory and writes a JSON summary to stdout, with progress on stderr. An agent should require a zero exit code and a fresh summary. Use `run_dir` to find the logs and `suites.<name>.failed_ids` for failed cases when XML is available. A build or discovery failure can leave no failed test IDs. Never reuse an earlier verdict.
 - Choose either `class_shards` or APKSim’s `shards` per suite. Fixed shards can separate methods within one class. Class shards use the previous successful class durations when available and estimate new classes from their test counts. The longest predicted classes go first to the least loaded shard. A small suite with just one class runs in one process.
 - Each named shard gets whole classes from the current listing. The remaining shard runs everything except those names, including nested suite children and classes missing from discovery. A second listing checks whether a custom runner ignores exclusions. Such classes stay in the remaining shard. A partial class or an oversized selector leads to a single unfiltered execution. A failed listing still fails the check.
 - Find individual logs and `junit.xml.part` files under `reports/<suite>/part-*/`. The runner publishes the merged `reports/<suite>/junit.xml` only after all shards succeed and their combined results pass verification. On failure, inspect the parts and the JSON errors.
 - A test that depends on another class can behave differently under parallel execution. Keep those suites in one process. Compare the exact pass and skip sets with the reference job, then use `required_ids` to guard cases that must execute. For small suites, starting more processes can cost time.
+
+## Share main-branch outputs across local agents
+
+For source edits, run the following command on a trusted main checkout first. Use the same command in each trusted agent checkout with a **different** `LOOP_DIR` and the same `SHARED`. Keep both directories outside the checkouts. Set `SHARED` to a private directory for this app. Each agent needs its own working directory and simulator state.
+
+```sh
+python3 "$AXIOM_SOURCE/scripts/android/pipeline.py" suites.json \
+  --apksim "$APKSIM_ROOT" --loop "$LOOP_DIR" \
+  --shared-build-cache "$SHARED/gradle" --apk-cache "$SHARED/apks" \
+  --gradle-arg=--configuration-cache --gradle-arg=--offline
+```
+
+The offline flag assumes dependencies are already available. The shared build cache enables Gradle's local task output cache in the chosen directory for this invocation and disables the remote build cache. Gradle still checks declared inputs and runs changed or non-cacheable tasks, including packaging where necessary. Look for `FROM-CACHE` and `UP-TO-DATE` in `build.log`. Gradle's usual `--build-cache` can already reuse outputs in a shared Gradle user home. Use this option for an explicit location across workspaces. Keep untrusted builds out of both caches.
+
+**If an editor, sync tool or agent preserves timestamps**, add `--fresh-inputs` on each source check. Gradle can otherwise reuse a stale file hash for an edit of the same length. This gives Gradle a new project cache under each run directory and disables file-system watching. It costs configuration-cache reuse and local task history, while retaining shared build-cache hits. Keep the run directory until Gradle exits. This cannot fix a producer with undeclared inputs.
+
+### Retest an existing APK pair without Gradle
+
+For simulator changes or a rerun of the exact main-branch binaries, set `MAIN_SUMMARY` to the trusted successful Gradle run's `summary.json`. The matching APK files must be in the same snapshot store. Use a summary created by this version of the pipeline.
+
+```sh
+python3 "$AXIOM_SOURCE/scripts/android/pipeline.py" suites.json \
+  --apksim "$APKSIM_ROOT" --loop "$LOOP_DIR" \
+  --apk-cache "$SHARED/apks" --replay-apks "$MAIN_SUMMARY"
+```
+
+Replay checks suite names, APK roles, producer paths and content hashes. It repeats discovery and test execution with the current required inventory. A missing or corrupt APK, changed binding or unsuccessful source run fails the check. A replay cannot seed another replay. Only use a trusted summary and store together. Matching hashes alone cannot authenticate the publisher.
+
+**Replay ignores checkout edits.** Its summary has `build_mode: "replay"`, `build_exit: null` and `replay_of`. For a source change, require a successful process, `build_mode: "gradle"`, `build_exit: 0` and no errors. Never use replay as a PR source check.
 
 ## Reproduce the checks
 

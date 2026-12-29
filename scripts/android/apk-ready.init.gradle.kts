@@ -32,6 +32,15 @@ abstract class AxiomApkPlugin @javax.inject.Inject constructor(
     private val objects: ObjectFactory
 ) : Plugin<Gradle> {
     override fun apply(gradle: Gradle) {
+        // A shared directory holds Gradle task outputs only. Each checkout keeps its own
+        // execution history, configuration cache and output directories.
+        val cache = providers.systemProperty("axiom.apk.buildCache").orNull
+        if (cache != null) gradle.settingsEvaluated {
+            buildCache.remote?.isEnabled = false
+            buildCache.local.directory = File(cache)
+            buildCache.local.isEnabled = true
+            buildCache.local.isPush = true
+        }
         if (gradle.parent != null) return
         val tasksToWatch = providers.systemProperty("axiom.apk.tasks").orNull?.split(",")?.toSet() ?: return
         val outputs = objects.mapProperty(String::class.java, String::class.java)
