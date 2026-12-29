@@ -4,6 +4,17 @@ title: Changelog
 
 # Changelog
 
+## v0.17.0
+
+### Keep Gradle's configuration cache, and start tests while the build compiles
+
+- **One-build runs keep their configuration cache.** Name `:axiomSelect` in the command. Gradle keeps one entry per list of tasks, so a one-build run and a plain `./gradlew test` replaced each other's entry and each configured the whole project again. This also works with v0.16.0. [How to use it](cli-reference.md#select-and-test-in-one-build).
+- **Experimental: start tests before the other projects are compiled.** With `-Daxiom.select.early=true`, the tests of a project are selected and started once everything they read is built. In a generated project of ten modules with slow compilation, a change that affects every module took 15.5 to 16.0 s instead of 21.1 s, and all tests took 15.3 s. A change in the last module gained nothing. It has not been measured on a real project and is off by default.
+- **The whole build has the last word.** The selection of the whole build is still made at the end. The build fails if an early selection left out a test that it asks for.
+- **Fairer PTS comparisons.** The arms of the audit no longer replace each other's configuration cache. The report has `cacheReused` for each arm, and the table says when only one side had to configure the build.
+
+---
+
 ## v0.16.0
 
 ### Faster Gradle selection and reusable Android builds for local agents
