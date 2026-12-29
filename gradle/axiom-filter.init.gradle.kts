@@ -44,6 +44,7 @@
 // a plain `./gradlew test` replace each other's entry, and each configures the project again.
 //   -Daxiom.select.command=<path>   the axiomatic command (default: axiomatic, from the PATH)
 //   -Daxiom.select.target=<name>    --target of the baseline
+//   -Daxiom.select.early=true       start the tests of a project before the others are compiled (experimental)
 // Every Test task then waits for :axiomSelect, which waits until everything the exported Test tasks read is built.
 // The selection is handed over in memory, so an old file cannot be mistaken for it. A Test task runs all of its
 // tests when it is not in the manifest, and every Test task does when there is no valid selection: no baseline, an
@@ -360,18 +361,72 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
 
     // Gradle asks for a task's selection several times (inputs, onlyIf and the test action).
     private val parsed = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
-    private class Selected(val tasks: Set<String>, val requests: Requests)
+    private class Selected(val tasks: Set<String>, val requests: Requests) {
+        fun of(project: String, task: String) = if (task in tasks) requests.selection(project, task) else listOf("none")
+    }
     @Volatile private var selected: Selected? = null
     @Volatile private var started = false
     private val prepared = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    fun start() { started = true }
+    fun start(projects: Set<String>) { expected = projects; started = true }
     fun prepared(project: String) = prepared.add(project)
 
     /** Whether this build itself wrote the manifest's rows of these projects, after it built their classes. */
     fun isFresh(projects: Collection<String>) = started && prepared.containsAll(projects)
 
-    fun select(tasks: Set<String>, lines: List<String>) { selected = Selected(tasks, Requests(lines)) }
+    // EARLY SELECTION (-Daxiom.select.early=true). The tests of a project are selected as soon as everything they read
+    // is built, while other projects still compile. The selection of the whole build is made as always and is the
+    // authority: a task that has not started takes it, and check() compares it with what the other tasks were given.
+    @Volatile private var expected = emptySet<String>()
+    private val exportedProjects = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val early = HashMap<String, Selected>() // by project
+    private val given = HashMap<String, Pair<String, List<String>>>() // task: its project, and what it was told to run
+    private val whole = Any()
+    private var wholeProblem: String? = null
+    @Volatile private var wholeDone = false
+
+    fun exported(project: String) = exportedProjects.add(project)
+
+    /** Projects whose tests can be selected now, or null when the selection of the whole build can be made. */
+    fun ready(): Set<String>? = synchronized(early) {
+        if (wholeDone || exportedProjects.containsAll(expected)) null else exportedProjects - early.keys
+    }
+
+    fun isDecided(project: String) = wholeDone || synchronized(early) { project in early }
+
+    fun selectEarly(projects: Set<String>, tasks: Set<String>, lines: List<String>) = synchronized(early) {
+        val answer = Selected(tasks, Requests(lines))
+        for (project in projects) early.putIfAbsent(project, answer)
+    }
+
+    /** Makes the selection of the whole build once. Whoever comes second waits for it. */
+    fun selectWhole(select: () -> Pair<Set<String>, List<String>>?, problem: () -> String): String? = synchronized(whole) {
+        if (!wholeDone) {
+            val answer = select()
+            synchronized(early) {
+                if (answer != null) selected = Selected(answer.first, Requests(answer.second)) else wholeProblem = problem()
+                wholeDone = true
+            }
+        }
+        wholeProblem
+    }
+
+    /** Tasks that were told to run less than the selection of the whole build asks for. */
+    fun check(): List<String> = synchronized(early) {
+        given.filter { (task, told) ->
+            val (project, was) = told
+            if (was.first() == "none") return@filter false
+            val now = selected?.of(project, task) ?: return@filter true
+            when (now.first()) {
+                "none" -> true
+                "skip" -> false
+                else -> now.drop(1).any { request ->
+                    val (owner, cls) = request.split('\t')
+                    request !in was && "$owner\t$cls\t$cls" !in was
+                }
+            }
+        }.keys.sorted()
+    }
 
     /** "none" runs every test when the selection does not cover the task. */
     fun selection(project: String, task: String, path: String): List<String> {
@@ -379,9 +434,11 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
             val file = File(path)
             if (file.isFile) snapshot(file.readBytes()).selection(project, task) else listOf("none")
         }
-        val known = selected
-        if (known == null || task !in known.tasks) return listOf("none")
-        return parsed.computeIfAbsent(task) { known.requests.selection(project, task) }
+        return synchronized(early) {
+            given.getOrPut(task) {
+                project to ((if (wholeDone) selected else early[project])?.of(project, task) ?: listOf("none"))
+            }.second
+        }
     }
 
     fun observe(project: String, task: String, strict: Boolean, requireAll: Boolean) {
@@ -546,12 +603,13 @@ class AxiomSelectionOfTask(private val projectPath: String, private val taskPath
 }
 
 class AxiomStartSelection(
-    private val scope: org.gradle.api.provider.Provider<AxiomFilterScope>, private val files: List<String>
+    private val scope: org.gradle.api.provider.Provider<AxiomFilterScope>, private val files: List<String>,
+    private val projects: Set<String>
 ) : org.gradle.api.Action<org.gradle.api.Task> {
     override fun execute(task: org.gradle.api.Task) {
         // The export appends to the manifest
         for (file in files) java.nio.file.Files.deleteIfExists(java.nio.file.Paths.get(file))
-        scope.get().start()
+        scope.get().start(projects)
     }
 }
 
@@ -560,6 +618,15 @@ class AxiomPrepared(
 ) : org.gradle.api.Action<org.gradle.api.Task> {
     override fun execute(task: org.gradle.api.Task) { scope.get().prepared(projectPath) }
 }
+
+class AxiomExported(
+    private val scope: org.gradle.api.provider.Provider<AxiomFilterScope>, private val projectPath: String
+) : org.gradle.api.Action<org.gradle.api.Task> {
+    override fun execute(task: org.gradle.api.Task) { scope.get().exported(projectPath) }
+}
+
+/** One early selection at a time: the projects that get ready meanwhile share the next one. */
+abstract class AxiomSelectTurn : org.gradle.api.services.BuildService<org.gradle.api.services.BuildServiceParameters.None>
 
 /** Runs `axiomatic select` on what this build just compiled. Whatever goes wrong here, all tests run. */
 abstract class AxiomSelectTask : org.gradle.api.DefaultTask() {
@@ -571,51 +638,114 @@ abstract class AxiomSelectTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.Internal abstract val manifest: org.gradle.api.provider.Property<String>
     @get:org.gradle.api.tasks.Internal abstract val filterFile: org.gradle.api.provider.Property<String>
     @get:org.gradle.api.tasks.Internal abstract val idsFile: org.gradle.api.provider.Property<String>
+    /** The project to select for early. Without it, for the whole build. */
+    @get:org.gradle.api.tasks.Internal abstract val earlyProject: org.gradle.api.provider.Property<String>
     @get:javax.inject.Inject abstract val exec: org.gradle.process.ExecOperations
+
+    private class Problem(message: String) : Exception(message)
 
     @org.gradle.api.tasks.TaskAction
     fun select() {
-        val problem = try {
-            selectOrProblem()
-        } catch (e: Exception) {
-            "${e.javaClass.simpleName}: ${e.message}"
-        } ?: return
-        logger.warn("[axiom] WARNING: No selection, so all tests run: $problem")
+        val scope = scope.get()
+        if (earlyProject.isPresent) return selectEarly(scope)
+        val problem = selectWhole(scope)
+        val short = scope.check()
+        if (short.isNotEmpty()) throw GradleException("[axiom] The early selection of ${short.take(10)} left out tests" +
+            (if (problem == null) " that the selection of the whole build asks for." else ", and there is no selection of the" +
+                " whole build to check it with: $problem.") + " Run the build again without -Daxiom.select.early.")
+        if (problem != null) logger.warn("[axiom] WARNING: No selection, so all tests run: $problem")
     }
 
-    private fun selectOrProblem(): String? {
-        if (!File(golden.get()).isFile) return "there is no baseline at ${golden.get()}"
-        val rows = File(manifest.get())
-        if (!rows.isFile) return "no Test task was exported"
+    private fun selectWhole(scope: AxiomFilterScope): String? {
+        var problem = ""
+        return scope.selectWhole({
+            try {
+                run(File(manifest.get()), filterFile.get(), idsFile.get(), false)
+            } catch (e: Exception) {
+                problem = if (e is Problem) e.message!! else "${e.javaClass.simpleName}: ${e.message}"
+                null
+            }
+        }, { problem })
+    }
+
+    private fun selectEarly(scope: AxiomFilterScope) {
+        // A project that still compiles can replace a class file while it is read, and then the selection fails
+        repeat(3) {
+            if (scope.isDecided(earlyProject.get())) return
+            val projects = scope.ready()
+            if (projects == null) {
+                selectWhole(scope)
+                return
+            }
+            try {
+                val part = File(manifest.get() + ".early")
+                copyRows(File(manifest.get()), part, projects)
+                val (tasks, lines) = if (part.length() == 0L) emptySet<String>() to emptyList() else
+                    run(part, "$part.filter", "$part.selected", true)
+                scope.selectEarly(projects, tasks, lines)
+                return
+            } catch (e: Exception) {
+                logger.info("[axiom] No early selection: ${e.message}")
+            }
+        }
+        if (!scope.isDecided(earlyProject.get())) {
+            logger.warn("[axiom] WARNING: No early selection, so all tests of ${earlyProject.get()} run. See --info for the reason.")
+            scope.selectEarly(setOf(earlyProject.get()), emptySet(), emptyList())
+        }
+    }
+
+    /** Other projects still append to the manifest: only the rows of these are known to be complete. */
+    private fun copyRows(from: File, to: File, projects: Set<String>) {
+        for (suffix in listOf("", ".env")) {
+            val source = File(from.path + suffix)
+            val target = java.nio.file.Paths.get(to.path + suffix)
+            java.nio.file.Files.deleteIfExists(target)
+            if (!source.isFile && suffix.isNotEmpty()) continue
+            // The environment of a test task can hold secrets
+            try {
+                java.nio.file.Files.createFile(target, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")))
+            } catch (_: UnsupportedOperationException) {
+            }
+            val rows = if (source.isFile) source.readLines().filter { it.substringBefore('\t') in projects } else emptyList()
+            target.toFile().writeText(rows.joinToString("") { it + "\n" })
+        }
+    }
+
+    /** The exported test tasks and the lines that say what they have to run. */
+    private fun run(rows: File, filterFile: String, idsFile: String, partial: Boolean): Pair<Set<String>, List<String>> {
+        if (!File(golden.get()).isFile) throw Problem("there is no baseline at ${golden.get()}")
+        if (!rows.isFile) throw Problem("no Test task was exported")
         // Columns 1 and 2: project path and task name
         val owners = rows.readLines().filter { it.isNotEmpty() }.map { it.split('\t') }
         val projects = owners.map { it[0] }.toSet()
         val tasks = owners.map { it[0].removeSuffix(":") + ":" + it[1] }.toSet()
-        if (!scope.get().isFresh(projects)) return "axiomStartSelection or axiomPrepareTests did not run"
+        if (!scope.get().isFresh(projects)) throw Problem("axiomStartSelection or axiomPrepareTests did not run")
         val args = mutableListOf(command.get(), "select", "--repo", repo.get(), "--golden", golden.get(),
-            "--manifest", manifest.get(), "--gradle-filter-out", filterFile.get(), "--out", idsFile.get())
+            "--manifest", rows.path, "--gradle-filter-out", filterFile, "--out", idsFile)
+        for (old in listOf(filterFile, idsFile)) java.nio.file.Files.deleteIfExists(java.nio.file.Paths.get(old))
+        if (partial) args += "--partial-manifest"
         if (target.isPresent) args += listOf("--target", target.get())
         val exit = exec.exec {
             workingDir = File(repo.get())
             commandLine(args)
             isIgnoreExitValue = true
         }.exitValue
-        if (exit != 0) return "axiomatic select ended with exit code $exit"
-        val filter = File(filterFile.get())
-        val ids = File(idsFile.get())
-        if (!filter.isFile || !ids.isFile) return "axiomatic select wrote no selection"
+        if (exit != 0) throw Problem("axiomatic select ended with exit code $exit")
+        val filter = File(filterFile)
+        val ids = File(idsFile)
+        if (!filter.isFile || !ids.isFile) throw Problem("axiomatic select wrote no selection")
         val lines = filter.readLines()
         var hasRequests = false
         for (line in lines) {
             if (line.isBlank() || line.startsWith("#")) continue
             val owner = line.substringBefore('\t', "")
-            if (owner !in projects && owner !in tasks) return "the selection names no exported Test task in the line '$line'"
-            if (line.substringAfter('\t', "").isBlank()) return "the selection has an empty test ID for '$owner'"
+            if (owner !in projects && owner !in tasks) throw Problem("the selection names no exported Test task in the line '$line'")
+            if (line.substringAfter('\t', "").isBlank()) throw Problem("the selection has an empty test ID for '$owner'")
             hasRequests = true
         }
-        if (!hasRequests && ids.length() > 0) return "the selection has tests but no Test task for them"
-        scope.get().select(tasks, lines)
-        return null
+        if (!hasRequests && ids.length() > 0) throw Problem("the selection has tests but no Test task for them")
+        return tasks to lines
     }
 }
 
@@ -638,6 +768,15 @@ gradle.lifecycle.beforeProject {
         parameters.buildPath.set(prefix)
         parameters.included.set(project.gradle.includedBuilds.map { "$prefix:${it.name}" })
     }
+    // Leaving one of these tasks out with -x must run all tests, so then nothing is selected early
+    val early = selects && System.getProperty("axiom.select.early") == "true" &&
+        gradle.startParameter.excludedTaskNames.none { it.substringAfterLast(':').startsWith("a") } // Gradle also takes abbreviations
+    // Only absolute Test task paths unambiguously name their projects. For bare names, options or
+    // unknown paths keep the full graph and let the exporter interpret and validate the request.
+    val requested = (System.getProperty("axiom.export.tasks") ?: System.getenv("AXIOM_EXPORT_TASKS")).orEmpty()
+        .split(Regex("[,\\s]+")).filter { it.isNotBlank() }
+    val owners = if (requested.isNotEmpty() && requested.all { it.startsWith(':') })
+        requested.map { it.substringBeforeLast(':') }.toSet() else null
     if (selects) {
         val manifest = System.getProperty("axiom.manifest")
             ?: throw GradleException("[axiom] -Daxiom.select.golden also needs -Daxiom.manifest=<file>, a file of this build alone.")
@@ -646,37 +785,51 @@ gradle.lifecycle.beforeProject {
             throw GradleException("[axiom] -Daxiom.select.golden and -Daxiom.manifest must be absolute paths.")
         }
         if (project.path == ":") {
-            val start = tasks.register("axiomStartSelection") {
-                usesService(buildScope)
-                doLast(AxiomStartSelection(buildScope, listOf("", ".env", ".filter", ".selected").map { manifest + it }))
-            }
             // Only the paths of the other projects: isolated projects may not look any further
             val projects = project.allprojects.map { it.path.removeSuffix(":") }.toSet()
-            // Only absolute Test task paths unambiguously name their projects. For bare names, options or
-            // unknown paths keep the full graph and let the exporter interpret and validate the request.
-            val requested = (System.getProperty("axiom.export.tasks") ?: System.getenv("AXIOM_EXPORT_TASKS")).orEmpty()
-                .split(Regex("[,\\s]+")).filter { it.isNotBlank() }
-            val owners = requested.map { it.substringBeforeLast(':') }.toSet()
-            val exports = if (requested.isNotEmpty() && requested.all { it.startsWith(':') } && projects.containsAll(owners))
-                owners else projects
+            val exports = if (owners != null && projects.containsAll(owners)) owners else projects
+            val start = tasks.register("axiomStartSelection") {
+                usesService(buildScope)
+                doLast(AxiomStartSelection(buildScope, listOf("", ".env", ".filter", ".selected").map { manifest + it },
+                    exports.map { it.ifEmpty { ":" } }.toSet()))
+            }
             tasks.register("axiomSelect", AxiomSelectTask::class.java) {
                 group = "verification"
                 description = "Selects the tests that the changes since the axiomatic baseline can affect."
                 dependsOn(start)
                 dependsOn(exports.map { "$it:axiomExportClasspath" })
-                usesService(buildScope)
-                scope.set(buildScope)
-                command.set(System.getProperty("axiom.select.command") ?: "axiomatic")
-                repo.set(project.rootDir.path)
-                this.golden.set(golden)
-                System.getProperty("axiom.select.target")?.let { target.set(it) }
-                this.manifest.set(manifest)
-                filterFile.set("$manifest.filter")
-                idsFile.set("$manifest.selected")
             }
         }
+        if (early) {
+            val turn = gradle.sharedServices.registerIfAbsent("axiomSelectTurn", AxiomSelectTurn::class.java) {
+                maxParallelUsages.set(1)
+            }
+            tasks.register("axiomSelectEarly", AxiomSelectTask::class.java) {
+                description = "Selects the tests of this project while other projects may still compile."
+                dependsOn("axiomExportClasspath")
+                finalizedBy(":axiomSelect")
+                usesService(turn)
+                earlyProject.set(projectPath)
+            }
+        }
+        val rootDir = project.rootDir.path
+        tasks.withType(AxiomSelectTask::class.java).configureEach {
+            usesService(buildScope)
+            scope.set(buildScope)
+            command.set(System.getProperty("axiom.select.command") ?: "axiomatic")
+            repo.set(rootDir)
+            this.golden.set(golden)
+            System.getProperty("axiom.select.target")?.let { target.set(it) }
+            this.manifest.set(manifest)
+            filterFile.set("$manifest.filter")
+            idsFile.set("$manifest.selected")
+        }
         tasks.configureEach {
-            if (name == "axiomExportClasspath") dependsOn(":axiomStartSelection")
+            if (name == "axiomExportClasspath") {
+                dependsOn(":axiomStartSelection")
+                usesService(buildScope)
+                doLast(AxiomExported(buildScope, projectPath))
+            }
             if (name == "axiomPrepareTests") {
                 usesService(buildScope)
                 doLast(AxiomPrepared(buildScope, projectPath))
@@ -690,7 +843,8 @@ gradle.lifecycle.beforeProject {
 
     tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
         val taskPath = projectPath.removeSuffix(":") + ":" + name
-        if (selects) dependsOn(":axiomSelect")
+        // A project that exports nothing of its own waits like before: its tests are not selected
+        if (selects) dependsOn(if (early && (owners == null || projectPath.removeSuffix(":") in owners)) "axiomSelectEarly" else ":axiomSelect")
         val selection = buildScope.map(AxiomSelectionOfTask(projectPath, taskPath, selectedPath))
         // The filter itself is set when the task executes, after Gradle has fingerprinted the
         // task's inputs. This input is what makes a changed selection run the task again and

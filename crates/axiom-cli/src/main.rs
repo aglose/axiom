@@ -8,7 +8,7 @@ use std::time::Instant;
 mod phase;
 
 /// Version printed by `axiom --version`; the Homebrew formula's test checks it.
-const VERSION: &str = "0.16.0";
+const VERSION: &str = "0.17.0";
 
 /// Init scripts `axiom path <name>` can locate, with the file each one names.
 const INIT_SCRIPTS: [(&str, &str); 5] = [
@@ -84,9 +84,9 @@ fn main() {
 
 /// A flag that only the JVM `select --repo ...` understands, if `args` has one.
 fn jvm_only_select_flag(args: &[String]) -> Option<&'static str> {
-    const JVM_ONLY: [&str; 11] = [
+    const JVM_ONLY: [&str; 12] = [
         "--build-status", "--manifest", "--heavy-out", "--out", "--gradle-filter-out", "--gradle-tasks-out", "--target",
-        "--profile", "--profile-out", "--durations-out", "--reasons-out",
+        "--profile", "--profile-out", "--durations-out", "--reasons-out", "--partial-manifest",
     ];
     JVM_ONLY.iter().copied().find(|flag| {
         args.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")))
