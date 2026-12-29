@@ -39,7 +39,9 @@
 // Gradle build compiles, selects and tests, so nothing has to be configured or checked twice:
 //   ./gradlew -I "$(axiomatic path export-init)" -I "$(axiomatic path filter-init)" \
 //     -Daxiom.select.golden=/path/to/golden.axb -Daxiom.manifest=/path/to/classpaths.tsv \
-//     -Daxiom.export.tasks=test test
+//     -Daxiom.export.tasks=test :axiomSelect test
+// Name :axiomSelect too. Gradle keeps one configuration cache entry per list of tasks, so without it this build and
+// a plain `./gradlew test` replace each other's entry, and each configures the project again.
 //   -Daxiom.select.command=<path>   the axiomatic command (default: axiomatic, from the PATH)
 //   -Daxiom.select.target=<name>    --target of the baseline
 // Every Test task then waits for :axiomSelect, which waits until everything the exported Test tasks read is built.

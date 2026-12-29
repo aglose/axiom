@@ -314,6 +314,22 @@ class FilterInitScriptTest {
         assertTrue(gradle(args).buildAndFail().getOutput().contains("names no enabled Gradle Test task: [:gone:test]"));
     }
 
+    /** Gradle keeps one entry per list of tasks, and rewrites it when the init scripts differ. */
+    @Test
+    void namingAxiomSelectKeepsTheConfigurationCacheOfPlainRuns() throws Exception {
+        Files.writeString(tmp.resolve("golden.axb"), "");
+        List<String> plain = List.of("-Dorg.gradle.unsafe.isolated-projects=true", "test", ":rates:extraTest");
+        List<String> one = new ArrayList<>(selected(0, ":rates\tfixture.PriceListTest#total").getArguments());
+        one.add(one.indexOf("test"), ":axiomSelect");
+        gradle(plain).build();
+        gradle(one).build();
+        for (int i = 0; i < 2; i++) for (List<String> args : List.of(plain, one)) {
+            String output = gradle(args).build().getOutput();
+            assertTrue(output.contains("Reusing configuration cache"), output);
+        }
+        assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
+    }
+
     // ---- fixture ---------------------------------------------------------------------------
 
     /** One build that selects and tests. A script stands in for {@code axiomatic}: it answers with these lines. */

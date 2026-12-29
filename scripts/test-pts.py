@@ -42,6 +42,12 @@ for invalid_arm in ({**arm, "exit": 124}, {**arm, "exit": -9}, {**arm, "incomple
     summary = comparison(invalid_arm)
     assert "inconclusive" in summary and "Faster" not in summary, summary
 
+# A run that configures the build is slower for a reason that has nothing to do with its selection
+uneven = {"full": arm, "axiom-single": {**arm, "cacheReused": False}, SECRET: {**arm, "cacheReused": True}}
+assert "axiom-single also configured the build" in comparison(arm, arms=uneven)
+uneven["axiom-single"]["cacheReused"] = True
+assert "configured" not in comparison(arm, arms=uneven)
+
 modes = {"full": arm, "axiom-single": {**arm, "exit": 124}, "axiom-gradle": arm, SECRET: arm}
 summary = comparison(arm, arms=modes, result="inconclusive")
 assert "axiom-single inconclusive" in " ".join(summary.split()) and "axiom-gradle 1, PTS 1" in summary, summary

@@ -20,7 +20,7 @@ KINDS = ("source", "resource", "test", "build", "mixed", "control", "rebuild")
 CONTROLS = KINDS[-2:]
 KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "baseline", "tests", "failing", "fullMs", "captureMs", "usable", "steps", "change", "kind", "result",
         "testsKept", "files", "newFailures", "flaky", "compileMs", "axiomSelected", "axiomAlways", "axiomSelectMs", "axiomExportMs", "compileReused", "exportReused", "axiomFallback", "axiomNotSelected", "why",
-        "arms", "ptsClasses", "incomplete", "ms", "ran", "workMs", "missed", "exit", "selectedBecause", "launchDiffers", "tasks", "invalidated", "onlyByTask", "alsoOther",
+        "arms", "ptsClasses", "incomplete", "ms", "ran", "workMs", "missed", "exit", "cacheReused", "selectedBecause", "launchDiffers", "tasks", "invalidated", "onlyByTask", "alsoOther",
         "blocker", "changes", "unsealed", "entries", "addedClasses", "removedClasses")
 RESULTS = ("inconclusive", "missed", "failures caught", "no new failure", "does not compile", "does not apply")
 ARMS = ("full", "axiom-single", "axiom-gradle", "axiom-run", "pts")
@@ -236,6 +236,8 @@ def share(report, plan_files, classes, why=lambda step: {}, always=None):
             row["arms"][label] = {"ms": count(arm["ms"]), "ran": count(arm["ran"]), "workMs": count(arm["workMs"]), "missed": len(arm["missed"]), "exit": count(arm["exit"])}
             if arm.get("incomplete") or arm["exit"] not in (0, 1):
                 row["arms"][label]["incomplete"] = True
+            if arm.get("cacheReused") is not None:
+                row["arms"][label]["cacheReused"] = arm["cacheReused"] is True
             if label == "pts":
                 row["ptsClasses"] = classes(step["id"], name)
     shared = {"format": 1, "axiomatic": version(report.get("axiom"), r"axiom(?:atic)? "), "gradle": version(report.get("gradle"), "Gradle "), "java": version(report.get("java"), r'(?:java|openjdk) version "'),
@@ -311,6 +313,8 @@ def table(shared):
             fallback = row["axiomFallback"] and name != "axiom-single"
             print(f"{prefix}{name:<14}{row['newFailures']:>5}{arms['full']['ms'] / 1000:>9.1f}{axiom['ms'] / 1000:>9.1f}{pts['ms'] / 1000:>9.1f}"
                   f"{axiom['ran']:>11}{pts['ran']:>9}{axiom['missed']:>10}/{pts['missed']}{'' if active else '  PTS not confirmed'}{'  fallback' if fallback else ''}")
+            if axiom.get("cacheReused") != pts.get("cacheReused"):
+                print(f"       {name if pts.get('cacheReused') else 'pts'} also configured the build, the other took it from the configuration cache. The times do not compare.")
             if active and row["kind"] not in CONTROLS:
                 total = kinds.setdefault((row["kind"], name), [0, 0, 0, 0, 0])
                 for i, n in enumerate((1, axiom["ms"] < pts["ms"], axiom["workMs"] < pts["workMs"], axiom["missed"], pts["missed"])):
