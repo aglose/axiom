@@ -350,7 +350,17 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
     @Volatile private var requireAll = false
 
     // One build for selection and tests: what :axiomSelect found, for this build only
-    private class Selected(val tasks: Set<String>, val lines: List<String>)
+    private class Selected(val tasks: Set<String>, val lines: List<String>) {
+        // Gradle asks for a task's selection several times (inputs, onlyIf and the test action).
+        // Index by owner once per build, keeping each #helper marker with its matching request.
+        private val byOwner = lines.groupBy { it.removePrefix("#helper\t").substringBefore('\t') }
+        private val parsed = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+        fun selection(project: String, task: String): List<String> = parsed.computeIfAbsent(task) {
+            val requests = byOwner[project].orEmpty() + byOwner[task].orEmpty()
+            AxiomSelectionLines().read(requests, project, task)
+        }
+    }
     @Volatile private var selected: Selected? = null
     @Volatile private var started = false
     private val prepared = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -366,7 +376,7 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
     /** What [AxiomSelectionSource] returns; "none", which runs every test, unless the selection covers the task. */
     fun selection(project: String, task: String): List<String> {
         val known = selected
-        return if (known == null || task !in known.tasks) listOf("none") else AxiomSelectionLines().read(known.lines, project, task)
+        return if (known == null || task !in known.tasks) listOf("none") else known.selection(project, task)
     }
 
     fun observe(project: String, task: String, strict: Boolean, requireAll: Boolean) {
@@ -589,10 +599,15 @@ abstract class AxiomSelectTask : org.gradle.api.DefaultTask() {
         val ids = File(idsFile.get())
         if (!filter.isFile || !ids.isFile) return "axiomatic select wrote no selection"
         val lines = filter.readLines()
-        val requests = lines.filter { it.isNotBlank() && !it.startsWith("#") }
-        val stray = requests.firstOrNull { it.substringBefore('\t', "") !in projects + tasks }
-        if (stray != null) return "the selection names no exported Test task in the line '$stray'"
-        if (requests.isEmpty() && ids.length() > 0) return "the selection has tests but no Test task for them"
+        var hasRequests = false
+        for (line in lines) {
+            if (line.isBlank() || line.startsWith("#")) continue
+            val owner = line.substringBefore('\t', "")
+            if (owner !in projects && owner !in tasks) return "the selection names no exported Test task in the line '$line'"
+            if (line.substringAfter('\t', "").isBlank()) return "the selection has an empty test ID for '$owner'"
+            hasRequests = true
+        }
+        if (!hasRequests && ids.length() > 0) return "the selection has tests but no Test task for them"
         scope.get().select(tasks, lines)
         return null
     }
@@ -630,12 +645,19 @@ gradle.lifecycle.beforeProject {
                 doLast(AxiomStartSelection(buildScope, listOf("", ".env", ".filter", ".selected").map { manifest + it }))
             }
             // Only the paths of the other projects: isolated projects may not look any further
-            val exports = project.allprojects.map { it.path.removeSuffix(":") + ":axiomExportClasspath" }
+            val projects = project.allprojects.map { it.path.removeSuffix(":") }.toSet()
+            // Only absolute Test task paths unambiguously name their projects. For bare names, options or
+            // unknown paths keep the full graph and let the exporter interpret and validate the request.
+            val requested = (System.getProperty("axiom.export.tasks") ?: System.getenv("AXIOM_EXPORT_TASKS")).orEmpty()
+                .split(Regex("[,\\s]+")).filter { it.isNotBlank() }
+            val owners = requested.map { it.substringBeforeLast(':') }.toSet()
+            val exports = if (requested.isNotEmpty() && requested.all { it.startsWith(':') } && projects.containsAll(owners))
+                owners else projects
             tasks.register("axiomSelect", AxiomSelectTask::class.java) {
                 group = "verification"
                 description = "Selects the tests that the changes since the axiomatic baseline can affect."
                 dependsOn(start)
-                dependsOn(exports)
+                dependsOn(exports.map { "$it:axiomExportClasspath" })
                 usesService(buildScope)
                 scope.set(buildScope)
                 command.set(System.getProperty("axiom.select.command") ?: "axiomatic")
@@ -671,7 +693,11 @@ gradle.lifecycle.beforeProject {
         // The filter itself is set when the task executes, after Gradle has fingerprinted the
         // task's inputs. This input is what makes a changed selection run the task again and
         // keeps results of another selection out of the build cache key.
-        inputs.property("axiom.selection", selection)
+        // A non-strict result cannot satisfy a strict run. Keep this in the same input so the exporter
+        // excludes both from the fingerprint of what tests read, including with older export scripts.
+        inputs.property("axiom.selection", selection.zip(strict.orElse("false")) { requests, flag ->
+            if (flag == "true") listOf("strict") + requests else requests
+        })
         usesService(buildScope)
         onlyIf("the axiom selection has tests for this task",
             AxiomHasSelectedTests(buildScope, projectPath, taskPath, selection, strict, requireAll))

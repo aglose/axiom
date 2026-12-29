@@ -19,6 +19,7 @@ from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 ARGUMENTS = re.compile(r"\([^()]*\)(\[\d+\])*$")
+AXIOM_ARMS = ("axiom-run", "axiom-gradle", "axiom-single")
 CLASS_RESULTS = {"classMethod", "initializationError", "executionError"}
 # Reasons of `axiomatic select --verbose` that hold for every change, whatever it is
 ALWAYS = re.compile(r"UNSEALED|PREVIOUSLY_FAILED|EMPTY_WITNESS")
@@ -177,7 +178,7 @@ class Audit:
                                      f"-Daxiom.buildStatus={status}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
                                      *self.export_tasks, *self.export_excludes])
         if rc:
-            return {"ms": ms, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
+            return {"ms": ms, "incomplete": rc < 0 or rc >= 124, "fallback": "export: " + self.log_line("export", "went wrong|ERROR|Axiom(?:atic)? cannot")}
         self.steps[-1]["launchDiffers"] = launch_differences(self.work / "baseline/classpaths.tsv", manifest)
         rc, spent = self.run("select", [self.axiom, "select", "--verbose", "--repo", ".", *self.target, "--golden", str(self.work / "baseline/golden.axb"),
                                         "--manifest", str(manifest), "--build-status", str(status), "--out", str(selected),
@@ -185,7 +186,7 @@ class Audit:
         self.steps[-1].update(exportMs=ms, compileReused=self.reused("compile"), exportReused=self.reused("export"))
         ms += spent
         if rc:
-            return {"ms": ms, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}
+            return {"ms": ms, "incomplete": rc < 0 or rc >= 124, "fallback": f"select exit {rc}: " + self.log_line("select", "ERROR|Exception")}
         rows = [line.split("\t") for line in manifest.read_text().splitlines()]
         # Tests that every change selects say nothing about how well this change was traced
         reasons = re.findall(r"^  -> RUN (.*)  \[(.*)\]$", (self.work / "logs" / self.step_id / "select.log").read_text(errors="replace"), re.M)
@@ -217,12 +218,13 @@ class Audit:
                 arm = self.tests(name, [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), *self.init("filter"),
                                         f"-Daxiom.selected.file={self.work / 'filter.tsv'}", "--continue", *self.tasks])
             else:
-                outcome = self.work / "outcome.tsv"
+                outcome = self.work / "logs" / self.step_id / "outcome.tsv"
+                outcome.unlink(missing_ok=True)
                 rc, ms = self.run(name, [self.axiom, "run", "--manifest", str(self.work / "classpaths.tsv"), "--tests",
                                          f"@{self.work / 'selected.txt'}", "--golden", str(self.work / "baseline/golden.axb"),
                                          "--reconcile-out", str(outcome), *self.args.run_args.split()])
-                rows = [line.split("\t") for line in outcome.read_text().splitlines()[1:]] if outcome.exists() else []
-                arm = {"exit": rc, "ms": ms, "tests": {("", *names(r[0])): [r[1].upper()] for r in rows}}
+                tests, incomplete = native_results(outcome, len(selection["ids"]))
+                arm = {"exit": rc, "ms": ms, "tests": tests, "incomplete": incomplete}
             arm["ms"] += selection["ms"]
             return arm
         return self.tests(name, self.args.third[1], AXIOM_AUDIT_BASE=self.base["revision"], AXIOM_AUDIT_REVISION=self.git("rev-parse", "HEAD"))
@@ -250,22 +252,43 @@ class Audit:
 
         failed = failing(full["tests"])
         new = failed - self.base["failing"]
-        flaky = {k for k in new if "SUCCESS" in full["tests"][k] and len(full["tests"][k]) > 1 and "[" not in k[2]}
+        flaky = {k for k in new if full["tests"][k][-1] == "SUCCESS" and "[" not in k[2]}
         missed = {k for k in new if not runs_it(k)}
-        axiom = runs.get("axiom-run") or runs.get("axiom-gradle") or runs.get("axiom-single")
-        # Axiomatic ran it and saw no failure: as bad as not running it
-        passed_there = set() if axiom is None else {k for k in new - missed if axiom_passed(k, axiom["tests"])}
-        doubt = (missed | passed_there) - flaky
+        # A selection is a prediction. Each arm must independently reproduce the failure.
+        absent = {name: step_missed(new, run["tests"], name == "axiom-run")
+                  for name, run in runs.items() if run is not None}
+        axiom_runs = {name: runs[name] for name in AXIOM_ARMS if name in absent}
+        missed_failures = missed.union(*(absent[name] for name in axiom_runs))
+        passed_there = {k for name, run in axiom_runs.items() for k in absent[name] - missed
+                        if axiom_passed(k, run["tests"], name == "axiom-run")}
+        doubt = missed_failures - flaky
         if doubt:
-            again = failing(self.full("rerun", sorted({k[0] for k in doubt}))["tests"])
-            flaky |= doubt - again
+            rerun = self.full("rerun", sorted({k[0] for k in doubt}))
+            # Missing, skipped or interrupted on the rerun is no evidence of a flaky test.
+            if not incomplete_run(rerun):
+                again = rerun["tests"]
+                flaky |= {k for k in doubt - failing(again) if "SUCCESS" in again.get(k, [])}
+        missed_failures -= flaky
+        # A successful empty selection is legal. An empty reference run proves nothing.
+        incomplete = {name for name, run in runs.items() if run is not None and incomplete_run(run)}
+        if selection.get("incomplete"):
+            step["selectionIncomplete"] = True
+            incomplete.update(name for name, run in runs.items() if run is None)
+        if not any(set(results) - {"SKIPPED"} for results in full["tests"].values()):
+            incomplete.add("full")
         # `axiomatic run` starts its own JVMs, so a test can fail there that Gradle passes
-        only_axiom = set() if axiom is None else {(c, n) for _, c, n in failing(axiom["tests"])} - {
+        only_axiom = {(c, n) for run in axiom_runs.values() for _, c, n in failing(run["tests"])} - {
             (c, name) for _, c, n in failed | self.base["failing"] for name in (n, ARGUMENTS.sub("", n))}
         only_axiom = {k for k in only_axiom if not any(c == k[0] and n in CLASS_RESULTS for _, c, n in failed)}
         known = {ARGUMENTS.sub("", f"{c}#{n}") for _, c, n in self.base["tests"]}
+        verdict = "failures caught" if new - flaky else "no new failure"
+        if incomplete.intersection(("full", *AXIOM_ARMS)):
+            verdict = "inconclusive"
+        if missed_failures:
+            verdict = "missed"
         step.update({
-            "result": "missed" if missed - flaky else "failures caught" if new - flaky else "no new failure",
+            "result": verdict,
+            "missedFailures": texts(missed_failures),
             "tests": len(full["tests"]), "selected": len(ids), "fallback": selection["fallback"], "selectMs": selection["ms"],
             "selectedAlways": len(selection.get("always", [])), "selectedPassing": sum(1 for k in full["tests"] if k not in failed and chosen.covers(k[1], k[2])),
             "newFailures": texts(new), "alwaysSelectedFailures": texts(k for k in new if always.covers(k[1], k[2])),
@@ -274,12 +297,12 @@ class Audit:
             "newTestsNotSelected": texts(k for k in full["tests"] if not runs_it(k) and ARGUMENTS.sub("", f"{k[1]}#{k[2]}") not in known),
             "unattributedFailure": bool(full["exit"] and not failed),
             "arms": {name: None if run is None else {
-                "ms": run["ms"], "exit": run["exit"], "executed": len(run["tests"]),
+                "ms": run["ms"], "exit": run["exit"], "executed": len(run["tests"]), "incomplete": name in incomplete,
                 "ran": sum(set(results) != {"SKIPPED"} for results in run["tests"].values()),
                 # What the tests of this arm take in the full run: the size of the selection without the noise of its own run
-                "workMs": work_ms(full, run["tests"]),
+                "workMs": work_ms(full, run["tests"], name == "axiom-run"),
                 # The third command is judged like Axiomatic: what the full run saw fail and it did not
-                "missed": step_missed(new - flaky, run["tests"]),
+                "missed": texts(absent[name] - flaky),
             } for name, run in runs.items()},
         })
         self.last_full = full
@@ -290,7 +313,7 @@ class Audit:
         (self.work / "raw" / f"{step['id']}.json").write_text(json.dumps({**step, "raw": raw}, indent=1))
         (self.work / "report.json").write_text(json.dumps({**self.about, "steps": self.steps}, indent=1))
         arms = "  ".join(f"{n} {a['ms'] / 1000:.0f} s" if a else f"{n} fallback" for n, a in step.get("arms", {}).items())
-        print(f"{step['id']:<28} {step['result']:<16} failed {len(step.get('newFailures', []))}, missed {len(step.get('missed', []))}, "
+        print(f"{step['id']:<28} {step['result']:<16} failed {len(step.get('newFailures', []))}, missed {len(step.get('missedFailures', []))}, "
               f"selected {step.get('selected', '-')} ({step.get('selectedAlways', '-')} always)/{step.get('tests', '-')}, "
               f"failed only under Axiomatic {len(step.get('failedOnlyUnderAxiom', []))}  {arms}", flush=True)
 
@@ -377,9 +400,12 @@ def reverse_patch(repo, commit, keep_tests):
                           cwd=repo, check=True, stdout=subprocess.PIPE).stdout
 
 
-def work_ms(full, tests):
-    ran = {(cls, ARGUMENTS.sub("", name)) for (_, cls, name), results in tests.items() if set(results) != {"SKIPPED"}}
-    return sum(ms for (_, cls, name), ms in full.get("times", {}).items() if (cls, ARGUMENTS.sub("", name)) in ran)
+def work_ms(full, tests, native=False):
+    # Gradle reports the same task and invocation in both runs. Only the native runner aggregates by method.
+    def identity(task, cls, name):
+        return (cls, ARGUMENTS.sub("", name)) if native else (task, cls, name)
+    ran = {identity(*key) for key, results in tests.items() if set(results) != {"SKIPPED"}}
+    return sum(ms for key, ms in full.get("times", {}).items() if identity(*key) in ran)
 
 
 def launch_differences(before, after):
@@ -400,20 +426,57 @@ def launch_differences(before, after):
     return sorted({key for task in old.keys() & new.keys() for key in old[task].keys() | new[task].keys() if old[task].get(key) != new[task].get(key)})
 
 
+def native_results(path, expected):
+    """Reconciliation also marks a worker crash as failed. Keep the original TSV in this step's logs."""
+    rows = path.read_text().splitlines()[1:] if path.exists() else []
+    tests, incomplete = {}, len(rows) != expected
+    for line in rows:
+        fields = line.split("\t")
+        if len(fields) != 5 or not fields[3].isdigit():
+            incomplete = True
+            continue
+        test_id, outcome, _, invocations, detail = fields
+        # A removed method needs no extra execution if the runner already ran every remaining method by name.
+        if outcome == "covered_by_class" and int(invocations) == 0:
+            continue
+        if outcome in ("duplicate", "filtered_out", "other_lane"):
+            continue
+        # An aggregate across tasks can have positive invocations from one task and a dead worker in another.
+        if outcome == "failed" and detail and not detail.startswith("ran "):
+            incomplete = True
+            continue
+        if outcome not in ("passed", "failed", "skipped", "aborted", "covered_by_class") or (
+                outcome != "skipped" and int(invocations) == 0):
+            incomplete = True
+            continue
+        tests.setdefault(("", *names(test_id)), []).append(outcome.upper())
+    return tests, incomplete
+
+
+def incomplete_run(run):
+    return (run.get("incomplete", False) or run["exit"] not in (0, 1)
+            or (run["exit"] == 1 and not failing(run["tests"])))
+
+
 def failing(tests):
     return {key for key, results in tests.items() if {"FAILURE", "FAILED"} & set(results)}
 
 
-def axiom_passed(key, tests):
-    result = [r for (_, cls, name), r in tests.items() if cls == key[1] and name in (key[2], ARGUMENTS.sub("", key[2]))]
-    return bool(result) and not any({"FAILED", "FAILURE"} & set(r) for r in result)
+def axiom_passed(key, tests, native):
+    if not native:
+        return "SUCCESS" in tests.get(key, [])
+    _, cls, name = key
+    return any("PASSED" in tests.get(("", cls, n), []) for n in (name, ARGUMENTS.sub("", name)))
 
 
-def step_missed(failures, tests):
-    ran = {(cls, name) for _, cls, name in failing(tests)}
-    classes = {cls for cls, _ in ran}
-    return texts(k for k in failures if (k[1], k[2]) not in ran and (k[1], ARGUMENTS.sub("", k[2])) not in ran
-                 and not (k[2] in CLASS_RESULTS and k[1] in classes))
+def step_missed(failures, tests, native=False):
+    ran = failing(tests)
+    if not native:
+        return failures - ran
+    # The native runner has no per-task result and can report a whole class as individual methods.
+    classes = {cls for _, cls, _ in ran}
+    return {k for k in failures if ("", k[1], k[2]) not in ran and ("", k[1], ARGUMENTS.sub("", k[2])) not in ran
+            and not (k[2] in CLASS_RESULTS and k[1] in classes)}
 
 
 def texts(keys):
@@ -442,18 +505,20 @@ def main():
     parser.add_argument("--gradle-args", default="")
     parser.add_argument("--run-args", default="")
     args = parser.parse_args()
-    if not {"full"} <= set(args.arms) <= {"full", "axiom-run", "axiom-gradle", "axiom-single"} or args.changes == args.commits:
+    if not {"full"} <= set(args.arms) <= {"full", *AXIOM_ARMS} or args.changes == args.commits:
         parser.error("choose --changes or --commits, and arms from full (required), axiom-run, axiom-gradle and axiom-single")
     if args.third:
+        if args.third[0] in ("full", *AXIOM_ARMS):
+            parser.error("choose a different name for the third arm")
         args.arms.append(args.third[0])
     audit = Audit(json.loads(Path(args.config).read_text()), args)
     audit.start()
     audit.changes() if args.changes else audit.commits()
     (audit.work / "report.json").write_text(json.dumps({**audit.about, "steps": audit.steps}, indent=1))
-    missed = sum(len(s.get("missed", [])) + len(s.get("passedUnderAxiom", [])) for s in audit.steps)
+    missed = sum(len(s.get("missedFailures", [])) for s in audit.steps)
     print(f"{len(audit.steps)} steps, {sum(bool(s.get('newFailures')) for s in audit.steps)} with new failures, "
           f"{missed} missed failure(s). {audit.work / 'report.json'}")
-    return 2 if missed else 0
+    return 2 if missed else int(any(s["result"] == "inconclusive" for s in audit.steps))
 
 
 if __name__ == "__main__":

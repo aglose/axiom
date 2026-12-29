@@ -2,6 +2,7 @@ package dev.axiom;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -91,7 +92,8 @@ class FilterInitScriptTest {
             ":rates\tfixture.AssumedTest#assumed", // assumption in @BeforeClass
         };
         // :empty calls useJUnitPlatform() without an engine or a test
-        BuildResult r = filtered("-Dorg.gradle.unsafe.isolated-projects=true", ":rates:test :empty:test", lines).build();
+        GradleRunner normal = filtered("-Dorg.gradle.unsafe.isolated-projects=true", ":rates:test :empty:test", lines);
+        BuildResult r = normal.build();
         assertEquals(List.of("fixture.PriceListTest#total", "fixture.RateTableTest#inherited", "fixture.RateTableTest#total",
                 "fixture.RowsParameterizedTest#adds[0]", "fixture.RowsParameterizedTest#adds[1]"), ran("rates"));
         String warning = r.getOutput().lines().filter(l -> l.contains("Gradle did not report")).findFirst().orElseThrow();
@@ -100,8 +102,10 @@ class FilterInitScriptTest {
         }
         assertFalse(warning.contains("total") || warning.contains("inherited") || warning.contains("adds"), warning);
 
-        BuildResult strict = filtered("-Dorg.gradle.unsafe.isolated-projects=true", "-Daxiom.filter.strict=true :rates:test :empty:test", lines)
-                .buildAndFail();
+        // Preserve the reports and the selection. Only strictness changes between these builds.
+        List<String> args = new ArrayList<>(normal.getArguments());
+        args.add("-Daxiom.filter.strict=true");
+        BuildResult strict = gradle(args).buildAndFail();
         assertTrue(strict.getOutput().contains("Gradle did not report"), strict.getOutput());
         assertTrue(strict.getOutput().contains("Reusing configuration cache"), strict.getOutput());
     }
@@ -213,6 +217,67 @@ class FilterInitScriptTest {
         } finally {
             Files.deleteIfExists(late);
         }
+    }
+
+    @Test
+    void mixedOwnersKeepTheirRequestsAndAnIncompleteRowRunsEverything() throws Exception {
+        Files.writeString(tmp.resolve("golden.axb"), "");
+        GradleRunner normal = selected(0, ":rates\tfixture.PriceListTest#total",
+                ":rates:test\tfixture.RowsParameterizedTest#adds[1]",
+                "#helper\t:rates:test\tfixture.MissingHost",
+                ":rates:test\tfixture.MissingHost");
+        BuildResult mixed = normal.build();
+        assertEquals(List.of("fixture.PriceListTest#total", "fixture.RowsParameterizedTest#adds[0]",
+                "fixture.RowsParameterizedTest#adds[1]"), ran("rates"));
+        assertFalse(mixed.getOutput().contains("Gradle did not report"), mixed.getOutput());
+
+        // Strictness changes how the filter checks results, not the inputs recorded for the test JVM.
+        Path manifest = tmp.resolve("one/classpaths.tsv");
+        var before = new TreeSet<>(Files.readAllLines(manifest));
+        List<String> args = new ArrayList<>(normal.getArguments());
+        args.add("-Daxiom.filter.strict=true");
+        BuildResult strict = gradle(args).build();
+        assertEquals(TaskOutcome.SUCCESS, strict.task(":rates:test").getOutcome());
+        assertEquals(before, new TreeSet<>(Files.readAllLines(manifest)));
+
+        // A truncated row for a different owner cannot justify filtering :rates:test.
+        BuildResult broken = selected(0, ":rates:test\tfixture.PriceListTest#total", ":empty:test\t").build();
+        assertTrue(broken.getOutput().contains("all tests run"), broken.getOutput());
+        assertTrue(ran("rates").contains("fixture.PriceListTest#other"));
+    }
+
+    @Test
+    void onlyProjectsNamedByAbsoluteTaskPathsNeedToExport() throws Exception {
+        Files.writeString(tmp.resolve("golden.axb"), "");
+        List<String> args = new ArrayList<>(selected(0, ":rates\tfixture.PriceListTest#total").getArguments());
+        args.removeIf(a -> a.startsWith("-Daxiom.export.tasks="));
+        args.add("-Daxiom.export.tasks=:rates:test,:empty:test");
+        BuildResult scoped = gradle(args).build();
+        assertNull(scoped.task(":axiomExportClasspath"));
+        assertNull(scoped.task(":custom:axiomPrepareTests"));
+        assertNull(scoped.task(":custom:axiomExportClasspath"));
+        assertEquals(List.of(":empty test", ":rates test"), rows(tmp.resolve("one/classpaths.tsv")));
+        assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
+        assertEquals(List.of("fixture.ExtraTest#extra"), ran("rates", "extraTest"));
+
+        BuildResult reused = gradle(args).build();
+        assertTrue(reused.getOutput().contains("Reusing configuration cache"), reused.getOutput());
+        assertNull(reused.task(":custom:axiomExportClasspath"));
+
+        // A task outside the manifest must still run in full, even when the selection is empty.
+        Files.writeString(tmp.resolve("answer.tsv"), "");
+        args.add("-Pseed");
+        BuildResult seeded = gradle(args).buildAndFail();
+        assertEquals(TaskOutcome.FAILED, seeded.task(":custom:test").getOutcome());
+
+        // A bare name can match any project. Unknown paths must still reach the exporter's validation.
+        args.remove("-Pseed");
+        args.remove("-Daxiom.export.tasks=:rates:test,:empty:test");
+        args.add("-Daxiom.export.tasks=:rates:test,test");
+        assertEquals(TaskOutcome.SUCCESS, gradle(args).build().task(":custom:axiomExportClasspath").getOutcome());
+        args.remove("-Daxiom.export.tasks=:rates:test,test");
+        args.add("-Daxiom.export.tasks=:gone:test");
+        assertTrue(gradle(args).buildAndFail().getOutput().contains("names no enabled Gradle Test task: [:gone:test]"));
     }
 
     // ---- fixture ---------------------------------------------------------------------------
