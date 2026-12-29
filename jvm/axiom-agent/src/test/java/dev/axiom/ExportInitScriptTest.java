@@ -214,6 +214,9 @@ class ExportInitScriptTest {
             assertEquals(List.of(instrumented.toString()), launch(row, "testClassesDir"), mode);
             assertEquals(List.of(project.resolve("instrumented").toRealPath().toString()), launch(row, "workingDir"), mode);
             assertEquals(1, launch(row, "testFramework").size(), mode);
+            Path release = Path.of(launch(row, "javaExecutable").get(0)).getParent().getParent().resolve("release");
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(release));
+            assertEquals(List.of(java.util.HexFormat.of().formatHex(hash, 0, 16)), launch(row, "javaRelease"), mode);
 
             String[] plain = rows.get(":plain|test");
             assertEquals(List.of(project.resolve("plain/build/classes/java/test").toRealPath().toString()),
@@ -280,6 +283,43 @@ class ExportInitScriptTest {
                         launchers.toString());
             }
         }
+    }
+
+    @Test
+    void platformEnginesReflectTheCurrentClasspathOnCacheReuse(@TempDir Path temp) throws Exception {
+        Path project = temp.resolve("project");
+        write(project.resolve("settings.gradle"), "rootProject.name = 'fixture'\n");
+        write(project.resolve("build.gradle"), """
+                plugins { id 'java' }
+                test {
+                    useJUnitPlatform()
+                    classpath += files('engines.jar', 'providers.JAR')
+                }
+                """);
+        write(project.resolve("src/test/java/fixture/app/ThingTest.java"), TEST_CLASS);
+        String service = "META-INF/services/org.junit.platform.engine.TestEngine";
+        // A directory can have a .jar suffix. The same engine can occur in both entries.
+        Path descriptor = project.resolve("engines.jar").resolve(service);
+        String spock = "org.spockframework.runtime.SpockEngine";
+        String kotest = "io.kotest.runner.junit.platform.KotestJunitPlatformTestEngine";
+        write(descriptor, spock + " # duplicate\n" + kotest + "\n");
+        try (var jar = new java.util.jar.JarOutputStream(Files.newOutputStream(project.resolve("providers.JAR")))) {
+            jar.putNextEntry(new java.util.jar.JarEntry(service));
+            jar.write(spock.getBytes(StandardCharsets.UTF_8));
+        }
+        Path manifest = temp.resolve("engines.tsv");
+        String[] args = {"--configuration-cache", "-Daxiom.export.tasks=:test"};
+        export(project, manifest, args).build();
+        assertEquals(List.of("kotest", "spock"), launch(rows(manifest).get(":|test"), "classEngine"));
+
+        write(descriptor, "# only the jar supplies an engine now\n");
+        BuildResult reused = export(project, manifest, args).build();
+        assertTrue(reused.getOutput().contains("Reusing configuration cache"), reused.getOutput());
+        assertEquals(List.of("spock"), launch(rows(manifest).get(":|test"), "classEngine"));
+
+        write(descriptor, "fixture.UnknownEngine\n");
+        BuildResult refused = export(project, manifest, args).buildAndFail();
+        assertTrue(refused.getOutput().contains("uses the test engines [fixture.UnknownEngine]"), refused.getOutput());
     }
 
     @Test
