@@ -22,13 +22,19 @@ cat > .local/axiom-v9.9.8/bin/axiom <<'STUB'
 case "$1" in
   --version) echo "axiom ${STUB_VERSION:-9.9.8}" ;;
   path) echo "$2" ;;
-  phase) exit 1 ;;
+  phase)
+    case "${STUB_PHASE:-}" in
+      report) [[ "$*" == 'phase report --log /dev/stdin' ]] && grep -qx 'phase=probe' ;;
+      fallback) [[ "$*" == 'phase --name probe --log /dev/null -- true' ]] ;;
+      *) exit 1 ;;
+    esac ;;
   merge-check)
     [[ "$*" == *"--trusted-batch batch --main-commit abc --repo-id org/repo --suite unit"* ]] || exit 1
     echo "${MERGE_RESULT:-[axiom-mq] MERGE_VERIFIED 1 PRs | MUST_RUN=0}"
     if [[ "$*" == *"--manifest $PWD/manifest --reused-out "* ]]; then echo "${PROVEN:-selected}" > "${@: -1}"; fi
     ;;
   test-tasks)
+    echo test-tasks >> "$RUNNER_TEMP/log"
     [[ -z "${NO_TASKS:-}" ]] || exit 1
     echo unitTest ;;
   stage1)
@@ -77,6 +83,12 @@ chmod +x .local/axiom-v9.9.8/bin/axiom gradle
 export ACTION_RELEASE=v9.9.8
 if STUB_VERSION=9.9.9 bash install; then exit 1; fi
 bash install
+grep -qx 'has-phase=false' output
+for probe in report fallback; do
+  : > output
+  STUB_PHASE=$probe bash install
+  grep -qx 'has-phase=true' output
+done
 rm path
 # An omitted version, and one of an older minor release, give the CLI this action was released with
 AXIOM_VERSION='' bash install
@@ -178,6 +190,11 @@ IN_FULL_SUITE=true FULL_RC=7 run 7 full
 run 0 scoped
 grep -q ':lib:axiomExportClasspath' log
 grep -q -- '-Daxiom.export.tasks=:lib:test' log
+# An unqualified task makes verified reuse impossible, even alongside qualified ones.
+IN_TEST_TASKS=':lib:test test' run 0 normal
+if grep -qx stage1 log; then exit 1; fi
+grep -q testClasses log
+scope ':lib:test test'
 PLAN=generated run 0 normal
 grep -q testClasses log
 PLAN=error run 0 normal
@@ -193,6 +210,11 @@ IN_TEST_TASKS='allTests --continue' BAD_SCOPE=allTests run 0 normal
 scope ':lib:test'
 IN_TEST_TASKS='' run 0 normal
 scope unitTest
+grep -qx test-tasks log
+# gradle_export honors an explicit system property without consulting the baseline.
+IN_TEST_TASKS='' IN_GRADLE_ARGS='--offline -Daxiom.export.tasks=:lib:test' run 0 normal
+if grep -qx test-tasks log; then exit 1; fi
+grep -q -- '--offline -Daxiom.export.tasks=:lib:test testClasses' log
 IN_TEST_TASKS='' BAD_SCOPE=unitTest run 0 normal
 says "::warning::'unitTest' does not name Gradle Test tasks"
 [[ $(grep -c testClasses log) == 2 && $(grep -c axiom.export.tasks log) == 1 ]]

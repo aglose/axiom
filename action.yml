@@ -362,8 +362,10 @@ runs:
           echo "filter-init=$("$AXIOM" path filter-init)"
           # Releases before v0.3.4 do not know this name; pr mode reports that itself.
           echo "build-status-init=$("$AXIOM" path build-status-init 2>/dev/null || true)"
-          # Releases without `axiom phase` answer "Unknown command" and exit 1.
-          if "$AXIOM" phase --name probe --log /dev/null -- true >/dev/null 2>&1; then
+          # A report on one synthetic row probes phase support without sampling every process.
+          # Fall back to the original probe if the runner cannot reopen standard input.
+          if "$AXIOM" phase report --log /dev/stdin <<< 'phase=probe' >/dev/null 2>&1 ||
+             "$AXIOM" phase --name probe --log /dev/null -- true >/dev/null 2>&1; then
             echo "has-phase=true"
           else
             echo "has-phase=false"
@@ -679,6 +681,14 @@ runs:
                 if [[ "$name" == "$IN_BASELINE_NAME" ]]; then IN_SCOPED_PREP=true; fi
               done
             fi
+            # valid_plan rejects any unqualified task. Avoid starting stage1 and copying
+            # the baseline manifest when we already know we need full preparation.
+            if [[ "$IN_SCOPED_PREP" == true ]]; then
+              split_words "${IN_TEST_TASKS//,/ }"
+              for task in "${WORDS[@]+"${WORDS[@]}"}"; do
+                if [[ "$task" != :* ]]; then IN_SCOPED_PREP=false; break; fi
+              done
+            fi
             if [[ "$IN_SCOPED_PREP" == true && "$IN_EXPORT_MANIFEST" == true &&
                   -s "$IN_STAGE1_GRAPH" && ( -z "$IN_STAGE1_DIFF" || -s "$IN_STAGE1_DIFF" ) &&
                   ( -n "$IN_STAGE1_BASE" || -n "$IN_STAGE1_DIFF" ) ]]; then
@@ -729,7 +739,9 @@ runs:
               EXPORT_SCOPE=$(export_scope "$IN_TEST_TASKS")
               if [[ "$USE_SCOPED" == true ]]; then
                 EXPORT_SCOPE=$SCOPED_EXPORT
-              elif [[ -z "$EXPORT_SCOPE" && -z "${AXIOM_EXPORT_TASKS:-}" ]]; then
+              elif [[ -z "$EXPORT_SCOPE" && -z "${AXIOM_EXPORT_TASKS:-}" &&
+                      "$IN_GRADLE_ARGS" != *-Daxiom.export.tasks=* ]]; then
+                # gradle_export ignores this scope when gradle-args already sets the property.
                 # Only the baseline's suite: another one, such as integration tests, has no witness to select by
                 EXPORT_SCOPE=$(axiom test-tasks --golden "$GOLDEN" | paste -sd, -) || EXPORT_SCOPE=''
                 echo "[axiom-action] test-tasks is not set. Test tasks in the baseline: ${EXPORT_SCOPE:-unknown}"
