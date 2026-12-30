@@ -4,6 +4,16 @@ title: Changelog
 
 # Changelog
 
+## v0.18.1
+
+### A pull request comparison that breaks says why
+
+- **`scripts/audit/pr.py` names the step that broke.** When a build failed before the comparison started, `share.json` said only `setup-failed`. It now has the step, the exit code and the likely causes, in fixed words. Gradle's own message is shown in the terminal and stays on the machine.
+- **Android projects need less setup.** The builds run in a clone, which has no `local.properties`. The script now copies that file from your checkout if Git ignores it, and takes the Android SDK from it if `ANDROID_HOME` is not set.
+- **Recording and selection are the same as in v0.18.0.** Only the comparison script changed.
+
+---
+
 ## v0.18.0
 
 ### Tests that list class files are no longer skipped

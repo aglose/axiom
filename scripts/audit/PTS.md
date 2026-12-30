@@ -78,6 +78,8 @@ python3 $AX/scripts/audit/pr.py plan.json --work "$OUT/pr" --only change-001,cha
 
 It clones the project, records a baseline and builds the unchanged project once per tool. It stops there if Axiomatic or PTS did not select, so a wrong command costs minutes and not a night. Then it builds every change once per tool, in changing order, and restores the sources, build outputs and configuration cache before each build. Without `--only` it takes all changes of the plan. `$OUT/pr/share.json` has the result and is checked like the one of `pts.py share`: only that file may leave the machine. Exit 0 means that nothing went wrong, 1 that `problems` in the file says what did, 2 that Axiomatic missed a failure.
 
+If a build breaks before the comparison starts, `stopped` says in which `step`, with fixed words for the likely `causes`. The terminal shows Gradle's own message. That one stays on the machine. The builds run in a clone, which has only what Git has: the script adds the `local.properties` of the checkout in the plan if Git ignores that file, and takes the SDK from it if `ANDROID_HOME` is not set.
+
 | Field | Meaning |
 |---|---|
 | `ms` | time of the whole build, compilation included. `compileMs` of the change is a build that only compiles: no tool can be faster |
