@@ -11,7 +11,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -142,5 +145,59 @@ class NarrowingSoundnessOracleTest {
             assertTrue(detail.narrowingStatus().contains("shadowing"), diagnostic);
             assertEquals(before.keySet(), selection.toRun(), diagnostic);
         }
+    }
+
+    @Test
+    void whoeverListsTheClassesSeesAnAddedLambda(@TempDir Path root) throws Exception {
+        var fixture = new SharedJarFixture(root);
+        fixture.install(BASE);
+        Files.createDirectories(fixture.repo.resolve("core/src/main"));
+        try (var in = getClass().getResourceAsStream("ListingTest.java")) {
+            fixture.addConsumer("app", "ListingTest", new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        }
+        Map<String, Object> inputs = Map.of("jar", fixture.coreJar, "module", fixture.repo.resolve("core"));
+        var before = fixture.snapshot(inputs);
+        fixture.install(LAMBDA);
+
+        var after = fixture.replay(inputs);
+        var selection = fixture.select();
+        var missed = new TreeSet<String>();
+        for (String id : before.keySet()) {
+            if (id.endsWith("#pure") || id.endsWith("#walkSources")) continue;
+            assertNotEquals(before.get(id), after.get(id), id);
+            if (!selection.toRun().contains(id)) missed.add(id);
+        }
+        assertEquals(Set.of(), missed);
+        assertEquals(Set.of("demo.ListingTest#pure", "demo.ListingTest#walkSources"), selection.toSkip(),
+                () -> "" + selection.taskChanges());
+    }
+
+    // The library's own walk: Kotlin's File.walk and JUnit's scan ask for one directory at a time
+    @Test
+    void aListingOfBuildOutputsIsRemembered(@TempDir Path repo) throws Exception {
+        for (String dir : List.of("core/build/classes", "core/src/main", "core/.gradle", "tool/.gradle")) {
+            Files.createDirectories(repo.resolve(dir));
+        }
+        Files.createDirectories(repo.resolve("maven/target/classes"));
+        Files.writeString(repo.resolve("maven/pom.xml"), "<project/>");
+        var index = new DynamicAtoms.RepoIndex(repo.toRealPath());
+        for (String own : List.of("own", "")) {
+            assertEquals(List.of("TREE:core", "DIR:build"), listing(index, "TREE", "core", own));
+            assertEquals(List.of("TREE:.", "DIR:build"), listing(index, "TREE", ".", own));
+            assertEquals(List.of("TREE:maven", "DIR:build"), listing(index, "TREE", "maven", own));
+            assertEquals(List.of("TREE:core/src"), listing(index, "TREE", "core/src", own));
+            assertEquals(List.of("TREE:tool"), listing(index, "TREE", "tool", own)); // no outputs, only state of Gradle
+            assertEquals(List.of("DIR:core"), listing(index, "DIR", "core", own));
+        }
+        assertEquals(List.of("DIR:build"), listing(index, "DIR", "core/build/classes", ""));
+        assertEquals(List.of("DIR:build"), listing(index, "TREE", "maven/target", ""));
+        assertEquals(List.of(), listing(index, "DIR", "core/build/classes", "temp"));
+    }
+
+    private static List<String> listing(DynamicAtoms.RepoIndex index, String kind, String dir, String about) {
+        var target = index.repo().resolve(dir).normalize().toString();
+        var resolution = DynamicAtoms.resolve(new DynamicAtoms.Lookup(kind, target, about, "Test#t"), index);
+        assertNull(resolution.unsealedReason());
+        return resolution.atoms();
     }
 }

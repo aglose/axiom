@@ -97,6 +97,7 @@ final class SharedJarFixture {
             Files.write(file, e.getValue());
         }
         entries.put(MANIFEST, manifest(1));
+        entries.put("demo/", new byte[0]); // as Gradle does: without it nothing finds the package in the JAR
         return entries;
     }
 
@@ -104,9 +105,12 @@ final class SharedJarFixture {
         Path dir = repo.resolve(module);
         Path tests = dir.resolve("build/classes/java/test");
         Path sourceFile = Files.writeString(root.resolve(name + ".java"), source);
-        var junit = org.junit.Test.class.getProtectionDomain().getCodeSource().getLocation();
+        var libraries = new ArrayList<>(List.of(coreJar.toString()));
+        for (var type : List.of(org.junit.Test.class, org.junit.platform.commons.support.ReflectionSupport.class, kotlin.Unit.class)) {
+            libraries.add(Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toString());
+        }
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
-                "-proc:none", "-classpath", coreJar + File.pathSeparator + Path.of(junit.toURI()),
+                "-proc:none", "-classpath", String.join(File.pathSeparator, libraries),
                 "-d", tests.toString(), sourceFile.toString()));
         var cp = new ArrayList<>(List.of(tests, coreJar));
         cp.addAll(List.of(dependencies));

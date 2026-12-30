@@ -6,10 +6,18 @@ title: Changelog
 
 ## Unreleased
 
+### Tests that list class files are no longer skipped
+
+- **Fixed: a test that lists classes could be skipped when a dependency gained or lost a class.** When the only change to the list of classes in a project's jar is a Kotlin lambda, coroutine or private file class, Axiomatic does not run every test of the tasks that use the jar. It also left out tests that had seen the class without naming it: `Files.walk` from above `build/`, Kotlin's `File.walk`, and calls that were not recorded at all, namely Java's `ModuleFinder`, `ModuleReader`, `JavaFileManager.list` and `java.beans.Expression`, Kotlin's `URL.readBytes` on a jar, and JUnit's `ReflectionSupport` when it lists classes or calls such a method. Tests that walk past build outputs now run when the list of classes changes. Tests that list or read classes through one of the other calls run for every change, as they already did for `JarFile`. Record a new baseline to get the fix. On json-path and three modules of resilience4j, the number of tests that always run and the recording time stayed the same.
+
 ### Start large test tasks sooner
 
 - **One filter pattern per class.** When no known test of a class is left out, Gradle gets one pattern for the class instead of one per test. Gradle compares every test with every pattern, so this matters in large modules. In a generated project of eight modules, one with 3,000 tests, a one-build run that selected all 4,750 tests took 1.93 s instead of 2.53 s (median of seven alternating pairs). With 1,000 selected tests in a module, about 0.1 s is saved.
 - **Tip: name the slowest `Test` task first.** In the same project with slower tests, `:axiomSelect :m7:test test` took 5.3 s instead of 6.1 s. [Select and test in one build](cli-reference.md#select-and-test-in-one-build).
+
+### Compare whole pull request builds with one command
+
+- **`scripts/audit/pr.py`** times complete builds with every test, with Develocity PTS and with Axiomatic, each from the same sources, build outputs and configuration cache. It also says why Axiomatic selected each test, when each part of the build ran and how far the tools agree. The file it writes holds only numbers and fixed words. [How to use it](https://github.com/aglose/axiomatic/blob/main/scripts/audit/PTS.md#whole-pull-request-builds).
 
 ### Remove the experimental early start
 

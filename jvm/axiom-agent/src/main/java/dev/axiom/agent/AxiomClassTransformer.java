@@ -317,6 +317,9 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             case "invoke" -> {
                 if ("java/lang/reflect/Method".equals(owner)) return true;
             }
+            case "invokeMethod" -> {
+                if (isJUnitReflection(owner)) return true;
+            }
             case "newInstance" -> {
                 if ("java/lang/reflect/Constructor".equals(owner)) return true;
             }
@@ -581,7 +584,8 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                 || (isClassLoaderStaticCandidate
                                         && isClassLoaderType(owner, loader, className, superName));
                         int archiveArity = isInstanceCall ? archiveMethodArity(mName, mDesc) : -1;
-                        int jarUrlKind = (opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKESPECIAL)
+                        int jarUrlKind = (opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKESPECIAL
+                                        || "kotlin/io/TextStreamsKt".equals(owner))
                                 ? archiveUrlCallKind(owner, mName, mDesc, loader, className, superName) : -1;
                         if ("java/lang/Class".equals(owner) && "forName".equals(mName)) {
                             if ("(Ljava/lang/String;)Ljava/lang/Class;".equals(mDesc)) {
@@ -613,8 +617,12 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                                         || "bind".equals(mName))) {
                             taint("REFLECTION_METHOD_HANDLE:" + owner + "#" + mName + ":" + site);
                         } else if ("java/lang/reflect/Method".equals(owner)
-                                && "invoke".equals(mName)
-                                && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(mDesc)) {
+                                        && "invoke".equals(mName)
+                                        && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(mDesc)
+                                || isJUnitReflection(owner)
+                                        && "invokeMethod".equals(mName)
+                                        && ("(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)"
+                                                + "Ljava/lang/Object;").equals(mDesc)) {
                             // Stack: ..., method, target, args (all category-1). Copy (method, target)
                             // without introducing locals or altering @CallerSensitive dispatch.
                             mv.visitInsn(Opcodes.DUP2_X1); // target, args, method, target, args
@@ -1157,8 +1165,26 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         return "io/github/classgraph/ClassGraph".equals(owner);
     }
 
+    /** JUnit's helpers for extensions, which are not instrumented. */
+    private static boolean isJUnitReflection(String owner) {
+        return "org/junit/platform/commons/support/ReflectionSupport".equals(owner)
+                || "org/junit/platform/commons/util/ReflectionUtils".equals(owner);
+    }
+
     private static boolean isDirectArchiveLookupCall(String owner, String mName) {
         if (isClassGraph(owner)) return true;
+        // Lists the classes of a package, a module or a directory
+        if (isJUnitReflection(owner)) {
+            return mName.startsWith("findAllClassesIn") || mName.startsWith("findAllResourcesIn")
+                    || mName.startsWith("streamAllClassesIn") || mName.startsWith("streamAllResourcesIn");
+        }
+        if ("java/lang/module/ModuleFinder".equals(owner)) return "of".equals(mName);
+        if ("java/lang/module/ModuleReader".equals(owner)) return !"close".equals(mName);
+        if ("javax/tools/JavaFileManager".equals(owner) || "javax/tools/StandardJavaFileManager".equals(owner)) {
+            return "list".equals(mName);
+        }
+        // Call any method by name
+        if ("java/beans/Expression".equals(owner) || "java/beans/Statement".equals(owner)) return "<init>".equals(mName);
         if ("java/util/jar/JarFile".equals(owner) || "java/util/zip/ZipFile".equals(owner)) {
             return "entries".equals(mName)
                     || "stream".equals(mName)
@@ -1214,6 +1240,10 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                         : "([Ljava/lang/Class;)Ljava/lang/Object;".equals(mDesc) ? 1 : -1;
                 default -> -1;
             };
+        }
+        // `url.readBytes()`, also inlined from `url.readText()`: the standard library opens the stream
+        if ("kotlin/io/TextStreamsKt".equals(owner)) {
+            return "readBytes".equals(mName) && "(Ljava/net/URL;)[B".equals(mDesc) ? 0 : -1;
         }
         int connKind = switch (mName) {
             case "connect" -> "()V".equals(mDesc) ? 0 : -1;
@@ -1306,6 +1336,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
             return true;
         }
         if ("java/lang/reflect/Method".equals(owner) && "invoke".equals(mName)) return true;
+        if (isJUnitReflection(owner) && "invokeMethod".equals(mName)) return true;
         if ("java/lang/reflect/Constructor".equals(owner) && "newInstance".equals(mName)) return true;
         if ("<init>".equals(mName)
                 && ("java/io/RandomAccessFile".equals(owner)

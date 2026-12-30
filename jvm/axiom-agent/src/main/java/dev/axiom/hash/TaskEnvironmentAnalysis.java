@@ -1229,7 +1229,7 @@ public final class TaskEnvironmentAnalysis {
                     String status = "narrowed (" + String.join(", ", narrowedKinds) + "; "
                             + (inventoryChanges.size() - removedCount) + " added class(es)"
                             + (removedCount == 0 ? "" : ", " + removedCount + " removed class(es)") + ")"
-                            + (retained.isEmpty() ? "" : "; retaining witnesses with ServiceLoader or colliding resource lookups")
+                            + (retained.isEmpty() ? "" : "; retaining witnesses with ServiceLoader or colliding resource lookups, or a listing of build outputs")
                             + (taskResChanged ? "; TASK_RES: still invalidates Robolectric witnesses" : "");
                     details.put(taskAtomKey, new TaskChangeDetail(taskAtomKey, true, status, changes));
                 }
@@ -1522,7 +1522,8 @@ public final class TaskEnvironmentAnalysis {
         static LookupIndex buildFromIndexed(AxiomBinaryStore.IndexedStore store) {
             int[] svcRange = store.prefixRange(DynamicAtoms.SVC_PREFIX);
             int[] resRange = store.prefixRange(DynamicAtoms.RES_PREFIX);
-            boolean anyHashed = false;
+            int[] outputs = store.prefixRange(DynamicAtoms.OUTPUT_LISTING);
+            boolean anyHashed = outputs[0] < outputs[1];
             for (int a = svcRange[0]; a < svcRange[1]; a++) {
                 if (!store.atomHashes[a].isEmpty()) { anyHashed = true; break; }
             }
@@ -1551,7 +1552,7 @@ public final class TaskEnvironmentAnalysis {
             Map<String, Set<String>> byTask = new HashMap<>();
             Set<String> attributed = new HashSet<>();
             Set<String> unassigned = new HashSet<>();
-            int[][] ranges = {svcRange, resRange};
+            int[][] ranges = {svcRange, resRange, outputs};
             for (int[] r : ranges) {
                 for (int a = r[0]; a < r[1]; a++) {
                     String atom = store.atomKeys[a];
@@ -1596,7 +1597,8 @@ public final class TaskEnvironmentAnalysis {
                 for (List<String> atoms : witnesses) {
                     List<String> tasks = null;
                     for (String atom : atoms) {
-                        if (!atom.startsWith(DynamicAtoms.SVC_PREFIX) && !atom.startsWith(DynamicAtoms.RES_PREFIX)) continue;
+                        if (!atom.startsWith(DynamicAtoms.SVC_PREFIX) && !atom.startsWith(DynamicAtoms.RES_PREFIX)
+                                && !atom.equals(DynamicAtoms.OUTPUT_LISTING)) continue;
                         if (tasks == null) tasks = atoms.stream().filter(TaskEnvironments::isTaskAtom).toList();
                         if (tasks.isEmpty()) unassigned.add(atom);
                         for (String task : tasks) {
@@ -1621,7 +1623,7 @@ public final class TaskEnvironmentAnalysis {
         Set<String> affectedKeys(String task, List<String> classes) {
             Set<String> affected = new HashSet<>();
             for (String key : byTask.getOrDefault(task, Set.of())) {
-                if (key.startsWith(DynamicAtoms.SVC_PREFIX)) {
+                if (key.startsWith(DynamicAtoms.SVC_PREFIX) || key.startsWith(DynamicAtoms.OUTPUT_LISTING)) {
                     affected.add(key);
                     continue;
                 }
