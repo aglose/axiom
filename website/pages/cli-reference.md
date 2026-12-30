@@ -523,8 +523,11 @@ Every `Test` task waits for `:axiomSelect`, which runs `axiomatic select` when e
 - **An old selection is never used.** It is handed over in memory. The files next to the manifest are only there to read.
 - **Name the same tasks twice.** `-Daxiom.export.tasks` takes the `Test` tasks to select for, and the build waits until all of them are compiled before the first test starts. If a `Test` task reads what another `Test` task writes, Gradle reports a circular dependency: use separate builds there.
 - **Give each build its own manifest path.** Both paths must be absolute.
+- **Name the slowest `Test` task first.** Gradle starts tasks roughly in the order you name them. With `:axiomSelect :app:test test`, a long `:app:test` does not start last while the other cores have nothing left to do. The tasks must not depend on running in another order. Always use the same order, because each one has its own configuration cache entry.
 
 JUnit reports a `@Nested` test that a class inherits under the class that declares it, so Gradle only finds it when the inheriting test classes pass the filter too. The task-scoped TSV lists those classes on lines that start with `#helper`. They are never expected as results, also not with `-Daxiom.filter.strict=true`. Gradle may run other tests of such a class as well. A plain ID list has no such lines, so inherited `@Nested` tests need the TSV.
+
+The TSV also marks each class of which no known test is left out, on a line that starts with `#whole`. Such a class gets one filter pattern instead of one per test, because Gradle compares every test with every pattern. The results of its tests are still expected one by one.
 
 Gradle retains its test listeners, XML and HTML reports and configured JaCoCo agent. Reports and coverage reflect **only the selected run**. Use separate output directories or clean stale results before aggregating. A skipped task can leave old reports on disk. Use an unfiltered build to measure full-suite coverage.
 

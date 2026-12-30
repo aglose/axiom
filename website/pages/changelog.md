@@ -6,6 +6,11 @@ title: Changelog
 
 ## Unreleased
 
+### Start large test tasks sooner
+
+- **One filter pattern per class.** When no known test of a class is left out, Gradle gets one pattern for the class instead of one per test. Gradle compares every test with every pattern, so this matters in large modules. In a generated project of eight modules, one with 3,000 tests, a one-build run that selected all 4,750 tests took 1.93 s instead of 2.53 s (median of seven alternating pairs). With 1,000 selected tests in a module, about 0.1 s is saved.
+- **Tip: name the slowest `Test` task first.** In the same project with slower tests, `:axiomSelect :m7:test test` took 5.3 s instead of 6.1 s. [Select and test in one build](cli-reference.md#select-and-test-in-one-build).
+
 ### Remove the experimental early start
 
 - **`-Daxiom.select.early` is gone.** On a real build of 17 modules it was slower than the default for every change measured, 24% in total. A command that still sets the property selects once, when everything is compiled, like without it.

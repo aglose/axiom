@@ -106,6 +106,29 @@ class V032RegressionTest {
         assertEquals(1, filter.testTasks());
     }
 
+    @Test
+    void aClassIsMarkedWholeOnlyWhenNoTestOfItIsLeftOut(@TempDir Path temp) throws Exception {
+        Map<String, AxiomRunner.ClassLocation> index =
+                AxiomRunner.indexTestClasses(AxiomRunner.readManifest(fixtureManifest(temp)));
+        Set<String> toRun = new TreeSet<>(List.of(PARAMS + "#plain", PARAMS + "#adds(1, 2, 3) [0]"));
+        String marker = "#whole\t:fixture\t" + PARAMS;
+        for (var skipped : Map.of(
+                "com.elsewhere.UnknownTest#anything", true,
+                PARAMS + "#adds(2, 3, 5) [1]", false,
+                PARAMS + "$Rounding#half", false,
+                "[engine:junit-jupiter]/[class:" + PARAMS + "]/[method:other()]", false).entrySet()) {
+            var lines = AxiomMain.buildGradleFilter(new AxiomMain.SelectionResult(
+                    Set.of(), toRun, Set.of(skipped.getKey()), Map.of(), toRun.size() + 1), index).lines();
+            assertEquals(skipped.getValue(), lines.contains(marker), lines.toString());
+            // Which results to expect does not depend on it
+            assertTrue(lines.containsAll(List.of(":fixture\t" + PARAMS + "#plain", ":fixture\t" + PARAMS + "#adds(1, 2, 3) [0]")));
+        }
+        // One pattern cannot be made fewer
+        var one = AxiomMain.buildGradleFilter(new AxiomMain.SelectionResult(
+                Set.of(), Set.of(PARAMS + "#plain"), Set.of(), Map.of(), 1), index).lines();
+        assertEquals(List.of(":fixture\t" + PARAMS + "#plain"), one);
+    }
+
     // ---- Heavy classes --------------------------------------------------------------------
 
     @Test

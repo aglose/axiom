@@ -27,6 +27,8 @@
 //      It does not find the classes that inherit a selected @Nested class from a superclass.
 // A scoped line that is repeated after `#helper<TAB>` is there so that Gradle finds another selected test, in a
 // @Nested class that this class inherits. No result is expected for the class itself.
+// `#whole<TAB>owner<TAB>class` says that no known test of the class is left out. One pattern for the class then
+// replaces those for its tests, because Gradle compares every test with every pattern.
 // Mixed scoped and plain lines run unfiltered, and so does a task whose test engine Axiom does not
 // support: no selection covers its tests. A selection is only a partial run, including its coverage.
 //
@@ -244,7 +246,7 @@ class AxiomRequestedResults(private val task: org.gradle.api.Task, patterns: Lis
  * What one Test task has to do, read from the selection file when the task is about to execute.
  * The first element is the mode, the rest are the requests, sorted. A request is three columns: the
  * kind of owner its line names (task, project or any), the class, the `includeTestsMatching` pattern. A fourth
- * column marks a helper line (see above).
+ * column marks a helper line or a test of a class that is selected as a whole (see above).
  *   ["none"]            no selection file, or nothing in it: the task runs unchanged
  *   ["skip"]            module-scoped file without a line for this task: the task is skipped
  *   ["filter", r1, ...] run only the tests that match
@@ -252,6 +254,7 @@ class AxiomRequestedResults(private val task: org.gradle.api.Task, patterns: Lis
 class AxiomSelectionLines {
     fun read(allLines: List<String>, projectPath: String, taskPath: String): List<String> {
         val helpers = allLines.filter { it.startsWith("#helper\t") }.map { it.removePrefix("#helper\t") }.toSet()
+        val whole = allLines.filter { it.startsWith("#whole\t") }.map { it.removePrefix("#whole\t") }.toSet()
         val rawLines = allLines.filter { it.isNotBlank() && !it.startsWith("#") }
         val isModuleScoped = rawLines.any { it.contains("\t") }
 
@@ -263,7 +266,8 @@ class AxiomSelectionLines {
                     null
                 } else {
                     val owner = line.substring(0, tab)
-                    val helper = if (line in helpers) "\thelper" else ""
+                    val helper = if (line in helpers) "\thelper"
+                        else if (whole.isNotEmpty() && line.substringBefore('#') in whole) "\twhole" else ""
                     when (owner) {
                         taskPath -> Triple("task", line.substring(tab + 1), helper)
                         projectPath -> Triple("project", line.substring(tab + 1), helper)
@@ -339,7 +343,7 @@ abstract class AxiomFilterScope : org.gradle.api.services.BuildService<AxiomFilt
         private val shared = if (lines.any { it.isNotBlank() && !it.startsWith('#') && it.indexOf('\t') <= 0 })
             AxiomSelectionLines().read(lines, "", "") else null
         private val byOwner = if (shared != null) emptyMap() else
-            lines.groupBy { it.removePrefix("#helper\t").substringBefore('\t') }
+            lines.groupBy { it.removePrefix("#helper\t").removePrefix("#whole\t").substringBefore('\t') }
 
         fun selection(project: String, task: String): List<String> = shared ?:
             AxiomSelectionLines().read(byOwner[project].orEmpty() + byOwner[task].orEmpty(), project, task)
@@ -525,10 +529,10 @@ class AxiomApplySelection(
         filter.isFailOnNoMatchingTests = false
         val classes = AxiomTestClasses(test)
         val requests = selected.drop(1).map { it.split('\t') }
-        val patterns = requests.map { it[2] }
+        val patterns = requests.map { if (it.getOrNull(3) == "whole") it[1] else it[2] }.distinct()
         val expected = requests.filter { request ->
             val (_, cls, pattern) = request
-            if (request.size == 3) classes.has(cls) else pattern != cls && pattern != "$cls$*"
+            if (request.getOrNull(3) != "helper") classes.has(cls) else pattern != cls && pattern != "$cls$*"
         }
         task.logger.lifecycle("[axiom] ${task.path}: partial run, coverage applies only to executed tests")
         task.addTestListener(AxiomRequestedResults(
