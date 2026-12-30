@@ -18,6 +18,26 @@ ARMS = ("full", "pts", "axiom-single")
 # What stopped the comparison, or makes it worthless. In share.json, so that nobody has to describe a log.
 PROBLEMS = ("setup-failed", "baseline-failed", "axiomatic-did-not-select", "pts-not-confirmed", "cache-not-reused",
             "arm-failed", "does-not-compile", "does-not-apply", "full-run-incomplete")
+# Where a build broke, and why as far as Gradle's text tells. The text stays here, because it names the project.
+STEPS = ("clone", "first-build", "capture", "snapshot", "warm-up")
+CAUSES = {
+    "android-sdk-not-found": r"SDK location not found|ANDROID_HOME",
+    "android-sdk-incomplete": r"Failed to install the following Android SDK|licen[cs]es have not been accepted|Failed to find (?:target|Build Tools|Platform)",
+    "wrong-java": r"Unsupported class file major version|more recent version of the Java|requires (?:at least )?(?:JVM|Java|JDK)|toolchain|(?:needs|requires) .*Java [0-9]",
+    "access-denied": r"\b40[13]\b|Unauthorized|Forbidden|(?i:credentials)",
+    "network": r"UnknownHostException|(?i:connection|connect|read) (?:timed out|refused|reset)|SSLHandshake|PKIX path",
+    "dependency-not-found": r"Could not (?:resolve|find|GET|HEAD|download)|Plugin \[id: .* was not found",
+    "task-not-found": r"(?:Task|Project|project) '.*' not found|Cannot locate (?:tasks|project)",
+    "missing-file": r"No such file|FileNotFoundException|NoSuchFileException|does(?: not|n't) exist|is missing",
+    "missing-setting": r"unknown property|(?i:environment variable)|(?i:property) .* (?:not set|not found|missing)",
+    "git": r"(?i:not a git repository|submodule|git command|git-lfs)|'git'",
+    "init-script": r"Initialization script|initialization script",
+    "configuration-cache": r"Configuration cache problems",
+    "compile-error": r"(?i:compilation (?:error|failed))|Compilation finished with errors",
+    "out-of-memory": r"OutOfMemoryError|daemon disappeared|GC overhead",
+    "disk-full": r"No space left on device",
+}
+OTHER_CAUSES = ("timeout", "no-tests-ran", "unknown")
 # What an atom of the selector stands for. Its name follows the colon and stays here.
 ATOMS = {"M": "method", "F": "static-field", "H": "class-shape", "FILE": "file", "RES": "resource", "SVC": "service", "TYPE": "file-presence",
          "DIR": "directory", "TREE": "directory", "TASK": "task", "TASK_RES": "task", "UNTRACED_CLASS": "untraced-class", "NEVER_RECORDED": "never-recorded"}
@@ -26,11 +46,33 @@ KEYS = ("format", "axiomatic", "gradle", "java", "ptsProfile", "machine", "cpus"
         "arm", "ms", "ran", "failed", "missed", "exit", "cacheReused", "ptsSelected", "ptsTotal", "testTasks", "firstTaskMs", "lastOtherTaskMs",
         "selectStartMs", "selectEndMs", "firstTestMs", "lastTestMs", "otherTasksMs", "testTasksMs", "slowestTestTasks", "flaky", "newFailures", "why", "selected", "always",
         "selectedBecause", "tasks", "launchDiffers", "atomKinds", "topAtoms", "atom", "overlap", "both", "onlyPts", "onlyAxiom", "neither",
-        "onlyPtsWorkMs", "onlyAxiomWorkMs", "bothWorkMs")
+        "onlyPtsWorkMs", "onlyAxiomWorkMs", "bothWorkMs", "stopped", "step", "causes")
 
 
 class Stop(Exception):
     """Ends the comparison with one of PROBLEMS. Whatever was measured before is still shared."""
+
+
+def failure_text(log):
+    """What Gradle says went wrong, without the warnings before it. The whole log if Gradle did not get that far."""
+    start = re.search(r"^\* (?:Where|What went wrong):", log, re.M)  # Where names a broken init script
+    return log[start.start():] if start else log
+
+
+def causes_of(code, log):
+    """Fixed words for why a command failed. Several can apply, so this says where to look and proves nothing."""
+    text = failure_text(log)
+    found = ["timeout"] if code == 124 else []
+    found += [cause for cause, pattern in CAUSES.items() if re.search(pattern, text)]
+    return found or ["unknown" if code else "no-tests-ran"]
+
+
+def android_sdk(checkout):
+    """The SDK that the project's own checkout uses. Its local.properties is ignored by Git, so the clone does not have it."""
+    file = Path(checkout) / "local.properties"
+    found = re.search(r"^\s*sdk\.dir\s*[=:]\s*(.+?)\s*$", file.read_text(errors="replace"), re.M) if file.is_file() else None
+    sdk = re.sub(r"\\(.)", r"\1", found[1]) if found else None
+    return sdk if sdk and Path(sdk).is_dir() else None
 
 
 def timeline(run, tasks_file, test_tasks):
@@ -86,7 +128,7 @@ def check(value, key=None):
         for v in value:
             check(v, key)
     elif isinstance(value, str):
-        words = {"kind": pts.KINDS, "arm": ARMS, "problems": PROBLEMS, "atom": tuple(ATOMS.values()), "ptsProfile": pts.PROFILES,
+        words = {"kind": pts.KINDS, "arm": ARMS, "problems": PROBLEMS, "step": STEPS, "causes": (*CAUSES, *OTHER_CAUSES), "atom": tuple(ATOMS.values()), "ptsProfile": pts.PROFILES,
                  "blocker": (*pts.BLOCKERS, "other"), "launchDiffers": pts.LAUNCH, "machine": ("mac", "linux", "other")}.get(key, ())
         if value not in words and not (key in ("axiomatic", "gradle", "java") and re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){1,2}", value)):
             raise ValueError("unexpected text")
@@ -101,6 +143,8 @@ class PullRequests(audit.Audit):
         self.listeners = self.work / "listeners.init.gradle.kts"
         self.listeners.write_text("".join(f'apply(from = "{HERE / name}")\n' for name in ("results.init.gradle.kts", "tasks.init.gradle.kts")))
         self.env["AXIOM_AUDIT_INIT"] = str(self.listeners)
+        if not self.env.get("ANDROID_HOME") and not self.env.get("ANDROID_SDK_ROOT") and (sdk := android_sdk(config["url"])):
+            self.env["ANDROID_HOME"] = sdk
         self.saved = self.work / "saved"
         self.shared = {"format": 2, "problems": [], "warmUp": [], "changes": []}
         self.test_tasks = {t if t.startswith(":") else ":" + t for t in self.tasks}
@@ -137,6 +181,15 @@ class PullRequests(audit.Audit):
         if word not in self.shared["problems"]:
             self.shared["problems"].append(word)
 
+    def stop(self, problem, step, code, ms, log_name):
+        """Shares where and why in fixed words, and shows the real message on this machine only."""
+        log = self.work / "logs" / self.step_id / (log_name + ".log")
+        text = log.read_text(errors="replace") if log.is_file() else ""
+        self.shared["stopped"] = {"step": step, "exit": code, "ms": ms, "causes": causes_of(code, text)}
+        print(f"\nThe {step} step failed (exit {code}): {', '.join(self.shared['stopped']['causes'])}. Do not send these lines, they can name the project:")
+        print("\n".join("  | " + line for line in failure_text(text).splitlines()[:25]) + f"\n  {log}\n", flush=True)
+        raise Stop(problem)
+
     def build(self, name):
         if name == "full":
             run = self.tests("full", [*self.gradle, "-I", str(self.listeners), "--continue", *self.tasks])
@@ -160,11 +213,16 @@ class PullRequests(audit.Audit):
 
     def prepare(self):
         """A baseline, and one build per tool of the unchanged project, so that each has its configuration cache entry."""
-        self.start()
+        try:
+            self.start()
+        except subprocess.CalledProcessError as error:
+            # Git or `gradle --version`: there is no log, only what the command returned
+            self.shared["stopped"] = {"step": "clone", "exit": error.returncode, "ms": None, "causes": causes_of(error.returncode, error.stdout or "")}
+            raise
         self.step_id = "baseline"
         plain = self.full("base-full")
         if not plain["tests"]:
-            raise Stop("setup-failed")
+            self.stop("setup-failed", "first-build", plain["exit"], plain["ms"], "base-full")
         self.baseline(plain)
         modules = Counter(key[0] for key in plain["tests"])
         work = Counter()
@@ -173,9 +231,14 @@ class PullRequests(audit.Audit):
         self.shared["baseline"] = {"tests": len(plain["tests"]), "failing": len(self.base["failing"]), "ms": plain["ms"], "captureMs": self.base["captureMs"],
                                    "unsealed": pts.unsealed(self.work), "modules": [{"tests": n, "workMs": work[m]} for m, n in modules.most_common()]}
         if self.base["error"]:
-            raise Stop("baseline-failed")
+            # Without a complete recording the snapshot cannot work either, so the first of the two is the cause
+            step = "capture" if self.base["captureExit"] and not self.base["failing"] else "snapshot"
+            log = "capture" if step == "capture" else self.base["error"].partition(":")[0]
+            self.stop("baseline-failed", step, self.base["captureExit"] if step == "capture" else 1, self.base["captureMs"], log)
         self.step_id = "warm-up"
-        self.run("compile", [*self.gradle, *self.config["compile"]])
+        rc, ms = self.run("compile", [*self.gradle, *self.config["compile"]])
+        if rc:
+            self.stop("setup-failed", "warm-up", rc, ms, "compile")
         self.shared["warmUp"] = [self.build(name)["row"] for name in ARMS]
         self.explain("warm-up")  # stores the entry of the export
         if self.shared["problems"]:

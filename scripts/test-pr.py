@@ -30,7 +30,23 @@ assert times == {"firstTaskMs": 100, "lastOtherTaskMs": 500, "selectStartMs": 50
                  "otherTasksMs": 400, "testTasksMs": 301, "slowestTestTasks": [300], "testTasks": 1}, times
 pr.check(times)
 
-for leak in ({"kind": SECRET}, {SECRET: 1}, {"problems": [SECRET]}, {"topAtoms": [{"atom": SECRET, "tests": 1}]}, {"gradle": "8.1 " + SECRET}, {"ms": 1.5}, {"arm": SECRET}):
+for code, text, expected in (
+        (1, f"warning: 403 {SECRET}\n* What went wrong:\nSDK location not found. Define a valid SDK location with an ANDROID_HOME", ["android-sdk-not-found"]),
+        (1, f"* What went wrong:\nCannot locate tasks that match ':{SECRET}:test'", ["task-not-found"]),
+        (1, f"* What went wrong:\nCould not resolve {SECRET}:1\n > Received status code 401 from server", ["access-denied", "dependency-not-found"]),
+        (124, SECRET, ["timeout"]), (1, SECRET, ["unknown"]), (0, "BUILD SUCCESSFUL", ["no-tests-ran"])):
+    assert pr.causes_of(code, text) == expected, (text, pr.causes_of(code, text))
+    pr.check({"stopped": {"step": "first-build", "exit": code, "ms": 5, "causes": pr.causes_of(code, text)}})
+
+with tempfile.TemporaryDirectory() as tmp:
+    assert pr.android_sdk(tmp) is None
+    sdk = Path(tmp) / "my sdk"
+    (Path(tmp) / "local.properties").write_text(f"# sdk.dir=/no\nsdk.dir={str(sdk).replace(' ', chr(92) + ' ')}\n")
+    assert pr.android_sdk(tmp) is None  # a directory that is gone would only hide the real cause
+    sdk.mkdir()
+    assert pr.android_sdk(tmp) == str(sdk)
+
+for leak in ({"causes": [SECRET]}, {"step": SECRET}, {"kind": SECRET}, {SECRET: 1}, {"problems": [SECRET]}, {"topAtoms": [{"atom": SECRET, "tests": 1}]}, {"gradle": "8.1 " + SECRET}, {"ms": 1.5}, {"arm": SECRET}):
     try:
         pr.check(leak)
     except ValueError as error:
