@@ -70,7 +70,7 @@ jobs:
       - name: Check Android scheduling and failure handling with a simulated APKSim driver
         run: python3 scripts/android/test_pipeline.py -v
       - name: Check the shadow scorecard and the audit
-        run: python3 scripts/test-shadow-scorecard.py && python3 scripts/test-audit.py && python3 scripts/test-pts.py
+        run: python3 scripts/test-shadow-scorecard.py && python3 scripts/test-audit.py && python3 scripts/test-pts.py && python3 scripts/test-pr.py
       - name: Keep the jars for a release
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v4

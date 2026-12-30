@@ -126,15 +126,17 @@ class Audit:
         """Runs a command that leaves test results, and reads them."""
         shutil.rmtree(self.results, ignore_errors=True)
         self.results.mkdir(parents=True)
+        began = time.time() * 1000
         rc, ms = self.run(name, cmd, **env)
-        tests, times = {}, {}
+        tests, times, spans = {}, {}, []
         for file in self.results.glob("*.jsonl"):
             for line in file.read_text().splitlines():
-                task, result, cls, test, spent = json.loads(line)
+                task, result, cls, test, spent, start = json.loads(line)
+                spans.append((start - began, start + spent - began))
                 # A repeated name is a retry or an invocation of one parameterized test. Keep every result.
                 tests.setdefault((task, cls, test), []).append(result)
                 times[task, cls, test] = times.get((task, cls, test), 0) + spent
-        return {"exit": rc, "ms": ms, "tests": tests, "times": times}
+        return {"exit": rc, "ms": ms, "tests": tests, "times": times, "spans": spans, "began": began}
 
     def full(self, name="full", tasks=None):
         return self.tests(name, [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), "--continue", *(tasks or self.tasks)])
@@ -204,7 +206,7 @@ class Audit:
         manifest, golden = self.work / "single/classpaths.tsv", self.work / "baseline/golden.axb"
         manifest.parent.mkdir(exist_ok=True)
         target = [f"-Daxiom.select.target={self.config['target']}"] if "target" in self.config else []
-        return self.tests("axiom-single", [*self.gradle, "-I", str(HERE / "results.init.gradle.kts"), *self.init("export"), *self.init("filter"),
+        return self.tests("axiom-single", [*self.gradle, "-I", self.env["AXIOM_AUDIT_INIT"], *self.init("export"), *self.init("filter"),
                                            f"-Daxiom.select.golden={golden}", f"-Daxiom.manifest={manifest}", *target,
                                            f"-Daxiom.select.command={shutil.which(self.axiom)}", f"-Daxiom.export.tasks={','.join(self.tasks)}",
                                            "--continue", ":axiomSelect", *self.tasks, *self.export_excludes])
@@ -353,20 +355,23 @@ class Audit:
             if "revert" in change:
                 self.revert(change)
                 continue
-            for edit in change.get("edits", [change]):
-                path = self.repo / edit["file"]
-                if edit.get("delete"):
-                    path.unlink()
-                elif "create" in edit:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(edit["create"])
-                else:
-                    text = path.read_text()
-                    if text.count(edit["find"]) != 1:
-                        sys.exit(f"{change['id']}: expected {edit['find']!r} once in {edit['file']}, found {text.count(edit['find'])}")
-                    path.write_text(text.replace(edit["find"], edit["replace"]))
+            self.edit(change)
             self.step(change["id"], change["kind"], change.get("note", ""))
         self.checkout(self.config["sha"])
+
+    def edit(self, change):
+        for edit in change.get("edits", [change]):
+            path = self.repo / edit["file"]
+            if edit.get("delete"):
+                path.unlink()
+            elif "create" in edit:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(edit["create"])
+            else:
+                text = path.read_text()
+                if text.count(edit["find"]) != 1:
+                    sys.exit(f"{change['id']}: expected {edit['find']!r} once in {edit['file']}, found {text.count(edit['find'])}")
+                path.write_text(text.replace(edit["find"], edit["replace"]))
 
     def revert(self, change):
         """Takes a past commit back but keeps the tests of today, which can then fail. If they no longer compile, takes them back too."""
