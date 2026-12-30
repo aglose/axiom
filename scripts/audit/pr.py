@@ -8,7 +8,7 @@ then builds each change once per tool. Every build starts from the same sources,
 and compiles what the change needs. The result is DIR/share.json: numbers, fixed words and tool versions, nothing that
 names the project. It is the only file that may leave the machine. The plan comes from `pts.py plan`, see PTS.md.
 """
-import argparse, json, os, re, shutil, statistics, subprocess, sys
+import argparse, json, os, re, shutil, statistics, subprocess, sys, traceback
 from collections import Counter
 from pathlib import Path
 import audit, pts
@@ -181,6 +181,12 @@ class PullRequests(audit.Audit):
         if word not in self.shared["problems"]:
             self.shared["problems"].append(word)
 
+    def local_properties(self):
+        """The settings of this machine, which a clone does not have. Only if Git ignores them, or they would count as a change."""
+        file = Path(self.config["url"]) / "local.properties"
+        if file.is_file() and not (self.repo / file.name).exists() and not subprocess.run(["git", "check-ignore", "-q", file.name], cwd=self.repo).returncode:
+            shutil.copyfile(file, self.repo / file.name)
+
     def stop(self, problem, step, code, ms, log_name):
         """Shares where and why in fixed words, and shows the real message on this machine only."""
         log = self.work / "logs" / self.step_id / (log_name + ".log")
@@ -219,6 +225,7 @@ class PullRequests(audit.Audit):
             # Git or `gradle --version`: there is no log, only what the command returned
             self.shared["stopped"] = {"step": "clone", "exit": error.returncode, "ms": None, "causes": causes_of(error.returncode, error.stdout or "")}
             raise
+        self.local_properties()
         self.step_id = "baseline"
         plain = self.full("base-full")
         if not plain["tests"]:
@@ -368,7 +375,9 @@ def main():
         for change in chosen:
             digits = re.search(r"([0-9]{1,4})$", change["id"])
             runner.compare(int(digits[1]) if digits else known.index(change["id"]), change)
-    except (Stop, subprocess.CalledProcessError) as error:
+    except (Stop, subprocess.CalledProcessError, OSError, LookupError, ValueError) as error:
+        if not isinstance(error, Stop):
+            traceback.print_exc()  # for this terminal only
         runner.problem(str(error) if isinstance(error, Stop) else "setup-failed")
         print("Stopped. The logs are in " + str(runner.work / "logs"))
     finally:
