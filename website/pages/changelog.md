@@ -4,7 +4,7 @@ title: Changelog
 
 # Changelog
 
-## Unreleased
+## v0.18.0
 
 ### Tests that list class files are no longer skipped
 
