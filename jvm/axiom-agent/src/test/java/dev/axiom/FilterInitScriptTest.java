@@ -110,6 +110,29 @@ class FilterInitScriptTest {
         assertTrue(strict.getOutput().contains("Reusing configuration cache"), strict.getOutput());
     }
 
+    /** The marker claims that {@code other} is selected too: that it runs shows that the pattern is for the class. */
+    @Test
+    void aWholeClassTakesOnePatternAndItsTestsAreStillExpected() throws Exception {
+        String four = ":rates\tfixture.PriceListTest";
+        String nested = ":rates:test\tfixture.RateTableTest$Discounts$Seasonal";
+        String five = ":rates\tfixture.RateTableTest";
+        BuildResult r = filtered("", ":rates:test", four + "#total", "#whole\t" + four,
+                nested + "#winter", "#whole\t" + nested).build();
+        // Not the classes around the second one
+        assertEquals(List.of("fixture.PriceListTest#other", "fixture.PriceListTest#total",
+                "fixture.RateTableTest$Discounts$Seasonal#winter"), ran("rates"));
+        assertFalse(r.getOutput().contains("Gradle did not report"), r.getOutput());
+
+        BuildResult strict = filtered("-Daxiom.filter.strict=true", ":rates:test",
+                five + "#total", five + "#slow", "#whole\t" + five).buildAndFail();
+        assertTrue(strict.getOutput().contains("Gradle did not report 1 selected test(s): [fixture.RateTableTest.slow]"),
+                strict.getOutput());
+
+        // A marker selects nothing by itself, and says nothing about another task
+        filtered("", ":rates:test", four + "#total", "#whole\t:custom\tfixture.PriceListTest", "#whole\t" + five).build();
+        assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
+    }
+
     @Test
     void ownersThatDidNotRunWarnAndAMissingClassFails() throws Exception {
         String rate = ":rates\tfixture.PriceListTest#total";

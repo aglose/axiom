@@ -2791,6 +2791,13 @@ public final class AxiomMain {
      */
     private static final String HELPER = "#helper\t";
 
+    /**
+     * {@code #whole<TAB>row<TAB>class}: all tests of the class that the baseline knows are selected, so one pattern
+     * for the class can replace those for its tests. Gradle compares every test with every pattern. The lines of the
+     * tests stay: they say which results to expect. Other readers skip this one as a comment.
+     */
+    private static final String WHOLE = "#whole\t";
+
     /** The name of a {@code @Nested} class if the test can be in one, else null. */
     private static String nestedClassOf(AxiomRunner.TestSpec spec) {
         return spec != null && spec.uniqueId() == null && !spec.methodName().isEmpty() ? spec.className() : null;
@@ -2857,10 +2864,35 @@ public final class AxiomMain {
             all.add(HELPER + helper);
             if (!isTest) all.add(helper);
         }
+        for (String cls : wholeClasses(lines, helpers, res.toSkip)) all.add(WHOLE + cls);
         long floorOnlyRows = rowHasImpactedTest.values().stream().filter(v -> !v).count();
         return new GradleFilter(
                 all, rowHasImpactedTest.size(), (int) floorOnlyRows, floorTests, wholeClass,
                 new java.util.LinkedHashSet<>(rowHasImpactedTest.keySet()), unlocated);
+    }
+
+    /** {@code row<TAB>class} of the classes that have several lines and no test to leave out. */
+    private static Set<String> wholeClasses(Set<String> lines, Set<String> helpers, Set<String> toSkip) {
+        Map<String, Integer> tests = new TreeMap<>();
+        for (String line : lines) {
+            int hash = line.indexOf('#');
+            // A unique id already stands for its class
+            if (hash > line.indexOf('\t') && line.indexOf('\t') > 0 && !line.contains("\t[") && !helpers.contains(line)) {
+                tests.merge(line.substring(0, hash), 1, Integer::sum);
+            }
+        }
+        tests.values().removeIf(n -> n < 2);
+        if (tests.isEmpty()) return Set.of();
+        Set<String> partial = new HashSet<>();
+        for (String tid : toSkip) {
+            AxiomRunner.TestSpec spec = AxiomRunner.parseTestSpec(tid, 1_000L);
+            if (spec == null) return Set.of();
+            // In newer Gradle versions a pattern for a class also runs its nested classes
+            String cls = spec.className();
+            for (int end = cls.length(); end > 0; end = cls.lastIndexOf('$', end - 1)) partial.add(cls.substring(0, end));
+        }
+        tests.keySet().removeIf(key -> partial.contains(key.substring(key.indexOf('\t') + 1)));
+        return tests.keySet();
     }
 
     /**
