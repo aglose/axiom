@@ -1370,6 +1370,9 @@ public final class AxiomProbes {
                     || "probeContentType".equals(name)
                     || "find".equals(name)
                     || "walkFileTree".equals(name)
+                    || "walk".equals(name)
+                    || "list".equals(name)
+                    || "newDirectoryStream".equals(name)
                     || "newByteChannel".equals(name)
                     || "readString".equals(name)
                     || "readAllBytes".equals(name)
@@ -1379,7 +1382,7 @@ public final class AxiomProbes {
                     || "lines".equals(name);
         }
         if (java.io.File.class.isAssignableFrom(dc)) {
-            return "length".equals(name) || "lastModified".equals(name);
+            return "length".equals(name) || "lastModified".equals(name) || "list".equals(name) || "listFiles".equals(name);
         }
         if (dc == java.nio.channels.FileChannel.class
                 || dc == java.nio.channels.AsynchronousFileChannel.class) {

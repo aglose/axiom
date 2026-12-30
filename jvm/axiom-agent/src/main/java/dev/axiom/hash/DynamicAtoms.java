@@ -80,6 +80,11 @@ public final class DynamicAtoms {
     private static final List<String> PREFIXES =
             List.of(FILE_PREFIX, RES_PREFIX, SVC_PREFIX, TYPE_PREFIX, DIR_PREFIX, TREE_PREFIX);
     /** A larger tree is not listed again on every selection: the test stays unsealed. */
+    /**
+     * Of a test that listed build outputs. Its value never changes: what is there depends on what was built. But such a
+     * test can see a class that nothing names, so a new or removed class of its task may not be narrowed away for it.
+     */
+    static final String OUTPUT_LISTING = DIR_PREFIX + "build";
     static final int MAX_TREE_ENTRIES = 10_000;
     private static final String UNLISTED = "unlisted";
     private static final String SERVICE_DIR = "META-INF/services/";
@@ -290,6 +295,9 @@ public final class DynamicAtoms {
                 if (rel.isEmpty()) {
                     // Mostly a test preparing its own output ("not there yet"). A build output that was there
                     // is one the test may have used, and a list of them says which classes there are
+                    if (!own && listing && !about.contains(AxiomProbes.LOOKUP_TEMPORARY)) {
+                        return Resolution.tracked(OUTPUT_LISTING);
+                    }
                     if (!own || !listing && !about.contains(AxiomProbes.LOOKUP_PRESENT)) return Resolution.tracked();
                     return Resolution.untracked(listing ? "DIRECTORY_IN_BUILD_DIR" : "FILE_IN_BUILD_DIR");
                 }
@@ -298,10 +306,13 @@ public final class DynamicAtoms {
                     return Resolution.tracked(FILE_PREFIX + AxiomProbes.encodeField(rel));
                 }
                 String key = lookup.kind() + ":" + AxiomProbes.encodeField(rel);
-                if (listing && hashDirectory(index.repo(), key).equals(UNLISTED)) {
+                boolean[] passedOutputs = {false};
+                if (listing && hashDirectory(index.repo(), key, passedOutputs).equals(UNLISTED)) {
                     return own ? Resolution.untracked("DIRECTORY_NOT_TRACKED") : Resolution.tracked();
                 }
-                return Resolution.tracked(key);
+                // The test saw the outputs below the directory, the atom leaves them out
+                return passedOutputs[0] && lookup.kind().equals("TREE")
+                        ? Resolution.tracked(key, OUTPUT_LISTING) : Resolution.tracked(key);
             }
             case "RES": {
                 String name = lookup.target();
@@ -457,7 +468,7 @@ public final class DynamicAtoms {
             Path file = index.repo().resolve(AxiomProbes.decodeField(key.substring(TYPE_PREFIX.length())));
             return withLinkTarget(file, Files.isDirectory(file) ? "dir" : Files.exists(file) ? "file" : ABSENT);
         } else if (key.startsWith(DIR_PREFIX) || key.startsWith(TREE_PREFIX)) {
-            return hashDirectory(index.repo(), key);
+            return hashDirectory(index.repo(), key, new boolean[1]);
         } else if (key.startsWith(RES_PREFIX)) {
             String name = AxiomProbes.decodeField(key.substring(RES_PREFIX.length()));
             // The framework also lists directories of its data: any file of the repository in its package counts
@@ -524,14 +535,15 @@ public final class DynamicAtoms {
      * The value of a {@code DIR:} or {@code TREE:} atom. Build outputs, tool state and
      * the Finder's files are left out: a fresh checkout does not have them.
      */
-    private static String hashDirectory(Path repo, String key) {
+    private static String hashDirectory(Path repo, String key, boolean[] passedOutputs) {
+        if (key.equals(OUTPUT_LISTING)) return "outputs";
         int colon = key.indexOf(':');
         Path dir = repo.resolve(AxiomProbes.decodeField(key.substring(colon + 1)));
         if (!Files.isDirectory(dir)) return hashFile(dir).equals(ABSENT) ? ABSENT : "file";
         List<String> entries = new ArrayList<>();
         boolean recursive = !key.startsWith(DIR_PREFIX);
         try {
-            if (!list(repo, dir, dir, recursive, entries)) return UNLISTED;
+            if (!list(repo, dir, dir, recursive, entries, passedOutputs)) return UNLISTED;
         } catch (IOException | RuntimeException e) {
             return UNLISTED;
         }
@@ -539,8 +551,13 @@ public final class DynamicAtoms {
         return sha256Hex16(String.join("\n", entries).getBytes(StandardCharsets.UTF_8));
     }
 
-    /** False when the tree is too large, or continues elsewhere through a link. */
-    private static boolean list(Path repo, Path root, Path dir, boolean recursive, List<String> out) throws IOException {
+    /**
+     * False when the tree is too large, or continues elsewhere through a link.
+     *
+     * @param passedOutputs set when a directory of build outputs was left out
+     */
+    private static boolean list(Path repo, Path root, Path dir, boolean recursive, List<String> out, boolean[] passedOutputs)
+            throws IOException {
         try (var children = Files.newDirectoryStream(dir)) {
             for (Path child : children) {
                 String name = child.getFileName().toString();
@@ -548,12 +565,15 @@ public final class DynamicAtoms {
                 BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class,
                         java.nio.file.LinkOption.NOFOLLOW_LINKS);
                 boolean directory = attrs.isDirectory() || attrs.isSymbolicLink() && Files.isDirectory(child);
-                if (directory && (isUntrackedDirName(name) || AxiomCanonicalHasher.isMavenOutputDir(repo, child))) continue;
+                if (directory && (isUntrackedDirName(name) || AxiomCanonicalHasher.isMavenOutputDir(repo, child))) {
+                    passedOutputs[0] |= name.equals("build") || !isUntrackedDirName(name);
+                    continue;
+                }
                 if (recursive && directory && attrs.isSymbolicLink()) return false;
                 if (out.size() >= MAX_TREE_ENTRIES) return false;
                 out.add(AxiomProbes.encodeField(root.relativize(child).toString().replace('\\', '/'))
                         + (directory ? "/" : "") + (attrs.isSymbolicLink() ? "@" : ""));
-                if (recursive && directory && !list(repo, root, child, true, out)) return false;
+                if (recursive && directory && !list(repo, root, child, true, out, passedOutputs)) return false;
             }
         }
         return true;

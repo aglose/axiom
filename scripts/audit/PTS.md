@@ -67,6 +67,29 @@ Read `share.json`, then send only that, the weeks of history and the numbers fro
 
 What the numbers do tell: how many tests there are, how long they take, how often they fail or are flaky, how large the changes were, and the versions of Axiomatic, Gradle and Java. Check that your employer agrees to that.
 
+## Whole pull request builds
+
+`audit.py` compiles first and times only what follows. `pr.py` times what a pull request waits for: one build per tool that compiles, selects and tests. It does everything in one command.
+
+```bash
+python3 $AX/scripts/audit/pr.py plan.json --work "$OUT/pr" --only change-001,change-002 \
+  --pts './gradlew -I "$AXIOM_AUDIT_INIT" --console=plain --no-build-cache --continue -Dpts.enabled=true -Dpts.profile=STANDARD :app:testDebugUnitTest :lib:testDebugUnitTest'
+```
+
+It clones the project, records a baseline and builds the unchanged project once per tool. It stops there if Axiomatic or PTS did not select, so a wrong command costs minutes and not a night. Then it builds every change once per tool, in changing order, and restores the sources, build outputs and configuration cache before each build. Without `--only` it takes all changes of the plan. `$OUT/pr/share.json` has the result and is checked like the one of `pts.py share`: only that file may leave the machine. Exit 0 means that nothing went wrong, 1 that `problems` in the file says what did, 2 that Axiomatic missed a failure.
+
+| Field | Meaning |
+|---|---|
+| `ms` | time of the whole build, compilation included. `compileMs` of the change is a build that only compiles: no tool can be faster |
+| `selectStartMs`, `selectEndMs`, `firstTestMs`, `lastTestMs`, `lastOtherTaskMs` | when these happened, from the start of the command. `lastOtherTaskMs` is the end of the last task that neither tests nor selects |
+| `otherTasksMs`, `testTasksMs` | the time of all such tasks added up, so more than `ms` if they ran in parallel |
+| `slowestTestTasks` | the three longest test tasks |
+| `overlap` | tests that both tools ran, only one, or none, and how long these take in the full run |
+| `why.selectedBecause`, `why.tasks` | as in the table below |
+| `why.atomKinds` | selected tests that name this kind of change. A test can name several, and only its first three reasons count |
+| `why.topAtoms` | how many selected tests name the same single change, for the five largest. Its kind only |
+| `baseline.modules` | tests and test time per test task, largest first |
+
 ## Reading the result
 
 The audit compiles and runs a separate selection before timing the arms. The fields `axiomSelected`, `axiomSelectMs`, `axiomFallback` and `why` describe that separate selection. Use each arm’s own `ran`, `missed` and `exit` to check what happened in that build. The table excludes inconclusive steps. To measure total PR time, separately time each build starting from equivalent changed sources and build outputs, including compilation.
