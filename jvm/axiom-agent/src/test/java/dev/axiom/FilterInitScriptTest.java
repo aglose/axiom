@@ -299,7 +299,7 @@ class FilterInitScriptTest {
         assertNull(reused.task(":custom:axiomExportClasspath"));
 
         // A task outside the manifest must still run in full, even when the selection is empty.
-        Files.writeString(tmp.resolve("answer"), "");
+        Files.writeString(tmp.resolve("answer.tsv"), "");
         args.add("-Pseed");
         BuildResult seeded = gradle(args).buildAndFail();
         assertEquals(TaskOutcome.FAILED, seeded.task(":custom:test").getOutcome());
@@ -330,90 +330,22 @@ class FilterInitScriptTest {
         assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
     }
 
-    /**
-     * One project is held back until the tests of another have run. The selection of the whole build comes after
-     * them, and has the last word.
-     */
-    @Test
-    void earlySelectionStartsTestsBeforeTheOtherProjectsAreCompiled() throws Exception {
-        Files.writeString(tmp.resolve("golden.axb"), "");
-        String total = ":rates:test\tfixture.PriceListTest#total";
-        Path hold = Files.writeString(tmp.resolve("hold.gradle"), """
-                gradle.lifecycle.beforeProject {
-                    if (path == ':custom') tasks.named { it == 'compileTestJava' }.configureEach {
-                        outputs.upToDateWhen { false }
-                        doFirst(new Hold(new File('%s')))
-                    }
-                }
-                class Hold implements Action<Task> {
-                    File done
-                    Hold(File done) { this.done = done }
-                    void execute(Task task) {
-                        for (int i = 0; i < 300 && !done.exists(); i++) Thread.sleep(100)
-                        if (!done.exists()) throw new GradleException('the tests of rates did not start')
-                    }
-                }
-                """.formatted(project.resolve("rates/build/test-results/test/TEST-fixture.PriceListTest.xml")));
-        List<String> args = new ArrayList<>(selected(0, total).getArguments());
-        args.addAll(List.of("-Daxiom.select.early=true", "-I", hold.toString(), "--parallel", "--max-workers=4"));
-        for (String reuse : List.of("Configuration cache entry stored", "Reusing configuration cache")) {
-            selected(0, total);
-            BuildResult result = gradle(args).build();
-            assertTrue(result.getOutput().contains(reuse), result.getOutput());
-            assertEquals(List.of("fixture.PriceListTest#total"), ran("rates"));
-            assertEquals(TaskOutcome.SUCCESS, result.task(":axiomSelect").getOutcome());
-        }
-
-        // The whole build asks for more than the early selection did, or cannot tell
-        selected(0, total);
-        String more = total + "\n:rates:test\tfixture.PriceListTest#other\n";
-        Files.writeString(tmp.resolve("answer.whole"), more);
-        String output = gradle(args).buildAndFail().getOutput();
-        assertTrue(output.contains("The early selection of [:rates:test] left out tests"), output);
-        selected(0, total);
-        Files.writeString(tmp.resolve("exit.whole"), "4\n");
-        output = gradle(args).buildAndFail().getOutput();
-        // A task that was skipped is as unproven as one that was filtered
-        assertTrue(output.contains("The early selection of [:empty:test, :rates:test] left out tests, and there is no"), output);
-
-        // Too much is fine
-        selected(0, total, ":rates:test\tfixture.PriceListTest#other");
-        Files.writeString(tmp.resolve("answer.whole"), total + "\n");
-        gradle(args).build();
-        assertEquals(List.of("fixture.PriceListTest#other", "fixture.PriceListTest#total"), ran("rates"));
-
-        // No early selection of a project: it runs in full
-        selected(0, total);
-        Files.writeString(tmp.resolve("answer.whole"), total + "\n");
-        Files.writeString(tmp.resolve("exit.whole"), "0\n");
-        Files.writeString(tmp.resolve("exit"), "4\n");
-        output = gradle(args).build().getOutput();
-        assertTrue(output.contains("No early selection, so all tests of :rates run"), output);
-        assertTrue(ran("rates").contains("fixture.PriceListTest#other"), ran("rates").toString());
-    }
-
     // ---- fixture ---------------------------------------------------------------------------
 
     /** One build that selects and tests. A script stands in for {@code axiomatic}: it answers with these lines. */
     private static GradleRunner selected(int exit, String... lines) throws Exception {
         String text = lines.length == 0 ? "" : String.join("\n", lines) + "\n";
-        Path answer = Files.writeString(tmp.resolve("answer"), text);
+        Path answer = Files.writeString(tmp.resolve("answer.tsv"), text);
         Files.writeString(tmp.resolve("exit"), exit + "\n");
-        for (String whole : List.of("answer.whole", "exit.whole")) Files.deleteIfExists(tmp.resolve(whole));
         Path command = tmp.resolve("axiomatic");
         Files.writeString(command, """
                 #!/bin/sh
-                answer='%s'; exit='%s'
-                case "$*" in *--partial-manifest*) ;; *)
-                  [ -f "$answer.whole" ] && answer="$answer.whole"
-                  [ -f "$exit.whole" ] && exit="$exit.whole" ;;
-                esac
                 while [ $# -gt 0 ]; do
-                  case "$1" in --gradle-filter-out | --out) cp "$answer" "$2" ;; esac
+                  case "$1" in --gradle-filter-out | --out) cp '%s' "$2" ;; esac
                   shift
                 done
                 [ -f rates/build/classes/java/test/fixture/LateTest.class ] && echo "LateTest was compiled"
-                exit $(cat "$exit")
+                exit $(cat '%s')
                 """.formatted(answer, tmp.resolve("exit")));
         assertTrue(command.toFile().setExecutable(true));
         for (String module : List.of("rates", "custom")) deleteTree(project.resolve(module + "/build/test-results"));

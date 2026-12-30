@@ -140,8 +140,7 @@ public final class AxiomMain {
                         flags.containsKey("profile"),
                         flags.containsKey("profile-out") ? Path.of(flags.get("profile-out")) : null,
                         flags.containsKey("reasons-out") ? Path.of(flags.get("reasons-out")) : null,
-                        flags.containsKey("durations-out") ? Path.of(flags.get("durations-out")) : null,
-                        flags.containsKey("partial-manifest"));
+                        flags.containsKey("durations-out") ? Path.of(flags.get("durations-out")) : null);
             }
             case "stage1" -> runStage1(
                     Path.of(require(flags, "repo")),
@@ -769,7 +768,7 @@ public final class AxiomMain {
             String target,
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             SelectionProfile profile) throws IOException {
-        return select(repo, goldenFile, target, manifestRows, profile, false, false, false).result();
+        return select(repo, goldenFile, target, manifestRows, profile, false, false).result();
     }
 
     private record Selection(
@@ -784,8 +783,7 @@ public final class AxiomMain {
             Map<String, AxiomRunner.ModuleClasspath> manifestRows,
             SelectionProfile profile,
             boolean durations,
-            boolean reasonsReport,
-            boolean partialManifest) throws IOException {
+            boolean reasonsReport) throws IOException {
         long computeT0 = System.nanoTime();
         boolean hasManifest = manifestRows != null && !manifestRows.isEmpty();
 
@@ -941,8 +939,7 @@ public final class AxiomMain {
             profile.sampleHeap();
         }
         int goldenSemanticAtoms = Math.max(0, goldenAtoms.size() - goldenMetaCount);
-        // The test tasks that a partial manifest leaves out may not be compiled yet
-        if (!partialManifest && goldenSemanticAtoms >= 100 && missingFromCurrent > goldenSemanticAtoms / 2) {
+        if (goldenSemanticAtoms >= 100 && missingFromCurrent > goldenSemanticAtoms / 2) {
             System.err.printf(
                     "[axiom] WARNING: %d / %d baseline atoms are missing under --repo %s (%d .class files hashed). "
                             + "Check that --repo matches the workspace root used for `snapshot` (including sibling composites) and that modules are compiled.%n",
@@ -2404,7 +2401,7 @@ public final class AxiomMain {
             Path heavyOut,
             Path buildStatus,
             boolean printProfileFlag,
-            Path profileOutFlag, Path reasonsOut, Path durationsOut, boolean partialManifest)
+            Path profileOutFlag, Path reasonsOut, Path durationsOut)
             throws IOException {
         boolean printProfile = printProfileFlag || "1".equals(System.getenv("AXIOM_SELECT_PROFILE"));
         Path profileOut = profileOutFlag;
@@ -2445,7 +2442,7 @@ public final class AxiomMain {
             return BuildStatus.EXIT_BUILD_NOT_SOUND;
         }
         long t0 = System.nanoTime();
-        Selection selection = select(repo, goldenFile, target, rows, profile, durationsOut != null, reasonsOut != null, partialManifest);
+        Selection selection = select(repo, goldenFile, target, rows, profile, durationsOut != null, reasonsOut != null);
         SelectionResult res = selection.result();
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
 
@@ -2497,9 +2494,6 @@ public final class AxiomMain {
                 } else if (filteredOut.contains(spec.className())) {
                     // The test task's include/exclude patterns leave the class out: Gradle does not run it
                     leftOutByPatterns.add(tid);
-                    it.remove();
-                } else if (partialManifest) {
-                    // Of a test task that the caller left out on purpose, and selects for on its own
                     it.remove();
                 } else {
                     unrunnable.add(tid);
@@ -4957,7 +4951,6 @@ public final class AxiomMain {
             "                                  in heavy (ArchUnit) classes",
             "      --gradle-filter-out <file>  the selection for axiom-filter.init.gradle.kts (needs --manifest)",
             "      --gradle-tasks-out <file>   the test tasks that have a selected test (needs --manifest)",
-            "      --partial-manifest          the manifest leaves test tasks out on purpose: ignore their tests",
             "      --heavy-out <file>          the selected tests in heavy classes, one per line, may be empty",
             "                                  (needs --manifest)",
             "      --build-status <file>       refuse (exit 3) unless the compile build succeeded (any failed",
