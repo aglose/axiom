@@ -524,12 +524,6 @@ Every `Test` task waits for `:axiomSelect`, which runs `axiomatic select` when e
 - **Name the same tasks twice.** `-Daxiom.export.tasks` takes the `Test` tasks to select for, and the build waits until all of them are compiled before the first test starts. If a `Test` task reads what another `Test` task writes, Gradle reports a circular dependency: use separate builds there.
 - **Give each build its own manifest path.** Both paths must be absolute.
 
-##### Start tests while other projects compile
-
-By default no test starts before all exported `Test` tasks are compiled. With `-Daxiom.select.early=true` (experimental) the tests of a project are selected and started as soon as everything they read is built. This helps when compilation is long and selected tests are in projects that are ready early. It costs extra selections, one at a time, while the build compiles.
-
-The selection of the whole build is still made at the end and has the last word. A task that has not started takes it. If a task that has started was told to run less than it asks for, or if it cannot be made, the build fails and names the task: run it again without the option. If a project cannot be selected early, all of its tests run. Leaving out a task whose name starts with `a` with `-x` turns the option off. The option needs the `axiomatic` command of the same version as the scripts.
-
 JUnit reports a `@Nested` test that a class inherits under the class that declares it, so Gradle only finds it when the inheriting test classes pass the filter too. The task-scoped TSV lists those classes on lines that start with `#helper`. They are never expected as results, also not with `-Daxiom.filter.strict=true`. Gradle may run other tests of such a class as well. A plain ID list has no such lines, so inherited `@Nested` tests need the TSV.
 
 Gradle retains its test listeners, XML and HTML reports and configured JaCoCo agent. Reports and coverage reflect **only the selected run**. Use separate output directories or clean stale results before aggregating. A skipped task can leave old reports on disk. Use an unfiltered build to measure full-suite coverage.
@@ -540,7 +534,6 @@ The patterns are task inputs, so a changed selection invalidates the previous ta
 |---|---|---|
 | `-Daxiom.selected.file` / `AXIOM_SELECTED_FILE` | *(required without `axiom.select.golden`)* | Path to `selected-by-module.tsv` or `selected.txt` |
 | `-Daxiom.select.golden` | | Path to the baseline. Selects and tests in one build, together with `export-init` and `-Daxiom.manifest` |
-| `-Daxiom.select.early` | `false` | One-build runs only: start the tests of a project before the others are compiled (experimental) |
 | `-Daxiom.select.command` | `axiomatic` | The command that makes the selection |
 | `-Daxiom.select.target` | | `--target` of the baseline |
 | `-Daxiom.force.rerun` | `false` | Set `true` to disable Gradle up-to-date caching on matched tasks |

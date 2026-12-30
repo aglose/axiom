@@ -4,6 +4,14 @@ title: Changelog
 
 # Changelog
 
+## Unreleased
+
+### Remove the experimental early start
+
+- **`-Daxiom.select.early` is gone.** On a real build of 17 modules it was slower than the default for every change measured, 24% in total. A command that still sets the property selects once, when everything is compiled, like without it.
+
+---
+
 ## v0.17.0
 
 ### Keep Gradle's configuration cache, and start tests while the build compiles
