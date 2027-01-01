@@ -102,7 +102,7 @@ fn delegate_to_jvm(sub_args: &[String]) {
     // The commands that load every witness of a capture at once may use most of the machine's
     // memory: the JVM's default (a quarter of it) runs out on a large capture. A -Xmx the user
     // sets (JAVA_TOOL_OPTIONS) takes precedence over this.
-    if matches!(sub_args.first().map(String::as_str), Some("snapshot" | "pack" | "verify" | "audit" | "delta" | "apply-delta")) {
+    if matches!(sub_args.first().map(String::as_str), Some("snapshot" | "pack" | "promote" | "apksim-promote" | "verify" | "audit" | "delta" | "apply-delta")) {
         java.arg("-XX:MaxRAMPercentage=75");
     }
     let status = java
