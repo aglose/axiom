@@ -67,7 +67,7 @@ Skip boilerplate setup with Axiomatic's composite GitHub Action ([`action.yml`](
     target: android
 ```
 
-Supported modes include `install`, `restore-baseline`, `pr`, `shadow`, `select`, `update-golden`, `promote`, `apksim-promote` and `merge-check`.
+Supported modes include `install`, `restore-baseline`, `pr`, `record-push`, `shadow`, `select`, `update-golden`, `promote`, `apksim-promote` and `merge-check`.
 
 ## Optional headless APKSim checks
 
@@ -206,6 +206,35 @@ Restore the baseline of the exact base commit before running `mode: pr`. `mode: 
 Without a baseline, `mode: pr` runs `test-tasks` in full. With a baseline it exports `test-tasks`, or the test tasks that the baseline was recorded from if the input is not set. A full run without `test-tasks` uses the tasks named `test`, `jvmTest`, `testAndroidHostTest` or `*DebugUnitTest` and says so. The outputs of `restore-baseline` are `baseline-hit`, `baseline-dir` and `baseline-key`.
 
 For APKSim set `baseline-mode: apksim-promote` and `baseline-name: device`, which restores `.axiom/apksim-promote-device`. Pass the restored `golden.axb`, `deps.json`, `baseline.json` and `revision` to [APKSim selection](cli-reference.md#apksim-baseline-selection-and-verification). Run the full suite if the bundle is unavailable.
+
+### Later pushes of a pull request (experimental)
+
+Every push of a pull request runs all tests that the whole pull request affects, also those that passed on the push before and that the new push does not touch. To leave those out, set `reuse-pushes: true` in the `pr` job and add a second job with the same inputs and `mode: record-push`. It runs after the `pr` job and nobody has to wait for it.
+
+```yaml
+record:
+  needs: tests                # the job with mode: pr
+  if: ${{ !cancelled() }}     # also after failing tests
+  runs-on: ubuntu-24.04
+  steps:
+    # Checkout, toolchain and mode: restore-baseline as in the tests job
+    - uses: aglose/axiomatic@v@VERSION@
+      with:
+        mode: record-push
+        baseline-name: host
+        target: android
+        golden: .axiom/promote-host/golden.axb
+        baseline-revision: ${{ github.event.pull_request.base.sha }}
+        test-tasks: :app:testDebugUnitTest
+        compile-tasks: :app:compileDebugUnitTestKotlin
+```
+
+- **What it does.** It runs the selected tests once more in Gradle with the recording agent and keeps the result in the cache of the pull request. The next `pr` job selects against `main` and against that recording, and runs the smaller selection.
+- **What stays selected.** A test that failed or has no result in the recorded run, until it passes there. Tests that always run keep running.
+- **What it costs.** A second compile and a recorded run per push, which takes longer than the tests themselves. It pays off only if the tests of a push take minutes.
+- **If it is late or fails,** the next push uses an older recording or the baseline of `main`. Do not make this job a required check.
+- **Who can read it.** GitHub gives the cache of a `pull_request` run to that pull request only. `axiomatic promote` refuses such a recording as the base of a baseline for `main`.
+- **Limits.** The recorded run is separate from the `pr` job. A flaky test that failed there and passed while recorded does not run again until something it uses changes. With scoped preparation the `pr` job compares with `main` only.
 
 ### Rollback and recovery
 

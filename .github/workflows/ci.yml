@@ -102,6 +102,8 @@ jobs:
         run: bash scripts/test-engine-fallback.sh
       - name: Exercise post-merge JVM promotion on successive revisions
         run: bash scripts/test-promote-action.sh promote
+      - name: Later pushes of a pull request build on recorded ones
+        run: bash scripts/test-record-push.sh
       - name: Two pull requests that break a test together
         run: bash scripts/test-merge-check.sh
       - name: Compare scoped and full preparation on a two-module Gradle project

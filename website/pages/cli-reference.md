@@ -341,6 +341,10 @@ axiomatic promote --repo . --golden base/golden.axb --target android \
 
 The next selection uses `next-jvm/golden.axb`. For an empty selection, supply an empty witness directory. Retained witnesses keep their task bindings and dynamic lookups. Task-level optimizations that need raw recorder metadata may be disabled until the next full capture.
 
+**Pull request recordings (experimental)**
+
+`axiomatic promote --pull-request` turns the recorded run of one push into a baseline for the next push of the same pull request. It takes the same arguments without `--inventory`. Failed tests do not stop it: a test that failed or has no result stays selected until it passes. That includes the old name of a renamed test. The output directory contains a file `pull-request`, and an ordinary `promote` refuses a `golden.axb` next to that file, so `main` never builds on results from a pull request. Keep the directory together and do not share it between pull requests. See [later pushes of a pull request](ci-and-merge-queue.md#later-pushes-of-a-pull-request-experimental).
+
 **APKSim**
 
 Use the same validated base bundle, current inventory, required smoke list (if any) and full Git diff as selection. Record dependencies for the filtered run with `--record-deps` and collect only that run's XML shards. Every fresh ID must have one passing XML result. Omit both `--fresh-deps` and `--xml` when no tests ran.

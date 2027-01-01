@@ -185,3 +185,30 @@ if requested:
     print(" ".join(scope))
 PY
 }
+
+# Why the baseline of main cannot be used, as a reason for reason_text. Prints nothing if it can.
+baseline_problem() {
+  local base
+  [[ -s "$IN_GOLDEN" ]] || { echo missing-golden; return; }
+  if old_baseline "$IN_GOLDEN"; then echo old-baseline; return; fi
+  [[ -n "${IN_BASELINE_REVISION:-}" ]] || return 0
+  base=$(dirname "$IN_GOLDEN")
+  [[ "$IN_GOLDEN" == */golden.axb && -s "$base/revision" && $(cat "$base/revision") == "$IN_BASELINE_REVISION" ]] ||
+    { echo stale-parent; return; }
+  python3 "$GITHUB_ACTION_PATH/scripts/promotion-state.py" bundle "$base" | cmp -s - "$base/checksums" || echo corrupt-parent
+}
+
+# What an earlier push of the same pull request recorded (mode record-push). It is an extra: a store that is missing,
+# damaged or from an older Axiomatic is ignored, and the baseline of main decides alone.
+push_checksums() { (cd "$1" && shasum -a 256 golden.axb revision pull-request); }
+push_store() {
+  [[ -s "$1/golden.axb" ]] || return 0
+  if [[ -f "$1/pull-request" && -s "$1/checksums" ]] && push_checksums "$1" 2>/dev/null | cmp -s - "$1/checksums" &&
+     ! old_baseline "$1/golden.axb"; then
+    echo "$1/golden.axb"
+  else
+    echo "::notice::Ignoring the recording of an earlier push: it is damaged or from another version." >&2
+  fi
+}
+# Either selection is valid on its own, so the smaller one runs.
+fewer_tests() { (( $(grep -c . "$1") < $(grep -c . "$2") )); }

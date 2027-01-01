@@ -10,7 +10,7 @@ inputs:
     required: false
     default: ''
   mode:
-    description: 'Execution mode: install | restore-baseline | pr | shadow | select | update-golden | promote | apksim-promote | merge-check'
+    description: 'Execution mode: install | restore-baseline | pr | record-push | shadow | select | update-golden | promote | apksim-promote | merge-check'
     required: false
     default: 'install'
   repo:
@@ -20,6 +20,9 @@ inputs:
   baseline-revision:
     description: 'pr and restore-baseline: exact trusted base SHA. In pr mode the golden must then be in a checksummed promotion bundle'
     default: ''
+  reuse-pushes:
+    description: 'Experimental, pr mode: true to leave out tests that passed on an earlier push of the same pull request. Needs a second job with mode record-push and the same baseline-name, which records them after this one.'
+    default: 'false'
   golden:
     description: 'Path to Golden Witness Store (.axb or .axg)'
     required: false
@@ -184,6 +187,12 @@ outputs:
   baseline-key:
     description: 'Immutable cache key of the baseline: of this revision, or of baseline-revision in restore-baseline mode'
     value: ${{ steps.prepare.outputs.key || steps.prepare.outputs.parent-key }}
+  recorded:
+    description: 'record-push: true if later pushes of the pull request can build on this one'
+    value: ${{ steps.push-record.outputs.recorded }}
+  reused-push:
+    description: 'pr mode with reuse-pushes: true if the selection was made against an earlier push'
+    value: ${{ steps.run.outputs.reused-push }}
   full-capture:
     description: 'Whether promotion bootstrapped without a parent cache'
     value: ${{ steps.promote.outputs.full-capture }}
@@ -440,8 +449,67 @@ runs:
           echo "::warning::No result of the pull requests is reused: the lines above say which one was refused, and why."
         fi
 
+    # GitHub gives the cache of a pull_request run to runs of that pull request only: no other branch, and no baseline of
+    # main, can read what it recorded.
+    - name: Identify the pull request
+      id: push-prepare
+      if: inputs.mode == 'record-push' || (inputs.mode == 'pr' && inputs.reuse-pushes == 'true')
+      shell: bash
+      env:
+        IN_MODE: ${{ inputs.mode }}
+        SUITE: ${{ inputs.baseline-name }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        [[ "$SUITE" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "::error::Invalid baseline-name"; exit 1; }
+        if [[ "$GITHUB_EVENT_NAME" != pull_request || ! "$PULL_REQUEST" =~ ^[0-9]+$ ]]; then
+          [[ "$IN_MODE" == pr ]] || { echo "::error::Use mode record-push in a pull_request workflow"; exit 1; }
+          echo "::notice::reuse-pushes works in pull_request workflows only. Selecting against the baseline of main."
+          exit 0
+        fi
+        prefix="axiom-push-v1-$RUNNER_OS-$SUITE-pr$PULL_REQUEST-"
+        {
+          echo "prefix=$prefix"
+          echo "key=$prefix$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "path=.axiom/push-$SUITE"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore what an earlier push recorded
+      if: steps.push-prepare.outputs.key != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.push-prepare.outputs.path }}
+        key: ${{ steps.push-prepare.outputs.key }}
+        restore-keys: ${{ steps.push-prepare.outputs.prefix }}
+
+    - name: Record this push
+      id: push-record
+      if: inputs.mode == 'record-push'
+      shell: bash
+      env:
+        PUSH_PATH: ${{ steps.push-prepare.outputs.path }}
+        IN_MODE: ${{ inputs.mode }}
+        IN_FULL_SUITE: ${{ inputs.full-suite }}
+        IN_REPO: ${{ inputs.repo }}
+        IN_GOLDEN: ${{ inputs.golden }}
+        IN_BASELINE_REVISION: ${{ inputs.baseline-revision }}
+        IN_TARGET: ${{ inputs.target }}
+        IN_GRADLE_COMMAND: ${{ inputs.gradle-command }}
+        IN_GRADLE_ARGS: ${{ inputs.gradle-args }}
+        IN_COMPILE_TASKS: ${{ inputs.compile-tasks }}
+        IN_EXPORT_TASKS: ${{ inputs.export-tasks }}
+        IN_TEST_TASKS: ${{ inputs.test-tasks }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/record-push.sh"
+
+    - name: Keep the recording for later pushes
+      if: steps.push-record.outputs.recorded == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.push-prepare.outputs.path }}
+        key: ${{ steps.push-prepare.outputs.key }}
+
     - name: Execute Axiomatic mode
-      if: steps.legacy.outputs.use != 'true' && steps.prepare.outputs.key == ''
+      if: steps.legacy.outputs.use != 'true' && steps.prepare.outputs.key == '' && inputs.mode != 'record-push'
       id: run
       shell: bash
       env:
@@ -485,6 +553,7 @@ runs:
         IN_RUN_ARGS: ${{ inputs.run-args }}
         IN_PHASE_LOG: ${{ inputs.phase-log }}
         IN_JOB_SUMMARY: ${{ inputs.job-summary }}
+        PUSH_PATH: ${{ steps.push-prepare.outputs.path }}
         HAS_PHASE: ${{ steps.install.outputs.has-phase }}
         BUILD_STATUS_INIT: ${{ steps.install.outputs.build-status-init }}
         EXPORT_INIT: ${{ steps.install.outputs.export-init }}
@@ -558,15 +627,9 @@ runs:
             false) ;;
             *) echo "::error::full-suite must be true or false"; exit 1 ;;
           esac
-          [[ -s "$IN_GOLDEN" ]] || full_suite missing-golden
-          if old_baseline "$IN_GOLDEN"; then full_suite old-baseline; fi
-          if [[ "$IN_MODE" == pr && -n "$IN_BASELINE_REVISION" ]]; then
-            base=$(dirname "$IN_GOLDEN")
-            [[ "$IN_GOLDEN" == */golden.axb && -s "$base/revision" &&
-               $(cat "$base/revision") == "$IN_BASELINE_REVISION" ]] || full_suite stale-parent
-            python3 "$GITHUB_ACTION_PATH/scripts/promotion-state.py" bundle "$base" |
-              cmp -s - "$base/checksums" || full_suite corrupt-parent
-          fi
+          if [[ "$IN_MODE" == merge-check ]]; then IN_BASELINE_REVISION=''; fi
+          PROBLEM=$(baseline_problem)
+          if [[ -n "$PROBLEM" ]]; then full_suite "$PROBLEM"; fi
         fi
 
         case "$IN_MODE" in
@@ -806,6 +869,21 @@ runs:
               awk 'FILENAME == ARGV[1] { reused[$0] = 1; next } !($0 in reused)' "$REUSED" "$OUT" > "$OUT.merge"
               echo "[axiom-action] $(count_lines "$OUT.merge") of $(count_lines "$OUT") affected tests must run on the merge."
               mv "$OUT.merge" "$OUT"
+            fi
+            # With scoped preparation only the modules that differ from main are compiled, so only main can be compared with
+            if [[ "$IN_MODE" == pr && -n "${PUSH_PATH:-}" && "$USE_SCOPED" != true && "$SKIP_GRADLE" != true ]]; then
+              PUSH_GOLDEN=$(push_store "$PWD/$PUSH_PATH")
+              if [[ -n "$PUSH_GOLDEN" ]]; then
+                AGAIN=(axiom select --repo "$REPO" --golden "$PUSH_GOLDEN" --manifest "$MANIFEST" --out "$OUT.push" --build-status "$STATUS")
+                if [ -n "$IN_HEAVY_OUT" ]; then AGAIN+=(--heavy-out "$(abs_path "$IN_HEAVY_OUT").push"); fi
+                if run_phase select-push "${AGAIN[@]}" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} && fewer_tests "$OUT.push" "$OUT"; then
+                  echo "[axiom-action] $(count_lines "$OUT") tests are affected by the pull request, $(count_lines "$OUT.push") since the push recorded as $(cat "$PUSH_PATH/revision")."
+                  mv "$OUT.push" "$OUT"
+                  if [ -n "$IN_HEAVY_OUT" ]; then mv "$(abs_path "$IN_HEAVY_OUT").push" "$(abs_path "$IN_HEAVY_OUT")"; fi
+                  GOLDEN="$PUSH_GOLDEN"
+                  echo "reused-push=true" >> "$GITHUB_OUTPUT"
+                fi
+              fi
             fi
             COUNT="$(count_lines "$OUT")"
             echo "selected-count=$COUNT" >> "$GITHUB_OUTPUT"

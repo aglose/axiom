@@ -98,6 +98,7 @@ public final class AxiomMain {
             case "promote", "apksim-promote" -> {
                 if (!buildStatusAllows(Promotion.file(flags, "build-status"))) return BuildStatus.EXIT_BUILD_NOT_SOUND;
                 Promotion input = Promotion.read(flags);
+                if (input.pullRequest() && !cmd.equals("promote")) throw new IOException("--pull-request works with promote only");
                 Path out = Promotion.file(flags, "out").toAbsolutePath();
                 Files.createDirectories(out.getParent());
                 if (Files.exists(out)) throw new IOException("Promotion needs a new output directory: " + out);
@@ -106,6 +107,7 @@ public final class AxiomMain {
                     if (cmd.equals("promote")) promote(input, flags, stage);
                     else ApksimCli.promote(input, flags, stage);
                     Files.writeString(stage.resolve("revision"), input.revision() + "\n");
+                    if (input.pullRequest()) Files.writeString(stage.resolve(Promotion.PULL_REQUEST_MARKER), "");
                     Files.move(stage, out, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                 } finally {
                     if (Files.exists(stage)) {
@@ -115,7 +117,8 @@ public final class AxiomMain {
                         Files.delete(stage);
                     }
                 }
-                System.out.printf("[axiom] Promoted %d tests to %s%n", input.inventory().size(), out);
+                if (input.pullRequest()) System.out.printf("[axiom] Recorded this push for later pushes of the pull request: %s%n", out);
+                else System.out.printf("[axiom] Promoted %d tests to %s%n", input.inventory().size(), out);
             }
             case "snapshot" -> snapshot(
                     Path.of(require(flags, "repo")),
@@ -535,10 +538,10 @@ public final class AxiomMain {
         Path witnesses = Promotion.file(flags, "witness-dir");
         if (!Files.isDirectory(witnesses)) throw new IOException("Missing fresh witness directory");
         snapshot(input.repo(), witnesses, stage.resolve("golden.axb"), input.target(), null, true, manifest,
-                new Refresh(input, reusable, base.tests(), base.atoms()), true, true);
+                new Refresh(input, reusable, selection.toRun(), base.tests(), base.atoms()), true, true);
     }
 
-    private record Refresh(Promotion input, Set<String> skipped, Map<String, WitnessRecord> previous, Map<String, String> baseAtoms) {}
+    private record Refresh(Promotion input, Set<String> skipped, Set<String> selected, Map<String, WitnessRecord> previous, Map<String, String> baseAtoms) {}
 
     private static void snapshot(Path repo, Path witnessDir, Path outFile, String target, Path unsealedOut,
             boolean createdCode, Path manifestFile, Refresh promotion, boolean requireCurrent, boolean allowEmpty)
@@ -575,19 +578,35 @@ public final class AxiomMain {
         Map<String, WitnessRecord> witnesses = witnessSet.records();
         Map<String, WitnessRecord> carried = new TreeMap<>();
         if (promotion != null) {
-            if (!gradleResults.failedClasses().isEmpty()) {
+            boolean pullRequest = promotion.input().pullRequest();
+            if (!pullRequest && !gradleResults.failedClasses().isEmpty()) {
                 throw new IOException("Setup or teardown failed in " + gradleResults.failedClasses().keySet()
                         + ". Promote a run in which every selected test passes.");
             }
             if (stats.classFileCount() == 0) throw new IOException("No compiled classes for promotion");
-            promotion.input().checkCoverage(witnesses.keySet(), promotion.skipped());
-            for (WitnessRecord record : witnesses.values()) {
-                if (!record.passed()) throw new IOException("Failed witness: " + record.testId());
-            }
             var previous = promotion.previous();
-            for (String id : promotion.input().inventory()) {
+            Set<String> inventory = promotion.input().inventory();
+            if (pullRequest) {
+                // Every test that the base or the selection knows stays known. One without a result is no pass
+                inventory = new TreeSet<>(previous.keySet());
+                inventory.addAll(promotion.selected());
+                Set<String> ranMethods = new HashSet<>();
+                for (String id : witnesses.keySet()) ranMethods.add(baseMethodTestId(id));
+                inventory.removeIf(id -> !previous.containsKey(id) && ranMethods.contains(id));
+            } else {
+                promotion.input().checkCoverage(witnesses.keySet(), promotion.skipped());
+                for (WitnessRecord record : witnesses.values()) {
+                    if (!record.passed()) throw new IOException("Failed witness: " + record.testId());
+                }
+            }
+            for (String id : inventory) {
                 if (witnesses.containsKey(id)) continue;
                 WitnessRecord record = previous.get(id);
+                if (pullRequest && !promotion.skipped().contains(id)) {
+                    // Selected, but it has no result: skipped, removed, or its JVM died. It runs until it has one
+                    record = new WitnessRecord(id, false, false, record == null ? 0 : record.durationUs(),
+                            record == null ? List.of() : record.atoms());
+                }
                 carried.put(id, record);
                 for (String atom : record.atoms()) {
                     if (DynamicAtoms.isDynamic(atom)) witnessSet.dynamicAtoms().add(atom);
@@ -5045,6 +5064,7 @@ public final class AxiomMain {
             "  promote | apksim-promote --repo DIR --golden FILE --inventory IDS --build-status FILE",
             "      --target-revision SHA --results-revision FILE --out NEW_DIR",
             "      promote: --witness-dir DIR [--manifest FILE] [--target NAME]",
+            "               [--pull-request]   (prototype: for later pushes of one pull request; no --inventory, tests may fail)",
             "      apksim-promote: --baseline FILE --deps FILE --target NAME --variant NAME --base-revision SHA",
             "          --diff-file FILE [--fresh-deps FILE --xml FILE_OR_DIR] [--required IDS]",
             "  apksim-baseline --golden FILE --deps FILE --base-revision SHA --target NAME --variant NAME --out FILE",
