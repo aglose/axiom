@@ -1,0 +1,66 @@
+name: Measure reuse between pushes
+# Replays pushes of Element X Android. Only for the branch of the prototype: remove before it is merged.
+on:
+  push:
+    branches: [proto/reuse-between-pushes]
+    paths: ['.github/workflows/measure-pushes.yml', 'scripts/audit/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-pushes
+  cancel-in-progress: true
+
+jobs:
+  replay:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: links, pushes: --pr-commits b375172d3f}
+          - {name: lists, pushes: --pr-commits db0559e59f}
+          - {name: edits, pushes: '--pr source-insert,source-bytes,source-or-true,source-filters,resource-string,test-data'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.14.2', cache-disabled: true}
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/ndk
+          sudo fallocate -l 8G /replay-swap && sudo chmod 600 /replay-swap && sudo mkswap /replay-swap && sudo swapon /replay-swap
+          df -h / ; free -h; nproc
+      - name: Build Axiomatic
+        run: |
+          gradle :jvm:axiom-boot:jar :jvm:axiom-agent:shadowJar --console=plain -q
+          gradle --stop
+          cargo build -q --release --manifest-path crates/axiom-cli/Cargo.toml
+      - name: Replay
+        env:
+          AXIOM: ${{ github.workspace }}/crates/axiom-cli/target/release/axiom
+          AXIOM_HOME: ${{ github.workspace }}
+          GIT_LFS_SKIP_SMUDGE: '1'
+          PYTHONUNBUFFERED: '1'
+          PUSHES: ${{ matrix.pushes }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          while sleep 60; do echo "$(date +%T) $(free -m | awk '/Mem/{m=$7} /Swap/{print m, $3}') $(df -m / | awk 'NR==2{print $4}')"; done > "$RUNNER_TEMP/work/machine.txt" &
+          # shellcheck disable=SC2086
+          python3 scripts/audit/pushes.py scripts/audit/element-x-android.json --work "$RUNNER_TEMP/work" --runner axiom \
+            --timeout 5400 "--gradle-args=-Dorg.gradle.jvmargs=-Xmx5g" $PUSHES
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay-${{ matrix.name }}
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/work/report.json
+            ${{ runner.temp }}/work/machine.txt
+            ${{ runner.temp }}/work/logs
