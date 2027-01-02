@@ -2,16 +2,16 @@ class Axiom < Formula
   desc "Select and run JVM tests for Kotlin, Java and Android Gradle builds"
   homepage "https://github.com/aglose/axiomatic"
   license "Apache-2.0"
-  version "0.18.1"
+  version "0.18.2"
 
   on_macos do
-    url "https://github.com/aglose/axiomatic/releases/download/v0.18.1/axiom-v0.18.1-aarch64-apple-darwin.tar.gz"
-    sha256 "036c6cd5c176bc5cdb5c0c9c44ea1bf959a7c95a217ee3efe744b231c78cc968"
+    url "https://github.com/aglose/axiomatic/releases/download/v0.18.2/axiom-v0.18.2-aarch64-apple-darwin.tar.gz"
+    sha256 "82e72cf8de9315158d085b93782ecfb27831dcf07a9747d734443bfde0dea441"
   end
 
   on_linux do
-    url "https://github.com/aglose/axiomatic/releases/download/v0.18.1/axiom-v0.18.1-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "94c5b968758e3ac0c656cd688f6bf64bc3157e7821ca33a1221972554cf88bcb"
+    url "https://github.com/aglose/axiomatic/releases/download/v0.18.2/axiom-v0.18.2-x86_64-unknown-linux-gnu.tar.gz"
+    sha256 "59dc24497b636d68a3224c79afc26376602b07ba8c222d370bb1202dce6e3fe9"
   end
 
   def install
@@ -21,7 +21,7 @@ class Axiom < Formula
   end
 
   test do
-    assert_equal "axiom 0.18.1", shell_output("#{bin}/axiom --version").strip
+    assert_equal "axiom 0.18.2", shell_output("#{bin}/axiom --version").strip
     assert_path_exists shell_output("#{bin}/axiom path shadow-init").strip
   end
 end
