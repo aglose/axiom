@@ -299,6 +299,17 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
         };
     }
 
+    /**
+     * Conscrypt loads the library it has just unpacked from its own jar, which {@code TASK:} holds whole. Robolectric
+     * does so in every sandbox, so without this most Robolectric tests would run for every change. No native method of
+     * Conscrypt takes a path: keys and certificates come from Java as bytes, and its streams call back into Java. Its
+     * fallback, {@code System.loadLibrary}, takes whatever file {@code java.library.path} leads to, and stays a taint.
+     */
+    private static boolean loadsConscrypt(ExternalCode.Origin origin, String site, String owner, String name) {
+        return origin == ExternalCode.Origin.LIBRARY && "org/conscrypt/NativeLibraryUtil#loadLibrary".equals(site)
+                && "java/lang/System".equals(owner) && "load".equals(name);
+    }
+
     /** Over-approximates the call sites for which {@code visitMethodInsn} below emits a lookup or taint probe. */
     private static boolean callNeedsProbe(
             String owner, String name, String desc, boolean onInterface, ClassLoader loader, String self,
@@ -554,7 +565,7 @@ public final class AxiomClassTransformer implements ClassFileTransformer {
                             return;
                         }
                         String site = className + "#" + name;
-                        if (opaqueInput(owner, mName)) taint("OPAQUE_INPUT:" + owner + "#" + mName + ":" + site);
+                        if (opaqueInput(owner, mName) && !loadsConscrypt(origin, site, owner, mName)) taint("OPAQUE_INPUT:" + owner + "#" + mName + ":" + site);
                         // Kotlin's tree walks ask of every entry if it is a directory, which the listing holds
                         FileCall file = !recordsInputs || kotlinFileHelper && className.contains("TreeWalk")
                                 && "isDirectory".equals(mName) ? null : FileCall.of(owner, mName, mDesc);

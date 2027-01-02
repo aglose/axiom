@@ -340,6 +340,35 @@ class ExternalCodeTest {
         }
     }
 
+    /** The shape of {@code org.conscrypt.NativeLibraryUtil}. */
+    public static class NativeLoader {
+        public static void loadLibrary(String name, boolean absolute) {
+            if (absolute) System.load(name);
+            else System.loadLibrary(name);
+        }
+    }
+
+    @Test
+    void onlyTheLibraryThatConscryptUnpacksIsNoTaint() throws Exception {
+        String conscrypt = "org/conscrypt/NativeLibraryUtil";
+        String jar = "file:/home/u/.gradle/caches/modules-2/files-2.1/org.conscrypt/conscrypt-openjdk-uber/1/x/c-1.jar";
+        String load = "OPAQUE_INPUT:java/lang/System#load:";
+        String loadLibrary = "OPAQUE_INPUT:java/lang/System#loadLibrary:";
+        String unpacked = loaderCode(conscrypt, from(jar));
+        assertFalse(unpacked.contains(load), "the file comes from the jar");
+        assertTrue(unpacked.contains(loadLibrary), "the file comes from java.library.path");
+        String own = loaderCode(conscrypt, from("file:/repo/vendored/build/classes/java/main/"));
+        assertTrue(own.contains(load) && own.contains(loadLibrary), "a copy in the repository");
+        String other = loaderCode("prices/NativeLibraryUtil", from(jar));
+        assertTrue(other.contains(load) && other.contains(loadLibrary), "another library");
+    }
+
+    private static String loaderCode(String name, ProtectionDomain domain) throws Exception {
+        byte[] probed = new AxiomClassTransformer(List.of(), false, null, code("/home/u/.gradle/caches"))
+                .transform(ExternalCodeTest.class.getClassLoader(), name, null, domain, library(NativeLoader.class, name));
+        return new String(probed, StandardCharsets.ISO_8859_1);
+    }
+
     /** Kotest scans with ClassGraph, whose own code has no probes. Any other caller depends on what a scan finds. */
     @Test
     void aCallToClassGraphIsATaint() throws Exception {

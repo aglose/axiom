@@ -5,6 +5,7 @@
 ```bash
 python3 scripts/audit/audit.py scripts/audit/json-path.json --work /tmp/audit --changes   # one edit at a time
 python3 scripts/audit/audit.py scripts/audit/mockito.json --work /tmp/audit-m --commits   # real commits, in order
+python3 scripts/audit/audit.py scripts/audit/element-x-robolectric.json --work /tmp/audit-r --changes   # what Robolectric tests use
 ```
 
 It needs `axiomatic` or `axiom` on the PATH (or set `$AXIOM` to the executable), Python 3.9 and the JDK of the config. It clones into `--work` and runs that project's build scripts, so audit only projects that you trust. Every Gradle call gets `--no-scan`: some projects upload a build scan of each build.
