@@ -4,6 +4,15 @@ title: Changelog
 
 # Changelog
 
+## v0.18.2
+
+### Fewer Robolectric reruns and more memory for promotion
+
+- **Robolectric tests can stay sealed when Conscrypt loads its native library from its own JAR.** This used to make most Robolectric tests run on every change. Axiomatic already compares the entire JAR, so changes to the bundled library still trigger a rerun.
+- **`promote` and `apksim-promote` now get the same JVM heap as `snapshot`.** The JVM default could leave too little memory to promote a large capture.
+
+---
+
 ## v0.18.1
 
 ### A pull request comparison that breaks says why
