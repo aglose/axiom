@@ -1,0 +1,193 @@
+{
+  "name": "element-x-android-robolectric",
+  "url": "https://github.com/element-hq/element-x-android",
+  "sha": "79b83b25962c3c209395c9f0e85010cdece2ff1b",
+  "java": "21",
+  "target": "android",
+  "gradle": [
+    "./gradlew"
+  ],
+  "exclude": [
+    ":tests:konsist:testDebugUnitTest"
+  ],
+  "compile": [
+    ":libraries:core:testClasses",
+    ":app:compileGplayDebugUnitTestSources",
+    "compileDebugUnitTestSources",
+    "-x",
+    ":tests:konsist:compileDebugUnitTestSources"
+  ],
+  "tasks": [
+    ":libraries:core:test",
+    ":app:testGplayDebugUnitTest",
+    "testDebugUnitTest"
+  ],
+  "changes": [
+    {
+      "id": "ui-about",
+      "kind": "source",
+      "note": "A button does nothing",
+      "file": "features/preferences/impl/src/main/kotlin/io/element/android/features/preferences/impl/about/AboutView.kt",
+      "find": "            onClick = onOpenSourceLicensesClick,",
+      "replace": "            onClick = {},"
+    },
+    {
+      "id": "ui-roles",
+      "kind": "source",
+      "note": "A button does nothing",
+      "file": "features/rolesandpermissions/impl/src/main/kotlin/io/element/android/features/rolesandpermissions/impl/roles/ChangeRolesView.kt",
+      "find": "                                onClick = { state.eventSink(ChangeRolesEvent.Save) }",
+      "replace": "                                onClick = { }"
+    },
+    {
+      "id": "ui-notice",
+      "kind": "source",
+      "note": "A button does nothing",
+      "file": "features/linknewdevice/impl/src/main/kotlin/io/element/android/features/linknewdevice/impl/screens/desktop/DesktopNoticeView.kt",
+      "find": "                onClick = { state.eventSink(DesktopNoticeEvent.Continue) },",
+      "replace": "                onClick = { },"
+    },
+    {
+      "id": "ui-files",
+      "kind": "source",
+      "note": "A button does nothing",
+      "file": "libraries/mediaviewer/impl/src/main/kotlin/io/element/android/libraries/mediaviewer/impl/fileviewer/FileViewerView.kt",
+      "find": "                onClick = onShareClick,",
+      "replace": "                onClick = {},"
+    },
+    {
+      "id": "ui-join",
+      "kind": "source",
+      "note": "A button does nothing",
+      "file": "features/joinroom/impl/src/main/kotlin/io/element/android/features/joinroom/impl/JoinRoomView.kt",
+      "find": "                    onClick = onJoinRoom,",
+      "replace": "                    onClick = {},"
+    },
+    {
+      "id": "ui-pinned",
+      "kind": "source",
+      "note": "A button does nothing",
+      "file": "features/messages/impl/src/main/kotlin/io/element/android/features/messages/impl/pinned/banner/PinnedMessagesBannerView.kt",
+      "find": "        onClick = onViewAllClick,",
+      "replace": "        onClick = {},"
+    },
+    {
+      "id": "ui-reset",
+      "kind": "source",
+      "note": "A button does nothing",
+      "file": "features/securebackup/impl/src/main/kotlin/io/element/android/features/securebackup/impl/reset/root/ResetIdentityRootView.kt",
+      "find": "                    onClick = onSignOut,",
+      "replace": "                    onClick = {},"
+    },
+    {
+      "id": "shared-back-button",
+      "kind": "source",
+      "note": "The back button of every screen does nothing",
+      "file": "libraries/designsystem/src/main/kotlin/io/element/android/libraries/designsystem/components/button/BackButton.kt",
+      "find": "        onClick = onClick,",
+      "replace": "        onClick = {},"
+    },
+    {
+      "id": "string-join",
+      "kind": "resource",
+      "note": "A string of a library",
+      "file": "libraries/eventformatter/impl/src/main/res/values/localazy.xml",
+      "find": "  <string name=\"state_event_room_join\">\"%1$s joined the room\"</string>",
+      "replace": "  <string name=\"state_event_room_join\">\"%1$s entered the room\"</string>"
+    },
+    {
+      "id": "string-format",
+      "kind": "resource",
+      "note": "The arguments of a string change places",
+      "file": "libraries/eventformatter/impl/src/main/res/values/localazy.xml",
+      "find": "  <string name=\"state_event_room_name_changed\">\"%1$s changed the room name to: %2$s\"</string>",
+      "replace": "  <string name=\"state_event_room_name_changed\">\"%2$s changed the room name to: %1$s\"</string>"
+    },
+    {
+      "id": "string-translation",
+      "kind": "resource",
+      "note": "A translation that two tests use",
+      "file": "libraries/dateformatter/impl/src/main/res/values-fr/translations.xml",
+      "find": "  <string name=\"common_date_this_month\">\"Ce mois-ci\"</string>",
+      "replace": "  <string name=\"common_date_this_month\">\"Ce mois\"</string>"
+    },
+    {
+      "id": "string-plural",
+      "kind": "resource",
+      "note": "A plural",
+      "file": "libraries/push/impl/src/main/res/values/localazy.xml",
+      "find": "    <item quantity=\"other\">\"%d notifications\"</item>",
+      "replace": "    <item quantity=\"other\">\"%d alerts\"</item>"
+    },
+    {
+      "id": "string-new-locale",
+      "kind": "resource",
+      "note": "A new file overrides a string for the language of the tests",
+      "file": "libraries/eventformatter/impl/src/main/res/values-en/override.xml",
+      "create": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n  <string name=\"state_event_room_join\">\"%1$s came in\"</string>\n</resources>\n"
+    },
+    {
+      "id": "robolectric-new-properties",
+      "kind": "test",
+      "note": "A new robolectric.properties sets another language",
+      "file": "libraries/eventformatter/impl/src/test/resources/robolectric.properties",
+      "create": "qualifiers=fr\n"
+    },
+    {
+      "id": "robolectric-base-class",
+      "kind": "test",
+      "note": "The base class of the tests sets another language",
+      "file": "tests/testutils/src/main/kotlin/io/element/android/tests/testutils/robolectric/RobolectricTest.kt",
+      "find": "@Config(sdk = [36])",
+      "replace": "@Config(sdk = [36], qualifiers = \"fr\")"
+    },
+    {
+      "id": "build-no-resources",
+      "kind": "build",
+      "note": "Tests of a module no longer get Android resources",
+      "file": "libraries/eventformatter/impl/build.gradle.kts",
+      "find": "            isIncludeAndroidResources = true",
+      "replace": "            isIncludeAndroidResources = false"
+    },
+    {
+      "id": "manifest-provider",
+      "kind": "resource",
+      "note": "A provider is gone from a manifest",
+      "file": "libraries/push/impl/src/main/AndroidManifest.xml",
+      "find": "            android:authorities=\"${applicationId}.notifications.fileprovider\"",
+      "replace": "            android:authorities=\"${applicationId}.files\""
+    },
+    {
+      "id": "manifest-permission",
+      "kind": "resource",
+      "note": "A permission is gone from a manifest",
+      "file": "libraries/push/impl/src/main/AndroidManifest.xml",
+      "find": "    <uses-permission android:name=\"android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\" />",
+      "replace": "    "
+    },
+    {
+      "id": "test-back-key",
+      "kind": "test",
+      "note": "A helper of many screen tests presses nothing",
+      "file": "tests/testutils/src/main/kotlin/io/element/android/tests/testutils/SemanticsNodeInteractionsProviderExtensions.kt",
+      "find": "    checkNotNull(activity).onBackPressedDispatcher.onBackPressed()",
+      "replace": "    checkNotNull(activity).onBackPressedDispatcher.hasEnabledCallbacks()"
+    },
+    {
+      "id": "test-strings",
+      "kind": "test",
+      "note": "A helper returns another string",
+      "file": "tests/testutils/src/main/kotlin/io/element/android/tests/testutils/InstrumentationStringProvider.kt",
+      "find": "        return resource.getString(resId)",
+      "replace": "        return resource.getString(resId) + \"!\""
+    },
+    {
+      "id": "source-toolbox",
+      "kind": "source",
+      "note": "The app's own string provider",
+      "file": "services/toolbox/impl/src/main/kotlin/io/element/android/services/toolbox/impl/strings/AndroidStringProvider.kt",
+      "find": "        return resources.getString(resId)",
+      "replace": "        return resources.getString(resId) + \"!\""
+    }
+  ]
+}
